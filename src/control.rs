@@ -1,25 +1,134 @@
 //! The control channel from the sender's side (PROTOCOL.md sections 3 and 4), blocking and small: connect from the
 //! LAN interface, hello and welcome, start and ready, then a thread that turns the receiver's lines into `Signals`.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use luch_proto::{control, MAX_LINE};
+use luch_proto::{control, MAX_LINE, VERSION_TLS};
 use serde_json::{json, Value};
 
+use crate::pair::{self, Failed, Lines};
 use crate::pipeline::Signals;
 
 const ANSWER: Duration = Duration::from_secs(5);
+/// A person reading a code off the TV and typing it: the receiver itself gives up after 2 minutes.
+const PERSON: Duration = Duration::from_secs(150);
 
 /// How long `start` waits for a person to press Allow on the TV.
 pub const ALLOW_WAIT: Duration = Duration::from_secs(60);
 
+type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// The connection to a receiver: plain TCP (an older receiver, or one not paired with, which asks Allow), or TLS to
+/// its `tls` port (paired). Cheap to clone: one thread reads while others write.
+#[derive(Clone)]
+pub enum Stream {
+    Plain(Arc<TcpStream>),
+    /// TLS cannot be read and written from two threads at once: the reader holds the lock only for short slices.
+    Tls(Arc<Mutex<Tls>>),
+}
+
+/// How long the reader of a TLS stream holds it before a writer gets a turn.
+const SLICE: Duration = Duration::from_millis(50);
+
+impl Stream {
+    pub fn write_line(&self, v: &Value) -> io::Result<()> {
+        let line = control::line(v);
+        match self {
+            Stream::Plain(s) => (&**s).write_all(line.as_bytes()),
+            Stream::Tls(t) => {
+                let mut t = t.lock().unwrap();
+                t.write_all(line.as_bytes())?;
+                t.flush()
+            }
+        }
+    }
+
+    fn read_some(&self, buf: &mut [u8], slice: Duration) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => {
+                s.set_read_timeout(Some(slice))?;
+                (&**s).read(buf)
+            }
+            Stream::Tls(t) => {
+                let mut t = t.lock().unwrap();
+                t.sock.set_read_timeout(Some(slice.min(SLICE)))?;
+                t.read(buf)
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        match self {
+            Stream::Plain(s) => s.local_addr(),
+            Stream::Tls(t) => t.lock().unwrap().sock.local_addr(),
+        }
+    }
+
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Stream::Tls(_))
+    }
+}
+
+/// Lines from a `Stream`, at most MAX_LINE bytes each.
+pub struct Reader {
+    s: Stream,
+    buf: Vec<u8>,
+}
+
+impl Reader {
+    fn new(s: Stream) -> Self {
+        Reader { s, buf: Vec::new() }
+    }
+
+    /// The next line within `wait` (forever with None): Ok(None) at the end of the connection, a TimedOut error when
+    /// the wait is over.
+    pub fn next(&mut self, wait: Option<Duration>) -> io::Result<Option<Value>> {
+        let until = wait.map(|w| Instant::now() + w);
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=i).collect();
+                return control::parse_line(&line)
+                    .map(Some)
+                    .map_err(|e| bad(e.to_string()));
+            }
+            if self.buf.len() > MAX_LINE {
+                return Err(bad("line too long".into()));
+            }
+            let left = match until {
+                Some(u) => u
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(timed_out)?,
+                None => Duration::from_secs(1),
+            };
+            match self
+                .s
+                .read_some(&mut chunk, left.max(Duration::from_millis(1)))
+            {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "no answer from the receiver")
+}
+
 pub struct Channel {
-    rd: BufReader<TcpStream>,
-    wr: TcpStream,
+    rd: Reader,
+    wr: Stream,
     pub welcome: Value,
 }
 
@@ -27,25 +136,54 @@ fn bad(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// One line, at most MAX_LINE bytes. Ok(None) at the end of the connection.
-fn read_msg(rd: &mut BufReader<TcpStream>) -> io::Result<Option<Value>> {
-    let mut buf = Vec::new();
-    if rd
-        .by_ref()
-        .take(MAX_LINE as u64 + 1)
-        .read_until(b'\n', &mut buf)?
-        == 0
-    {
-        return Ok(None);
+/// What the person is asked while pairing: the TV asks Allow first when something plays on it, then shows a code that
+/// is typed here.
+pub trait PairUi {
+    /// The TV is asking its person: Allow (while it shows something), or for this PC's connection without pairing.
+    fn asking_on_tv(&mut self, tv: &str);
+    /// The code the TV shows, as typed here; None when the person gave up.
+    fn code(&mut self, tv: &str) -> Option<String>;
+    fn paired(&mut self, _tv: &str) {}
+}
+
+/// A receiver to reach: its plain control address, and its TLS port and id when discovery said them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub to: SocketAddrV4,
+    pub tls_port: u16,
+    pub id: String,
+    pub name: String,
+}
+
+fn tcp(to: SocketAddrV4, local: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    if let Some(ip) = local {
+        s.bind(&SocketAddrV4::new(ip, 0).into())?;
     }
-    control::parse_line(&buf)
-        .map(Some)
-        .map_err(|e| bad(e.to_string()))
+    s.connect_timeout(&to.into(), ANSWER)?;
+    s.set_tcp_nodelay(true)?;
+    Ok(s.into())
+}
+
+struct Pairing<'a> {
+    rd: &'a mut Reader,
+    wr: &'a Stream,
+}
+
+impl Lines for Pairing<'_> {
+    fn send(&mut self, v: &Value) -> io::Result<()> {
+        self.wr.write_line(v)
+    }
+    fn next(&mut self) -> io::Result<Option<Value>> {
+        self.rd.next(Some(PERSON))
+    }
 }
 
 impl Channel {
     /// Connects from `local` (the address of the interface the receiver was found on, PROTOCOL.md section 2) and
-    /// says hello, wanting `want` ("mirror", or "media" and "photo" for a cast).
+    /// says hello, wanting `want` ("mirror", or "media" and "photo" for a cast). Plain TCP: the TV asks its person to
+    /// Allow this connection (guest use, or an older receiver).
     pub fn open(
         to: SocketAddrV4,
         local: Option<Ipv4Addr>,
@@ -53,34 +191,163 @@ impl Channel {
         name: &str,
         want: &[&str],
     ) -> io::Result<Channel> {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-        if let Some(ip) = local {
-            s.bind(&SocketAddrV4::new(ip, 0).into())?;
-        }
-        s.connect_timeout(&to.into(), ANSWER)?;
-        s.set_tcp_nodelay(true)?;
-        let wr: TcpStream = s.into();
-        wr.set_read_timeout(Some(ANSWER))?;
-        let mut rd = BufReader::new(wr.try_clone()?);
-        let mut w = &wr;
-        w.write_all(control::line(&control::hello(id, name, want)).as_bytes())?;
-        let welcome = read_msg(&mut rd)?.ok_or_else(|| bad("closed before welcome".into()))?;
+        let s = tcp(to, local)?;
+        let wr = Stream::Plain(Arc::new(s));
+        let mut rd = Reader::new(wr.clone());
+        wr.write_line(&control::hello(id, name, want))?;
+        let welcome = rd
+            .next(Some(ANSWER))?
+            .ok_or_else(|| bad("closed before welcome".into()))?;
         if welcome["t"] != "welcome" {
             return Err(bad(format!("expected welcome, got {welcome}")));
         }
         Ok(Channel { rd, wr, welcome })
     }
 
+    /// The receiver as a probe hello sees it on its plain port: its id, name and TLS port (0 on an older one).
+    pub fn ask(
+        to: SocketAddrV4,
+        local: Option<Ipv4Addr>,
+        id: &str,
+        name: &str,
+    ) -> io::Result<Target> {
+        let s = tcp(to, local)?;
+        let wr = Stream::Plain(Arc::new(s));
+        let mut rd = Reader::new(wr.clone());
+        let mut hello = control::hello(id, name, &[]);
+        hello["probe"] = json!(true);
+        wr.write_line(&hello)?;
+        let w = rd
+            .next(Some(ANSWER))?
+            .ok_or_else(|| bad("closed before welcome".into()))?;
+        let _ = wr.write_line(&json!({"t": "bye"}));
+        if w["t"] != "welcome" {
+            return Err(bad(format!("expected welcome, got {w}")));
+        }
+        Ok(Target {
+            to,
+            tls_port: w["tls_port"].as_u64().unwrap_or(0) as u16,
+            id: w["id"].as_str().unwrap_or("").into(),
+            name: w["name"].as_str().unwrap_or("TV").into(),
+        })
+    }
+
+    /// The way to a receiver this PC means to use at home: TLS, pairing with the code on the TV the first time
+    /// (`ui`), nothing asked afterwards. A receiver without TLS gets the plain connection (Allow each time), unless it
+    /// had TLS when paired: then it is refused, as another device under its name would be. `pair_now` false (a cast
+    /// from Explorer, with nobody to type a code): a receiver not paired yet gets the plain connection too.
+    pub fn connect(
+        target: &Target,
+        local: Option<Ipv4Addr>,
+        id: &str,
+        name: &str,
+        want: &[&str],
+        pair_now: bool,
+        ui: &mut dyn PairUi,
+    ) -> io::Result<Channel> {
+        // Not known from discovery (an address typed, Explorer's list): asked on the plain port first.
+        let mut t = target.clone();
+        if t.id.is_empty() {
+            t = Channel::ask(t.to, local, id, name)?;
+        }
+        let dir = pair::config_dir()?;
+        let expected = pair::pinned_fp(&dir, &t.id);
+        if t.tls_port == 0 {
+            if expected.is_some() {
+                return Err(bad(format!(
+                    "{} was paired with encryption and now offers none: another device may be using its name",
+                    t.name
+                )));
+            }
+            return Channel::open(t.to, local, id, name, want);
+        }
+        if expected.is_none() && !pair_now {
+            return Channel::open(t.to, local, id, name, want);
+        }
+        let me = pair::Identity::load(&dir)?;
+        let (config, pin) = me.config(expected)?;
+        let sock = tcp(SocketAddrV4::new(*t.to.ip(), t.tls_port), local)?;
+        sock.set_read_timeout(Some(ANSWER))?;
+        let server = rustls::pki_types::ServerName::try_from("luch-receiver")
+            .map_err(io::Error::other)?
+            .to_owned();
+        let conn = rustls::ClientConnection::new(config, server).map_err(io::Error::other)?;
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock).map_err(|e| {
+                if e.to_string().contains(pair::PIN_MISMATCH) {
+                    bad(format!(
+                        "{}: {}; forget the pairing to pair again",
+                        t.name,
+                        pair::PIN_MISMATCH
+                    ))
+                } else {
+                    e
+                }
+            })?;
+        }
+        let theirs = pin
+            .seen
+            .lock()
+            .unwrap()
+            .ok_or_else(|| bad("no receiver certificate".into()))?;
+        let wr = Stream::Tls(Arc::new(Mutex::new(tls)));
+        let mut rd = Reader::new(wr.clone());
+        let mut hello = control::hello(id, name, want);
+        hello["v"] = json!(VERSION_TLS);
+        if expected.is_none() {
+            hello["pair"] = json!(true);
+        }
+        wr.write_line(&hello)?;
+        loop {
+            let v = rd
+                .next(Some(PERSON))?
+                .ok_or_else(|| bad(format!("{} closed the connection", t.name)))?;
+            match v["t"].as_str().unwrap_or("") {
+                "welcome" => {
+                    if expected.is_none() {
+                        pair::pin(&dir, &t.id, &theirs, &t.name)?;
+                    }
+                    return Ok(Channel { rd, wr, welcome: v });
+                }
+                "pair" if v["step"] == "allow" => ui.asking_on_tv(&t.name),
+                "pair" if v["step"] == "code" => {
+                    let typed = ui
+                        .code(&t.name)
+                        .ok_or_else(|| bad(pair::explain(&Failed::NoCode, &t.name)))?;
+                    let code = pair::clean_code(&typed).map_err(bad)?;
+                    pair::code_check(
+                        &mut Pairing {
+                            rd: &mut rd,
+                            wr: &wr,
+                        },
+                        &code,
+                        &me.fp,
+                        &theirs,
+                    )
+                    .map_err(|f| bad(pair::explain(&f, &t.name)))?;
+                    pair::pin(&dir, &t.id, &theirs, &t.name)?;
+                    ui.paired(&t.name);
+                }
+                "pair_refused" => return Err(bad(pair::explain(&pair::refused(&v), &t.name))),
+                "ping" => wr.write_line(&json!({"t": "pong", "n": v["n"]}))?,
+                _ => {}
+            }
+        }
+    }
+
     pub fn send(&mut self, v: &Value) -> io::Result<()> {
-        self.wr.write_all(control::line(v).as_bytes())
+        self.wr.write_line(v)
+    }
+
+    pub fn is_tls(&self) -> bool {
+        self.wr.is_tls()
     }
 
     /// The next line within `wait`, pings answered on the way; Ok(None) at the end of the connection.
     pub fn recv(&mut self, wait: Duration) -> io::Result<Option<Value>> {
-        self.rd.get_ref().set_read_timeout(Some(wait))?;
         loop {
-            let Some(v) = read_msg(&mut self.rd)? else {
+            let Some(v) = self.rd.next(Some(wait))? else {
                 return Ok(None);
             };
             if v["t"] == "ping" {
@@ -108,7 +375,7 @@ impl Channel {
         video: &control::Video,
         watch_device: bool,
         waiting: &mut dyn FnMut(),
-    ) -> io::Result<(u16, u16)> {
+    ) -> io::Result<Ready> {
         let mut start = control::start(Some(video), None);
         control::watch_device(&mut start, watch_device);
         let until = std::time::Instant::now() + ALLOW_WAIT;
@@ -116,7 +383,10 @@ impl Channel {
         loop {
             self.send(&start)?;
             let answer = loop {
-                let v = read_msg(&mut self.rd)?.ok_or_else(|| bad("closed before ready".into()))?;
+                let v = self
+                    .rd
+                    .next(Some(ANSWER))?
+                    .ok_or_else(|| bad("closed before ready".into()))?;
                 match v["t"].as_str() {
                     Some("ready") | Some("error") | Some("stop") => break v,
                     Some("ping") => self.send(&json!({"t": "pong", "n": v["n"]}))?,
@@ -124,8 +394,13 @@ impl Channel {
                 }
             };
             if answer["t"] == "ready" {
-                return control::ready_ports(&answer)
-                    .ok_or_else(|| bad(format!("bad ready: {answer}")));
+                let (video_port, audio_port) = control::ready_ports(&answer)
+                    .ok_or_else(|| bad(format!("bad ready: {answer}")))?;
+                return Ok(Ready {
+                    video_port,
+                    audio_port,
+                    key: media_key(&answer).map_err(bad)?,
+                });
             }
             let detail = answer["detail"].as_str().unwrap_or("");
             if answer["code"] != "not_allowed" || detail.contains("refused") {
@@ -144,19 +419,16 @@ impl Channel {
 
     /// From here on a thread reads the channel: `keyframe` asks the pipeline for an IDR, `stop`, `bye` or the end
     /// of the connection stop it. The returned stream writes (stats, `stop` from our side).
-    pub fn follow(self, signals: Arc<Signals>) -> io::Result<TcpStream> {
+    pub fn follow(self, signals: Arc<Signals>) -> io::Result<Stream> {
         let Channel { mut rd, wr, .. } = self;
-        let mut pong = wr.try_clone()?;
-        rd.get_ref().set_read_timeout(None)?;
+        let pong = wr.clone();
         std::thread::spawn(move || {
-            while let Ok(Some(v)) = read_msg(&mut rd) {
+            while let Ok(Some(v)) = rd.next(None) {
                 match v["t"].as_str() {
                     Some("keyframe") => signals.want_idr.store(true, Ordering::Relaxed),
                     Some("stop") | Some("bye") => break,
                     Some("ping") => {
-                        let _ = pong.write_all(
-                            control::line(&json!({"t": "pong", "n": v["n"]})).as_bytes(),
-                        );
+                        let _ = pong.write_line(&json!({"t": "pong", "n": v["n"]}));
                     }
                     _ => {}
                 }
@@ -167,9 +439,35 @@ impl Channel {
     }
 }
 
+/// What `start` got: the ports, and the session's media key over TLS (every frame is sealed with it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ready {
+    pub video_port: u16,
+    pub audio_port: u16,
+    pub key: Option<Vec<u8>>,
+}
+
+/// The media key of a `ready` (PROTOCOL.md 4): AES-128-GCM, 16 bytes in base64; none on a plain connection.
+pub fn media_key(ready: &Value) -> Result<Option<Vec<u8>>, String> {
+    use base64::Engine;
+    match (ready["crypt"].as_str(), ready["key"].as_str()) {
+        (None, _) => Ok(None),
+        (Some("aes-128-gcm"), Some(k)) => base64::engine::general_purpose::STANDARD
+            .decode(k)
+            .ok()
+            .filter(|k| k.len() == 16)
+            .map(Some)
+            .ok_or_else(|| format!("bad media key in {ready}")),
+        (Some(other), _) => Err(format!(
+            "the receiver wants media sealed with {other}, unknown here"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
     /// A receiver that speaks just enough of the protocol: `on_start` is what it says to `start`.
@@ -237,7 +535,11 @@ mod tests {
         );
         assert_eq!(
             ch.start(&video(), false, &mut || {}).unwrap(),
-            (47802, 47803)
+            Ready {
+                video_port: 47802,
+                audio_port: 47803,
+                key: None
+            }
         );
         let signals = Arc::new(Signals::default());
         let _wr = ch.follow(signals.clone()).unwrap();
@@ -296,7 +598,11 @@ mod tests {
         let mut told = 0;
         assert_eq!(
             ch.start(&video(), false, &mut || told += 1).unwrap(),
-            (47802, 47803)
+            Ready {
+                video_port: 47802,
+                audio_port: 47803,
+                key: None
+            }
         );
         assert_eq!(told, 1);
         drop(ch);

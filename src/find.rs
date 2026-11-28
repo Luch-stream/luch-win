@@ -35,6 +35,7 @@ pub fn from_welcome(w: &Value, to: SocketAddrV4) -> Option<Found> {
         name: w["name"].as_str().unwrap_or(id).into(),
         model: w["model"].as_str().unwrap_or("").into(),
         to,
+        tls_port: w["tls_port"].as_u64().unwrap_or(0) as u16,
     })
 }
 

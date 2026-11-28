@@ -17,6 +17,7 @@ use luch_proto::{control, session, wire};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::cli::Options;
+use crate::control::PairUi;
 use crate::pipeline::{pump, Encoder, Signals};
 use crate::settings::LowLatency;
 use crate::tx::{open_udp, Tx};
@@ -43,18 +44,33 @@ pub fn host_name() -> String {
 }
 
 pub fn run(o: &Options) -> Result<(), String> {
-    run_with(o, Arc::new(Signals::default()), &mut || {
-        eprintln!("[luch-win] allow this PC on the TV")
-    })
+    run_with(o, Arc::new(Signals::default()), &mut ConsoleUi)
 }
 
-/// Mirrors until `signals.stop` (set by the receiver's stop, or by the tray's Stop); `waiting` is called once if the
-/// TV asks its person to Allow this PC first.
-pub fn run_with(
-    o: &Options,
-    signals: Arc<Signals>,
-    waiting: &mut dyn FnMut(),
-) -> Result<(), String> {
+/// The console's side of pairing: what the TV asks, and the code typed here.
+struct ConsoleUi;
+
+impl PairUi for ConsoleUi {
+    fn asking_on_tv(&mut self, tv: &str) {
+        eprintln!("[luch-win] {tv} asks its person: allow this PC on the TV");
+    }
+    fn code(&mut self, tv: &str) -> Option<String> {
+        eprint!("[luch-win] {tv} shows a code: type it here and press Enter: ");
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .ok()
+            .filter(|n| *n > 0)?;
+        Some(line)
+    }
+    fn paired(&mut self, tv: &str) {
+        eprintln!("[luch-win] paired with {tv}: from now on it lets this PC in by itself");
+    }
+}
+
+/// Mirrors until `signals.stop` (set by the receiver's stop, or by the tray's Stop); `ui` is told when the TV asks
+/// its person something, and asked for the pairing code the first time.
+pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Result<(), String> {
     sys::dpi_aware();
     // SAFETY: once per thread, before any COM call.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
@@ -71,8 +87,19 @@ pub fn run_with(
     let mut first = Some(first);
 
     let id = sender_id();
-    let mut ch = crate::control::Channel::open(o.to, o.from, &id, &host_name(), &["mirror"])
-        .map_err(|e| format!("control channel: {e}"))?;
+    let target = crate::control::Target {
+        to: o.to,
+        tls_port: o.tls_port,
+        id: o.receiver_id.clone(),
+        name: o.receiver_name.clone(),
+    };
+    let mut ch = if o.guest {
+        crate::control::Channel::open(o.to, o.from, &id, &host_name(), &["mirror"])
+    } else {
+        crate::control::Channel::connect(&target, o.from, &id, &host_name(), &["mirror"], true, ui)
+    }
+    .map_err(|e| format!("control channel: {e}"))?;
+    let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
     let codec = session::choose_codec(&ch.welcome, &o.codec);
     let codec = if codec == "video/hevc" {
         "video/hevc"
@@ -95,9 +122,10 @@ pub fn run_with(
         screen.1,
         enc.name()
     );
-    let (vport, _aport) = ch
-        .start(&video, o.watch_device, waiting)
+    let ready = ch
+        .start(&video, o.watch_device, &mut || ui.asking_on_tv(&tv))
         .map_err(|e| format!("start: {e}"))?;
+    let vport = ready.video_port;
     let ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
 
     let sock =
@@ -106,7 +134,7 @@ pub fn run_with(
     if let Some(q) = &qos {
         q.add(&sock, false);
     }
-    let mut video_tx = Tx::new(sock, wire::KIND_VIDEO);
+    let mut video_tx = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());
     let clock = sys::Qpc::new();
     let mut base = None;
     let open = || match first.take() {
@@ -126,10 +154,7 @@ pub fn run_with(
         },
     )?;
     // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
-    let _ = std::io::Write::write_all(
-        &mut &ctl,
-        control::line(&serde_json::json!({"t": "stop"})).as_bytes(),
-    );
+    let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     eprintln!("[luch-win] done: {counts:?}");
     Ok(())
 }

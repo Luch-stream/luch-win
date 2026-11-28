@@ -13,6 +13,7 @@ pub mod find;
 pub mod gather;
 pub mod mdns;
 pub mod pace;
+pub mod pair;
 pub mod pipeline;
 pub mod settings;
 pub mod shell;

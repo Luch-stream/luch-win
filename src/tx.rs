@@ -34,8 +34,47 @@ pub fn open_udp(local: Option<Ipv4Addr>, to: SocketAddrV4) -> io::Result<UdpSock
     Ok(s.into())
 }
 
+/// The media of a paired session (PROTOCOL.md 4): AES-128-GCM over each whole frame, the key from `ready` over TLS,
+/// as luchd seals it. One seal per frame, not per datagram.
+pub struct Seal(ring::aead::LessSafeKey);
+
+/// The GCM tag after each sealed frame.
+pub const TAG: usize = 16;
+
+impl Seal {
+    pub fn new(key: &[u8]) -> Option<Self> {
+        ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, key)
+            .ok()
+            .map(|k| Seal(ring::aead::LessSafeKey::new(k)))
+    }
+
+    /// The frame as it goes on the wire, ciphertext and tag; `header` is the frame's header (any shard index), whose
+    /// fields but the index and the parity bit are authenticated, with `len` already counting the tag.
+    pub fn seal(&self, header: &[u8; HEADER], data: &[u8]) -> Vec<u8> {
+        let mut aad = *header;
+        aad[1] &= !wire::F_PARITY;
+        aad[2] = 0;
+        aad[3] = 0;
+        // kind | 0 0 0 | seq | 0 0 0 0: never the same twice under one session's key.
+        let mut nonce = [0u8; 12];
+        nonce[0] = header[0];
+        nonce[4..8].copy_from_slice(&header[8..12]);
+        let mut buf = Vec::with_capacity(data.len() + TAG);
+        buf.extend_from_slice(data);
+        self.0
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad),
+                &mut buf,
+            )
+            .expect("a frame is far below GCM's limit");
+        buf
+    }
+}
+
 pub struct Tx<D> {
     out: D,
+    seal: Option<Seal>,
     kind: u8,
     seq: u32,
     warned: bool,
@@ -47,6 +86,7 @@ impl<D: Datagram> Tx<D> {
     pub fn new(out: D, kind: u8) -> Self {
         Tx {
             out,
+            seal: None,
             kind,
             seq: 0,
             warned: false,
@@ -55,11 +95,36 @@ impl<D: Datagram> Tx<D> {
         }
     }
 
+    /// Every frame from here on sealed with `key` (a paired session's).
+    pub fn sealed(mut self, key: Option<&[u8]>) -> Self {
+        self.seal = key.and_then(Seal::new);
+        self
+    }
+
     pub fn send_frame(&mut self, data: &[u8], flags: u8, pts_us: u64, host: u16) {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         self.bytes += data.len() as u64;
         self.frames += 1;
+        let sealed;
+        let data = match &self.seal {
+            Some(seal) => {
+                let len = data.len() + TAG;
+                let h = wire::header(
+                    self.kind,
+                    flags,
+                    0,
+                    len.div_ceil(SHARD).max(1) as u16,
+                    seq,
+                    pts_us as u32,
+                    len as u32,
+                    host,
+                );
+                sealed = seal.seal(&h, data);
+                &sealed[..]
+            }
+            None => data,
+        };
         let mut pkt = Vec::with_capacity(HEADER + SHARD);
         for (i, (h, chunk)) in
             wire::shards(self.kind, flags, seq, pts_us as u32, host, data).enumerate()
@@ -108,6 +173,51 @@ mod tests {
         assert_eq!((got.seq, got.pts_us, got.idr, got.host), (0, 99, true, 42));
         assert_eq!(got.data, frame);
         assert_eq!((tx.frames, tx.bytes), (1, frame.len() as u64));
+    }
+
+    /// A sealed frame opens on the receiver with the session's key, as its MediaCrypt does (and luchd's test).
+    #[test]
+    fn a_sealed_frame_opens_with_the_key_and_not_without() {
+        let key = [7u8; 16];
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = match rx.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+            .sealed(Some(&key));
+        let frame: Vec<u8> = (0..SHARD * 2 + 11).map(|i| (i * 3) as u8).collect();
+        tx.send_frame(&frame, F_IDR, 5, 1);
+        let mut a = Assembler::new();
+        let mut buf = [0u8; 2000];
+        let (got, h) = loop {
+            let n = rx.recv(&mut buf).unwrap();
+            let (h, data) = Header::parse(&buf[..n]).unwrap();
+            let hb = buf[..HEADER].try_into().unwrap();
+            if let Some(f) = a.push(&h, data).frame {
+                break (f, hb);
+            }
+        };
+        assert_ne!(got.data, frame, "not in the clear");
+        let mut aad: [u8; HEADER] = h;
+        aad[1] &= !wire::F_PARITY;
+        aad[2] = 0;
+        aad[3] = 0;
+        let mut nonce = [0u8; 12];
+        nonce[0] = aad[0];
+        nonce[4..8].copy_from_slice(&aad[8..12]);
+        let open = ring::aead::LessSafeKey::new(
+            ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &key).unwrap(),
+        );
+        let mut data = got.data.clone();
+        let plain = open
+            .open_in_place(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad),
+                &mut data,
+            )
+            .unwrap();
+        assert_eq!(plain, &frame[..]);
     }
 
     struct Failing(std::cell::Cell<usize>);

@@ -45,6 +45,7 @@ const ID_AUTOSTART: usize = 4;
 const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_TV: usize = 1000;
+const ID_FORGET: usize = 2000;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
 const KEEP: Duration = Duration::from_secs(70);
@@ -66,6 +67,12 @@ struct Words {
     failed: &'static str,
     explorer_done: &'static str,
     started: &'static str,
+    paired: &'static str,
+    forget: &'static str,
+    forgotten: &'static str,
+    code_title: &'static str,
+    code_text: &'static str,
+    cancel: &'static str,
 }
 
 const EN: Words = Words {
@@ -82,6 +89,12 @@ const EN: Words = Words {
     failed: "Could not show the screen",
     explorer_done: "\"Show on TV\" is in Explorer's menu and in Send To for",
     started: "Luch is in the notification area: click it to pick a TV",
+    paired: "Paired: from now on it lets this PC in by itself",
+    forget: "Forget Pairing",
+    forgotten: "Forgotten: the next time it shows a code again",
+    code_title: "Pair with",
+    code_text: "Type the code the TV shows:",
+    cancel: "Cancel",
 };
 
 const RU: Words = Words {
@@ -98,6 +111,12 @@ const RU: Words = Words {
     failed: "Не получилось показать экран",
     explorer_done: "«Показать на ТВ» теперь в меню Проводника и в «Отправить» для",
     started: "Luch в области уведомлений: нажмите на значок, чтобы выбрать ТВ",
+    paired: "Сопряжено: дальше ТВ будет пускать этот ПК сам",
+    forget: "Забыть сопряжение",
+    forgotten: "Забыто: в следующий раз ТВ снова покажет код",
+    code_title: "Сопряжение с",
+    code_text: "Введите код с экрана ТВ:",
+    cancel: "Отмена",
 };
 
 fn words() -> &'static Words {
@@ -336,23 +355,57 @@ fn balloon(title: &str, text: &str, warn: bool) {
 
 // ---- the work threads -----------------------------------------------------------------------------------------
 
+/// A TV in the menu: found lately (with its id and TLS port), or added for Explorer's menu by address.
+#[derive(Clone)]
+struct Tv {
+    name: String,
+    to: SocketAddrV4,
+    id: String,
+    tls_port: u16,
+}
+
 /// Every receiver found lately, then the ones added for Explorer's menu that did not answer (by address).
-fn tvs() -> Vec<(String, SocketAddrV4)> {
+fn tvs() -> Vec<Tv> {
     let now = Instant::now();
     let s = shared().lock().unwrap();
-    let mut out: Vec<(String, SocketAddrV4)> = s
+    let mut out: Vec<Tv> = s
         .found
         .iter()
         .filter(|(_, at)| now.duration_since(*at) < KEEP)
-        .map(|(f, _)| (f.name.clone(), f.to))
+        .map(|(f, _)| Tv {
+            name: f.name.clone(),
+            to: f.to,
+            id: f.id.clone(),
+            tls_port: f.tls_port,
+        })
         .collect();
     drop(s);
     for r in super::shell::receivers() {
-        if !out.iter().any(|(_, to)| to.ip() == r.to.ip()) {
-            out.push((r.name, r.to));
+        if !out.iter().any(|t| t.to.ip() == r.to.ip()) {
+            out.push(Tv {
+                name: r.name,
+                to: r.to,
+                id: String::new(),
+                tls_port: 0,
+            });
         }
     }
     out
+}
+
+/// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window.
+struct TrayUi;
+
+impl crate::control::PairUi for TrayUi {
+    fn asking_on_tv(&mut self, tv: &str) {
+        note(tv, words().allow, false);
+    }
+    fn code(&mut self, tv: &str) -> Option<String> {
+        ask_code(tv)
+    }
+    fn paired(&mut self, tv: &str) {
+        note(tv, words().paired, false);
+    }
 }
 
 fn search_loop() {
@@ -396,7 +449,13 @@ fn stop_session() {
     }
 }
 
-fn start_session(name: String, to: SocketAddrV4) {
+fn start_session(tv: Tv) {
+    let Tv {
+        name,
+        to,
+        id,
+        tls_port,
+    } = tv;
     std::thread::spawn(move || {
         stop_session();
         let signals = Arc::new(Signals::default());
@@ -417,9 +476,13 @@ fn start_session(name: String, to: SocketAddrV4) {
             codec: String::new(),
             size: None,
             watch_device,
+            receiver_id: id,
+            receiver_name: name.clone(),
+            tls_port,
+            guest: false,
         };
         let w = words();
-        let r = super::run_with(&o, signals.clone(), &mut || note(&name, w.allow, false));
+        let r = super::run_with(&o, signals.clone(), &mut TrayUi);
         shared().lock().unwrap().session = None;
         match r {
             Ok(()) => note(&name, w.ended, false),
@@ -468,9 +531,9 @@ fn show_menu() {
         if list.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
-        for (i, (name, to)) in list.iter().enumerate() {
-            let on = showing.as_ref().is_some_and(|(_, t)| t == to);
-            add(menu, ID_TV + i, name, on, true);
+        for (i, tv) in list.iter().enumerate() {
+            let on = showing.as_ref().is_some_and(|(_, t)| *t == tv.to);
+            add(menu, ID_TV + i, &tv.name, on, true);
         }
         separator(menu);
         if showing.is_some() {
@@ -481,6 +544,15 @@ fn show_menu() {
         add(menu, ID_WATCH, w.watch, watch, true);
         add(menu, ID_AUTOSTART, w.autostart, autostart(), true);
         add(menu, ID_EXPLORER, w.explorer, false, !list.is_empty());
+        let paired = paired_list();
+        if !paired.is_empty() {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, (_, name)) in paired.iter().enumerate() {
+                    add(sub, ID_FORGET + i, name, false, true);
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.forget));
+            }
+        }
         separator(menu);
         add(menu, ID_QUIT, w.quit, false, true);
 
@@ -503,7 +575,20 @@ fn show_menu() {
     }
 }
 
-fn run_command(cmd: usize, list: &[(String, SocketAddrV4)], showing: Option<SocketAddrV4>) {
+/// The receivers this PC paired with: (id, name).
+fn paired_list() -> Vec<(String, String)> {
+    let Ok(dir) = crate::pair::config_dir() else {
+        return Vec::new();
+    };
+    let mut all: Vec<(String, String)> = crate::pair::pinned(&dir)
+        .into_iter()
+        .map(|(id, v)| (id, v["name"].as_str().unwrap_or("TV").to_string()))
+        .collect();
+    all.sort_by_key(|p| p.1.to_lowercase());
+    all
+}
+
+fn run_command(cmd: usize, list: &[Tv], showing: Option<SocketAddrV4>) {
     let w = words();
     match cmd {
         0 => {}
@@ -525,12 +610,12 @@ fn run_command(cmd: usize, list: &[(String, SocketAddrV4)], showing: Option<Sock
         ID_EXPLORER => {
             let mut names = Vec::new();
             let mut error = None;
-            for (name, to) in list {
+            for tv in list {
                 match super::shell::install(Some(shell::Receiver {
-                    name: name.clone(),
-                    to: *to,
+                    name: tv.name.clone(),
+                    to: tv.to,
                 })) {
-                    Ok(_) => names.push(name.clone()),
+                    Ok(_) => names.push(tv.name.clone()),
                     Err(e) => error = Some(e),
                 }
             }
@@ -549,16 +634,215 @@ fn run_command(cmd: usize, list: &[(String, SocketAddrV4)], showing: Option<Sock
             // SAFETY: our own window, on its thread.
             let _ = unsafe { DestroyWindow(hwnd()) };
         }
+        id if id >= ID_FORGET => {
+            if let (Some((rid, name)), Ok(dir)) =
+                (paired_list().get(id - ID_FORGET), crate::pair::config_dir())
+            {
+                let _ = crate::pair::forget(&dir, rid);
+                balloon(name, w.forgotten, false);
+            }
+        }
         id if id >= ID_TV => {
-            if let Some((name, to)) = list.get(id - ID_TV) {
-                if showing == Some(*to) {
+            if let Some(tv) = list.get(id - ID_TV) {
+                if showing == Some(tv.to) {
                     std::thread::spawn(stop_session);
                 } else {
-                    start_session(name.clone(), *to);
+                    start_session(tv.clone());
                 }
             }
         }
         _ => {}
+    }
+}
+
+// ---- the code window ------------------------------------------------------------------------------------------
+
+const ID_CODE_EDIT: i32 = 100;
+
+thread_local! {
+    static CODE: std::cell::RefCell<(Option<String>, HWND)> = const { std::cell::RefCell::new((None, HWND(std::ptr::null_mut()))) };
+}
+
+extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: Win32 calls on our own window and its controls, on its thread.
+    unsafe {
+        match msg {
+            WM_COMMAND => {
+                let id = (wp.0 & 0xFFFF) as i32;
+                if id == IDOK.0 {
+                    let edit = CODE.with(|c| c.borrow().1);
+                    let mut buf = [0u16; 32];
+                    let n = GetWindowTextW(edit, &mut buf);
+                    let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                    CODE.with(|c| c.borrow_mut().0 = Some(text));
+                    let _ = DestroyWindow(hwnd);
+                } else if id == IDCANCEL.0 {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// A small window that asks for the TV's code, on the calling thread (the session's), until OK or Cancel.
+fn ask_code(tv: &str) -> Option<String> {
+    let w = words();
+    // SAFETY: a window and its controls made, run and destroyed on this thread.
+    unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        let class = w!("LuchCode");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(code_proc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hbrBackground: windows::Win32::Graphics::Gdi::GetSysColorBrush(
+                windows::Win32::Graphics::Gdi::COLOR_WINDOW,
+            ),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let k = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
+        let px = |v: i32| v * k / 96;
+        let (cw, ch) = (px(360), px(170));
+        let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
+        let title = HSTRING::from(format!("{} {tv}", w.code_title));
+        let win = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
+            class,
+            &title,
+            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            cw,
+            ch,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?;
+        let font = windows::Win32::Graphics::Gdi::CreateFontW(
+            -px(15),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
+            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let big = windows::Win32::Graphics::Gdi::CreateFontW(
+            -px(26),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
+            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let child = |cls: PCWSTR,
+                     text: &str,
+                     style: WINDOW_STYLE,
+                     ex: WINDOW_EX_STYLE,
+                     r: (i32, i32, i32, i32),
+                     id: i32| {
+            CreateWindowExW(
+                ex,
+                cls,
+                &HSTRING::from(text),
+                WS_CHILD | WS_VISIBLE | style,
+                px(r.0),
+                px(r.1),
+                px(r.2),
+                px(r.3),
+                Some(win),
+                Some(HMENU(id as usize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        let label = child(
+            w!("STATIC"),
+            w.code_text,
+            WINDOW_STYLE(0),
+            WINDOW_EX_STYLE(0),
+            (16, 12, 320, 22),
+            -1,
+        );
+        let edit = child(
+            w!("EDIT"),
+            "",
+            WS_TABSTOP
+                | WS_BORDER
+                | WINDOW_STYLE(0x2000 /* ES_NUMBER */ | 0x1 /* ES_CENTER */),
+            WINDOW_EX_STYLE(0),
+            (16, 40, 200, 38),
+            ID_CODE_EDIT,
+        );
+        let ok = child(
+            w!("BUTTON"),
+            "OK",
+            WS_TABSTOP | WINDOW_STYLE(0x1 /* BS_DEFPUSHBUTTON */),
+            WINDOW_EX_STYLE(0),
+            (228, 40, 112, 38),
+            IDOK.0,
+        );
+        let cancel = child(
+            w!("BUTTON"),
+            w.cancel,
+            WS_TABSTOP,
+            WINDOW_EX_STYLE(0),
+            (228, 86, 112, 30),
+            IDCANCEL.0,
+        );
+        for (c, f) in [(label, font), (edit, big), (ok, font), (cancel, font)] {
+            SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+        }
+        SendMessageW(
+            edit,
+            0x00C5, /* EM_SETLIMITTEXT */
+            Some(WPARAM(7)),
+            None,
+        );
+        CODE.with(|c| *c.borrow_mut() = (None, edit));
+        let _ = SetForegroundWindow(win);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if !IsDialogMessageW(win, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(font.into());
+        let _ = windows::Win32::Graphics::Gdi::DeleteObject(big.into());
+        CODE.with(|c| c.borrow_mut().0.take())
     }
 }
 

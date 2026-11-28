@@ -20,6 +20,8 @@ pub struct Found {
     pub name: String,
     pub model: String,
     pub to: SocketAddrV4,
+    /// The TLS port (TXT `tls`, protocol v1): 0 on an older receiver.
+    pub tls_port: u16,
 }
 
 /// The question: PTR records of `_luch._tcp.local`, asked for a multicast answer.
@@ -153,6 +155,7 @@ pub fn parse(msg: &[u8], from: Ipv4Addr) -> Vec<Found> {
                 name: txt.get("name").cloned().unwrap_or(label),
                 model: txt.get("model").cloned().unwrap_or_default(),
                 to: SocketAddrV4::new(from, ports.get(&instance).copied().unwrap_or(CONTROL_PORT)),
+                tls_port: txt.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
             })
         })
         .collect()
@@ -272,6 +275,7 @@ mod tests {
             "id=6568013f",
             "name=Pixel 10 Pro XL (dev)",
             "model=Google Pixel",
+            "tls=47802",
         ] {
             txt.push(e.len() as u8);
             txt.extend_from_slice(e.as_bytes());
@@ -297,6 +301,7 @@ mod tests {
                 name: "Pixel 10 Pro XL (dev)".into(),
                 model: "Google Pixel".into(),
                 to: "192.168.1.20:41395".parse().unwrap(),
+                tls_port: 47802,
             }]
         );
     }

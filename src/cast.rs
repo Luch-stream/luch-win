@@ -349,6 +349,17 @@ fn shown(ch: &mut Channel, msg: &Value, step: &mut dyn FnMut(Step)) -> Result<()
 
 /// Shows `files` on the receiver at `to` and serves them until it is done with them: Back on the remote, the end
 /// of a video, another show taking the screen, or the receiver gone (30 s of silence, PROTOCOL.md 3).
+/// Nobody at this PC to type a pairing code (Explorer's menu): a receiver paired from the tray is reached over TLS,
+/// any other asks its person to Allow.
+struct NoCode;
+
+impl crate::control::PairUi for NoCode {
+    fn asking_on_tv(&mut self, _tv: &str) {}
+    fn code(&mut self, _tv: &str) -> Option<String> {
+        None
+    }
+}
+
 pub fn run(
     to: SocketAddrV4,
     from: Option<Ipv4Addr>,
@@ -362,7 +373,46 @@ pub fn run(
             return Err(format!("{}: not a file", f.display()));
         }
     }
-    let mut ch = Channel::open(to, from, id, host, &["media", "photo"]).map_err(|e| {
+    run_to(
+        &crate::control::Target {
+            to,
+            tls_port: 0,
+            id: String::new(),
+            name: String::new(),
+        },
+        from,
+        files,
+        id,
+        host,
+        step,
+    )
+}
+
+/// `run` to a receiver whose id may be known: known and without TLS, it is reached at once on the plain port.
+pub fn run_to(
+    target: &crate::control::Target,
+    from: Option<Ipv4Addr>,
+    files: &[PathBuf],
+    id: &str,
+    host: &str,
+    step: &mut dyn FnMut(Step),
+) -> Result<(), String> {
+    let to = target.to;
+    for f in files {
+        if !f.is_file() {
+            return Err(format!("{}: not a file", f.display()));
+        }
+    }
+    let mut ch = Channel::connect(
+        target,
+        from,
+        id,
+        host,
+        &["media", "photo"],
+        false,
+        &mut NoCode,
+    )
+    .map_err(|e| {
         if timed_out(&e) || e.kind() == io::ErrorKind::ConnectionRefused {
             format!("no receiver answers at {to}: is Luch open on the TV?")
         } else {
@@ -388,6 +438,16 @@ pub fn run(
 mod tests {
     use super::*;
     use luch_proto::control;
+
+    /// A receiver known from discovery without TLS: one plain connection, as the fake receivers here take.
+    fn known(to: SocketAddrV4) -> crate::control::Target {
+        crate::control::Target {
+            to,
+            tls_port: 0,
+            id: "tv".into(),
+            name: "TV".into(),
+        }
+    }
 
     fn paths(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
@@ -582,7 +642,7 @@ mod tests {
         let f = temp("IMG_1.jpg", b"jpeg bytes");
         let (addr, rx) = receiver(1);
         let mut steps = Vec::new();
-        run(addr, None, &[f], "id-1", "Windows PC", &mut |s| {
+        run_to(&known(addr), None, &[f], "id-1", "Windows PC", &mut |s| {
             steps.push(s)
         })
         .unwrap();
@@ -621,7 +681,7 @@ mod tests {
             }
         });
         let f = temp("song.mp3", b"id3");
-        let e = run(addr, None, &[f], "id-1", "PC", &mut |_| {}).unwrap_err();
+        let e = run_to(&known(addr), None, &[f], "id-1", "PC", &mut |_| {}).unwrap_err();
         assert!(e.contains("showing something else"), "{e}");
         let e = run(
             addr,

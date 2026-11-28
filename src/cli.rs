@@ -8,12 +8,13 @@ use crate::shell;
 
 pub const USAGE: &str = "usage: luch-win                 Luch in the notification area (a double click)
        luch-win list [--scan]   the receivers on this network (--scan: ask every address, not mDNS)
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device] [--guest]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
-  The TV asks its person to Allow this PC each time (no pairing from Windows yet). install-shell adds a receiver
+  The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
+  pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
   each time it is run with --to; without, it writes the menus again (after luch-win.exe was moved).";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +115,12 @@ pub struct Options {
     pub size: Option<String>,
     /// Ask for the receiver's heat badge (PROTOCOL.md 5); off by default.
     pub watch_device: bool,
+    /// The receiver's id, name and TLS port when discovery said them; else asked on its plain port.
+    pub receiver_id: String,
+    pub receiver_name: String,
+    pub tls_port: u16,
+    /// `--guest`: the plain connection the TV asks Allow for, no pairing (a TV that is not one's own).
+    pub guest: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -125,6 +132,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         codec: String::new(),
         size: None,
         watch_device: false,
+        receiver_id: String::new(),
+        receiver_name: String::new(),
+        tls_port: 0,
+        guest: false,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -151,6 +162,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             }
             "--size" => o.size = Some(v()?),
             "--watch-device" => o.watch_device = true,
+            "--guest" => o.guest = true,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
