@@ -4,9 +4,11 @@ version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Luch sender for Windows: Desktop Duplication -> D3D11 NV12 -> hardware H.264/HEVC -> Luch v1 UDP"
+repository = "https://github.com/Luch-stream/luch-win"
 
 [dependencies]
-luch-proto.workspace = true
+# The protocol, shared with luchd and luchctl (luch-linux), at the commit this sender was made against.
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "e3914c775f0adc122687a8d1fff4538cf4445893" }
 serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 # Pairing and sealed media (pair.rs, tx.rs): the same crypto as luchd.

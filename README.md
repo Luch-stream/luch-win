@@ -1,0 +1,47 @@
+<p align="center"><img src="assets/luch.svg" width="128" alt="Luch"></p>
+
+# Luch — Windows sender
+
+Receiver: [luch-android](https://github.com/Luch-stream/luch-android) · Other senders: [Linux](https://github.com/Luch-stream/luch-linux) · [macOS](https://github.com/Luch-stream/luch-linux/tree/main/macos)
+
+Luch («ray» in Russian) shows this PC's screen on an Android TV or projector with the latency of game streaming:
+Desktop Duplication takes the picture on the GPU, the D3D11 video processor turns it into NV12 and the card's own
+hardware encoder (NVIDIA, AMD, Intel, through Media Foundation) makes H.264 or HEVC, sent the moment it is out.
+
+## Use
+
+Download `luch-win.exe` from the [releases](https://github.com/Luch-stream/luch-win/releases) (or the latest build
+of `main` in Actions) and start it: Luch goes into the notification area.
+
+- **Its menu lists the TVs on this network**, found with mDNS over every network interface, or by asking every
+  address of the LAN when mDNS finds nobody. The first start asks the firewall to let Luch hear the TVs' answers:
+  *Private networks* is enough.
+- **A click on a TV shows the screen there**, with the pointer; the same click, or *Stop Showing*, ends it.
+- **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
+  and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
+- *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
+  sounds and PDFs, also in *Send To*).
+
+From a console:
+
+```
+luch-win list [--scan]                 the TVs on this network
+luch-win mirror --to IP [--guest]      show the screen (--guest: no pairing, the TV asks Allow each time)
+luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
+luch-win diag                          what the graphics cards and monitors allow
+```
+
+## Build
+
+```
+cargo build --release                  on Windows (MSVC)
+cargo build --release --target x86_64-pc-windows-gnu   from Linux or macOS, with mingw-w64
+cargo test                             the shared parts also build and test on Linux and macOS
+```
+
+[docs/design.md](docs/design.md) says why each part is the way it is, from reading Sunshine, ALVR and Moonlight.
+The protocol is [PROTOCOL.md](https://github.com/Luch-stream/luch-android/blob/main/PROTOCOL.md) in luch-android.
+
+## License
+
+GPL-3.0-or-later.

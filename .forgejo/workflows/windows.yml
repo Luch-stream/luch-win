@@ -1,0 +1,38 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  # A Linux runner makes the Windows build with mingw-w64 (the x86_64-pc-windows-gnu target): the same program as
+  # GitHub's MSVC build, tested here on Linux for its shared parts.
+  build:
+    runs-on: als-huge
+    container:
+      image: rust:1-bookworm
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nodejs zip
+          rustup target add x86_64-pc-windows-gnu
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Package
+        run: |
+          name="luch-win-$(echo "$GITHUB_REF_NAME" | tr / -)-x86_64"
+          mkdir -p "$name"
+          cp target/x86_64-pc-windows-gnu/release/luch-win.exe README.md LICENSE "$name/"
+          zip -qr "$name.zip" "$name"
+          echo "PKG=$name.zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v3
+        with:
+          name: luch-win
+          path: ${{ env.PKG }}
