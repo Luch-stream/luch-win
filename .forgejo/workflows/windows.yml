@@ -12,12 +12,13 @@ jobs:
   build:
     runs-on: als-huge
     container:
-      image: rust:1-bookworm
+      image: altlinux.space/alt-gnome/hasherc:latest
     steps:
       - name: Install tools
         run: |
-          apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 nodejs zip
-          rustup target add x86_64-pc-windows-gnu
+          apt-get update && apt-get install -y rustup mingw64-gcc zip git
+          rustup-init -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - name: Test
         run: cargo test --locked
