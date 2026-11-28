@@ -1,0 +1,39 @@
+# What the Windows sender does, next to the Mac app and luchd
+
+✅ done · ◐ partly · — not yet. The order of the "not yet" rows is the order they are being made in.
+
+| Feature | macOS | Linux | Windows | Notes for Windows |
+|---|---|---|---|---|
+| Show the screen (main monitor) | ✅ | ✅ | ✅ | Desktop Duplication, NVIDIA/AMD/Intel encoder through Media Foundation |
+| The pointer in the picture | ✅ | ✅ | ✅ | drawn into the copy of each frame |
+| Find TVs: mDNS | ✅ | ✅ | ✅ | over every network interface |
+| Find TVs: ask every address | ✅ | ✅ | ✅ | when mDNS finds nobody; `list --scan` |
+| Pairing, TLS, sealed media | ✅ | ✅ | ✅ | code window in the tray; Forget Pairing |
+| Guest mode (Allow each time) | ✅ | ✅ | ✅ | `--guest` |
+| Notification-area / menu-bar app | ✅ | ✅ (GNOME) | ✅ | |
+| Start at login | ✅ | ✅ | ✅ | |
+| Watch the TV's heat and battery | ✅ | ✅ | ✅ | |
+| Show on TV from the file manager | ✅ | ✅ | ✅ | Explorer's menu and Send To |
+| Command line | ✅ | ✅ | ✅ | `list`, `mirror`, `cast`, `diag` |
+| The PC's sound on the TV | ✅ | ✅ | — | WASAPI loopback is captured; Opus encoding and sending next |
+| Sound only (TV as a speaker) | ✅ | ✅ | — | with the sound |
+| TV volume: louder, quieter, level | ✅ | ✅ | — | control messages only |
+| Turn the TV off | ✅ | ✅ | — | `sleep` |
+| Turn the TV on | ✅ | ✅ | — | Wake-on-LAN; the remote's Bluetooth signal through another Luch device |
+| Which monitor | ✅ | ✅ | ◐ | `--output N` only; a menu next |
+| Quality, bitrate, codec | ✅ | ✅ | ◐ | codec on the command line; a menu next |
+| Show a file from the menu | ✅ | ✅ | — | file picker into `cast` |
+| Add a TV by address or QR link | ✅ | ✅ | ◐ | `install-shell --to`; a menu item next |
+| The TV's remote: media keys on the PC | ✅ | ✅ | — | play/pause, back 10 s, forward 30 s |
+| The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |
+| Mirror when Luch starts | ✅ | ✅ | — | |
+| Problem reports from the TV | ✅ | ✅ | — | |
+| Browser extension (native host) | ✅ | ✅ | — | |
+| One window | ✅ | ✅ | — | Windows.Graphics.Capture |
+| Latency lab | ✅ | ✅ | — | |
+| Present (presenter view, ink, black screen) | ✅ | ✅ | — | |
+| Several TVs at once (groups) | ✅ | ✅ | — | |
+| Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx) |
+| Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | |
+| A browser as the receiver (web receiver) | ✅ | ✅ | — | |
+| Calibrate the sound delay with the microphone | ✅ | ✅ | — | |

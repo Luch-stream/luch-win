@@ -39,7 +39,7 @@ cargo build --release --target x86_64-pc-windows-gnu   from Linux or macOS, with
 cargo test                             the shared parts also build and test on Linux and macOS
 ```
 
-[docs/design.md](docs/design.md) says why each part is the way it is, from reading Sunshine, ALVR and Moonlight.
+[docs/parity.md](docs/parity.md) compares it with the Mac app and luchd, feature by feature. [docs/design.md](docs/design.md) says why each part is the way it is, from reading Sunshine, ALVR and Moonlight.
 The protocol is [PROTOCOL.md](https://github.com/Luch-stream/luch-android/blob/main/PROTOCOL.md) in luch-android.
 
 ## License
