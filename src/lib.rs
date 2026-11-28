@@ -9,7 +9,9 @@
 pub mod cast;
 pub mod cli;
 pub mod control;
+pub mod find;
 pub mod gather;
+pub mod mdns;
 pub mod pace;
 pub mod pipeline;
 pub mod settings;

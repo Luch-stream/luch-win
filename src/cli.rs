@@ -6,7 +6,9 @@ use luch_proto::CONTROL_PORT;
 
 use crate::shell;
 
-pub const USAGE: &str = "usage: luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device]
+pub const USAGE: &str = "usage: luch-win                 Luch in the notification area (a double click)
+       luch-win list [--scan]   the receivers on this network (--scan: ask every address, not mDNS)
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
@@ -29,6 +31,14 @@ pub enum Command {
     Cast(Cast),
     InstallShell(Option<shell::Receiver>),
     UninstallShell,
+    /// What DXGI sees: adapters, monitors and whether each can be duplicated.
+    Diag,
+    /// No arguments (a double click, or Windows starting it): Luch in the notification area.
+    Tray,
+    /// The receivers on the LAN, as `luchctl list`; `--scan` asks every address instead of mDNS.
+    List {
+        scan: bool,
+    },
 }
 
 pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -80,6 +90,11 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             }))
         }
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
+        Some("diag") if args.len() == 1 => Ok(Command::Diag),
+        None => Ok(Command::Tray),
+        Some("list") if args.len() == 1 => Ok(Command::List { scan: false }),
+        Some("list") if args.len() == 2 && args[1] == "--scan" => Ok(Command::List { scan: true }),
+        Some("--autostart") if args.len() == 1 => Ok(Command::Tray),
         Some("mirror") => parse(args.into_iter().skip(1)).map(Command::Mirror),
         _ => parse(args).map(Command::Mirror),
     }
@@ -211,6 +226,23 @@ mod tests {
             command(args("uninstall-shell")).unwrap(),
             Command::UninstallShell
         );
+    }
+
+    /// A double click (no arguments) and Windows starting it at sign-in are the tray; `list` and `diag` stand alone.
+    #[test]
+    fn no_arguments_is_the_tray() {
+        assert_eq!(command(Vec::<String>::new()).unwrap(), Command::Tray);
+        assert_eq!(command(args("--autostart")).unwrap(), Command::Tray);
+        assert_eq!(
+            command(args("list")).unwrap(),
+            Command::List { scan: false }
+        );
+        assert_eq!(
+            command(args("list --scan")).unwrap(),
+            Command::List { scan: true }
+        );
+        assert_eq!(command(args("diag")).unwrap(), Command::Diag);
+        assert!(command(args("list --loud")).is_err());
     }
 
     #[test]

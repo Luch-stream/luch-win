@@ -1,4 +1,8 @@
 //! luch-win: mirror this Windows PC's screen to a Luch receiver, or show files on it. See docs/windows.md.
+//! Without arguments it is Luch in the notification area; with them, a command line tool.
+
+// A program of the notification area opens no console window; a command typed in one writes to it (main).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 
@@ -7,6 +11,10 @@ use luch_win::cli::{self, Command};
 use luch_win::gather;
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().len() > 1 {
+        attach_console();
+    }
     let cmd = match cli::command(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
@@ -28,12 +36,50 @@ fn main() {
         }),
         #[cfg(windows)]
         Command::UninstallShell => luch_win::win::shell::uninstall(),
+        #[cfg(windows)]
+        Command::Tray => luch_win::win::tray::run(),
+        #[cfg(windows)]
+        Command::List { scan } => {
+            let lans = luch_win::win::sys::lan_addresses();
+            eprintln!("asking from: {}", lans.iter().map(|l| l.0.to_string()).collect::<Vec<_>>().join(", "));
+            let found = luch_win::win::sys::find_receivers(scan);
+            if found.is_empty() {
+                eprintln!("no receivers found (Luch open on the TV? the same network? the firewall allowing luch-win?)");
+            }
+            for (f, via) in found {
+                println!("{}\t{}\t{}\t{:?}", f.name, f.to, f.model, via);
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::Diag => {
+            luch_win::win::sys::dpi_aware();
+            print!("{}", luch_win::win::dda::diag());
+            Ok(())
+        }
         #[cfg(not(windows))]
         _ => Err("only cast works off Windows; on Linux use luchd".into()),
     };
     if let Err(e) = result {
         eprintln!("luch-win: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Typed in a console: its output goes there (a GUI-subsystem program has none of its own). Output redirected to a
+/// file or pipe keeps going there.
+#[cfg(windows)]
+fn attach_console() {
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+    };
+    // SAFETY: plain Win32 calls without pointers.
+    unsafe {
+        let redirected =
+            GetStdHandle(STD_ERROR_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
 }
 

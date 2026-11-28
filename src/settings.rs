@@ -23,6 +23,16 @@ impl Vendor {
             _ => Vendor::Other,
         }
     }
+
+    /// How a Media Foundation hardware MFT names its GPU's vendor (MFT_ENUM_HARDWARE_VENDOR_ID_Attribute).
+    pub fn mft_id(self) -> Option<&'static str> {
+        match self {
+            Vendor::Nvidia => Some("VEN_10DE"),
+            Vendor::Amd => Some("VEN_1002"),
+            Vendor::Intel => Some("VEN_8086"),
+            Vendor::Other => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -41,6 +41,11 @@ pub fn receivers() -> Vec<Receiver> {
         .unwrap_or_default()
 }
 
+/// Writes `key` under HKCU (the tray's autostart too).
+pub(crate) fn set_key(key: &Key) -> Result<(), String> {
+    set(key)
+}
+
 fn set(key: &Key) -> Result<(), String> {
     let mut h = HKEY::default();
     // SAFETY: a key under HKCU, closed below.

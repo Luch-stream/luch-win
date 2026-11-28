@@ -10,8 +10,8 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM,
@@ -101,6 +101,12 @@ pub struct Dda {
     size: (u32, u32),
     qpc: Qpc,
     held: bool,
+    /// The last desktop picture without the pointer: a move of the pointer alone is drawn over it again.
+    clean: Option<ID3D11Texture2D>,
+    has_picture: bool,
+    /// Where this monitor is on the desktop, for the pointer's position; None when the pointer cannot be drawn (a
+    /// format GDI cannot draw into).
+    origin: Option<(i32, i32)>,
 }
 
 impl Dda {
@@ -147,14 +153,31 @@ impl Dda {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut pool = Vec::with_capacity(POOL);
-        for _ in 0..POOL {
+        // DDA's picture has no pointer: GDI draws it into our copy, which it can only for an 8-bit BGRA texture made
+        // GDI-compatible.
+        let gdi = desc.ModeDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        let pool_desc = D3D11_TEXTURE2D_DESC {
+            MiscFlags: if gdi {
+                D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32
+            } else {
+                0
+            },
+            ..tex
+        };
+        let make = |d: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D, String> {
             let mut t = None;
             // SAFETY: desc and out-pointer are valid.
-            unsafe { dev.CreateTexture2D(&tex, None, Some(&mut t)) }
-                .map_err(e("CreateTexture2D"))?;
-            pool.push(t.unwrap());
+            unsafe { dev.CreateTexture2D(d, None, Some(&mut t)) }.map_err(e("CreateTexture2D"))?;
+            Ok(t.unwrap())
+        };
+        let mut pool = Vec::with_capacity(POOL);
+        for _ in 0..POOL {
+            pool.push(make(&pool_desc)?);
         }
+        // SAFETY: plain struct out-value.
+        let rect = unsafe { output.GetDesc() }
+            .map(|d| d.DesktopCoordinates)
+            .ok();
         Ok(Dda {
             dup,
             ctx: ctx.clone(),
@@ -163,6 +186,9 @@ impl Dda {
             size,
             qpc: Qpc::new(),
             held: false,
+            clean: if gdi { Some(make(&tex)?) } else { None },
+            has_picture: false,
+            origin: rect.filter(|_| gdi).map(|r| (r.left, r.top)),
         })
     }
 }
@@ -198,10 +224,22 @@ impl Capture for Dda {
                 Err(e) => return Err(CaptureError::Reinit(format!("AcquireNextFrame: {e}"))),
             }
             self.held = true;
-            // Only the pointer moved: nothing new in the picture. The cursor is not in DDA's picture at all; it is
-            // drawn by us (later: Sunshine's shader blend, display_vram.cpp:1663-1693) or comes with WGC.
+            let moved = info.LastMouseUpdateTime != 0;
             if info.LastPresentTime == 0 {
-                return Err(CaptureError::Timeout);
+                // Only the pointer moved: the last picture again with the pointer where it is now.
+                if !moved || !self.has_picture || self.origin.is_none() {
+                    return Err(CaptureError::Timeout);
+                }
+                let (Some(clean), dst) = (self.clean.clone(), self.pool[self.next].clone()) else {
+                    return Err(CaptureError::Timeout);
+                };
+                self.next = (self.next + 1) % POOL;
+                self.ctx.CopyResource(&dst, &clean);
+                self.draw_pointer(&dst);
+                return Ok(Captured {
+                    frame: dst,
+                    captured_us: self.qpc.ticks_to_us(info.LastMouseUpdateTime),
+                });
             }
             let src: ID3D11Texture2D = res
                 .ok_or_else(|| CaptureError::Reinit("no desktop texture".into()))?
@@ -209,11 +247,91 @@ impl Capture for Dda {
                 .map_err(|e| CaptureError::Fatal(e.to_string()))?;
             let dst = self.pool[self.next].clone();
             self.next = (self.next + 1) % POOL;
+            if let Some(clean) = &self.clean {
+                self.ctx.CopyResource(clean, &src);
+            }
             self.ctx.CopyResource(&dst, &src);
+            self.has_picture = true;
+            self.draw_pointer(&dst);
             Ok(Captured {
                 frame: dst,
                 captured_us: self.qpc.ticks_to_us(info.LastPresentTime),
             })
+        }
+    }
+}
+
+impl Dda {
+    /// The pointer as Windows shows it, drawn by GDI into `dst` at its place on this monitor, at the size the
+    /// monitor's scale gives it.
+    fn draw_pointer(&self, dst: &ID3D11Texture2D) {
+        use windows::Win32::Graphics::Dxgi::IDXGISurface1;
+        use windows::Win32::Graphics::Gdi::{DeleteObject, GetObjectW, BITMAP};
+        use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL,
+            ICONINFO, SM_CXCURSOR,
+        };
+        let Some((left, top)) = self.origin else {
+            return;
+        };
+        // SAFETY: Win32 calls with owned out-structs; the icon's bitmaps are deleted, the DC is released.
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_err()
+                || ci.flags.0 & CURSOR_SHOWING.0 == 0
+                || ci.hCursor.is_invalid()
+            {
+                return;
+            }
+            let mut ii = ICONINFO::default();
+            if GetIconInfo(ci.hCursor.into(), &mut ii).is_err() {
+                return;
+            }
+            // The cursor's own size: its colour bitmap, or the mask (twice as high for a monochrome one).
+            let mut bm = BITMAP::default();
+            let probe = if !ii.hbmColor.is_invalid() {
+                ii.hbmColor
+            } else {
+                ii.hbmMask
+            };
+            GetObjectW(
+                probe.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            );
+            let natural = bm.bmWidth.max(1);
+            let want = GetSystemMetricsForDpi(SM_CXCURSOR, GetDpiForSystem()).max(natural);
+            let k = want as f32 / natural as f32;
+            let (hx, hy) = (
+                (ii.xHotspot as f32 * k) as i32,
+                (ii.yHotspot as f32 * k) as i32,
+            );
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor.into());
+            }
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask.into());
+            }
+            let Ok(surface) = dst.cast::<IDXGISurface1>() else {
+                return;
+            };
+            let Ok(dc) = surface.GetDC(false) else { return };
+            let _ = DrawIconEx(
+                dc,
+                ci.ptScreenPos.x - left - hx,
+                ci.ptScreenPos.y - top - hy,
+                ci.hCursor.into(),
+                want,
+                want,
+                0,
+                None,
+                DI_NORMAL,
+            );
+            let _ = surface.ReleaseDC(None);
         }
     }
 }
@@ -225,4 +343,87 @@ impl Drop for Dda {
             let _ = unsafe { self.dup.ReleaseFrame() };
         }
     }
+}
+
+/// `luch-win diag`: every adapter and monitor as DXGI lists them, plainly and by GPU preference, and whether
+/// Desktop Duplication opens each from a device on its adapter: where a two-GPU PC hands a monitor to the other GPU.
+pub fn diag() -> String {
+    use windows::Win32::Graphics::Dxgi::{IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE};
+    let mut out = String::new();
+    let name = |w: &[u16]| {
+        String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
+    };
+    let try_dup = |adapter: &IDXGIAdapter1, output: &IDXGIOutput| -> String {
+        let Ok((dev, _)) = device(adapter) else {
+            return "no device".into();
+        };
+        let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+        // SAFETY: COM calls on valid interfaces.
+        unsafe {
+            let one = output
+                .cast::<IDXGIOutput5>()
+                .and_then(|o5| o5.DuplicateOutput1(&dev, 0, &formats))
+                .map(|_| "ok".to_string())
+                .unwrap_or_else(|e| format!("{e}"));
+            let old = output
+                .cast::<IDXGIOutput1>()
+                .and_then(|o1| o1.DuplicateOutput(&dev))
+                .map(|_| "ok".to_string())
+                .unwrap_or_else(|e| format!("{e}"));
+            format!("DuplicateOutput1: {one}; DuplicateOutput: {old}")
+        }
+    };
+    // SAFETY: COM calls on valid interfaces; out-structs are owned values.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return "no DXGI factory".into();
+        };
+        let mut lists: Vec<(&str, Vec<IDXGIAdapter1>)> = vec![("EnumAdapters1", Vec::new())];
+        let mut a = 0;
+        while let Ok(ad) = factory.EnumAdapters1(a) {
+            lists[0].1.push(ad);
+            a += 1;
+        }
+        if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
+            let mut v = Vec::new();
+            let mut a = 0;
+            while let Ok(ad) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                a,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                v.push(ad);
+                a += 1;
+            }
+            lists.push(("by preference high performance", v));
+        }
+        for (how, adapters) in lists {
+            out += &format!("{how}:\n");
+            for (i, ad) in adapters.iter().enumerate() {
+                let Ok(d) = ad.GetDesc1() else { continue };
+                out += &format!(
+                    "  adapter {i}: {} vendor {:04x} luid {}:{}\n",
+                    name(&d.Description),
+                    d.VendorId,
+                    d.AdapterLuid.HighPart,
+                    d.AdapterLuid.LowPart
+                );
+                let mut o = 0;
+                while let Ok(output) = ad.EnumOutputs(o) {
+                    if let Ok(od) = output.GetDesc() {
+                        let r = od.DesktopCoordinates;
+                        out += &format!(
+                            "    output {o}: {} attached {} {}x{}: {}\n",
+                            name(&od.DeviceName),
+                            od.AttachedToDesktop.as_bool(),
+                            r.right - r.left,
+                            r.bottom - r.top,
+                            try_dup(ad, &output)
+                        );
+                    }
+                    o += 1;
+                }
+            }
+        }
+    }
+    out
 }

@@ -7,6 +7,7 @@ pub mod dda;
 pub mod mf;
 pub mod shell;
 pub mod sys;
+pub mod tray;
 pub mod wgc;
 
 use std::net::SocketAddrV4;
@@ -42,6 +43,19 @@ pub fn host_name() -> String {
 }
 
 pub fn run(o: &Options) -> Result<(), String> {
+    run_with(o, Arc::new(Signals::default()), &mut || {
+        eprintln!("[luch-win] allow this PC on the TV")
+    })
+}
+
+/// Mirrors until `signals.stop` (set by the receiver's stop, or by the tray's Stop); `waiting` is called once if the
+/// TV asks its person to Allow this PC first.
+pub fn run_with(
+    o: &Options,
+    signals: Arc<Signals>,
+    waiting: &mut dyn FnMut(),
+) -> Result<(), String> {
+    sys::dpi_aware();
     // SAFETY: once per thread, before any COM call.
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
@@ -73,8 +87,8 @@ pub fn run(o: &Options) -> Result<(), String> {
         fps: session::FPS,
     };
     let settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
-    let mut enc =
-        mf::MfEncoder::new(&dev, &ctx, screen, &settings).map_err(|e| format!("encoder: {e}"))?;
+    let mut enc = mf::MfEncoder::new(&dev, &ctx, screen, &settings, vendor)
+        .map_err(|e| format!("encoder: {e}"))?;
     eprintln!(
         "[luch-win] {}x{} -> {w}x{h} {codec} with {} ({vendor:?})",
         screen.0,
@@ -82,10 +96,9 @@ pub fn run(o: &Options) -> Result<(), String> {
         enc.name()
     );
     let (vport, _aport) = ch
-        .start(&video, o.watch_device)
+        .start(&video, o.watch_device, waiting)
         .map_err(|e| format!("start: {e}"))?;
-    let signals = Arc::new(Signals::default());
-    let _ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
+    let ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
 
     let sock =
         open_udp(o.from, SocketAddrV4::new(*o.to.ip(), vport)).map_err(|e| format!("udp: {e}"))?;
@@ -112,6 +125,11 @@ pub fn run(o: &Options) -> Result<(), String> {
             video_tx.send_frame(&p.data, flags, at - base, host);
         },
     )?;
+    // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
+    let _ = std::io::Write::write_all(
+        &mut &ctl,
+        control::line(&serde_json::json!({"t": "stop"})).as_bytes(),
+    );
     eprintln!("[luch-win] done: {counts:?}");
     Ok(())
 }

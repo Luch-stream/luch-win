@@ -16,7 +16,7 @@ use windows::Win32::System::Variant::VARIANT;
 
 use super::convert::Converter;
 use crate::pipeline::{Encoder, Packet};
-use crate::settings::LowLatency;
+use crate::settings::{LowLatency, Vendor};
 
 pub struct MfEncoder {
     mft: IMFTransform,
@@ -41,9 +41,13 @@ fn set(codec: &ICodecAPI, api: &GUID, v: VARIANT) -> windows::core::Result<()> {
     unsafe { codec.SetValue(api, &v) }
 }
 
-/// The first hardware encoder MFT for `subtype` that takes NV12, best first (SORTANDFILTER puts the GPU's own one,
-/// by merit, ahead of others).
-fn hardware_mft(subtype: GUID) -> windows::core::Result<(IMFTransform, String)> {
+/// Every hardware encoder MFT for `subtype` that takes NV12, those of `vendor` first. On a PC with two GPUs (an
+/// NVIDIA card and the processor's AMD or Intel graphics) the merit order may put the other GPU's encoder first, which
+/// cannot take our device's textures: it failed with E_OUTOFMEMORY.
+fn hardware_mfts(
+    subtype: GUID,
+    vendor: Vendor,
+) -> windows::core::Result<Vec<(IMFActivate, String)>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
@@ -67,43 +71,116 @@ fn hardware_mft(subtype: GUID) -> windows::core::Result<(IMFTransform, String)> 
         let all: Vec<Option<IMFActivate>> =
             (0..n as usize).map(|i| (*list.add(i)).take()).collect();
         CoTaskMemFree(Some(list as *const _));
-        let first = all.into_iter().flatten().next().ok_or_else(|| {
-            windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "no hardware encoder")
-        })?;
-        let mut name = [0u16; 128];
-        let mut len = 0u32;
-        let _ = first.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, Some(&mut len));
-        let name = String::from_utf16_lossy(&name[..len as usize]);
-        Ok((first.ActivateObject()?, name))
+        let text = |a: &IMFActivate, key: &GUID| {
+            let mut buf = [0u16; 256];
+            let mut len = 0u32;
+            match a.GetString(key, &mut buf, Some(&mut len)) {
+                Ok(()) => String::from_utf16_lossy(&buf[..len as usize]),
+                Err(_) => String::new(),
+            }
+        };
+        let mut found: Vec<(IMFActivate, String, bool)> = all
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                let ours = vendor.mft_id().is_some_and(|v| {
+                    text(&a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute).eq_ignore_ascii_case(v)
+                });
+                let name = text(&a, &MFT_FRIENDLY_NAME_Attribute);
+                (a, name, ours)
+            })
+            .collect();
+        found.sort_by_key(|f| !f.2); // stable: merit order within each group
+        if found.is_empty() {
+            return Err(windows::core::Error::new(
+                MF_E_TOPO_CODEC_NOT_FOUND,
+                "no hardware encoder",
+            ));
+        }
+        Ok(found.into_iter().map(|(a, n, _)| (a, n)).collect())
     }
 }
 
 impl MfEncoder {
+    /// The first of the GPU's own hardware encoders that sets up, then any other; each failure is named.
     pub fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         capture: (u32, u32),
         s: &LowLatency,
-    ) -> windows::core::Result<Self> {
+        vendor: Vendor,
+    ) -> Result<Self, String> {
+        // SAFETY: MFStartup has no pointers.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| format!("MFStartup: {e}"))?;
+        let subtype = if s.hevc {
+            MFVideoFormat_HEVC
+        } else {
+            MFVideoFormat_H264
+        };
+        let mut why = Vec::new();
+        for (activate, name) in hardware_mfts(subtype, vendor).map_err(|e| format!("{e}"))? {
+            match Self::open(&activate, name.clone(), subtype, dev, ctx, capture, s) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => {
+                    // SAFETY: valid activate; frees the MFT it made.
+                    let _ = unsafe { activate.ShutdownObject() };
+                    why.push(format!("{name}: {e}"))
+                }
+            }
+        }
+        Err(why.join("; "))
+    }
+
+    fn open(
+        activate: &IMFActivate,
+        name: String,
+        subtype: GUID,
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        capture: (u32, u32),
+        s: &LowLatency,
+    ) -> Result<Self, String> {
+        let at = |step: &'static str| move |e: windows::core::Error| format!("{step}: {e}");
         // SAFETY: COM and MF calls on valid interfaces; attribute GUIDs are constants.
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let subtype = if s.hevc {
-                MFVideoFormat_HEVC
-            } else {
-                MFVideoFormat_H264
-            };
-            let (mft, name) = hardware_mft(subtype)?;
+            let mft: IMFTransform = activate.ActivateObject().map_err(at("ActivateObject"))?;
             // Hardware MFTs refuse every call until the caller says it handles their events itself.
-            mft.GetAttributes()?
-                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+            mft.GetAttributes()
+                .and_then(|a| a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1))
+                .map_err(at("MF_TRANSFORM_ASYNC_UNLOCK"))?;
 
             let mut token = 0u32;
             let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)
+                .map_err(at("MFCreateDXGIDeviceManager"))?;
             let manager: IMFDXGIDeviceManager = manager.unwrap();
-            manager.ResetDevice(dev, token)?;
-            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+            manager.ResetDevice(dev, token).map_err(at("ResetDevice"))?;
+            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                .map_err(at("MFT_MESSAGE_SET_D3D_MANAGER"))?;
+
+            // The encoder's knobs, before the media types (NVIDIA's MFT takes the rate control only then) and again
+            // after (others only then); a driver that refuses one still encodes, with a little larger frames.
+            let codec: ICodecAPI = mft.cast().map_err(at("ICodecAPI"))?;
+            let knobs = |codec: &ICodecAPI| {
+                let _ = set(codec, &CODECAPI_AVLowLatencyMode, true.into());
+                let _ = set(
+                    codec,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    (eAVEncCommonRateControlMode_CBR.0 as u32).into(),
+                );
+                let _ = set(
+                    codec,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    (s.kbps * 1000).into(),
+                );
+                let _ = set(codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
+                // GOP 0: no automatic IDR, only on request.
+                let _ = set(codec, &CODECAPI_AVEncMPVGOPSize, 0u32.into());
+                let _ = set(codec, &CODECAPI_AVEncCommonBufferSize, s.vbv_bits().into());
+                let _ = set(codec, &CODECAPI_AVEncVideoMaxNumRefFrame, 1u32.into());
+                let _ = set(codec, &CODECAPI_AVEncCommonQualityVsSpeed, 0u32.into());
+            };
+            knobs(&codec);
 
             let video = |sub: &GUID| -> windows::core::Result<IMFMediaType> {
                 let t = MFCreateMediaType()?;
@@ -115,36 +192,22 @@ impl MfEncoder {
                 Ok(t)
             };
             // The output type goes first: encoders list their input types only once they know it.
-            let out = video(&subtype)?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)?;
-            mft.SetOutputType(0, &out, 0)?;
-            mft.SetInputType(0, &video(&MFVideoFormat_NV12)?, 0)?;
+            let out = video(&subtype).map_err(at("output type"))?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)
+                .map_err(at("MF_MT_AVG_BITRATE"))?;
+            mft.SetOutputType(0, &out, 0).map_err(at("SetOutputType"))?;
+            mft.SetInputType(0, &video(&MFVideoFormat_NV12).map_err(at("input type"))?, 0)
+                .map_err(at("SetInputType"))?;
+            knobs(&codec);
 
-            let codec: ICodecAPI = mft.cast()?;
-            // Low-latency mode: no reordering, output per input (the MFT's own "no B-frames, no lookahead").
-            set(&codec, &CODECAPI_AVLowLatencyMode, true.into())?;
-            set(
-                &codec,
-                &CODECAPI_AVEncCommonRateControlMode,
-                (eAVEncCommonRateControlMode_CBR.0 as u32).into(),
-            )?;
-            set(
-                &codec,
-                &CODECAPI_AVEncCommonMeanBitRate,
-                (s.kbps * 1000).into(),
-            )?;
-            set(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into())?;
-            // GOP 0: no automatic IDR, only on request.
-            let _ = set(&codec, &CODECAPI_AVEncMPVGOPSize, 0u32.into());
-            // Not every driver takes these; the session works without them, a bit larger frames.
-            let _ = set(&codec, &CODECAPI_AVEncCommonBufferSize, s.vbv_bits().into());
-            let _ = set(&codec, &CODECAPI_AVEncVideoMaxNumRefFrame, 1u32.into());
-            let _ = set(&codec, &CODECAPI_AVEncCommonQualityVsSpeed, 0u32.into());
-
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            let events: IMFMediaEventGenerator = mft.cast()?;
-            let conv = Converter::new(dev, ctx, capture, (s.width, s.height), s.fps)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .map_err(at("BEGIN_STREAMING"))?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(at("START_OF_STREAM"))?;
+            let events: IMFMediaEventGenerator =
+                mft.cast().map_err(at("IMFMediaEventGenerator"))?;
+            let conv = Converter::new(dev, ctx, capture, (s.width, s.height), s.fps)
+                .map_err(at("video processor"))?;
             Ok(MfEncoder {
                 mft,
                 events,

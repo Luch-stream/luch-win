@@ -14,6 +14,9 @@ use crate::pipeline::Signals;
 
 const ANSWER: Duration = Duration::from_secs(5);
 
+/// How long `start` waits for a person to press Allow on the TV.
+pub const ALLOW_WAIT: Duration = Duration::from_secs(60);
+
 pub struct Channel {
     rd: BufReader<TcpStream>,
     wr: TcpStream,
@@ -98,20 +101,44 @@ impl Channel {
 
     /// Sends `start` and waits for `ready`, answering pings on the way. Returns the video and audio ports.
     /// `watch_device`: ask for the receiver's heat badge (PROTOCOL.md 5).
-    pub fn start(&mut self, video: &control::Video, watch_device: bool) -> io::Result<(u16, u16)> {
+    /// A receiver that has not been allowed this PC yet answers `not_allowed` while it asks its person: `start` goes
+    /// again every 1.5 s for a minute, as the Mac app does; `waiting` is called once, when that begins.
+    pub fn start(
+        &mut self,
+        video: &control::Video,
+        watch_device: bool,
+        waiting: &mut dyn FnMut(),
+    ) -> io::Result<(u16, u16)> {
         let mut start = control::start(Some(video), None);
         control::watch_device(&mut start, watch_device);
-        self.send(&start)?;
+        let until = std::time::Instant::now() + ALLOW_WAIT;
+        let mut told = false;
         loop {
-            let v = read_msg(&mut self.rd)?.ok_or_else(|| bad("closed before ready".into()))?;
-            match v["t"].as_str() {
-                Some("ready") => {
-                    return control::ready_ports(&v).ok_or_else(|| bad(format!("bad ready: {v}")))
+            self.send(&start)?;
+            let answer = loop {
+                let v = read_msg(&mut self.rd)?.ok_or_else(|| bad("closed before ready".into()))?;
+                match v["t"].as_str() {
+                    Some("ready") | Some("error") | Some("stop") => break v,
+                    Some("ping") => self.send(&json!({"t": "pong", "n": v["n"]}))?,
+                    _ => {}
                 }
-                Some("error") | Some("stop") => return Err(bad(format!("receiver: {v}"))),
-                Some("ping") => self.send(&json!({"t": "pong", "n": v["n"]}))?,
-                _ => {}
+            };
+            if answer["t"] == "ready" {
+                return control::ready_ports(&answer)
+                    .ok_or_else(|| bad(format!("bad ready: {answer}")));
             }
+            let detail = answer["detail"].as_str().unwrap_or("");
+            if answer["code"] != "not_allowed" || detail.contains("refused") {
+                return Err(bad(format!("receiver: {answer}")));
+            }
+            if std::time::Instant::now() > until {
+                return Err(bad("nobody pressed Allow on the TV".into()));
+            }
+            if !told {
+                told = true;
+                waiting();
+            }
+            std::thread::sleep(Duration::from_millis(1500));
         }
     }
 
@@ -208,7 +235,10 @@ mod tests {
             luch_proto::session::choose_codec(&ch.welcome, ""),
             "video/avc"
         );
-        assert_eq!(ch.start(&video(), false).unwrap(), (47802, 47803));
+        assert_eq!(
+            ch.start(&video(), false, &mut || {}).unwrap(),
+            (47802, 47803)
+        );
         let signals = Arc::new(Signals::default());
         let _wr = ch.follow(signals.clone()).unwrap();
         let got = rx.join().unwrap();
@@ -231,11 +261,53 @@ mod tests {
         assert_eq!(got[3]["n"], 2, "the follower answers pings too");
     }
 
+    /// Not allowed yet: `start` goes again until the person presses Allow, and says once that it waits.
+    #[test]
+    fn start_waits_for_allow_on_the_tv() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let (mut line, mut starts) = (String::new(), 0);
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let answer = match v["t"].as_str() {
+                    Some("hello") => json!({"t": "welcome", "v": 0, "decoders": ["video/avc"]}),
+                    Some("start") if starts < 2 => {
+                        starts += 1;
+                        json!({"t": "error", "code": "not_allowed", "detail": "allow it on the TV first"})
+                    }
+                    Some("start") => {
+                        json!({"t": "ready", "video_port": 47802, "audio_port": 47803})
+                    }
+                    _ => continue,
+                };
+                wr.write_all(control::line(&answer).as_bytes()).unwrap();
+            }
+            starts
+        });
+        let mut ch = Channel::open(addr, None, "id-1", "Windows PC", &["mirror"]).unwrap();
+        let mut told = 0;
+        assert_eq!(
+            ch.start(&video(), false, &mut || told += 1).unwrap(),
+            (47802, 47803)
+        );
+        assert_eq!(told, 1);
+        drop(ch);
+        assert_eq!(tv.join().unwrap(), 2);
+    }
+
     #[test]
     fn a_refused_start_is_an_error() {
         let (addr, rx) = receiver(vec![json!({"t": "error", "code": "start_failed"})]);
         let mut ch = Channel::open(addr, None, "id-1", "Linux Laptop", &["mirror"]).unwrap();
-        let e = ch.start(&video(), true).unwrap_err();
+        let e = ch.start(&video(), true, &mut || {}).unwrap_err();
         assert!(e.to_string().contains("start_failed"), "{e}");
         drop(ch);
         let got = rx.join().unwrap();

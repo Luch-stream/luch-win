@@ -124,6 +124,99 @@ impl Drop for Mmcss {
 /// the lock screen. Desktop Duplication only sees the desktop of its thread, so this goes before every
 /// DuplicateOutput (Sunshine misc.cpp:247-263). Reaching the secure desktop needs SYSTEM (a service), see
 /// docs/windows.md, "Privileges".
+/// Per-monitor DPI aware (v2), before any window or capture: DuplicateOutput1 refuses a process that is not, with
+/// DXGI_ERROR_UNSUPPORTED (0x887A0004), and a scaled monitor would otherwise be read at its scaled size.
+pub fn dpi_aware() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    // SAFETY: no pointers; fails harmlessly when already set (a manifest) or before Windows 10 1703.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// This PC's IPv4 addresses on interfaces that are up, but loopback, tunnels (a VPN) and link-local ones, each with
+/// whether it has a gateway (a real LAN, worth sweeping; a virtual machine's or a capture driver's network has none).
+pub fn lan_addresses() -> Vec<(std::net::Ipv4Addr, bool)> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    const LOOPBACK: u32 = 24;
+    const TUNNEL: u32 = 131;
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    let mut size = 32 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    // SAFETY: the buffer is u64-aligned and `size` bytes long; the list it holds is walked while it lives.
+    unsafe {
+        for _ in 0..3 {
+            buf = vec![0u64; size as usize / 8 + 1];
+            let r = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+            if r == 0 {
+                break;
+            }
+            if r != 111 {
+                return Vec::new(); // not ERROR_BUFFER_OVERFLOW
+            }
+        }
+        let mut out = Vec::new();
+        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !a.is_null() {
+            let ad = &*a;
+            if ad.OperStatus == IfOperStatusUp && ad.IfType != LOOPBACK && ad.IfType != TUNNEL {
+                let gateway = !ad.FirstGatewayAddress.is_null();
+                let mut u = ad.FirstUnicastAddress;
+                while !u.is_null() {
+                    let sa = (*u).Address.lpSockaddr;
+                    if !sa.is_null() && (*sa).sa_family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                        if !ip.is_loopback() && !ip.is_link_local() {
+                            out.push((ip, gateway));
+                        }
+                    }
+                    u = (*u).Next;
+                }
+            }
+            a = ad.Next;
+        }
+        out
+    }
+}
+
+/// Every LAN receiver: mDNS over each interface, then a sweep of those with a gateway if that found none.
+/// `scan`: the sweep alone, as the Mac app's "Ask Every Address of This Network".
+pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)> {
+    let lans = lan_addresses();
+    let all: Vec<std::net::Ipv4Addr> = lans.iter().map(|l| l.0).collect();
+    if !scan {
+        let heard =
+            crate::mdns::browse(&all, std::time::Duration::from_millis(2500)).unwrap_or_default();
+        if !heard.is_empty() {
+            return heard
+                .into_iter()
+                .map(|f| (f, crate::find::Via::Mdns))
+                .collect();
+        }
+    }
+    let wired: Vec<std::net::Ipv4Addr> = lans.iter().filter(|l| l.1).map(|l| l.0).collect();
+    let (id, name) = (super::sender_id(), super::host_name());
+    crate::find::sweep(&wired, (&id, &name))
+        .into_iter()
+        .map(|f| (f, crate::find::Via::Scan))
+        .collect()
+}
+
 pub fn follow_input_desktop() -> bool {
     // SAFETY: the desktop handle is closed after use; SetThreadDesktop keeps its own reference.
     unsafe {
