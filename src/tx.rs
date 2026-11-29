@@ -51,14 +51,7 @@ impl Seal {
     /// The frame as it goes on the wire, ciphertext and tag; `header` is the frame's header (any shard index), whose
     /// fields but the index and the parity bit are authenticated, with `len` already counting the tag.
     pub fn seal(&self, header: &[u8; HEADER], data: &[u8]) -> Vec<u8> {
-        let mut aad = *header;
-        aad[1] &= !wire::F_PARITY;
-        aad[2] = 0;
-        aad[3] = 0;
-        // kind | 0 0 0 | seq | 0 0 0 0: never the same twice under one session's key.
-        let mut nonce = [0u8; 12];
-        nonce[0] = header[0];
-        nonce[4..8].copy_from_slice(&header[8..12]);
+        let (nonce, aad) = nonce_aad(header);
         let mut buf = Vec::with_capacity(data.len() + TAG);
         buf.extend_from_slice(data);
         self.0
@@ -70,6 +63,36 @@ impl Seal {
             .expect("a frame is far below GCM's limit");
         buf
     }
+
+    /// The receiver's side (receiver/): a whole frame as it came, ciphertext and tag, opened in place; None when it
+    /// does not authenticate (a forged or damaged frame, counted as lost). `header` is any shard's of the frame.
+    pub fn open(&self, header: &[u8; HEADER], mut data: Vec<u8>) -> Option<Vec<u8>> {
+        let (nonce, aad) = nonce_aad(header);
+        let n = self
+            .0
+            .open_in_place(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(aad),
+                &mut data,
+            )
+            .ok()?
+            .len();
+        data.truncate(n);
+        Some(data)
+    }
+}
+
+/// kind | 0 0 0 | seq | 0 0 0 0 (never the same twice under one session's key), and the header as authenticated:
+/// the shard index zeroed and the parity bit cleared, the same for every shard of a frame.
+fn nonce_aad(header: &[u8; HEADER]) -> ([u8; 12], [u8; HEADER]) {
+    let mut aad = *header;
+    aad[1] &= !wire::F_PARITY;
+    aad[2] = 0;
+    aad[3] = 0;
+    let mut nonce = [0u8; 12];
+    nonce[0] = header[0];
+    nonce[4..8].copy_from_slice(&header[8..12]);
+    (nonce, aad)
 }
 
 pub struct Tx<D> {
@@ -218,6 +241,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(plain, &frame[..]);
+        let seal = Seal::new(&key).unwrap();
+        assert_eq!(
+            seal.open(&h, got.data.clone()).unwrap(),
+            frame,
+            "the receiver's own open"
+        );
+        let mut forged = got.data.clone();
+        forged[3] ^= 1;
+        assert!(seal.open(&h, forged).is_none());
+        assert!(
+            Seal::new(&[8u8; 16]).unwrap().open(&h, got.data).is_none(),
+            "another session's key"
+        );
     }
 
     struct Failing(std::cell::Cell<usize>);

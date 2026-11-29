@@ -20,26 +20,54 @@ const PERSON: Duration = Duration::from_secs(150);
 /// How long `start` waits for a person to press Allow on the TV.
 pub const ALLOW_WAIT: Duration = Duration::from_secs(60);
 
-type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+/// TLS over a TCP socket, from either side: this PC as a sender (a client) or as a receiver (a server, receiver/).
+pub trait TlsIo: Read + Write + Send {
+    fn sock(&self) -> &TcpStream;
+    /// Plaintext rustls already holds, without touching the socket: WouldBlock when there is none.
+    fn buffered(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
 
-/// The connection to a receiver: plain TCP (an older receiver, or one not paired with, which asks Allow), or TLS to
-/// its `tls` port (paired). Cheap to clone: one thread reads while others write.
+impl TlsIo for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn sock(&self) -> &TcpStream {
+        &self.sock
+    }
+    fn buffered(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.conn.reader().read(buf)
+    }
+}
+
+impl TlsIo for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    fn sock(&self) -> &TcpStream {
+        &self.sock
+    }
+    fn buffered(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.conn.reader().read(buf)
+    }
+}
+
+/// A control connection: plain TCP (an older receiver, or one not paired with, which asks Allow), or TLS to the `tls`
+/// port (paired). Cheap to clone: one thread reads while others write.
 #[derive(Clone)]
 pub enum Stream {
     Plain(Arc<TcpStream>),
-    /// TLS cannot be read and written from two threads at once: the reader holds the lock only for short slices.
-    Tls(Arc<Mutex<Tls>>),
+    /// TLS cannot be read and written from two threads at once. The reader waits for bytes on a second handle of the
+    /// socket (`peek`) without the lock, and takes it only to read what has come: a writer (keyframe requests, stats)
+    /// never waits behind a reader that waits for the other side. A lock taken again at once by the thread that just
+    /// let it go is not fair on every system: holding it while waiting starved the writers.
+    Tls(Arc<Mutex<Box<dyn TlsIo>>>, Arc<TcpStream>),
 }
 
-/// How long the reader of a TLS stream holds it before a writer gets a turn.
-const SLICE: Duration = Duration::from_millis(50);
-
 impl Stream {
+    pub fn tls(io: Box<dyn TlsIo>) -> io::Result<Stream> {
+        let peek = io.sock().try_clone()?;
+        Ok(Stream::Tls(Arc::new(Mutex::new(io)), Arc::new(peek)))
+    }
+
     pub fn write_line(&self, v: &Value) -> io::Result<()> {
         let line = control::line(v);
         match self {
             Stream::Plain(s) => (&**s).write_all(line.as_bytes()),
-            Stream::Tls(t) => {
+            Stream::Tls(t, _) => {
                 let mut t = t.lock().unwrap();
                 t.write_all(line.as_bytes())?;
                 t.flush()
@@ -53,23 +81,36 @@ impl Stream {
                 s.set_read_timeout(Some(slice))?;
                 (&**s).read(buf)
             }
-            Stream::Tls(t) => {
-                let mut t = t.lock().unwrap();
-                t.sock.set_read_timeout(Some(slice.min(SLICE)))?;
-                t.read(buf)
+            Stream::Tls(t, peek) => {
+                match t.lock().unwrap().buffered(buf) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    r => return r,
+                }
+                // The timeout is the socket's, shared by both handles: the locked read below has data waiting.
+                peek.set_read_timeout(Some(slice))?;
+                peek.peek(&mut [0u8; 1])?;
+                t.lock().unwrap().read(buf)
             }
         }
     }
 
-    fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {
             Stream::Plain(s) => s.local_addr(),
-            Stream::Tls(t) => t.lock().unwrap().sock.local_addr(),
+            Stream::Tls(_, peek) => peek.local_addr(),
         }
     }
 
+    /// Ends the connection for both directions: a reader blocked on it returns.
+    pub fn shutdown(&self) {
+        let _ = match self {
+            Stream::Plain(s) => s.shutdown(std::net::Shutdown::Both),
+            Stream::Tls(_, peek) => peek.shutdown(std::net::Shutdown::Both),
+        };
+    }
+
     pub fn is_tls(&self) -> bool {
-        matches!(self, Stream::Tls(_))
+        matches!(self, Stream::Tls(..))
     }
 }
 
@@ -80,7 +121,7 @@ pub struct Reader {
 }
 
 impl Reader {
-    fn new(s: Stream) -> Self {
+    pub fn new(s: Stream) -> Self {
         Reader { s, buf: Vec::new() }
     }
 
@@ -291,7 +332,7 @@ impl Channel {
             .lock()
             .unwrap()
             .ok_or_else(|| bad("no receiver certificate".into()))?;
-        let wr = Stream::Tls(Arc::new(Mutex::new(tls)));
+        let wr = Stream::tls(Box::new(tls))?;
         let mut rd = Reader::new(wr.clone());
         let mut hello = control::hello(id, name, want);
         hello["v"] = json!(VERSION_TLS);
