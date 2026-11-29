@@ -1,5 +1,6 @@
 //! The receiver's decoder (src/win/ffdec.c) and the FFmpeg it links in statically, for Windows only: built once by
-//! ffmpeg/build.sh into ffmpeg/out/TARGET, or found at LUCH_FFMPEG_DIR. Other systems build nothing here.
+//! ffmpeg/build.sh into ffmpeg/out/TARGET, or found at LUCH_FFMPEG_DIR. And luch-win.exe's icon and version
+//! (Explorer, the Start menu and the notifications call it Luch). Other systems build nothing here.
 
 use std::path::PathBuf;
 
@@ -10,6 +11,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    resources();
     let target = std::env::var("TARGET").unwrap();
     let dir = match std::env::var_os("LUCH_FFMPEG_DIR") {
         Some(d) => PathBuf::from(d),
@@ -41,4 +43,70 @@ fn main() {
     for l in ["bcrypt", "ole32", "user32"] {
         println!("cargo:rustc-link-lib=dylib={l}");
     }
+}
+
+/// The icon (assets/luch.ico, from assets/luch.svg) and the version block, compiled with windres (mingw-w64's, or
+/// WINDRES) and linked into the program. Without windres the program builds without them.
+fn resources() {
+    println!("cargo:rerun-if-changed=assets/luch.ico");
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let mut n: Vec<u32> = version
+        .split(['.', '-'])
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    n.resize(4, 0);
+    let numbers = format!("{},{},{},{}", n[0], n[1], n[2], n[3]);
+    let icon = dir.join("assets").join("luch.ico");
+    let rc = format!(
+        r#"1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Luch"
+      VALUE "FileDescription", "Luch"
+      VALUE "FileVersion", "{version}"
+      VALUE "InternalName", "luch-win"
+      VALUE "LegalCopyright", "GPL-3.0-or-later"
+      VALUE "OriginalFilename", "luch-win.exe"
+      VALUE "ProductName", "Luch"
+      VALUE "ProductVersion", "{version}"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"#,
+        icon = icon.display().to_string().replace('\\', "/"),
+    );
+    let rc_file = out.join("luch-win.rc");
+    let obj = out.join("luch-win-res.o");
+    std::fs::write(&rc_file, rc).unwrap();
+    let windres = std::env::var("WINDRES").ok();
+    let tools: Vec<&str> = match &windres {
+        Some(w) => vec![w.as_str()],
+        None => vec!["x86_64-w64-mingw32-windres", "windres"],
+    };
+    for tool in tools {
+        let ok = std::process::Command::new(tool)
+            .arg(&rc_file)
+            .args(["-O", "coff", "-o"])
+            .arg(&obj)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            println!("cargo:rustc-link-arg-bins={}", obj.display());
+            return;
+        }
+    }
+    println!("cargo:warning=no windres: luch-win.exe is built without its icon and version");
 }
