@@ -15,7 +15,7 @@
 | Watch the TV's heat and battery | ✅ | ✅ | ✅ | |
 | Show on TV from the file manager | ✅ | ✅ | ✅ | Explorer's menu and Send To |
 | Command line | ✅ | ✅ | ✅ | `list`, `mirror`, `cast`, `diag` |
-| The PC's sound on the TV | ✅ | ✅ | ✅ | WASAPI loopback, Opus 5 ms, sealed; silence while nothing plays still to fill |
+| The PC's sound on the TV | ✅ | ✅ | ✅ | WASAPI loopback, Opus 5 ms, sealed; silence sent as zeros in 5 ms steps |
 | Sound only (TV as a speaker) | ✅ | ✅ | — | with the sound |
 | TV volume: louder, quieter, level | ✅ | ✅ | — | control messages only |
 | Turn the TV off | ✅ | ✅ | — | `sleep` |

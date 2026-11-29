@@ -2,8 +2,8 @@
 //! to 48 kHz float stereo, as Sunshine opens it (src/platform/windows/audio.cpp:395-403). Opus encoding (5 ms frames,
 //! RESTRICTED_LOWDELAY, src/audio.cpp:121-138) and sending are the next step; this gives the PCM.
 //!
-//! Loopback hears the device only while something plays; silence comes as no packets at all, so the caller fills
-//! gaps by the clock. The local speakers keep playing: Sunshine switches the default device to a virtual sink
+//! Loopback hears the device only while something plays; silence comes as no packets at all. Those gaps are filled
+//! here with zeros by the clock, so the receiver gets an even stream and keeps its buffer short. The local speakers keep playing: Sunshine switches the default device to a virtual sink
 //! instead (audio.cpp:1131), which needs one installed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,9 +68,24 @@ pub fn loopback(stop: &AtomicBool, mut f: impl FnMut(&[f32], u64)) -> windows::c
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut pcm = Vec::new();
+        let clock = super::sys::Qpc::new();
+        let now_100ns = || crate::pipeline::Clock::now_us(&clock) * 10;
+        // Where the sound handed on so far ends, in QPC 100 ns units.
+        let mut until = now_100ns();
+        // 5 ms of silence at a time, one Opus frame: handed on as soon as it has passed, so the stream stays even.
+        let silence = vec![0f32; RATE as usize / 200 * CHANNELS as usize];
         while !stop.load(Ordering::Relaxed) {
-            // The engine's period is 10 ms; 20 ms lets a stop through without spinning.
-            if WaitForSingleObject(event, 20) != WAIT_OBJECT_0 {
+            // The engine's period is 10 ms: a stretch past the last sound with no event is silence, sent as zeros in
+            // 5 ms steps (the session has the timer at 1 ms).
+            if WaitForSingleObject(event, 5) != WAIT_OBJECT_0 {
+                let now = now_100ns();
+                // Past the engine's own period with nothing: the device is silent.
+                if now >= until + 150_000 {
+                    while now >= until + 50_000 {
+                        f(&silence, until);
+                        until += 50_000;
+                    }
+                }
                 continue;
             }
             while capture.GetNextPacketSize()? > 0 {
@@ -88,6 +103,7 @@ pub fn loopback(stop: &AtomicBool, mut f: impl FnMut(&[f32], u64)) -> windows::c
                 }
                 capture.ReleaseBuffer(frames)?;
                 f(&pcm, qpc);
+                until = qpc + frames as u64 * 10_000_000 / RATE as u64;
             }
         }
         let _ = client.Stop();
