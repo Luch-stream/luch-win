@@ -30,6 +30,11 @@ Started, Luch goes into the notification area.
 - **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
   wherever it is on the desktop and whatever covers it; made bigger or smaller, it stays fitted on the TV, and
   closing it ends the showing. Windows 10 draws a yellow frame around a window being shown; Windows 11 does not.
+- **_Play on Several TVs…_ plays to a group of TVs in step** (PROTOCOL 4k), as the Mac app: *This Screen on All
+  TVs* (the picture and sound everywhere, at one delay), *Music in Every Room* (this PC's sound only, the TVs as
+  speakers) or *Screen Here, Sound There* (the picture on one TV at once, its sound on the others, waiting for it).
+  Receivers that keep time (Luch for Android) play together to a few milliseconds; older ones play as soon as they
+  can. *Stop Showing* stops them all; a TV that leaves by itself is dropped and the others play on.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
@@ -67,6 +72,8 @@ luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--gu
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
         [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
 luch-win windows                       the windows --window can show
+luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+                                       several TVs in step (the first: picture and sound; the others its speakers)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
@@ -75,7 +82,7 @@ luch-win reports                       the paired TVs' problem reports, asked fo
 luch-win browser install|uninstall     the Luch browser extension's link to luch-win (Chrome, Edge, Firefox...)
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
-luch-win receive [--name NAME] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
+luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
 ```
 
 ## Build

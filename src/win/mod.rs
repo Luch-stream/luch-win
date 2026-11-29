@@ -8,6 +8,8 @@ pub mod browser;
 pub mod convert;
 pub mod dda;
 pub mod decode;
+pub mod group;
+pub mod group_dialog;
 pub mod input;
 pub mod media;
 pub mod mf;
@@ -61,6 +63,31 @@ pub fn run(o: &Options) -> Result<(), String> {
         .allow_input
         .store(o.input, std::sync::atomic::Ordering::Relaxed);
     run_with(o, signals, &mut ConsoleUi)
+}
+
+/// `group`: several TVs at once from a console, until Ctrl-C or the last one leaves.
+pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
+    let members: Vec<group::Member> = g
+        .members
+        .iter()
+        .map(|(to, role)| group::Member {
+            target: crate::control::Target {
+                to: *to,
+                tls_port: 0,
+                id: String::new(),
+                name: to.ip().to_string(),
+            },
+            role: *role,
+        })
+        .collect();
+    group::run(
+        &members,
+        g.mode,
+        g.sound_only,
+        &g.options,
+        Arc::new(Signals::default()),
+        &mut ConsoleUi,
+    )
 }
 
 /// `sound`: the TV as this PC's speaker, from a console.
@@ -263,43 +290,11 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
-    // One window alone (wgc.rs), or the monitor (DDA). The window's picture is made on the first monitor's GPU: the
-    // system brings it over from whichever draws it.
-    let window = o.window.as_deref().map(wgc::find).transpose()?;
-    let (adapter, output, vendor) =
-        dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
-    let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-    // Where the picture is in the virtual desktop, where the TV's input goes (PROTOCOL.md 4i): the monitor, or the
-    // window where it was when the session began.
-    let geo = match window {
-        Some(h) => wgc::bounds(windows::Win32::Foundation::HWND(h as *mut _)),
-        // SAFETY: a COM call on a valid output; the description is an owned value.
-        None => unsafe { output.GetDesc() }
-            .map(|d| d.DesktopCoordinates)
-            .ok(),
-    }
-    .map(|r| crate::input::Geometry {
-        left: r.left,
-        top: r.top,
-        width: r.right - r.left,
-        height: r.bottom - r.top,
-    });
-    let open_source = || -> Result<Source, String> {
-        match window {
-            Some(h) => wgc::Wgc::open(&dev, &ctx, h).map(Source::Window),
-            None => dda::Dda::open(&dev, &ctx, &output).map(Source::Screen),
-        }
-    };
-    let first = open_source()?;
+    let pic = Picture::new(o)?;
+    let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
+    let (dev, ctx) = (&pic.dev, &pic.ctx);
+    let first = pic.open()?;
     let screen = crate::pipeline::Capture::size(&first);
-    if let Some(h) = window {
-        eprintln!(
-            "[luch-win] the window \"{}\", {}x{}",
-            wgc::title(h),
-            screen.0,
-            screen.1
-        );
-    }
     let mut first = Some(first);
 
     let id = sender_id();
@@ -351,7 +346,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let mut settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
     settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-    let mut enc = mf::MfEncoder::new(&dev, &ctx, screen, &settings, vendor)
+    let mut enc = mf::MfEncoder::new(dev, ctx, screen, &settings, vendor)
         .map_err(|e| format!("encoder: {e}"))?;
     eprintln!(
         "[luch-win] {}x{} -> {w}x{h} {codec} {} kbit/s with {} ({vendor:?})",
@@ -460,7 +455,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let open = || match first.take() {
         Some(c) => Ok(c),
-        None => open_source(),
+        None => pic.open(),
     };
     let counts = pump(
         open,
@@ -485,8 +480,62 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     Ok(())
 }
 
+/// The picture's side of a session: a device on the GPU of the monitor (`--output`), the window shown alone if any,
+/// and where the picture is on the desktop (where the TV's input goes, PROTOCOL.md 4i).
+pub(crate) struct Picture {
+    pub dev: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    pub ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    pub vendor: crate::settings::Vendor,
+    output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
+    pub window: Option<isize>,
+    pub geo: Option<crate::input::Geometry>,
+}
+
+impl Picture {
+    pub fn new(o: &Options) -> Result<Self, String> {
+        // One window alone (wgc.rs), or the monitor (DDA). The window's picture is made on the monitor's GPU: the
+        // system brings it over from whichever draws it.
+        let window = o.window.as_deref().map(wgc::find).transpose()?;
+        let (adapter, output, vendor) =
+            dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
+        let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+        // The window where it was when the session began.
+        let geo = match window {
+            Some(h) => wgc::bounds(windows::Win32::Foundation::HWND(h as *mut _)),
+            // SAFETY: a COM call on a valid output; the description is an owned value.
+            None => unsafe { output.GetDesc() }
+                .map(|d| d.DesktopCoordinates)
+                .ok(),
+        }
+        .map(|r| crate::input::Geometry {
+            left: r.left,
+            top: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        });
+        if let Some(h) = window {
+            eprintln!("[luch-win] the window \"{}\"", wgc::title(h));
+        }
+        Ok(Picture {
+            dev,
+            ctx,
+            vendor,
+            output,
+            window,
+            geo,
+        })
+    }
+
+    pub fn open(&self) -> Result<Source, String> {
+        match self.window {
+            Some(h) => wgc::Wgc::open(&self.dev, &self.ctx, h).map(Source::Window),
+            None => dda::Dda::open(&self.dev, &self.ctx, &self.output).map(Source::Screen),
+        }
+    }
+}
+
 /// What a session shows: a monitor through Desktop Duplication, or one window through Windows.Graphics.Capture.
-enum Source {
+pub(crate) enum Source {
     Screen(dda::Dda),
     Window(wgc::Wgc),
 }

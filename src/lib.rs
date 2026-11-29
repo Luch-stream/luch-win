@@ -24,6 +24,7 @@ pub mod receiver;
 pub mod reports;
 pub mod settings;
 pub mod shell;
+pub mod sync;
 pub mod tx;
 pub mod wake;
 

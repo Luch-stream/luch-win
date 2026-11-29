@@ -55,6 +55,7 @@ const ID_REPORTS_FOLDER: usize = 13;
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
 const ID_RECEIVE: usize = 14;
+const ID_GROUP: usize = 15;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
@@ -151,6 +152,9 @@ struct Words {
     reports_new: &'static str,
     one_window: &'static str,
     no_windows: &'static str,
+    several: &'static str,
+    group: super::group_dialog::Texts,
+    tick_two: &'static str,
 }
 
 const EN: Words = Words {
@@ -220,6 +224,29 @@ const EN: Words = Words {
     reports_new: "New problem reports",
     one_window: "One Window",
     no_windows: "No windows to show",
+    several: "Play on Several TVs…",
+    group: super::group_dialog::Texts {
+        title: "Play on Several TVs",
+        presets: [
+            (
+                "This Screen on All TVs",
+                "Picture and sound everywhere, all in step",
+            ),
+            (
+                "Music in Every Room",
+                "Only this PC's sound, the TVs as speakers",
+            ),
+            (
+                "Screen Here, Sound There",
+                "The picture on one TV at once, its sound on the others, matched to it",
+            ),
+        ],
+        tvs: "TVs:",
+        picture_on: "The picture on:",
+        play: "Play",
+        cancel: "Cancel",
+    },
+    tick_two: "Tick two TVs or more",
 };
 
 const RU: Words = Words {
@@ -289,6 +316,29 @@ const RU: Words = Words {
     reports_new: "Новые отчёты о проблемах",
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
+    several: "Показать на нескольких ТВ…",
+    group: super::group_dialog::Texts {
+        title: "Показать на нескольких ТВ",
+        presets: [
+            (
+                "Этот экран на всех ТВ",
+                "Картинка и звук везде, одновременно",
+            ),
+            (
+                "Музыка во всех комнатах",
+                "Только звук этого ПК, ТВ как колонки",
+            ),
+            (
+                "Экран здесь, звук там",
+                "Картинка на одном ТВ сразу, её звук на остальных, вровень с ней",
+            ),
+        ],
+        tvs: "ТВ:",
+        picture_on: "Картинка на:",
+        play: "Показать",
+        cancel: "Отмена",
+    },
+    tick_two: "Отметьте два ТВ или больше",
 };
 
 fn words() -> &'static Words {
@@ -809,55 +859,135 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
     std::thread::spawn(move || {
         stop_session();
         let signals = Arc::new(Signals::default());
-        let watch_device = {
-            let mut s = shared().lock().unwrap();
-            signals.allow_input.store(s.allow_input, Ordering::Relaxed);
-            s.session = Some(Session {
-                name: name.clone(),
-                to,
-                sound_only,
-                window,
-                signals: signals.clone(),
-            });
-            (
-                s.watch_device,
-                !s.no_sound,
-                s.output,
-                s.codec.clone(),
-                s.quality,
-                s.kbps,
-            )
-        };
-        let (watch_device, sound, output, codec, quality, kbps) = watch_device;
+        shared().lock().unwrap().session = Some(Session {
+            name: name.clone(),
+            to,
+            sound_only,
+            window,
+            signals: signals.clone(),
+        });
+        signals
+            .allow_input
+            .store(shared().lock().unwrap().allow_input, Ordering::Relaxed);
         if !sound_only {
             shared().lock().unwrap().last = Some((id.clone(), name.clone(), to));
             save_settings();
         }
         note("", "", false); // the icon turns amber
-        let o = Options {
-            to,
-            from: None,
-            output,
-            codec,
-            size: None,
-            quality: Some(quality),
-            kbps,
-            watch_device,
-            receiver_id: id,
-            receiver_name: name.clone(),
-            tls_port,
-            guest: false,
-            sound,
-            // the session's signals carry it, and follow the menu during the session
-            input: false,
-            window: window.map(|h| h.to_string()),
-        };
+        let o = session_options(
+            &Tv {
+                name: name.clone(),
+                to,
+                id,
+                tls_port,
+            },
+            window,
+        );
         let w = words();
         let r = if sound_only {
             super::run_sound_only(&o, signals.clone(), &mut TrayUi)
         } else {
             super::run_with(&o, signals.clone(), &mut TrayUi)
         };
+        shared().lock().unwrap().session = None;
+        match r {
+            Ok(()) => note(&name, w.ended, false),
+            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+        }
+    });
+}
+
+/// The options of a session to `tv` as the menu has them set.
+fn session_options(tv: &Tv, window: Option<isize>) -> Options {
+    let s = shared().lock().unwrap();
+    Options {
+        to: tv.to,
+        from: None,
+        output: s.output,
+        codec: s.codec.clone(),
+        size: None,
+        quality: Some(s.quality),
+        kbps: s.kbps,
+        watch_device: s.watch_device,
+        receiver_id: tv.id.clone(),
+        receiver_name: tv.name.clone(),
+        tls_port: tv.tls_port,
+        guest: false,
+        sound: !s.no_sound,
+        // the session's signals carry it, and follow the menu during the session
+        input: false,
+        window: window.map(|h| h.to_string()),
+    }
+}
+
+/// Play on Several TVs: the window asks which TVs and how, then one session plays to all of them in step.
+fn start_group(list: Vec<Tv>) {
+    std::thread::spawn(move || {
+        let w = words();
+        let names: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
+        let Some((preset, ticked, picture)) = super::group_dialog::ask(&w.group, &names) else {
+            return;
+        };
+        let keys: Vec<String> = ticked.iter().map(|i| i.to_string()).collect();
+        let picture = picture.map(|p| p.to_string());
+        let plan = match crate::sync::plan(preset, &keys, picture.as_deref()) {
+            Ok(p) => p,
+            Err(_) => {
+                note(w.group.title, w.tick_two, true);
+                return;
+            }
+        };
+        let members: Vec<super::group::Member> = plan
+            .members
+            .iter()
+            .filter_map(|(k, role)| {
+                let tv = list.get(k.parse::<usize>().ok()?)?;
+                Some(super::group::Member {
+                    target: crate::control::Target {
+                        to: tv.to,
+                        tls_port: tv.tls_port,
+                        id: tv.id.clone(),
+                        name: tv.name.clone(),
+                    },
+                    role: *role,
+                })
+            })
+            .collect();
+        let Some(lead) = members.first().map(|m| m.target.clone()) else {
+            return;
+        };
+        stop_session();
+        let signals = Arc::new(Signals::default());
+        let name = members
+            .iter()
+            .map(|m| m.target.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" + ");
+        shared().lock().unwrap().session = Some(Session {
+            name: name.clone(),
+            to: lead.to,
+            sound_only: plan.sound_only,
+            window: None,
+            signals: signals.clone(),
+        });
+        note("", "", false);
+        let o = session_options(
+            &Tv {
+                name: lead.name,
+                to: lead.to,
+                id: lead.id,
+                tls_port: lead.tls_port,
+            },
+            None,
+        );
+        let r = super::group::run(
+            &members,
+            plan.mode,
+            plan.sound_only,
+            &o,
+            signals,
+            &mut TrayUi,
+        );
         shared().lock().unwrap().session = None;
         match r {
             Ok(()) => note(&name, w.ended, false),
@@ -1014,6 +1144,7 @@ fn show_menu() {
         }
         add(menu, ID_SEARCH, w.search, false, true);
         add(menu, ID_ADD, w.add_tv, false, true);
+        add(menu, ID_GROUP, w.several, false, list.len() >= 2);
         separator(menu);
         let (output, codec) = {
             let s = shared().lock().unwrap();
@@ -1429,6 +1560,7 @@ fn run_command(
         ID_ADD => {
             std::thread::spawn(add_tv);
         }
+        ID_GROUP => start_group(list.to_vec()),
         id if (ID_OUTPUT..ID_OUTPUT + 16).contains(&id) => {
             shared().lock().unwrap().output = (id - ID_OUTPUT) as u32;
             save_settings();

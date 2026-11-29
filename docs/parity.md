@@ -33,7 +33,7 @@
 | One window | ✅ | ✅ | ✅ | Windows.Graphics.Capture: the TV's submenu, One Window (the windows Alt+Tab lists); `--window TITLE\|HWND`, `windows`. At its own size, fitted into the quality chosen; resized, it is scaled into the session's frame; closing it ends the session. Windows 10 draws a yellow border around it (Windows 11 lets it go) |
 | Latency lab | ✅ | ✅ | — | |
 | Present (presenter view, ink, black screen) | ✅ | ✅ | — | |
-| Several TVs at once (groups) | ✅ | ✅ | — | |
+| Several TVs at once (groups) | ✅ | ✅ | ✅ | tray: Play on Several TVs… (the Mac's three choices: This Screen on All TVs, Music in Every Room, Screen Here, Sound There; the TVs ticked, the picture's TV); `group IP[=role]...`. One capture and encoder, each member its own socket and key; D from the members' stats (luchd's policy and test vectors), the clock answered on each member's media socket; a member that leaves is dropped, the last one out or Stop ends it on all. Adding or removing a member while it plays, the offset slider and saved per-route offsets: not yet (route presets are sent) |
 | Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx) |
 | Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | |
 | A browser as the receiver (web receiver) | ✅ | ✅ | — | |

@@ -18,10 +18,13 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+                                several TVs at once, in step (the first shows the picture and its sound; the
+                                others are its speakers unless given a role; --music: this PC's sound on all)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
-       luch-win receive [--name NAME] [--port N] [--media-port N] [--no-announce]   this PC as a receiver: another
+       luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce]   this PC as a receiver: another
                                 computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
@@ -48,6 +51,8 @@ pub struct Receive {
     pub name: Option<String>,
     /// The plain control port (47800 when not given; TLS is on 47802).
     pub port: Option<u16>,
+    /// The TLS port (47802 when not given): another for a second receiver on the same PC.
+    pub tls_port: Option<u16>,
     /// Fixed UDP ports for the media (video here, sound on the next), for a firewall rule; 0 = any.
     pub media_port: u16,
     /// Announced in mDNS (off with --no-announce: senders then find it by sweeping the subnet, or by address).
@@ -71,6 +76,7 @@ fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
         match k.as_str() {
             "--name" => r.name = Some(v()?).filter(|n| !n.trim().is_empty()),
             "--port" => r.port = Some(port(v()?)?),
+            "--tls-port" => r.tls_port = Some(port(v()?)?),
             "--media-port" => r.media_port = port(v()?)?.min(65534),
             "--no-announce" => r.announce = false,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
@@ -111,6 +117,8 @@ pub enum Command {
     Browser(BrowserOp),
     /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
     Add(String),
+    /// Several TVs at once, in step (PROTOCOL.md 4k).
+    Group(Group),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -199,6 +207,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         )),
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
+        Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         Some("reports") if args.len() == 1 => Ok(Command::Reports),
         Some("windows") if args.len() == 1 => Ok(Command::Windows),
@@ -245,6 +254,90 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("mirror") => parse(args.into_iter().skip(1)).map(Command::Mirror),
         _ => parse(args).map(Command::Mirror),
     }
+}
+
+/// `group`: the members (address and role), the timing, and the mirror options for the picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub members: Vec<(SocketAddrV4, crate::sync::Role)>,
+    pub mode: crate::sync::Mode,
+    /// `--music`: this PC's sound on every member, no picture.
+    pub sound_only: bool,
+    pub options: Options,
+}
+
+/// The options of `mirror` that take a value, for telling them from the members of `group`.
+const VALUED: [&str; 9] = [
+    "--to",
+    "--from",
+    "--output",
+    "--codec",
+    "--size",
+    "--quality",
+    "--preset",
+    "--bitrate",
+    "--window",
+];
+
+fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
+    use crate::sync::{Mode, Role};
+    let (mut members, mut rest, mut mode, mut music) = (Vec::new(), Vec::new(), None, false);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--music" => music = true,
+            "--mode" => {
+                let m = it.next().ok_or("--mode needs a value")?;
+                mode = Some(
+                    Mode::parse(&m).ok_or(format!("--mode is watch or interactive, not {m}"))?,
+                );
+            }
+            o if o.starts_with("--") => {
+                rest.push(a.clone());
+                if VALUED.contains(&o) {
+                    rest.push(it.next().ok_or(format!("{o} needs a value"))?);
+                }
+            }
+            m => {
+                let (addr, role) = match m.split_once('=') {
+                    Some((a, r)) => (
+                        a,
+                        Some(Role::parse(r).ok_or(format!("role video, audio or both, not {r}"))?),
+                    ),
+                    None => (m, None),
+                };
+                let to = shell::address(addr)?;
+                // The first shows the picture with its sound, the others are its speakers (luchctl's default).
+                let role = role.unwrap_or(if members.is_empty() {
+                    Role::Both
+                } else {
+                    Role::Audio
+                });
+                members.push((to, if music { Role::Audio } else { role }));
+            }
+        }
+    }
+    if members.len() < 2 {
+        return Err(format!("a group is two TVs or more\n{USAGE}"));
+    }
+    if music {
+        for m in &mut members {
+            m.1 = Role::Audio;
+        }
+    }
+    let mut o = vec!["--to".to_string(), members[0].0.to_string()];
+    o.extend(rest);
+    let mode = mode.unwrap_or(if members.iter().any(|m| m.1 == Role::Video) {
+        Mode::Interactive
+    } else {
+        Mode::Watching
+    });
+    Ok(Group {
+        members,
+        mode,
+        sound_only: music,
+        options: parse(o)?,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,18 +640,55 @@ mod tests {
             })
         );
         let Command::Receive(r) = command(args(
-            "receive --name Den --port 5000 --media-port 47810 --no-announce",
+            "receive --name Den --port 5000 --tls-port 5002 --media-port 47810 --no-announce",
         ))
         .unwrap() else {
             panic!()
         };
         assert_eq!(r.name.as_deref(), Some("Den"));
+        assert_eq!(r.tls_port, Some(5002));
         assert_eq!(
             (r.port, r.media_port, r.announce),
             (Some(5000), 47810, false)
         );
         assert!(command(args("receive --port 0")).is_err());
         assert!(command(args("receive --loud")).is_err());
+    }
+
+    #[test]
+    fn a_group_of_tvs() {
+        use crate::sync::{Mode, Role};
+        let Command::Group(g) = command(args(
+            "group 192.168.1.20 192.168.1.21 192.168.1.22=both --quality 720p --window Notepad",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            g.members.iter().map(|m| m.1).collect::<Vec<_>>(),
+            [Role::Both, Role::Audio, Role::Both]
+        );
+        assert_eq!(g.members[1].0, "192.168.1.21:47800".parse().unwrap());
+        assert_eq!((g.mode, g.sound_only), (Mode::Watching, false));
+        assert_eq!(g.options.window.as_deref(), Some("Notepad"));
+        assert_eq!(g.options.quality, Some(crate::quality::Preset::Low));
+        let Command::Group(g) =
+            command(args("group 192.168.1.20=video 192.168.1.21:5000")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(g.mode, Mode::Interactive, "a picture with its speakers");
+        assert_eq!(g.members[1].0.port(), 5000);
+        let Command::Group(g) = command(args(
+            "group --music 192.168.1.20 192.168.1.21 --mode interactive",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert!(g.sound_only && g.members.iter().all(|m| m.1 == Role::Audio));
+        assert_eq!(g.mode, Mode::Interactive);
+        assert!(command(args("group 192.168.1.20")).is_err());
+        assert!(command(args("group 192.168.1.20 192.168.1.21=loud")).is_err());
     }
 
     #[test]

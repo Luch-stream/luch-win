@@ -1,0 +1,411 @@
+//! Several TVs at once (PROTOCOL.md 4k), as luchd's groups and the Mac's Play on Several TVs: one capture and one
+//! encoder, the same picture and sound to every member of the role that wants it, each over its own socket and
+//! sealed with its own key. Every packet carries the playout delay D the policy (sync.rs) chooses from the members'
+//! stats, and the clock requests each member sends to its media socket are answered from the pts clock, so all of
+//! them present each frame at pts + D: the sound of several rooms together, or a picture with its speakers.
+//!
+//! A member that leaves (its Back, its screen closed) is dropped and the others play on; the last one out ends the
+//! group, as does Stop, which stops every member.
+
+use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use luch_proto::{control, session, wire};
+use serde_json::{json, Value};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+use super::{host_name, media, mf, sender_id, sound, sys, Picture};
+use crate::cli::Options;
+use crate::control::{Channel, PairUi, Target};
+use crate::pipeline::{pump, Clock, Signals};
+use crate::settings::LowLatency;
+use crate::sync::{self, Mode, Role};
+use crate::tx::{open_udp, Tx};
+
+/// A receiver to play to, and what it presents.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub target: Target,
+    pub role: Role,
+}
+
+/// One member while the group plays: its control channel's writer, what it said last, and whether it is still in.
+struct Playing {
+    id: String,
+    name: String,
+    role: Role,
+    ctl: crate::control::Stream,
+    signals: Arc<Signals>,
+    report: Arc<Mutex<sync::Report>>,
+    route: Option<String>,
+    present: bool,
+}
+
+/// Plays to `members` until `signals.stop` or until every member has left. `sound_only`: no picture captured at all
+/// (Music in Every Room). The members that cannot be reached or refuse are left out, with a note; at least one
+/// must play.
+pub fn run(
+    members: &[Member],
+    mode: Mode,
+    sound_only: bool,
+    o: &Options,
+    signals: Arc<Signals>,
+    ui: &mut dyn PairUi,
+) -> Result<(), String> {
+    sys::dpi_aware();
+    // SAFETY: once per thread, before any COM call.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(|e| format!("CoInitializeEx: {e}"))?;
+    let _session = sys::SessionGuard::start();
+    let _mmcss = sys::Mmcss::capture();
+    let with_video = !sound_only && members.iter().any(|m| m.role.video());
+    let pic = with_video.then(|| Picture::new(o)).transpose()?;
+    let first = pic.as_ref().map(|p| p.open()).transpose()?;
+    let screen = first.as_ref().map(crate::pipeline::Capture::size);
+    let mut first = first;
+
+    // Every member's channel, paired as for one TV.
+    let (id, host) = (sender_id(), host_name());
+    let mut chans: Vec<(Member, Channel)> = Vec::new();
+    let mut left_out: Vec<String> = Vec::new();
+    for m in members {
+        let role = if sound_only { Role::Audio } else { m.role };
+        let want: &[&str] = if role.video() {
+            &["mirror"]
+        } else {
+            &["audio"]
+        };
+        let ch = if o.guest {
+            Channel::open(m.target.to, o.from, &id, &host, want)
+        } else {
+            Channel::connect(&m.target, o.from, &id, &host, want, true, ui)
+        };
+        match ch {
+            Ok(ch) if !role.video() && !modes(&ch.welcome).contains(&"audio".to_string()) => {
+                left_out.push(format!("{}: cannot play sound only", m.target.name))
+            }
+            Ok(ch) => chans.push((
+                Member {
+                    target: m.target.clone(),
+                    role,
+                },
+                ch,
+            )),
+            Err(e) => left_out.push(format!("{}: {e}", m.target.name)),
+        }
+    }
+    for why in &left_out {
+        eprintln!("[luch-win] left out of the group: {why}");
+    }
+    if chans.is_empty() {
+        return Err(format!("no TV of the group plays: {}", left_out.join("; ")));
+    }
+
+    // One picture for all: HEVC only when every TV of the picture takes it, the smallest size any of them asks for.
+    let video_tvs: Vec<&Value> = chans
+        .iter()
+        .filter(|(m, _)| m.role.video())
+        .map(|(_, c)| &c.welcome)
+        .collect();
+    let mut enc = None;
+    let mut video = None;
+    if let (Some(pic), Some(screen), false) = (&pic, screen, video_tvs.is_empty()) {
+        let hevc = video_tvs
+            .iter()
+            .all(|w| session::choose_codec(w, &o.codec) == "video/hevc");
+        let codec = if hevc { "video/hevc" } else { "video/avc" };
+        let (w, h) = video_tvs
+            .iter()
+            .map(|wel| match (&o.size, o.quality) {
+                (None, Some(q)) => q.size(wel),
+                (size, _) => session::session_size(size.as_deref(), wel["max"].as_str()),
+            })
+            .min_by_key(|(w, h)| w * h)
+            .unwrap_or((1920, 1080));
+        let (w, h) = if pic.window.is_some() {
+            crate::quality::fit_window(screen, (w, h))
+        } else {
+            (w, h)
+        };
+        let mut settings = LowLatency::new(w, h, session::FPS, hevc);
+        settings.kbps = crate::quality::kbps(o.kbps, (w, h));
+        let e = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
+            .map_err(|e| format!("encoder: {e}"))?;
+        eprintln!(
+            "[luch-win] group: {}x{} -> {w}x{h} {codec} {} kbit/s with {}",
+            screen.0,
+            screen.1,
+            settings.kbps,
+            crate::pipeline::Encoder::name(&e)
+        );
+        enc = Some(e);
+        video = Some(control::Video {
+            codec,
+            width: w,
+            height: h,
+            fps: session::FPS,
+        });
+    }
+
+    // The group's identity, and D for each kind, shared by every member's stream of that kind.
+    let gid = uuid::Uuid::new_v4().to_string();
+    let timeline = uuid::Uuid::new_v4().as_u128() as u32;
+    let (dv, da) = (Arc::new(AtomicU16::new(0)), Arc::new(AtomicU16::new(0)));
+    let clock = Arc::new(sys::Qpc::new());
+    let base = clock.now_us();
+    let now: sync::Now = {
+        let clock = clock.clone();
+        Arc::new(move || Some(clock.now_us().saturating_sub(base)))
+    };
+    let qos = sys::Qos::new();
+    let video_sinks: sound::Sinks = Arc::new(Mutex::new(Vec::new()));
+    let audio_sinks: sound::Sinks = Arc::new(Mutex::new(Vec::new()));
+    let clock_stop = Arc::new(AtomicBool::new(false));
+    let mut clocks = Vec::new();
+    let mut playing: Vec<Playing> = Vec::new();
+    for (m, mut ch) in chans {
+        // The TV's own name, rather than the address a command line gave.
+        let tv = ch.welcome["name"]
+            .as_str()
+            .unwrap_or(&m.target.name)
+            .to_string();
+        let capable = sync::capable(&ch.welcome);
+        let mut start = control::start(
+            video.as_ref().filter(|_| m.role.video()),
+            m.role.audio().then(sound::start_block).as_ref(),
+        );
+        start["group"] =
+            sync::group_block(&gid, timeline, m.role.wire(), mode, sync::TOLERANCE_MS, 0.0);
+        control::watch_device(&mut start, o.watch_device);
+        let ready = match ch.start_with(&start, &mut || ui.asking_on_tv(&tv)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[luch-win] left out of the group: {tv}: {e}");
+                continue;
+            }
+        };
+        let ip = *m.target.to.ip();
+        // D > 0 only to a receiver that plays at pts + D: an older one plays at once (PROTOCOL.md 4k).
+        let delay = |d: &Arc<AtomicU16>| {
+            if capable {
+                d.clone()
+            } else {
+                Arc::new(AtomicU16::new(0))
+            }
+        };
+        let open = |port: u16| -> Result<std::net::UdpSocket, String> {
+            open_udp(o.from, SocketAddrV4::new(ip, port)).map_err(|e| format!("udp: {e}"))
+        };
+        let member_id = if m.target.id.is_empty() {
+            ch.welcome["id"].as_str().unwrap_or(&tv).to_string()
+        } else {
+            m.target.id.clone()
+        };
+        // The clock requests come to the sound's socket when it has one, else to the picture's.
+        let mut clock_sock = None;
+        if m.role.video() && ready.video_port > 0 && video.is_some() {
+            let s = open(ready.video_port)?;
+            if let Some(q) = &qos {
+                q.add(&s, false);
+            }
+            clock_sock = s.try_clone().ok();
+            let tx = Tx::new(s, wire::KIND_VIDEO)
+                .sealed(ready.key.as_deref())
+                .in_group(delay(&dv));
+            video_sinks.lock().unwrap().push((member_id.clone(), tx));
+        }
+        if m.role.audio() && ready.audio_port > 0 {
+            let s = open(ready.audio_port)?;
+            if let Some(q) = &qos {
+                q.add(&s, true);
+            }
+            clock_sock = s.try_clone().ok();
+            let tx = Tx::new(s, wire::KIND_AUDIO)
+                .sealed(ready.key.as_deref())
+                .in_group(delay(&da));
+            audio_sinks.lock().unwrap().push((member_id.clone(), tx));
+        }
+        if let Some(s) = clock_sock.filter(|_| capable) {
+            clocks.push(sync::answer_clock(s, now.clone(), clock_stop.clone()));
+        }
+        let report = Arc::new(Mutex::new(sync::Report::default()));
+        let member_signals = Arc::new(Signals::default());
+        let r = report.clone();
+        let ctl = match ch.follow(member_signals.clone(), move |v: &Value| {
+            match v["t"].as_str() {
+                Some("stats") => *r.lock().unwrap() = sync::Report::from_stats(v),
+                Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
+                _ => {}
+            }
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[luch-win] left out of the group: {tv}: {e}");
+                continue;
+            }
+        };
+        eprintln!(
+            "[luch-win] group: {tv} plays {}{}",
+            m.role.wire(),
+            if capable {
+                ""
+            } else {
+                " (not in step: an older receiver)"
+            }
+        );
+        playing.push(Playing {
+            id: member_id,
+            name: tv,
+            role: m.role,
+            ctl,
+            signals: member_signals,
+            report,
+            route: None,
+            present: true,
+        });
+    }
+    if playing.is_empty() {
+        return Err("no TV of the group answered its start".into());
+    }
+
+    let sound_stop = Arc::new(AtomicBool::new(false));
+    let sound = if audio_sinks.lock().unwrap().is_empty() {
+        None
+    } else {
+        match sound::send_many(audio_sinks.clone(), None, base, sound_stop.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("[luch-win] no sound: {e}");
+                None
+            }
+        }
+    };
+
+    // The members' keyframe requests and departures, and D once a second, on a thread of their own.
+    let playing = Arc::new(Mutex::new(playing));
+    let watcher = {
+        let (playing, signals, video_sinks, audio_sinks) = (
+            playing.clone(),
+            signals.clone(),
+            video_sinks.clone(),
+            audio_sinks.clone(),
+        );
+        let (dv, da) = (dv.clone(), da.clone());
+        std::thread::spawn(move || {
+            let mut policy = sync::Policy::new(mode, sync::TOLERANCE_MS, sync::FLOOR_MS);
+            let started = Instant::now();
+            let mut next_tick = Instant::now();
+            while !signals.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                let mut all = playing.lock().unwrap();
+                for p in all.iter_mut().filter(|p| p.present) {
+                    if p.signals.want_idr.swap(false, Ordering::Relaxed) {
+                        signals.want_idr.store(true, Ordering::Relaxed);
+                    }
+                    if p.signals.stop.load(Ordering::Relaxed) {
+                        p.present = false;
+                        video_sinks.lock().unwrap().retain(|s| s.0 != p.id);
+                        audio_sinks.lock().unwrap().retain(|s| s.0 != p.id);
+                        eprintln!("[luch-win] group: {} left", p.name);
+                    }
+                }
+                if !all.iter().any(|p| p.present) {
+                    eprintln!("[luch-win] group: the last TV left");
+                    signals.stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if Instant::now() < next_tick {
+                    continue;
+                }
+                next_tick += Duration::from_secs(1);
+                let live: Vec<(Role, sync::Report)> = all
+                    .iter()
+                    .filter(|p| p.present)
+                    .map(|p| (p.role, p.report.lock().unwrap().clone()))
+                    .collect();
+                let video_pts: Vec<f64> = live
+                    .iter()
+                    .filter(|(r, _)| r.video())
+                    .filter_map(|(_, r)| r.video_pts_ms)
+                    .collect();
+                let need: Vec<f64> = live
+                    .iter()
+                    .filter(|(r, _)| mode == Mode::Watching || r.audio())
+                    .filter_map(|(_, r)| r.need_ms)
+                    .collect();
+                let (v, a) = policy.update(started.elapsed().as_secs_f64(), &video_pts, &need);
+                dv.store(sync::header_units(v), Ordering::Relaxed);
+                da.store(sync::header_units(a), Ordering::Relaxed);
+                // A new output route (a soundbar turned on): its preset correction, at once.
+                for p in all.iter_mut().filter(|p| p.present) {
+                    let r = p.report.lock().unwrap().clone();
+                    if let Some(route) = r.route.filter(|rt| p.route.as_ref() != Some(rt)) {
+                        let ms = sync::route_preset_ms(&route, r.audio_ms);
+                        let _ = p.ctl.write_line(&json!({"t": "offset", "ms": ms}));
+                        p.route = Some(route);
+                    }
+                }
+            }
+        })
+    };
+
+    let result = match (pic, enc) {
+        (Some(pic), Some(mut enc)) => {
+            let open = || match first.take() {
+                Some(c) => Ok(c),
+                None => pic.open(),
+            };
+            let sinks = video_sinks.clone();
+            pump(
+                open,
+                &mut enc,
+                &*clock,
+                session::FPS,
+                &signals,
+                |p, at, host| {
+                    let flags = if p.idr { wire::F_IDR } else { 0 };
+                    for (_, tx) in sinks.lock().unwrap().iter_mut() {
+                        tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
+                    }
+                },
+            )
+            .map(|_| ())
+        }
+        _ => {
+            while !signals.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        }
+    };
+    signals.stop.store(true, Ordering::Relaxed);
+    sound_stop.store(true, Ordering::Relaxed);
+    clock_stop.store(true, Ordering::Relaxed);
+    if let Some(t) = sound {
+        let _ = t.join();
+    }
+    let _ = watcher.join();
+    for t in clocks {
+        let _ = t.join();
+    }
+    // Stop on all: every member still playing is told.
+    for p in playing.lock().unwrap().iter().filter(|p| p.present) {
+        let _ = p.ctl.write_line(&json!({"t": "stop"}));
+    }
+    eprintln!("[luch-win] group ended");
+    result
+}
+
+fn modes(welcome: &Value) -> Vec<String> {
+    welcome["modes"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
