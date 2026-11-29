@@ -27,6 +27,22 @@ Started, Luch goes into the notification area.
   same click, or *Stop Showing*, ends it.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
+- **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
+  wherever it is on the desktop and whatever covers it; made bigger or smaller, it stays fitted on the TV, and
+  closing it ends the showing. Windows 10 draws a yellow frame around a window being shown; Windows 11 does not.
+- **_Play on Several TVs…_ plays to a group of TVs in step** (PROTOCOL 4k), as the Mac app: *This Screen on All
+  TVs* (the picture and sound everywhere, at one delay), *Music in Every Room* (this PC's sound only, the TVs as
+  speakers) or *Screen Here, Sound There* (the picture on one TV at once, its sound on the others, waiting for it).
+  Receivers that keep time (Luch for Android) play together to a few milliseconds; older ones play as soon as they
+  can. *Stop Showing* stops them all; a TV that leaves by itself is dropped and the others play on.
+- **_Latency Lab_** (the TV's submenu while it shows the screen; `--latency`) opens a page in the browser that counts
+  this screen's refreshes in Gray code under a QR code of how the stream is set up, while the TV draws its own
+  pattern over the picture: film both with a phone at 240 fps and luch-linux's `luch-latency` reads glass-to-glass
+  latency off the video (luch-linux `docs/latency-lab.md`).
+- **_Present…_ in a TV's submenu shows a PDF or photos as slides** with a presenter view in the browser here: the
+  current and next slide, the notes (from a `.pdfpc` file beside the PDF), a timer; the arrow keys, Page Up/Down or
+  a clicker turn the slides, the mouse over the slide is the TV's laser pointer, dragging draws on it, B blacks the
+  TV out. The TV draws the pointer and the ink itself, sharp at its own resolution.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
@@ -62,7 +78,12 @@ luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://co
 luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
         time; --input: the TV may control this PC)
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
+        [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
+luch-win windows                       the windows --window can show
+luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+                                       several TVs in step (the first: picture and sound; the others its speakers)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
+luch-win present --to IP FILE...       a PDF or photos as slides, the presenter view in the browser here
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
@@ -70,7 +91,7 @@ luch-win reports                       the paired TVs' problem reports, asked fo
 luch-win browser install|uninstall     the Luch browser extension's link to luch-win (Chrome, Edge, Firefox...)
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
-luch-win receive [--name NAME] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
+luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
 ```
 
 ## Build

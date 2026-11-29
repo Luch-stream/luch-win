@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
     ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -20,8 +21,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+
+use crate::quality::fit_rect;
 
 pub struct Converter {
     vdev: ID3D11VideoDevice,
@@ -43,6 +46,38 @@ impl Converter {
         output: (u32, u32),
         fps: u32,
     ) -> windows::core::Result<Self> {
+        Self::make(dev, ctx, input, output, fps, DXGI_FORMAT_NV12, false)
+    }
+
+    /// A BGRA picture of any size scaled into a BGRA one of `output`, its aspect kept, black around it: a window
+    /// whose size changed during the session, drawn into the session's fixed frame (wgc.rs).
+    pub fn fit_bgra(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        input: (u32, u32),
+        output: (u32, u32),
+    ) -> windows::core::Result<Self> {
+        Self::make(
+            dev,
+            ctx,
+            input,
+            output,
+            60,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            true,
+        )
+    }
+
+    fn make(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        input: (u32, u32),
+        output: (u32, u32),
+        fps: u32,
+        format: DXGI_FORMAT,
+        fit: bool,
+    ) -> windows::core::Result<Self> {
+        let nv12_out = format == DXGI_FORMAT_NV12;
         let rate = DXGI_RATIONAL {
             Numerator: fps,
             Denominator: 1,
@@ -71,19 +106,46 @@ impl Converter {
                 );
                 v1.VideoProcessorSetOutputColorSpace1(
                     &vp,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    if nv12_out {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    } else {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    },
                 );
             }
-            // Letterbox nothing and keep the whole picture: source and destination are the full frames.
+            // The mirror letterboxes nothing and keeps the whole picture: source and destination are the full frames.
+            // A fitted picture keeps its aspect, centred on black.
             let full = |(w, h): (u32, u32)| RECT {
                 left: 0,
                 top: 0,
                 right: w as i32,
                 bottom: h as i32,
             };
+            let dest = if fit {
+                let (l, t, w, h) = fit_rect(input, output);
+                RECT {
+                    left: l as i32,
+                    top: t as i32,
+                    right: (l + w) as i32,
+                    bottom: (t + h) as i32,
+                }
+            } else {
+                full(output)
+            };
             vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&full(input)));
-            vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&full(output)));
+            vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dest));
             vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&full(output)));
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
             vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
 
             let desc = D3D11_TEXTURE2D_DESC {
@@ -91,13 +153,17 @@ impl Converter {
                 Height: output.1,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                BindFlags: if nv12_out {
+                    D3D11_BIND_RENDER_TARGET.0 as u32
+                } else {
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+                },
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };

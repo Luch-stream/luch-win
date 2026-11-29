@@ -101,6 +101,10 @@ pub struct Tx<D> {
     kind: u8,
     seq: u32,
     warned: bool,
+    /// The playout delay D in 0.1 ms (PROTOCOL.md 4k), shared by every receiver of a group's kind; 0 alone.
+    delay: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
+    /// A group's stream: its first frame says its pts start anew (flags bit3).
+    timeline: bool,
     pub bytes: u64,
     pub frames: u64,
 }
@@ -113,9 +117,19 @@ impl<D: Datagram> Tx<D> {
             kind,
             seq: 0,
             warned: false,
+            delay: None,
+            timeline: false,
             bytes: 0,
             frames: 0,
         }
+    }
+
+    /// A receiver of a group: every frame carries D from `delay` (read once per frame, so a change hits the same
+    /// frame on every receiver) and the first one the new-timeline flag.
+    pub fn in_group(mut self, delay: std::sync::Arc<std::sync::atomic::AtomicU16>) -> Self {
+        self.delay = Some(delay);
+        self.timeline = true;
+        self
     }
 
     /// Every frame from here on sealed with `key` (a paired session's).
@@ -127,13 +141,24 @@ impl<D: Datagram> Tx<D> {
     pub fn send_frame(&mut self, data: &[u8], flags: u8, pts_us: u64, host: u16) {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
+        let flags = if seq == 0 && self.timeline {
+            flags | crate::sync::F_TIMELINE
+        } else {
+            flags
+        };
+        // D is in the header the receiver authenticates: it is written before sealing, and into every shard.
+        let delay = self
+            .delay
+            .as_ref()
+            .map_or(0, |d| d.load(std::sync::atomic::Ordering::Relaxed))
+            .to_be_bytes();
         self.bytes += data.len() as u64;
         self.frames += 1;
         let sealed;
         let data = match &self.seal {
             Some(seal) => {
                 let len = data.len() + TAG;
-                let h = wire::header(
+                let mut h = wire::header(
                     self.kind,
                     flags,
                     0,
@@ -143,6 +168,7 @@ impl<D: Datagram> Tx<D> {
                     len as u32,
                     host,
                 );
+                h[22..24].copy_from_slice(&delay);
                 sealed = seal.seal(&h, data);
                 &sealed[..]
             }
@@ -157,6 +183,7 @@ impl<D: Datagram> Tx<D> {
             }
             pkt.clear();
             pkt.extend_from_slice(&h);
+            pkt[22..24].copy_from_slice(&delay);
             pkt.extend_from_slice(chunk);
             // A lost datagram is repaired by the receiver's keyframe request; report only the first failure.
             if let Err(e) = self.out.send(&pkt) {
@@ -254,6 +281,41 @@ mod tests {
             Seal::new(&[8u8; 16]).unwrap().open(&h, got.data).is_none(),
             "another session's key"
         );
+    }
+
+    /// In a group every shard carries D, sealed under it, and the first frame the new-timeline flag.
+    #[test]
+    fn a_group_frame_carries_its_delay_and_the_new_timeline() {
+        let key = [9u8; 16];
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = match rx.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let d = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(1505));
+        let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+            .sealed(Some(&key))
+            .in_group(d.clone());
+        let frame = vec![5u8; SHARD + 3];
+        tx.send_frame(&frame, F_IDR, 5, 1);
+        d.store(2000, std::sync::atomic::Ordering::Relaxed);
+        tx.send_frame(&frame, 0, 6, 1);
+        let mut buf = [0u8; 2000];
+        let mut seen = Vec::new();
+        let mut a = Assembler::new();
+        let seal = Seal::new(&key).unwrap();
+        while seen.len() < 2 {
+            let n = rx.recv(&mut buf).unwrap();
+            let delay = u16::from_be_bytes([buf[22], buf[23]]);
+            let (h, data) = Header::parse(&buf[..n]).unwrap();
+            let hb: [u8; HEADER] = buf[..HEADER].try_into().unwrap();
+            if let Some(f) = a.push(&h, data).frame {
+                assert_eq!(seal.open(&hb, f.data).unwrap(), frame, "D is authenticated");
+                seen.push((h.flags, delay));
+            }
+        }
+        assert_eq!(seen[0], (F_IDR | crate::sync::F_TIMELINE, 1505));
+        assert_eq!(seen[1], (0, 2000));
     }
 
     struct Failing(std::cell::Cell<usize>);

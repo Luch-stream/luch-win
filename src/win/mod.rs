@@ -8,10 +8,14 @@ pub mod browser;
 pub mod convert;
 pub mod dda;
 pub mod decode;
+pub mod group;
+pub mod group_dialog;
 pub mod input;
 pub mod media;
 pub mod mf;
+pub mod pdf;
 pub mod play;
+pub mod present;
 pub mod prompt;
 pub mod receive;
 pub mod shell;
@@ -60,7 +64,53 @@ pub fn run(o: &Options) -> Result<(), String> {
     signals
         .allow_input
         .store(o.input, std::sync::atomic::Ordering::Relaxed);
+    signals
+        .latency
+        .store(o.latency, std::sync::atomic::Ordering::Relaxed);
     run_with(o, signals, &mut ConsoleUi)
+}
+
+/// `group`: several TVs at once from a console, until Ctrl-C or the last one leaves.
+pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
+    let members: Vec<group::Member> = g
+        .members
+        .iter()
+        .map(|(to, role)| group::Member {
+            target: crate::control::Target {
+                to: *to,
+                tls_port: 0,
+                id: String::new(),
+                name: to.ip().to_string(),
+            },
+            role: *role,
+        })
+        .collect();
+    group::run(
+        &members,
+        g.mode,
+        g.sound_only,
+        &g.options,
+        Arc::new(Signals::default()),
+        &mut ConsoleUi,
+    )
+}
+
+/// `present`: a PDF or photos as slides on the TV, the presenter view in the browser here; until the TV's Back.
+pub fn present_command(c: &crate::cli::Cast) -> Result<(), String> {
+    let files: Vec<std::path::PathBuf> = c.files.iter().map(std::path::PathBuf::from).collect();
+    let target = crate::control::Target {
+        to: c.to,
+        tls_port: 0,
+        id: String::new(),
+        name: c.to.ip().to_string(),
+    };
+    present::run(
+        &target,
+        c.from,
+        &files,
+        &mut ConsoleUi,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
 }
 
 /// `sound`: the TV as this PC's speaker, from a console.
@@ -263,23 +313,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
-    let (adapter, output, vendor) =
-        dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
-    let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-    // The monitor in the virtual desktop, where the TV's input goes (PROTOCOL.md 4i).
-    // SAFETY: a COM call on a valid output; the description is an owned value.
-    let geo = unsafe { output.GetDesc() }
-        .map(|d| {
-            let r = d.DesktopCoordinates;
-            crate::input::Geometry {
-                left: r.left,
-                top: r.top,
-                width: r.right - r.left,
-                height: r.bottom - r.top,
-            }
-        })
-        .ok();
-    let first = dda::Dda::open(&dev, &ctx, &output)?;
+    let pic = Picture::new(o)?;
+    let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
+    let (dev, ctx) = (&pic.dev, &pic.ctx);
+    let first = pic.open()?;
     let screen = crate::pipeline::Capture::size(&first);
     let mut first = Some(first);
 
@@ -307,6 +344,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
+    let ch_welcome = ch.welcome.clone();
     let codec = session::choose_codec(&ch.welcome, &o.codec);
     let codec = if codec == "video/hevc" {
         "video/hevc"
@@ -318,6 +356,12 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         (None, Some(q)) => q.size(&ch.welcome),
         (size, _) => session::session_size(size.as_deref(), max),
     };
+    // A window at its own size and aspect, within that.
+    let (w, h) = if window.is_some() {
+        crate::quality::fit_window(screen, (w, h))
+    } else {
+        (w, h)
+    };
     let video = control::Video {
         codec,
         width: w,
@@ -326,7 +370,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let mut settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
     settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-    let mut enc = mf::MfEncoder::new(&dev, &ctx, screen, &settings, vendor)
+    let mut enc = mf::MfEncoder::new(dev, ctx, screen, &settings, vendor)
         .map_err(|e| format!("encoder: {e}"))?;
     eprintln!(
         "[luch-win] {}x{} -> {w}x{h} {codec} {} kbit/s with {} ({vendor:?})",
@@ -435,8 +479,27 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let open = || match first.take() {
         Some(c) => Ok(c),
-        None => dda::Dda::open(&dev, &ctx, &output),
+        None => pic.open(),
     };
+    // The session's numbers, once a second: to the receiver (`sender_stats`, PROTOCOL.md 4) and to the latency lab.
+    let stats = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    let lab = latency_lab(
+        ctl.clone(),
+        signals.clone(),
+        stats.clone(),
+        if window.is_some() { "window" } else { "mirror" },
+        crate::latency::offered(&ch_welcome),
+    );
+    let encoder = format!(
+        "{}_mf",
+        if codec == "video/hevc" {
+            "hevc"
+        } else {
+            "h264"
+        }
+    );
+    let (mut since, mut bytes, mut frames, mut host_sum) =
+        (std::time::Instant::now(), 0u64, 0u32, 0u64);
     let counts = pump(
         open,
         &mut enc,
@@ -446,17 +509,117 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         |p, at, host| {
             let flags = if p.idr { wire::F_IDR } else { 0 };
             video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
+            bytes += p.data.len() as u64;
+            frames += 1;
+            host_sum += host as u64;
+            let secs = since.elapsed().as_secs_f64();
+            if secs >= 1.0 {
+                let s = serde_json::json!({"t": "sender_stats",
+                    "host_ms": (host_sum as f64 / frames.max(1) as f64).round() / 10.0,
+                    "fps": (frames as f64 / secs * 10.0).round() / 10.0,
+                    "mbps": (bytes as f64 * 8.0 / secs / 1e5).round() / 10.0,
+                    "encoder": encoder, "res": format!("{w}x{h}")});
+                let _ = ctl.write_line(&s);
+                *stats.lock().unwrap() = serde_json::json!({"sender": s});
+                (since, bytes, frames, host_sum) = (std::time::Instant::now(), 0, 0, 0);
+            }
         },
-    )?;
+    );
+    signals
+        .latency
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = lab.join();
     sound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = sound {
         let _ = t.join();
     }
-    // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
+    // Ended here (the tray's Stop, the window closed, a failure): the receiver is told, and closes its screen at once.
     playing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
+    let counts = counts?;
     eprintln!("[luch-win] done: {counts:?}");
     Ok(())
+}
+
+/// The picture's side of a session: a device on the GPU of the monitor (`--output`), the window shown alone if any,
+/// and where the picture is on the desktop (where the TV's input goes, PROTOCOL.md 4i).
+pub(crate) struct Picture {
+    pub dev: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    pub ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    pub vendor: crate::settings::Vendor,
+    output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
+    pub window: Option<isize>,
+    pub geo: Option<crate::input::Geometry>,
+}
+
+impl Picture {
+    pub fn new(o: &Options) -> Result<Self, String> {
+        // One window alone (wgc.rs), or the monitor (DDA). The window's picture is made on the monitor's GPU: the
+        // system brings it over from whichever draws it.
+        let window = o.window.as_deref().map(wgc::find).transpose()?;
+        let (adapter, output, vendor) =
+            dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
+        let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+        // The window where it was when the session began.
+        let geo = match window {
+            Some(h) => wgc::bounds(windows::Win32::Foundation::HWND(h as *mut _)),
+            // SAFETY: a COM call on a valid output; the description is an owned value.
+            None => unsafe { output.GetDesc() }
+                .map(|d| d.DesktopCoordinates)
+                .ok(),
+        }
+        .map(|r| crate::input::Geometry {
+            left: r.left,
+            top: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        });
+        if let Some(h) = window {
+            eprintln!("[luch-win] the window \"{}\"", wgc::title(h));
+        }
+        Ok(Picture {
+            dev,
+            ctx,
+            vendor,
+            output,
+            window,
+            geo,
+        })
+    }
+
+    pub fn open(&self) -> Result<Source, String> {
+        match self.window {
+            Some(h) => wgc::Wgc::open(&self.dev, &self.ctx, h).map(Source::Window),
+            None => dda::Dda::open(&self.dev, &self.ctx, &self.output).map(Source::Screen),
+        }
+    }
+}
+
+/// What a session shows: a monitor through Desktop Duplication, or one window through Windows.Graphics.Capture.
+pub(crate) enum Source {
+    Screen(dda::Dda),
+    Window(wgc::Wgc),
+}
+
+impl crate::pipeline::Capture for Source {
+    type Frame = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Source::Screen(c) => c.size(),
+            Source::Window(c) => c.size(),
+        }
+    }
+
+    fn next(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<crate::pipeline::Captured<Self::Frame>, crate::pipeline::CaptureError> {
+        match self {
+            Source::Screen(c) => c.next(timeout),
+            Source::Window(c) => c.next(timeout),
+        }
+    }
 }
 
 /// Sound only (PROTOCOL.md 4d): the TV as this PC's speaker, no picture, until `signals.stop`.
@@ -525,6 +688,50 @@ pub fn run_sound_only(
     playing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     Ok(())
+}
+
+/// The latency lab while the session runs (PROTOCOL.md 4j): whenever `signals.latency` turns on, the receiver is
+/// asked for its pattern and this PC's page opens in the browser; off, the pattern goes and the page stops being
+/// served (it keeps counting with what it has). Ends with the session.
+fn latency_lab(
+    ctl: crate::control::Stream,
+    signals: Arc<Signals>,
+    stats: Arc<std::sync::Mutex<serde_json::Value>>,
+    mode: &'static str,
+    offered: bool,
+) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let mut lab: Option<crate::latency::Lab> = None;
+        loop {
+            let stop = signals.stop.load(Ordering::Relaxed);
+            let want = signals.latency.load(Ordering::Relaxed) && !stop;
+            if want && lab.is_none() {
+                if !offered {
+                    eprintln!("[luch-win] the receiver draws no latency pattern (an older one): this PC's page only");
+                }
+                let _ = ctl.write_line(&crate::latency::message(true));
+                let s = stats.clone();
+                match crate::latency::Lab::open(Arc::new(move || {
+                    (s.lock().unwrap().clone(), mode.to_string())
+                })) {
+                    Ok(l) => {
+                        eprintln!("[luch-win] latency lab: {} (a click: full screen)", l.url);
+                        open_path(std::path::Path::new(&l.url));
+                        lab = Some(l);
+                    }
+                    Err(e) => eprintln!("[luch-win] latency lab: {e}"),
+                }
+            } else if !want && lab.is_some() {
+                let _ = ctl.write_line(&crate::latency::message(false));
+                lab = None;
+            }
+            if stop {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })
 }
 
 /// Tells the TV what plays here while the session runs; the returned flag ends it. The cover goes out from a file

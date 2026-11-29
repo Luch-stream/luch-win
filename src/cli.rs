@@ -14,16 +14,24 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win sleep --to IP   turn the TV off
        luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
                                 Brave, Vivaldi, Chromium, Firefox; for this user)
+       luch-win windows         the windows --window can show (handle and title)
        luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+                                several TVs at once, in step (the first shows the picture and its sound; the
+                                others are its speakers unless given a role; --music: this PC's sound on all)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
+       luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
+                                presenter view in the browser here: next slide, notes, timer, laser, ink, black
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
-       luch-win receive [--name NAME] [--port N] [--media-port N] [--no-announce]   this PC as a receiver: another
+       luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce]   this PC as a receiver: another
                                 computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
+  --window: one window alone (its title, or a part of it only one window has; or its handle), at its own size.
+  --latency: the latency lab: a page here that counts this screen's refreshes, the TV's own pattern over the picture.
   --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
@@ -46,6 +54,8 @@ pub struct Receive {
     pub name: Option<String>,
     /// The plain control port (47800 when not given; TLS is on 47802).
     pub port: Option<u16>,
+    /// The TLS port (47802 when not given): another for a second receiver on the same PC.
+    pub tls_port: Option<u16>,
     /// Fixed UDP ports for the media (video here, sound on the next), for a firewall rule; 0 = any.
     pub media_port: u16,
     /// Announced in mDNS (off with --no-announce: senders then find it by sweeping the subnet, or by address).
@@ -69,6 +79,7 @@ fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
         match k.as_str() {
             "--name" => r.name = Some(v()?).filter(|n| !n.trim().is_empty()),
             "--port" => r.port = Some(port(v()?)?),
+            "--tls-port" => r.tls_port = Some(port(v()?)?),
             "--media-port" => r.media_port = port(v()?)?.min(65534),
             "--no-announce" => r.announce = false,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
@@ -81,6 +92,8 @@ fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
 pub enum Command {
     Mirror(Options),
     Cast(Cast),
+    /// A PDF or photos as slides, with the presenter view here (PROTOCOL.md 4g, 4h).
+    Present(Cast),
     InstallShell(Option<shell::Receiver>),
     UninstallShell,
     /// What DXGI sees: adapters, monitors and whether each can be duplicated.
@@ -103,10 +116,14 @@ pub enum Command {
     },
     /// The TVs' problem reports (PROTOCOL.md 6).
     Reports,
+    /// The windows `--window` can show.
+    Windows,
     /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
     Browser(BrowserOp),
     /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
     Add(String),
+    /// Several TVs at once, in step (PROTOCOL.md 4k).
+    Group(Group),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -121,7 +138,9 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         return Ok(Command::Browser(BrowserOp::Host));
     }
     match args.first().map(String::as_str) {
-        Some("cast") => {
+        Some(verb @ ("cast" | "present")) => {
+            let verb = verb.to_string();
+            let present = verb == "present";
             let (mut to, mut from, mut files, mut from_shell) = (None, None, Vec::new(), false);
             let mut it = args.drain(1..);
             while let Some(a) = it.next() {
@@ -137,14 +156,19 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
                 }
             }
             if files.is_empty() {
-                return Err(format!("cast what? a file\n{USAGE}"));
+                return Err(format!("{verb} what? a file\n{USAGE}"));
             }
-            Ok(Command::Cast(Cast {
-                to: to.ok_or(format!("cast needs --to\n{USAGE}"))?,
+            let c = Cast {
+                to: to.ok_or(format!("{verb} needs --to\n{USAGE}"))?,
                 from,
                 files,
                 shell: from_shell,
-            }))
+            };
+            Ok(if present {
+                Command::Present(c)
+            } else {
+                Command::Cast(c)
+            })
         }
         Some("install-shell") => {
             let (mut to, mut name) = (None, None);
@@ -195,8 +219,10 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         )),
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
+        Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         Some("reports") if args.len() == 1 => Ok(Command::Reports),
+        Some("windows") if args.len() == 1 => Ok(Command::Windows),
         Some("browser") => match args.get(1).map(String::as_str) {
             Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
             Some("uninstall") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Uninstall)),
@@ -242,6 +268,90 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
     }
 }
 
+/// `group`: the members (address and role), the timing, and the mirror options for the picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub members: Vec<(SocketAddrV4, crate::sync::Role)>,
+    pub mode: crate::sync::Mode,
+    /// `--music`: this PC's sound on every member, no picture.
+    pub sound_only: bool,
+    pub options: Options,
+}
+
+/// The options of `mirror` that take a value, for telling them from the members of `group`.
+const VALUED: [&str; 9] = [
+    "--to",
+    "--from",
+    "--output",
+    "--codec",
+    "--size",
+    "--quality",
+    "--preset",
+    "--bitrate",
+    "--window",
+];
+
+fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
+    use crate::sync::{Mode, Role};
+    let (mut members, mut rest, mut mode, mut music) = (Vec::new(), Vec::new(), None, false);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--music" => music = true,
+            "--mode" => {
+                let m = it.next().ok_or("--mode needs a value")?;
+                mode = Some(
+                    Mode::parse(&m).ok_or(format!("--mode is watch or interactive, not {m}"))?,
+                );
+            }
+            o if o.starts_with("--") => {
+                rest.push(a.clone());
+                if VALUED.contains(&o) {
+                    rest.push(it.next().ok_or(format!("{o} needs a value"))?);
+                }
+            }
+            m => {
+                let (addr, role) = match m.split_once('=') {
+                    Some((a, r)) => (
+                        a,
+                        Some(Role::parse(r).ok_or(format!("role video, audio or both, not {r}"))?),
+                    ),
+                    None => (m, None),
+                };
+                let to = shell::address(addr)?;
+                // The first shows the picture with its sound, the others are its speakers (luchctl's default).
+                let role = role.unwrap_or(if members.is_empty() {
+                    Role::Both
+                } else {
+                    Role::Audio
+                });
+                members.push((to, if music { Role::Audio } else { role }));
+            }
+        }
+    }
+    if members.len() < 2 {
+        return Err(format!("a group is two TVs or more\n{USAGE}"));
+    }
+    if music {
+        for m in &mut members {
+            m.1 = Role::Audio;
+        }
+    }
+    let mut o = vec!["--to".to_string(), members[0].0.to_string()];
+    o.extend(rest);
+    let mode = mode.unwrap_or(if members.iter().any(|m| m.1 == Role::Video) {
+        Mode::Interactive
+    } else {
+        Mode::Watching
+    });
+    Ok(Group {
+        members,
+        mode,
+        sound_only: music,
+        options: parse(o)?,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserOp {
     Install,
@@ -278,6 +388,10 @@ pub struct Options {
     pub sound: bool,
     /// `--input`: the TV may control this PC (PROTOCOL.md 4i).
     pub input: bool,
+    /// `--window`: one window alone instead of a monitor, by its title or handle (win/wgc.rs).
+    pub window: Option<String>,
+    /// `--latency`: the latency lab from the start (PROTOCOL.md 4j).
+    pub latency: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -297,6 +411,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         guest: false,
         sound: true,
         input: false,
+        window: None,
+        latency: false,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -338,11 +454,46 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
             "--input" => o.input = true,
+            "--latency" => o.latency = true,
+            "--window" => o.window = Some(v()?).filter(|w| !w.trim().is_empty()),
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
     o.to = to.ok_or(USAGE)?;
     Ok(o)
+}
+
+/// The window `--window` names among `all` (handle, title): its handle as a number (decimal or 0x hex), its whole
+/// title (any case), or a part of the title that only one window has.
+pub fn pick_window(all: &[(isize, String)], spec: &str) -> Result<isize, String> {
+    let spec = spec.trim();
+    let number = match spec.strip_prefix("0x").or_else(|| spec.strip_prefix("0X")) {
+        Some(hex) => isize::from_str_radix(hex, 16).ok(),
+        None => spec.parse::<isize>().ok(),
+    };
+    if let Some(h) = number.filter(|h| *h != 0) {
+        return Ok(h);
+    }
+    let low = spec.to_lowercase();
+    if let Some((h, _)) = all.iter().find(|(_, t)| t.to_lowercase() == low) {
+        return Ok(*h);
+    }
+    let some: Vec<&(isize, String)> = all
+        .iter()
+        .filter(|(_, t)| t.to_lowercase().contains(&low))
+        .collect();
+    match some.as_slice() {
+        [(h, _)] => Ok(*h),
+        [] => Err(format!("no window has \"{spec}\" in its title")),
+        many => Err(format!(
+            "{} windows have \"{spec}\" in their titles: {}",
+            many.len(),
+            many.iter()
+                .map(|(h, t)| format!("{t} ({h})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +525,7 @@ mod tests {
         assert_eq!(o.size.as_deref(), Some("auto"));
         assert!(o.watch_device);
         assert!(parse(args("--to 192.168.1.20 --input")).unwrap().input);
+        assert!(parse(args("--to 192.168.1.20 --latency")).unwrap().latency);
         let q = parse(args("--to 192.168.1.20 --quality 2k --bitrate 30M")).unwrap();
         assert_eq!(q.quality, Some(crate::quality::Preset::High));
         assert_eq!(q.kbps, 30_000);
@@ -396,6 +548,10 @@ mod tests {
         assert!(c.shell);
         assert_eq!(c.files, ["C:\\a.jpg", "C:\\b.jpg"]);
         assert!(command(args("cast --to 192.168.1.20")).is_err());
+        assert!(matches!(
+            command(args("present --to 192.168.1.20 talk.pdf")).unwrap(),
+            Command::Present(Cast { ref files, .. }) if files == &["talk.pdf"]
+        ));
         assert!(command(args("cast a.jpg")).is_err());
         assert_eq!(
             command(args("install-shell --to 192.168.1.20:5000 --name Den")).unwrap(),
@@ -456,6 +612,7 @@ mod tests {
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
         assert_eq!(command(args("reports")).unwrap(), Command::Reports);
+        assert_eq!(command(args("windows")).unwrap(), Command::Windows);
         assert_eq!(
             command(args("browser install")).unwrap(),
             Command::Browser(BrowserOp::Install)
@@ -504,18 +661,78 @@ mod tests {
             })
         );
         let Command::Receive(r) = command(args(
-            "receive --name Den --port 5000 --media-port 47810 --no-announce",
+            "receive --name Den --port 5000 --tls-port 5002 --media-port 47810 --no-announce",
         ))
         .unwrap() else {
             panic!()
         };
         assert_eq!(r.name.as_deref(), Some("Den"));
+        assert_eq!(r.tls_port, Some(5002));
         assert_eq!(
             (r.port, r.media_port, r.announce),
             (Some(5000), 47810, false)
         );
         assert!(command(args("receive --port 0")).is_err());
         assert!(command(args("receive --loud")).is_err());
+    }
+
+    #[test]
+    fn a_group_of_tvs() {
+        use crate::sync::{Mode, Role};
+        let Command::Group(g) = command(args(
+            "group 192.168.1.20 192.168.1.21 192.168.1.22=both --quality 720p --window Notepad",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            g.members.iter().map(|m| m.1).collect::<Vec<_>>(),
+            [Role::Both, Role::Audio, Role::Both]
+        );
+        assert_eq!(g.members[1].0, "192.168.1.21:47800".parse().unwrap());
+        assert_eq!((g.mode, g.sound_only), (Mode::Watching, false));
+        assert_eq!(g.options.window.as_deref(), Some("Notepad"));
+        assert_eq!(g.options.quality, Some(crate::quality::Preset::Low));
+        let Command::Group(g) =
+            command(args("group 192.168.1.20=video 192.168.1.21:5000")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(g.mode, Mode::Interactive, "a picture with its speakers");
+        assert_eq!(g.members[1].0.port(), 5000);
+        let Command::Group(g) = command(args(
+            "group --music 192.168.1.20 192.168.1.21 --mode interactive",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert!(g.sound_only && g.members.iter().all(|m| m.1 == Role::Audio));
+        assert_eq!(g.mode, Mode::Interactive);
+        assert!(command(args("group 192.168.1.20")).is_err());
+        assert!(command(args("group 192.168.1.20 192.168.1.21=loud")).is_err());
+    }
+
+    #[test]
+    fn a_window_by_title_or_handle() {
+        let all = vec![
+            (100, "Notepad - notes.txt".to_string()),
+            (200, "Firefox".to_string()),
+            (300, "Firefox Developer Tools".to_string()),
+        ];
+        assert_eq!(pick_window(&all, "notepad"), Ok(100));
+        assert_eq!(
+            pick_window(&all, "firefox"),
+            Ok(200),
+            "the whole title first"
+        );
+        assert_eq!(pick_window(&all, "Developer"), Ok(300));
+        assert_eq!(pick_window(&all, "0x12c"), Ok(300));
+        assert_eq!(pick_window(&all, "200"), Ok(200));
+        assert!(pick_window(&all, "fire").unwrap_err().contains("2 windows"));
+        assert!(pick_window(&all, "Word").is_err());
+        let o = parse(args("--to 192.168.1.20 --window Notepad")).unwrap();
+        assert_eq!(o.window.as_deref(), Some("Notepad"));
+        assert_eq!(parse(args("--to 192.168.1.20")).unwrap().window, None);
     }
 
     #[test]

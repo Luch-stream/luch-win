@@ -2,9 +2,9 @@
 //! Opus in 5 ms frames, restricted low delay, constant bitrate, each frame stamped on the same QPC clock and from the
 //! same start as the picture, sealed with the session's key like it. The local speakers keep playing.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use audiopus_sys as opus;
@@ -87,6 +87,10 @@ fn head(pre_skip: u16) -> [u8; 19] {
     h
 }
 
+/// Every receiver the sound goes to, each with its own socket, key and D: one, or the members of a group (who may
+/// leave while it plays), by receiver id.
+pub type Sinks = Arc<Mutex<Vec<(String, Tx<UdpSocket>)>>>;
+
 /// Sends the sound to `to` until `stop`, on a thread of its own; frame times count from `base_us` on the QPC clock
 /// (the picture's). Fails at once if the encoder cannot be made; later failures end the sound only.
 pub fn send(
@@ -96,18 +100,35 @@ pub fn send(
     base_us: u64,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
-    let (mut enc, pre_skip) = Encoder::new()?;
     let sock = open_udp(local, to).map_err(|e| format!("udp audio: {e}"))?;
     let qos = super::sys::Qos::new();
     if let Some(q) = &qos {
         q.add(&sock, true);
     }
-    let mut tx = Tx::new(sock, KIND_AUDIO).sealed(key.as_deref());
+    let tx = Tx::new(sock, KIND_AUDIO).sealed(key.as_deref());
+    send_many(
+        Arc::new(Mutex::new(vec![(String::new(), tx)])),
+        qos,
+        base_us,
+        stop,
+    )
+}
+
+/// `send` to every receiver in `sinks`: one capture and one encoder, each frame to all of them.
+pub fn send_many(
+    sinks: Sinks,
+    qos: Option<super::sys::Qos>,
+    base_us: u64,
+    stop: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, String> {
+    let (mut enc, pre_skip) = Encoder::new()?;
     Ok(std::thread::spawn(move || {
         let _qos = qos;
         // SAFETY: once on this thread, before WASAPI.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        tx.send_frame(&head(pre_skip), F_CONFIG, 0, 0);
+        for (_, tx) in sinks.lock().unwrap().iter_mut() {
+            tx.send_frame(&head(pre_skip), F_CONFIG, 0, 0);
+        }
         let step = CHANNELS as usize * FRAME;
         let mut pending: Vec<f32> = Vec::with_capacity(step * 4);
         let mut start_us = 0u64;
@@ -124,7 +145,9 @@ pub fn send(
             while pending.len() >= step {
                 if let Some(n) = enc.encode(&pending[..step], &mut out) {
                     let pts = start_us.saturating_sub(base_us);
-                    tx.send_frame(&out[..n], 0, pts, (AUDIO_FRAME_MS * 10) as u16);
+                    for (_, tx) in sinks.lock().unwrap().iter_mut() {
+                        tx.send_frame(&out[..n], 0, pts, (AUDIO_FRAME_MS * 10) as u16);
+                    }
                 }
                 pending.drain(..step);
                 start_us += AUDIO_FRAME_MS as u64 * 1000;

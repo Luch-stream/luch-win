@@ -16,6 +16,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "tls1
 rcgen = "0.13.2"
 ring = "0.17"
 base64 = "0.22"
+# The latency lab's QR code (latency/pattern.rs), drawn module for module as luch-latency and the receiver draw it.
+qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Opus for the sound (win/sound.rs): libopus built from its bundled source with CMake, linked in statically.
@@ -63,7 +65,16 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Data_Pdf",
+    "Graphics",
     "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Storage",
     "Storage_Streams",
     "Foundation",
     "Media_Control",

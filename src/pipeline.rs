@@ -57,6 +57,8 @@ pub struct Signals {
     pub stop: AtomicBool,
     /// The person lets the TV control this PC (PROTOCOL.md 4i); changed during a session by the tray.
     pub allow_input: AtomicBool,
+    /// The latency lab is wanted (PROTOCOL.md 4j): its page here and the receiver's pattern there.
+    pub latency: AtomicBool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

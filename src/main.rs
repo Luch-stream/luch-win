@@ -56,6 +56,18 @@ fn main() {
         #[cfg(windows)]
         Command::Reports => luch_win::win::reports_command(),
         #[cfg(windows)]
+        Command::Group(g) => luch_win::win::group_command(&g),
+        #[cfg(windows)]
+        Command::Present(c) => luch_win::win::present_command(&c),
+        #[cfg(windows)]
+        Command::Windows => {
+            luch_win::win::sys::dpi_aware();
+            for (h, title) in luch_win::win::wgc::windows() {
+                println!("{h}\t{title}");
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
         Command::Add(text) => luch_win::win::add_tv(&text).map(|(name, remark)| {
             println!("added {name}: it is listed in the menu and in Explorer's Show on TV");
             if let Some(r) = remark {

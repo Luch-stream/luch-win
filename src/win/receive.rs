@@ -244,7 +244,7 @@ pub fn start(o: &Options, say: Say) -> Result<Running, String> {
         name: name.clone(),
         model: "Windows PC".into(),
         port: o.port.unwrap_or(luch_proto::CONTROL_PORT),
-        tls_port: receiver::TLS_PORT,
+        tls_port: o.tls_port.unwrap_or(receiver::TLS_PORT),
         media_port: o.media_port,
         dir,
     };

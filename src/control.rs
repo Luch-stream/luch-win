@@ -450,10 +450,15 @@ impl Channel {
     ) -> io::Result<Ready> {
         let mut start = control::start(video, audio);
         control::watch_device(&mut start, watch_device);
+        self.start_with(&start, waiting)
+    }
+
+    /// `start` with a message made by the caller (a group's member: its role's streams and its `group` block).
+    pub fn start_with(&mut self, start: &Value, waiting: &mut dyn FnMut()) -> io::Result<Ready> {
         let until = std::time::Instant::now() + ALLOW_WAIT;
         let mut told = false;
         loop {
-            self.send(&start)?;
+            self.send(start)?;
             let answer = loop {
                 let v = self
                     .rd
