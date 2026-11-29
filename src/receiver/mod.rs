@@ -496,6 +496,13 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
                     }
                 }
             }
+            // Neither is this PC's to change from afar: its volume is its person's, and it does not go to sleep.
+            "volume" => c
+                .stream
+                .write_line(&json!({"t": "error", "code": "no_volume", "for": "volume"}))?,
+            "sleep" => c.stream.write_line(
+                &json!({"t": "error", "code": "sleep_unavailable", "for": "sleep", "sleep": "no"}),
+            )?,
             "now_playing" => {
                 if srv
                     .session

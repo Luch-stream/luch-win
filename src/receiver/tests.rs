@@ -188,6 +188,22 @@ fn a_plain_sender_is_allowed_then_shows_its_screen() {
         saw.contains(&"keyframe".into()) && saw.contains(&"display".into()),
         "{saw:?}"
     );
+    ch.send(&json!({"t": "volume", "step": 1})).unwrap();
+    ch.send(&json!({"t": "nonsense"})).unwrap();
+    let mut errors = Vec::new();
+    while let Ok(Some(v)) = ch.recv(Duration::from_millis(500)) {
+        if v["t"] == "error" {
+            errors.push(format!(
+                "{}/{}",
+                v["code"].as_str().unwrap(),
+                v["for"].as_str().unwrap()
+            ));
+            if errors.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(errors, ["no_volume/volume", "unknown/nonsense"]);
     ch.send(&json!({"t": "stop"})).unwrap();
     assert!(wait_for(|| host
         .events

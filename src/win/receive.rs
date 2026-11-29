@@ -187,6 +187,10 @@ impl Host for WinHost {
         Ok(Box::new(super::play::Player::open(s)?))
     }
 
+    fn now_playing(&self, v: &Value) {
+        super::view::now_playing(v);
+    }
+
     fn event(&self, e: Event) {
         let w = words();
         let (who, what) = match &e {

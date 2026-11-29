@@ -38,6 +38,43 @@ static CLOSED: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
 /// Where the window was before it went full screen.
 static WINDOWED: Mutex<Option<RECT>> = Mutex::new(None);
+/// Media keys pressed on the window, for the sender.
+static KEYS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Who shows the picture: the window's title, with what plays there.
+static FROM: Mutex<String> = Mutex::new(String::new());
+
+/// What plays on the sender (PROTOCOL.md 4d), in the window's title.
+pub fn now_playing(v: &serde_json::Value) {
+    let h = HWND_NOW.load(Ordering::Relaxed);
+    if h == 0 {
+        return;
+    }
+    let what: Vec<&str> = ["artist", "title"]
+        .iter()
+        .filter_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    let mut title = format!("Luch: {}", FROM.lock().unwrap());
+    if !what.is_empty() {
+        title = format!("{title} \u{2014} {}", what.join(" \u{00b7} "));
+    }
+    // SAFETY: the window is ours; SetWindowText sends to its thread, which pumps its messages.
+    let _ = unsafe { SetWindowTextW(HWND(h as *mut _), &HSTRING::from(title)) };
+}
+
+/// The protocol's name for a WM_APPCOMMAND.
+fn media_key(cmd: u32) -> Option<&'static str> {
+    Some(match cmd {
+        14 => "play_pause",
+        46 => "play",
+        47 => "pause",
+        11 => "next",
+        12 => "previous",
+        13 => "stop",
+        49 => "seek_forward",
+        50 => "seek_back",
+        _ => return None,
+    })
+}
 
 fn client_size(hwnd: HWND) -> (u32, u32) {
     let mut r = RECT::default();
@@ -128,6 +165,17 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             // SAFETY: no arguments that matter.
             unsafe { SetCursor(None) };
             LRESULT(1)
+        }
+        WM_APPCOMMAND => {
+            // The keyboard's media keys, while the picture has the focus: for the sender's player.
+            match media_key(((lp.0 >> 16) as u32) & 0x0FFF) {
+                Some(k) => {
+                    KEYS.lock().unwrap().push(k);
+                    LRESULT(1)
+                }
+                // SAFETY: the default handling.
+                None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_CLOSE => {
@@ -274,6 +322,8 @@ pub struct View {
 
 impl View {
     pub fn open(s: &Start) -> Result<View, String> {
+        *FROM.lock().unwrap() = s.from.clone();
+        KEYS.lock().unwrap().clear();
         let (hwnd, thread) = open_window(format!("Luch: {}", s.from), (s.width, s.height))?;
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         let made = (|| -> Result<View, String> {
@@ -568,6 +618,10 @@ impl VideoOut for View {
 
     fn decoder(&self) -> String {
         self.dec.name().to_string()
+    }
+
+    fn keys(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut *KEYS.lock().unwrap())
     }
 }
 

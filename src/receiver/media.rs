@@ -25,6 +25,10 @@ pub trait VideoOut {
     fn idle(&mut self) -> Option<&'static str>;
     /// The decoder's name, for stats.
     fn decoder(&self) -> String;
+    /// Media keys pressed on the picture since the last call: `media_key` to the sender (PROTOCOL.md 4d).
+    fn keys(&mut self) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 /// The sound of a session, on its audio thread.
@@ -165,6 +169,9 @@ pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'st
         if let Some(reason) = out.idle() {
             return Some(reason);
         }
+        for k in out.keys() {
+            let _ = m.ctl.write_line(&json!({"t": "media_key", "key": k}));
+        }
         let again = asm.retry_keyframe(KEYFRAME_AGAIN.as_millis())
             || (need_idr && asked.is_some_and(|t| t.elapsed() > KEYFRAME_AGAIN));
         if again {
@@ -266,16 +273,22 @@ pub fn stats(c: &Counts, before: &mut (u64, u64, u64, u64)) -> serde_json::Value
 /// One line for the log when a session ends.
 pub fn summary(c: &Counts, took: Duration) -> String {
     let shown = c.shown.load(Ordering::Relaxed);
-    let decoded = c.decoded.load(Ordering::Relaxed).max(1);
+    let decoded = c.decoded.load(Ordering::Relaxed);
+    let sound = format!(
+        "sound {} ms behind",
+        c.audio_latency_ms.load(Ordering::Relaxed)
+    );
+    if decoded == 0 {
+        return format!("session: {:.0} s, {sound}", took.as_secs_f64());
+    }
     format!(
-        "session: {shown} pictures in {:.0} s ({:.1} fps), decode {:.2} ms on average with {}, {} lost, {} dropped, sound {} ms behind",
+        "session: {shown} pictures in {:.0} s ({:.1} fps), decode {:.2} ms on average with {}, {} lost, {} dropped, {sound}",
         took.as_secs_f64(),
         shown as f64 / took.as_secs_f64().max(0.001),
         c.decode_us.load(Ordering::Relaxed) as f64 / decoded as f64 / 1000.0,
         c.decoder.lock().unwrap(),
         c.lost.load(Ordering::Relaxed),
         c.dropped.load(Ordering::Relaxed),
-        c.audio_latency_ms.load(Ordering::Relaxed),
     )
 }
 
