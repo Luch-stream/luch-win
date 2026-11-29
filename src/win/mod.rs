@@ -10,6 +10,7 @@ pub mod dda;
 pub mod decode;
 pub mod group;
 pub mod group_dialog;
+pub mod http;
 pub mod input;
 pub mod media;
 pub mod mf;

@@ -94,10 +94,11 @@ pub fn uninstall() -> Result<(), String> {
     Ok(())
 }
 
-/// The host, until the browser lets go: stdin and stdout are the browser's pipes.
+/// The host, until the browser lets go: stdin and stdout are the browser's pipes. A link passed on through this PC is
+/// fetched with WinHTTP (http.rs): the system's proxy and certificates, as the browser has them.
 pub fn host() -> Result<(), String> {
     let me = (super::sender_id(), super::host_name());
-    let h = Arc::new(browser::Host::new(std::io::stdout(), me, || {
+    let find = || {
         super::sys::find_receivers(false)
             .into_iter()
             .map(|(f, _)| crate::control::Target {
@@ -107,7 +108,9 @@ pub fn host() -> Result<(), String> {
                 name: f.name,
             })
             .collect()
-    }));
+    };
+    let fetch = Arc::new(super::http::WinHttp::new()?);
+    let h = Arc::new(browser::Host::new(std::io::stdout(), me, find, fetch));
     h.run(&mut std::io::stdin().lock());
     Ok(())
 }
