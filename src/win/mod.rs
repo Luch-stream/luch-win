@@ -5,6 +5,7 @@
 pub mod announce;
 pub mod audio;
 pub mod browser;
+pub mod calibrate;
 pub mod convert;
 pub mod dda;
 pub mod decode;
@@ -87,13 +88,24 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
             role: *role,
         })
         .collect();
+    let signals = Arc::new(Signals::default());
+    if g.calibrate {
+        // Once the members' clocks are in step: a few seconds after the start.
+        let s = signals.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            s.calibrate
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
     group::run(
         &members,
         g.mode,
         g.sound_only,
         &g.options,
-        Arc::new(Signals::default()),
+        signals,
         &mut ConsoleUi,
+        Arc::new(|text: &str| eprintln!("[luch-win] {text}")),
     )
 }
 

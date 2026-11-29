@@ -43,19 +43,39 @@ fn format() -> WAVEFORMATEXTENSIBLE {
 
 /// Calls `f` with interleaved float stereo and the QPC time (100 ns units) of its first sample, until `stop`.
 /// Runs on the calling thread, which joins MMCSS "Pro Audio" for the time.
-pub fn loopback(stop: &AtomicBool, mut f: impl FnMut(&[f32], u64)) -> windows::core::Result<()> {
+pub fn loopback(stop: &AtomicBool, f: impl FnMut(&[f32], u64)) -> windows::core::Result<()> {
+    stream(true, stop, f)
+}
+
+/// The default microphone (the calibration's, calibrate.rs), the same way: 48 kHz float stereo (the engine converts
+/// a mono one), each buffer with the QPC time of its first sample, which is when that sample was captured. Windows
+/// asks the person the first time an app uses it, when "let desktop apps access your microphone" is off it records
+/// silence.
+pub fn microphone(stop: &AtomicBool, f: impl FnMut(&[f32], u64)) -> windows::core::Result<()> {
+    stream(false, stop, f)
+}
+
+fn stream(
+    loopback: bool,
+    stop: &AtomicBool,
+    mut f: impl FnMut(&[f32], u64),
+) -> windows::core::Result<()> {
     let _mmcss = Mmcss::pro_audio();
     // SAFETY: COM must be initialised on this thread (CoInitializeEx in `win::run`); every pointer passed is valid
     // for its call, and the buffer from GetBuffer is read before ReleaseBuffer.
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let device =
+            devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let fmt = format();
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK
-                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            if loopback {
+                AUDCLNT_STREAMFLAGS_LOOPBACK
+            } else {
+                0
+            } | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             0,
@@ -79,8 +99,8 @@ pub fn loopback(stop: &AtomicBool, mut f: impl FnMut(&[f32], u64)) -> windows::c
             // 5 ms steps (the session has the timer at 1 ms).
             if WaitForSingleObject(event, 5) != WAIT_OBJECT_0 {
                 let now = now_100ns();
-                // Past the engine's own period with nothing: the device is silent.
-                if now >= until + 150_000 {
+                // Past the engine's own period with nothing: the device is silent (a microphone never is).
+                if loopback && now >= until + 150_000 {
                     while now >= until + 50_000 {
                         f(&silence, until);
                         until += 50_000;

@@ -241,7 +241,6 @@ pub struct Heard {
 /// From the arrivals of a calibration, each receiver's new correction (ms, relative: all made equal to the slowest),
 /// or None for a receiver not measured. A receiver counts only when every sweep was trusted and the arrivals agree
 /// within 0.5 ms; the microphone's own capture latency is the same for all and cancels.
-#[allow(dead_code)]
 pub fn offsets_from_heard(all: &[Heard]) -> Vec<(String, Option<f64>)> {
     let delay = |h: &Heard| -> Option<f64> {
         if h.played.is_empty() || h.played.len() != h.heard.len() {

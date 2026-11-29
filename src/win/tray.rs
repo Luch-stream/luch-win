@@ -53,6 +53,8 @@ const ID_REPORTS_CHECK: usize = 12;
 const ID_REPORTS_FOLDER: usize = 13;
 /// The paired TVs' own logs (PROTOCOL.md 6a), saved as text files and opened.
 const ID_REPORTS_LOG: usize = 19;
+/// While several TVs play: their sound's delay measured with the microphone.
+const ID_CALIBRATE: usize = 20;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -163,6 +165,7 @@ struct Words {
     reports_none: &'static str,
     reports_new: &'static str,
     reports_log: &'static str,
+    calibrate: &'static str,
     one_window: &'static str,
     no_windows: &'static str,
     several: &'static str,
@@ -239,6 +242,7 @@ const EN: Words = Words {
     reports_none: "None kept",
     reports_new: "New problem reports",
     reports_log: "Save the TVs' Logs (Addresses and Names Hidden)",
+    calibrate: "Calibrate the Sound with the Microphone",
     one_window: "One Window",
     no_windows: "No windows to show",
     several: "Play on Several TVs…",
@@ -335,6 +339,7 @@ const RU: Words = Words {
     reports_none: "Нет сохранённых",
     reports_new: "Новые отчёты о проблемах",
     reports_log: "Сохранить журналы ТВ (без адресов и имён)",
+    calibrate: "Выровнять звук по микрофону",
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
     several: "Показать на нескольких ТВ…",
@@ -384,6 +389,8 @@ struct Session {
     window: Option<isize>,
     /// A browser's (the web receiver), by its id, instead of a TV.
     web: Option<String>,
+    /// Several TVs at once (it can be calibrated with the microphone).
+    group: bool,
     signals: Arc<Signals>,
 }
 
@@ -896,6 +903,7 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             sound_only,
             window,
             web: None,
+            group: false,
             signals: signals.clone(),
         });
         signals
@@ -1002,6 +1010,7 @@ fn start_group(list: Vec<Tv>) {
             sound_only: plan.sound_only,
             window: None,
             web: None,
+            group: true,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -1021,6 +1030,7 @@ fn start_group(list: Vec<Tv>) {
             &o,
             signals,
             &mut TrayUi,
+            Arc::new(|text: &str| note(words().calibrate, text, false)),
         );
         shared().lock().unwrap().session = None;
         match r {
@@ -1186,6 +1196,15 @@ fn show_menu() {
         separator(menu);
         if showing.is_some() {
             add(menu, ID_STOP, w.stop, false, true);
+        }
+        let group = shared()
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .is_some_and(|m| m.group);
+        if group {
+            add(menu, ID_CALIBRATE, w.calibrate, false, true);
         }
         add(menu, ID_SEARCH, w.search, false, true);
         add(menu, ID_ADD, w.add_tv, false, true);
@@ -1557,6 +1576,11 @@ fn run_command(
         }
         ID_STOP => {
             std::thread::spawn(stop_session);
+        }
+        ID_CALIBRATE => {
+            if let Some(m) = &shared().lock().unwrap().session {
+                m.signals.calibrate.store(true, Ordering::Relaxed);
+            }
         }
         ID_SEARCH => {
             let (lock, cv) = search_now();
@@ -1934,6 +1958,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
             sound_only: false,
             window: None,
             web: Some(b.id.clone()),
+            group: false,
             signals: signals.clone(),
         });
         note("", "", false);

@@ -20,9 +20,10 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
-       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
-                                others are its speakers unless given a role; --music: this PC's sound on all)
+                                others are its speakers unless given a role; --music: this PC's sound on all;
+                                --calibrate: once playing, each one's sound delay measured with the microphone)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
                                 presenter view in the browser here: next slide, notes, timer, laser, ink, black
@@ -341,6 +342,8 @@ pub struct Group {
     pub mode: crate::sync::Mode,
     /// `--music`: this PC's sound on every member, no picture.
     pub sound_only: bool,
+    /// `--calibrate`: once it plays, the sound's delay measured with this PC's microphone (PROTOCOL.md 4k).
+    pub calibrate: bool,
     pub options: Options,
 }
 
@@ -360,10 +363,12 @@ const VALUED: [&str; 9] = [
 fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
     use crate::sync::{Mode, Role};
     let (mut members, mut rest, mut mode, mut music) = (Vec::new(), Vec::new(), None, false);
+    let mut calibrate = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--music" => music = true,
+            "--calibrate" => calibrate = true,
             "--mode" => {
                 let m = it.next().ok_or("--mode needs a value")?;
                 mode = Some(
@@ -414,6 +419,7 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
         members,
         mode,
         sound_only: music,
+        calibrate,
         options: parse(o)?,
     })
 }
@@ -807,7 +813,14 @@ mod tests {
             panic!()
         };
         assert!(g.sound_only && g.members.iter().all(|m| m.1 == Role::Audio));
+        assert!(!g.calibrate);
         assert_eq!(g.mode, Mode::Interactive);
+        let Command::Group(g) =
+            command(args("group --music --calibrate 192.168.1.20 192.168.1.21")).unwrap()
+        else {
+            panic!()
+        };
+        assert!(g.calibrate);
         assert!(command(args("group 192.168.1.20")).is_err());
         assert!(command(args("group 192.168.1.20 192.168.1.21=loud")).is_err());
     }

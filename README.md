@@ -35,6 +35,9 @@ Started, Luch goes into the notification area.
   speakers) or *Screen Here, Sound There* (the picture on one TV at once, its sound on the others, waiting for it).
   Receivers that keep time (Luch for Android) play together to a few milliseconds; older ones play as soon as they
   can. *Stop Showing* stops them all; a TV that leaves by itself is dropped and the others play on.
+  While they play, *Calibrate the Sound with the Microphone* has each TV that plays sound chirp a few times in turn,
+  hears them with this PC's microphone, and sets each one's delay so that all are heard together (a soundbar's or a
+  projector's own processing included); keep the room quiet for the few seconds it takes.
 - **_Latency Lab_** (the TV's submenu while it shows the screen; `--latency`) opens a page in the browser that counts
   this screen's refreshes in Gray code under a QR code of how the stream is set up, while the TV draws its own
   pattern over the picture: film both with a phone at 240 fps and luch-linux's `luch-latency` reads glass-to-glass
@@ -88,7 +91,7 @@ luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--gu
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
         [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
 luch-win windows                       the windows --window can show
-luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
                                        several TVs in step (the first: picture and sound; the others its speakers)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win present --to IP FILE...       a PDF or photos as slides, the presenter view in the browser here

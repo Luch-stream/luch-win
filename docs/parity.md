@@ -37,7 +37,7 @@
 | Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx): not made, see below |
 | Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | see below |
 | A browser as the receiver (web receiver) | ✅ | ✅ | ✅ | tray: Web Receiver (on or off, the address, Copy Address, Show QR Code, the browsers in, the ones allowed to forget); `web [--port N] [--bind IP]`. luchd's page on `https://<this PC>:47801/` (plain HTTP there is sent to HTTPS), a self-signed certificate kept in `%APPDATA%\Luch` for every address a browser came to; a new browser shows a code and this PC asks with the same code (Allow/Deny, 60 s; three refusals and an address waits an hour), an allowed one keeps an HttpOnly cookie. The session is a mirror over its websocket: control lines as text, each frame whole as a binary message, H.264 (WebCodecs) and this PC's sound; a browser that lags skips to the next keyframe |
-| Calibrate the sound delay with the microphone | ✅ | ✅ | ◐ | the arithmetic (luchd's `offsets_from_heard`, tested) is in `sync.rs`; the probe, the microphone and the detector are not; see below |
+| Calibrate the sound delay with the microphone | ✅ | ✅ | ✅ | tray, while several TVs play: Calibrate the Sound with the Microphone; `group ... --calibrate`. Each member that plays sound and probes (`sync.probe`) plays four 2–6 kHz log sweeps in its turn (PROTOCOL.md 4k `probe`), the default microphone records them through WASAPI with each buffer's capture time on the pts clock, the Mac's detector (the receiver's Probe.java: analytic correlation in 1.5–7 kHz, the earliest strong peak, 12 dB over the noise, sweeps agreeing within 0.5 ms) finds each arrival, a member not heard well is asked once more louder, and luchd's `offsets_from_heard` sets each one's `offset`. The outcome in a notification. The offsets are not kept per output route yet |
 
 ## What is left, and what each would take
 
@@ -64,9 +64,3 @@ Wi-Fi Direct group, and joins it. Windows has both halves as WinRT: `Windows.Dev
 the BLE request and `Windows.Devices.WiFiDirect` (`WiFiDirectDevice.FromIdAsync`; or, for a group in legacy mode,
 the WLAN API's `WlanConnect` with a temporary profile holding the group's passphrase). The session then runs as now over the group's interface. It needs a
 receiver to try it against (an Android TV with Luch, close by), which this round did not have.
-
-**Calibrate with the microphone (PROTOCOL 4k, calibration).** During a group session the sender asks each member
-to play log sweeps (`probe`), records them with the PC's microphone (WASAPI capture of the default input), finds
-each sweep's arrival by cross-correlating with the known sweep (the Mac's `AcousticProbe.swift`), and sets each
-member's `offset` from `offsets_from_heard` (already in `sync.rs`). Needs receivers that keep time and play probes
-(Luch for Android) and a quiet room to try it in; the microphone permission prompt is the person's to answer.
