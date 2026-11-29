@@ -26,7 +26,7 @@
 | Add a TV by address or QR link | ✅ | ✅ | ✅ | tray: Add TV by Address or Link… (a link on the clipboard comes filled in); `add LINK\|IP`; its id and token checked against the TV's welcome |
 | What plays: title, artist, album, cover, position | ✅ | ✅ | ✅ | Windows' system media controls, sent on change |
 | The TV's remote: media keys on the PC | ✅ | ✅ | ✅ | to the player itself; the keyboard's media keys otherwise |
-| The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |
+| The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | ✅ | tray: Allow TV to Control This PC (also during a session); `--input`. SendInput onto the monitor shown: the first finger or the stylus is the pointer, mouse, wheel and touchpad scrolling, keys by scan code; no gamepad (needs a driver) |
 | Mirror when Luch starts | ✅ | ✅ | ✅ | tray: to the TV last shown on, once it is found (90 s), or the only TV found |
 | Problem reports from the TV | ✅ | ✅ | — | |
 | Browser extension (native host) | ✅ | ✅ | — | |

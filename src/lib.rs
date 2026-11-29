@@ -11,6 +11,7 @@ pub mod cli;
 pub mod control;
 pub mod find;
 pub mod gather;
+pub mod input;
 pub mod link;
 pub mod mdns;
 pub mod nowplaying;

@@ -360,6 +360,11 @@ impl Channel {
         self.wr.is_tls()
     }
 
+    /// A writer of this channel, for a thread of its own (it stays usable after `follow`).
+    pub fn writer(&self) -> Stream {
+        self.wr.clone()
+    }
+
     /// The next line within `wait`, pings answered on the way; Ok(None) at the end of the connection.
     pub fn recv(&mut self, wait: Duration) -> io::Result<Option<Value>> {
         loop {

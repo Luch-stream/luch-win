@@ -35,6 +35,9 @@ Started, Luch goes into the notification area.
 - **A TV seen before that is off now is listed as *· off*, with *Turn On***: Wake-on-LAN (its MAC is noted while it
   is on), or its remote's Bluetooth signal, sent by another Luch device that is on, for a TV that leaves the network
   in standby (XGIMI). What is known is kept in `%APPDATA%\Luch\known.json`, the same fields as the Mac app's.
+- **With *Allow TV to Control This PC*, the TV's touch screen, keyboard and mouse work this PC** while it shows the
+  screen (a TV or tablet that offers it): a touch is the pointer, a keyboard types as one plugged in here. Turned
+  off during a session, the control is taken back at once.
 - *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
   TV there is).
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
@@ -45,7 +48,8 @@ From a console:
 ```
 luch-win list [--scan]                 the TVs on this network
 luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://connect?...) or its address
-luch-win mirror --to IP [--guest] [--no-sound]   show the screen (--guest: no pairing, Allow each time)
+luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
+        time; --input: the TV may control this PC)
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker

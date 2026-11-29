@@ -13,12 +13,13 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--input] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
+  --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
   pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
@@ -207,6 +208,8 @@ pub struct Options {
     pub guest: bool,
     /// This PC's sound on the TV too (on by default; `--no-sound`).
     pub sound: bool,
+    /// `--input`: the TV may control this PC (PROTOCOL.md 4i).
+    pub input: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -225,6 +228,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         tls_port: 0,
         guest: false,
         sound: true,
+        input: false,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -265,6 +269,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--watch-device" => o.watch_device = true,
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
+            "--input" => o.input = true,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
@@ -300,6 +305,7 @@ mod tests {
         assert_eq!((o.output, o.codec.as_str()), (1, "hevc"));
         assert_eq!(o.size.as_deref(), Some("auto"));
         assert!(o.watch_device);
+        assert!(parse(args("--to 192.168.1.20 --input")).unwrap().input);
         let q = parse(args("--to 192.168.1.20 --quality 2k --bitrate 30M")).unwrap();
         assert_eq!(q.quality, Some(crate::quality::Preset::High));
         assert_eq!(q.kbps, 30_000);

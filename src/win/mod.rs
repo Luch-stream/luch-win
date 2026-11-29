@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod convert;
 pub mod dda;
+pub mod input;
 pub mod media;
 pub mod mf;
 pub mod shell;
@@ -47,7 +48,11 @@ pub fn host_name() -> String {
 }
 
 pub fn run(o: &Options) -> Result<(), String> {
-    run_with(o, Arc::new(Signals::default()), &mut ConsoleUi)
+    let signals = Arc::new(Signals::default());
+    signals
+        .allow_input
+        .store(o.input, std::sync::atomic::Ordering::Relaxed);
+    run_with(o, signals, &mut ConsoleUi)
 }
 
 /// `sound`: the TV as this PC's speaker, from a console.
@@ -172,6 +177,19 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let (adapter, output, vendor) =
         dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
     let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+    // The monitor in the virtual desktop, where the TV's input goes (PROTOCOL.md 4i).
+    // SAFETY: a COM call on a valid output; the description is an owned value.
+    let geo = unsafe { output.GetDesc() }
+        .map(|d| {
+            let r = d.DesktopCoordinates;
+            crate::input::Geometry {
+                left: r.left,
+                top: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+            }
+        })
+        .ok();
     let first = dda::Dda::open(&dev, &ctx, &output)?;
     let screen = crate::pipeline::Capture::size(&first);
     let mut first = Some(first);
@@ -183,10 +201,19 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         id: o.receiver_id.clone(),
         name: o.receiver_name.clone(),
     };
-    let mut ch = if o.guest {
-        crate::control::Channel::open(o.to, o.from, &id, &host_name(), &["mirror"])
+    // "input" only when the person allows it now: else the receiver keeps its touch screen for its own controls.
+    let allowed = signals
+        .allow_input
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let want: &[&str] = if allowed && geo.is_some() {
+        &["mirror", "input"]
     } else {
-        crate::control::Channel::connect(&target, o.from, &id, &host_name(), &["mirror"], true, ui)
+        &["mirror"]
+    };
+    let mut ch = if o.guest {
+        crate::control::Channel::open(o.to, o.from, &id, &host_name(), want)
+    } else {
+        crate::control::Channel::connect(&target, o.from, &id, &host_name(), want, true, ui)
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
@@ -227,14 +254,31 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         )
         .map_err(|e| format!("start: {e}"))?;
     let vport = ready.video_port;
+    // The TV's input on this PC (PROTOCOL.md 4i): its token, and whether it is granted now, shared by the reader of
+    // the channel (which answers `input_request`) and the reader of the datagrams.
+    let tv_input = geo.filter(|_| crate::input::offered(&ch.welcome));
+    let (token, granted) = (
+        input::token(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
     let local = ch.local_ip().ok();
-    let ctl = ch
-        .follow(signals.clone(), |v| {
-            if v["t"] == "media_key" {
-                media::press(v["key"].as_str().unwrap_or(""));
+    let answer = {
+        let (w, sig, granted) = (ch.writer(), signals.clone(), granted.clone());
+        let area = tv_input.map_or((0, 0), |g| (g.width.max(0) as u32, g.height.max(0) as u32));
+        move |v: &serde_json::Value| match v["t"].as_str() {
+            Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
+            Some("input_request") if tv_input.is_some() => {
+                input::answer(&w, &sig, token, area, &granted)
             }
-        })
+            Some("input_request") => {
+                let _ = w.write_line(&crate::input::refuse());
+            }
+            _ => {}
+        }
+    };
+    let ctl = ch
+        .follow(signals.clone(), answer)
         .map_err(|e| e.to_string())?;
     let playing = now_playing(&ctl, local, *o.to.ip());
 
@@ -244,6 +288,22 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     if let Some(q) = &qos {
         q.add(&sock, false);
     }
+    eprintln!(
+        "[luch-win] the TV's input: {}",
+        match (tv_input, allowed) {
+            (Some(_), true) => "allowed",
+            (Some(_), false) => "offered, not allowed",
+            (None, _) => "not offered",
+        }
+    );
+    let _input = match (tv_input, sock.try_clone()) {
+        (Some(g), Ok(rx)) => {
+            input::Link::start(rx, g, signals.clone(), ctl.clone(), token, granted.clone())
+                .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
+                .ok()
+        }
+        _ => None,
+    };
     let mut video_tx = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());
     let clock = sys::Qpc::new();
     // One start for the picture's and the sound's times (PROTOCOL.md 4: one clock for video and audio).

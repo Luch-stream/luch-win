@@ -48,6 +48,7 @@ const ID_QUIT: usize = 6;
 const ID_SOUND: usize = 7;
 const ID_ADD: usize = 8;
 const ID_AT_START: usize = 10;
+const ID_INPUT: usize = 11;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
@@ -131,6 +132,7 @@ struct Words {
     no_way_xgimi: &'static str,
     forget_tv: &'static str,
     at_start: &'static str,
+    allow_input: &'static str,
 }
 
 const EN: Words = Words {
@@ -190,6 +192,7 @@ const EN: Words = Words {
     no_way_xgimi: "Leaves the network in standby: only its remote's Bluetooth signal wakes it",
     forget_tv: "Forget This TV",
     at_start: "Mirror When Luch Starts",
+    allow_input: "Allow TV to Control This PC",
 };
 
 const RU: Words = Words {
@@ -249,6 +252,7 @@ const RU: Words = Words {
     no_way_xgimi: "В режиме ожидания уходит из сети: будит только сигнал его пульта по Bluetooth",
     forget_tv: "Забыть этот ТВ",
     at_start: "Показывать экран при запуске Luch",
+    allow_input: "Разрешить ТВ управлять этим ПК",
 };
 
 fn words() -> &'static Words {
@@ -284,6 +288,8 @@ struct Shared {
     kbps: u32,
     /// Mirror to the last TV shown on (or the only one found) when Luch starts.
     at_start: bool,
+    /// The TV's touch screen, keyboard and mouse may control this PC (PROTOCOL.md 4i).
+    allow_input: bool,
     /// The TV the screen was last shown on: (id, name, address).
     last: Option<(String, String, SocketAddrV4)>,
 }
@@ -302,6 +308,7 @@ impl Default for Shared {
             quality: Preset::Balanced,
             kbps: 0,
             at_start: false,
+            allow_input: false,
             last: None,
         }
     }
@@ -358,6 +365,7 @@ fn load_settings() {
         .unwrap_or(Preset::Balanced);
     s.kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
     s.at_start = v["mirror_at_start"].as_bool().unwrap_or(false);
+    s.allow_input = v["allow_input"].as_bool().unwrap_or(false);
     s.last = (|| {
         let l = &v["last_tv"];
         Some((
@@ -379,6 +387,7 @@ fn save_settings() {
             "quality": s.quality.short(),
             "kbps": s.kbps,
             "mirror_at_start": s.at_start,
+            "allow_input": s.allow_input,
             "last_tv": s.last.as_ref().map(|(id, name, to)| {
                 serde_json::json!({"id": id, "name": name, "to": to.to_string()})
             }),
@@ -759,6 +768,7 @@ fn start_session(tv: Tv, sound_only: bool) {
         let signals = Arc::new(Signals::default());
         let watch_device = {
             let mut s = shared().lock().unwrap();
+            signals.allow_input.store(s.allow_input, Ordering::Relaxed);
             s.session = Some(Session {
                 name: name.clone(),
                 to,
@@ -794,6 +804,8 @@ fn start_session(tv: Tv, sound_only: bool) {
             tls_port,
             guest: false,
             sound,
+            // the session's signals carry it, and follow the menu during the session
+            input: false,
         };
         let w = words();
         let r = if sound_only {
@@ -981,6 +993,8 @@ fn show_menu() {
         add(menu, ID_SOUND, w.sound, sound, true);
         let at_start = shared().lock().unwrap().at_start;
         add(menu, ID_AT_START, w.at_start, at_start, true);
+        let allow_input = shared().lock().unwrap().allow_input;
+        add(menu, ID_INPUT, w.allow_input, allow_input, true);
         add(menu, ID_WATCH, w.watch, watch, true);
         // Installed for everyone with Windows starting it for all: shown, not changed from here.
         let for_all = autostart_for_all();
@@ -1236,6 +1250,18 @@ fn run_command(
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_INPUT => {
+            let mut s = shared().lock().unwrap();
+            s.allow_input = !s.allow_input;
+            // A session that runs follows at once: control granted, or taken back.
+            if let Some(m) = &s.session {
+                m.signals
+                    .allow_input
+                    .store(s.allow_input, Ordering::Relaxed);
+            }
+            drop(s);
+            save_settings();
+        }
         ID_AT_START => {
             let mut s = shared().lock().unwrap();
             s.at_start = !s.at_start;
