@@ -59,6 +59,12 @@ jobs:
           setup="luch-win-$ref-setup.exe"
           makensis -V2 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
             -DOUT="$PWD/$setup" installer/luch-win.nsi
+          # The same installer under a name that does not change, so that
+          # releases/latest/download/luch-win-setup.exe is always the newest (the README's download link).
+          cp "$setup" luch-win-setup.exe
+          # The tray's update checks the installer it downloads against this (win/update.rs).
+          sha256sum "$name.zip" "$setup" luch-win-setup.exe > SHA256SUMS
+          cat SHA256SUMS
           echo "PKG=$name.zip" >> "$GITHUB_ENV"
           echo "SETUP=$setup" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
@@ -67,13 +73,19 @@ jobs:
           path: |
             ${{ env.PKG }}
             ${{ env.SETUP }}
+            SHA256SUMS
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" "$PKG" "$SETUP" --clobber
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          notes="**Install:** download [$SETUP]($base/$SETUP), open it and click Next until Finish"
+          notes+=" (Windows may say it does not know the app: *More info*, then *Run anyway*; then *Yes*)."
+          notes+=" Luch then sits next to the clock: click it and pick your TV. An installed Luch updates itself."
+          notes+=" Without installing: \`$PKG\`."
+          gh release create "$GITHUB_REF_NAME" --generate-notes --notes "$notes" 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" "$PKG" "$SETUP" luch-win-setup.exe SHA256SUMS --clobber
 
   # The tests built above, run on Windows itself.
   test-windows:

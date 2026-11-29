@@ -12,9 +12,12 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win sound --to IP   the TV as this PC's speaker, no picture
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
-       luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
-                                Brave, Vivaldi, Chromium, Firefox; for this user)
+       luch-win browser install|uninstall [--all-users]   the browser extension's link to this program
+                                (Chrome, Edge, Brave, Vivaldi, Chromium, Firefox; for this user, or as an
+                                administrator for every user: the installer does that)
        luch-win windows         the windows --window can show (handle and title)
+       luch-win update [--check]   install the newest release (the installed copy; Windows asks once), or only
+                                say whether there is one
        luch-win reports [--log [--keep-names]]   the TVs' problem reports: asked of the paired TVs found, then
                                 listed; --log: each paired TV's own log too, saved as a text file (addresses and
                                 names replaced unless --keep-names)
@@ -144,6 +147,8 @@ pub enum Command {
     Present(Cast),
     InstallShell(Option<shell::Receiver>),
     UninstallShell,
+    /// The installer's: only when the menus start this copy, and the list of TVs stays.
+    UninstallShellIfMine,
     /// What DXGI sees: adapters, monitors and whether each can be duplicated.
     Diag,
     /// No arguments (a double click, or Windows starting it): Luch in the notification area.
@@ -172,6 +177,10 @@ pub enum Command {
     },
     /// The windows `--window` can show.
     Windows,
+    /// The newest release installed, or (`check`) only said.
+    Update {
+        check: bool,
+    },
     /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
     Browser(BrowserOp),
     /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
@@ -275,6 +284,9 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             "add what? a TV's link (luch://connect?...) or address\n{USAGE}"
         )),
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
+        Some("uninstall-shell") if args.len() == 2 && args[1] == "--if-this-copy" => {
+            Ok(Command::UninstallShellIfMine)
+        }
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
         Some("web") => web(args.into_iter().skip(1)).map(Command::Web),
         Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
@@ -298,9 +310,19 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             Ok(Command::Reports { log, keep_names })
         }
         Some("windows") if args.len() == 1 => Ok(Command::Windows),
+        Some("update") if args.len() == 1 => Ok(Command::Update { check: false }),
+        Some("update") if args.len() == 2 && args[1] == "--check" => {
+            Ok(Command::Update { check: true })
+        }
         Some("browser") => match args.get(1).map(String::as_str) {
             Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
             Some("uninstall") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Uninstall)),
+            Some("install") if args.len() == 3 && args[2] == "--all-users" => {
+                Ok(Command::Browser(BrowserOp::InstallForAll))
+            }
+            Some("uninstall") if args.len() == 3 && args[2] == "--all-users" => {
+                Ok(Command::Browser(BrowserOp::UninstallForAll))
+            }
             Some("host") => Ok(Command::Browser(BrowserOp::Host)),
             _ => Err(format!("browser install or browser uninstall\n{USAGE}")),
         },
@@ -442,6 +464,9 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
 pub enum BrowserOp {
     Install,
     Uninstall,
+    /// For every user of this PC, from the installer (HKLM: an administrator's).
+    InstallForAll,
+    UninstallForAll,
     /// Started by a browser: native messaging on stdin and stdout.
     Host,
 }
@@ -681,6 +706,10 @@ mod tests {
             command(args("uninstall-shell")).unwrap(),
             Command::UninstallShell
         );
+        assert_eq!(
+            command(args("uninstall-shell --if-this-copy")).unwrap(),
+            Command::UninstallShellIfMine
+        );
     }
 
     /// A double click (no arguments) and Windows starting it at sign-in are the tray; `list` and `diag` stand alone.
@@ -714,9 +743,27 @@ mod tests {
         assert!(command(args("reports --keep-names")).is_err());
         assert_eq!(command(args("windows")).unwrap(), Command::Windows);
         assert_eq!(
+            command(args("update --check")).unwrap(),
+            Command::Update { check: true }
+        );
+        assert_eq!(
+            command(args("update")).unwrap(),
+            Command::Update { check: false }
+        );
+        assert!(command(args("update --now")).is_err());
+        assert_eq!(
             command(args("browser install")).unwrap(),
             Command::Browser(BrowserOp::Install)
         );
+        assert_eq!(
+            command(args("browser install --all-users")).unwrap(),
+            Command::Browser(BrowserOp::InstallForAll)
+        );
+        assert_eq!(
+            command(args("browser uninstall --all-users")).unwrap(),
+            Command::Browser(BrowserOp::UninstallForAll)
+        );
+        assert!(command(args("browser install --everyone")).is_err());
         assert_eq!(
             command(args(
                 "chrome-extension://enoggfebgncdlpimolmheljkneecempd/ --parent-window=0"

@@ -261,6 +261,11 @@ impl Receiver {
         self.srv.port
     }
 
+    /// A sender is showing something here now.
+    pub fn busy(&self) -> bool {
+        self.srv.session.lock().unwrap().is_some()
+    }
+
     pub fn tls_port(&self) -> u16 {
         self.srv.tls_port
     }

@@ -26,7 +26,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -57,6 +57,10 @@ const ID_REPORTS_LOG: usize = 19;
 const ID_CALIBRATE: usize = 20;
 /// Crash reports of this program sent by themselves (crash.rs); only in a build with a report address.
 const ID_AUTO_REPORTS: usize = 21;
+/// The update: install it (or open its page), check now, check by itself.
+const ID_UPDATE: usize = 22;
+const ID_UPDATE_CHECK: usize = 23;
+const ID_UPDATE_AUTO: usize = 24;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -168,6 +172,21 @@ struct Words {
     reports_new: &'static str,
     reports_log: &'static str,
     auto_reports: &'static str,
+    /// The update (win/update.rs); `{v}` is the new version.
+    update_to: &'static str,
+    update_page: &'static str,
+    update_after: &'static str,
+    updating: &'static str,
+    update_check: &'static str,
+    update_auto: &'static str,
+    update_ready: &'static str,
+    update_ready_text: &'static str,
+    update_out_text: &'static str,
+    update_none: &'static str,
+    update_waits: &'static str,
+    update_now_text: &'static str,
+    update_failed: &'static str,
+    updated: &'static str,
     calibrate: &'static str,
     one_window: &'static str,
     no_windows: &'static str,
@@ -246,6 +265,21 @@ const EN: Words = Words {
     reports_new: "New problem reports",
     reports_log: "Save the TVs' Logs (Addresses and Names Hidden)",
     auto_reports: "Send Crash Reports Automatically",
+    update_to: "Update to {v}",
+    update_page: "Download Luch {v}…",
+    update_after: "Update to {v} When the Showing Ends",
+    updating: "Updating to {v}…",
+    update_check: "Check for Updates",
+    update_auto: "Check for Updates Automatically",
+    update_ready: "Luch {v} is ready",
+    update_ready_text:
+        "Click here to update. Windows asks once whether Luch may make changes: click Yes.",
+    update_out_text: "Click here to open its page and download it.",
+    update_none: "This Luch ({v}) is the latest",
+    update_waits: "Luch updates when the showing ends",
+    update_now_text: "The showing has ended: click here to update. Windows asks whether Luch may make changes: click Yes.",
+    update_failed: "Could not update Luch",
+    updated: "Luch is updated to {v}",
     calibrate: "Calibrate the Sound with the Microphone",
     one_window: "One Window",
     no_windows: "No windows to show",
@@ -346,6 +380,20 @@ const RU: Words = Words {
     reports_new: "Новые отчёты о проблемах",
     reports_log: "Сохранить журналы ТВ (без адресов и имён)",
     auto_reports: "Отправлять отчёты о сбоях автоматически",
+    update_to: "Обновить до {v}",
+    update_page: "Скачать Luch {v}…",
+    update_after: "Обновить до {v}, когда показ закончится",
+    updating: "Обновление до {v}…",
+    update_check: "Проверить обновления",
+    update_auto: "Проверять обновления автоматически",
+    update_ready: "Готов Luch {v}",
+    update_ready_text: "Нажмите здесь, чтобы обновить. Windows один раз спросит, разрешить ли Luch вносить изменения: нажмите «Да».",
+    update_out_text: "Нажмите здесь, чтобы открыть его страницу и скачать.",
+    update_none: "Этот Luch ({v}) — последний",
+    update_waits: "Luch обновится, когда показ закончится",
+    update_now_text: "Показ закончился: нажмите здесь, чтобы обновить. Windows спросит, разрешить ли Luch вносить изменения: нажмите «Да».",
+    update_failed: "Не удалось обновить Luch",
+    updated: "Luch обновлён до {v}",
     calibrate: "Выровнять звук по микрофону",
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
@@ -428,6 +476,19 @@ struct Shared {
     last: Option<(String, String, SocketAddrV4)>,
     /// Play on Several TVs has this PC's speakers play in step too (speakers.rs).
     group_here: bool,
+    /// Asking GitHub for a newer Luch once a day (on unless the person turned it off).
+    auto_update: bool,
+    /// When it last asked (Unix seconds), the newest version it told of in a notification, and the version that
+    /// ran last (a different one: the update is said once).
+    update_checked: u64,
+    update_told: String,
+    ran: String,
+    /// A newer release, its installer once downloaded and checked, and whether the person asked for it while a
+    /// showing ran (it is installed when the showing ends).
+    update: Option<crate::update::Release>,
+    update_file: Option<std::path::PathBuf>,
+    update_pending: bool,
+    updating: bool,
 }
 
 impl Default for Shared {
@@ -449,6 +510,14 @@ impl Default for Shared {
             receive: false,
             web: false,
             group_here: false,
+            auto_update: true,
+            update_checked: 0,
+            update_told: String::new(),
+            ran: String::new(),
+            update: None,
+            update_file: None,
+            update_pending: false,
+            updating: false,
         }
     }
 }
@@ -486,6 +555,10 @@ fn failed(component: &str, title: &str, who: &str, e: &str) {
 
 /// Says something in a notification, from any thread.
 fn note(title: &str, text: &str, warn: bool) {
+    // A notification shown since is not the update's (an empty one only redraws the icon).
+    if !text.is_empty() {
+        UPDATE_NOTE.store(false, Ordering::Relaxed);
+    }
     shared()
         .lock()
         .unwrap()
@@ -521,6 +594,10 @@ fn load_settings() {
     s.receive = v["receive"].as_bool().unwrap_or(false);
     s.web = v["web_receiver"].as_bool().unwrap_or(false);
     s.group_here = v["group_here"].as_bool().unwrap_or(false);
+    s.auto_update = v["auto_update"].as_bool().unwrap_or(true);
+    s.update_checked = v["update_checked"].as_u64().unwrap_or(0);
+    s.update_told = v["update_told"].as_str().unwrap_or("").to_string();
+    s.ran = v["ran"].as_str().unwrap_or("").to_string();
     s.last = (|| {
         let l = &v["last_tv"];
         Some((
@@ -546,6 +623,10 @@ fn save_settings() {
             "receive": s.receive,
             "web_receiver": s.web,
             "group_here": s.group_here,
+            "auto_update": s.auto_update,
+            "update_checked": s.update_checked,
+            "update_told": s.update_told,
+            "ran": s.ran,
             "last_tv": s.last.as_ref().map(|(id, name, to)| {
                 serde_json::json!({"id": id, "name": name, "to": to.to_string()})
             }),
@@ -590,11 +671,42 @@ fn run_entry(root: windows::Win32::System::Registry::HKEY) -> bool {
     .is_ok()
 }
 
+/// What the Run entry of this luch-win.exe is.
+fn autostart_entry() -> String {
+    format!("\"{}\" --autostart", exe())
+}
+
+/// This user's Run entry, whichever copy it starts.
+fn own_autostart() -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: a REG_SZ read into `buf`, `size` its length in bytes.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(RUN_KEY),
+            w!("Luch"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    let n = (size as usize / 2).min(buf.len());
+    Some(
+        String::from_utf16_lossy(&buf[..n])
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
 fn set_autostart(on: bool) {
     if on {
         let _ = super::shell::set_key(&Key {
             path: RUN_KEY.into(),
-            values: vec![("Luch", format!("\"{}\" --autostart", exe()))],
+            values: vec![("Luch", autostart_entry())],
         });
     } else {
         // SAFETY: deletes one value of our own under HKCU.
@@ -1130,6 +1242,25 @@ fn show_menu() {
             None => add(menu, 0, "Luch", false, false),
         }
         separator(menu);
+        let update = {
+            let s = shared().lock().unwrap();
+            s.update
+                .as_ref()
+                .map(|r| (r.version, r.setup.is_some(), s.update_pending, s.updating))
+        };
+        if let Some((v, has_setup, pending, updating)) = update {
+            let label = if !has_setup || !super::update::installed() {
+                w.update_page
+            } else if updating {
+                w.updating
+            } else if pending {
+                w.update_after
+            } else {
+                w.update_to
+            };
+            add(menu, ID_UPDATE, &with_version(label, v), false, !updating);
+            separator(menu);
+        }
         if list.is_empty() && sleeping.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
@@ -1345,6 +1476,9 @@ fn show_menu() {
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
         }
+        add(menu, ID_UPDATE_CHECK, w.update_check, false, true);
+        let auto_update = shared().lock().unwrap().auto_update;
+        add(menu, ID_UPDATE_AUTO, w.update_auto, auto_update, true);
         if crate::crash::available() {
             add(
                 menu,
@@ -1546,6 +1680,7 @@ fn present_files(tv: Tv) {
             id: tv.id.clone(),
             name: tv.name.clone(),
         };
+        let _casting = Casting::start();
         let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
         if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
             failed("present", words().failed, &tv.name, &e.to_string());
@@ -1563,6 +1698,7 @@ fn show_files(tv: Tv) {
         return;
     };
     std::thread::spawn(move || {
+        let _casting = Casting::start();
         let target = crate::control::Target {
             to: tv.to,
             tls_port: tv.tls_port,
@@ -1646,6 +1782,16 @@ fn run_command(
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_UPDATE => update_clicked(),
+        ID_UPDATE_CHECK => {
+            std::thread::spawn(|| check_update(true));
+        }
+        ID_UPDATE_AUTO => {
+            let mut s = shared().lock().unwrap();
+            s.auto_update = !s.auto_update;
+            drop(s);
+            save_settings();
+        }
         ID_AUTO_REPORTS => {
             if let Err(e) = crate::crash::set_enabled(!crate::crash::enabled()) {
                 note(w.failed, &e.to_string(), true);
@@ -2317,6 +2463,265 @@ fn ask_text(
     }
 }
 
+// ---- updating itself -----------------------------------------------------------------------------------------
+
+/// Files shown or presented on a TV right now (they are served from here while the TV shows them).
+static CASTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The notification last shown is the update's: a click on it updates.
+static UPDATE_NOTE: AtomicBool = AtomicBool::new(false);
+
+/// One cast running while this lives.
+struct Casting;
+
+impl Casting {
+    fn start() -> Casting {
+        CASTS.fetch_add(1, Ordering::Relaxed);
+        Casting
+    }
+}
+
+impl Drop for Casting {
+    fn drop(&mut self) {
+        CASTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Nothing is shown from here or received here: the update may close Luch.
+fn idle() -> bool {
+    shared().lock().unwrap().session.is_none()
+        && CASTS.load(Ordering::Relaxed) == 0
+        && !receiving()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.receiver.busy())
+}
+
+fn with_version(text: &str, v: impl std::fmt::Display) -> String {
+    text.replace("{v}", &v.to_string())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Asks GitHub for the latest release; a newer one is downloaded (the installed copy) and told of once, or every
+/// time when asked by hand.
+fn check_update(by_hand: bool) {
+    let w = words();
+    let _one = checking().lock().unwrap();
+    let found = super::update::check();
+    {
+        let mut s = shared().lock().unwrap();
+        if found.is_ok() {
+            s.update_checked = unix_now();
+        }
+        if let Ok(r) = &found {
+            if s.update.as_ref().map(|u| u.version) != r.as_ref().map(|u| u.version) {
+                s.update_file = None;
+            }
+            s.update = r.clone();
+        }
+    }
+    save_settings();
+    let r = match found {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            if by_hand {
+                note(
+                    "Luch",
+                    &with_version(w.update_none, crate::update::Version::current()),
+                    false,
+                );
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("[luch-win] update: {e}");
+            if by_hand {
+                note(w.update_failed, &e, true);
+            }
+            return;
+        }
+    };
+    let installed = super::update::installed();
+    if installed && r.setup.is_some() {
+        match super::update::download(&r) {
+            Ok(f) => shared().lock().unwrap().update_file = Some(f),
+            Err(e) => {
+                // Asked again tomorrow (or now by hand); meanwhile the menu offers its page.
+                eprintln!("[luch-win] update: {e}");
+                if by_hand {
+                    note(w.update_failed, &e, true);
+                }
+                return;
+            }
+        }
+    }
+    let version = r.version.to_string();
+    let tell = by_hand || shared().lock().unwrap().update_told != version;
+    if tell {
+        shared().lock().unwrap().update_told = version.clone();
+        save_settings();
+        let text = if installed && r.setup.is_some() {
+            w.update_ready_text
+        } else {
+            w.update_out_text
+        };
+        offer_update(&r, text);
+    }
+}
+
+/// One check or download at a time (they share the download's file).
+fn checking() -> &'static Mutex<()> {
+    static C: Mutex<()> = Mutex::new(());
+    &C
+}
+
+/// The update's menu item or notification was clicked (on the window's thread, right after the person's click): the
+/// installer starts now, or the person is asked again when the showing ends; a portable copy opens the release's page
+/// instead.
+///
+/// Only ever started from a click: Windows' question (UAC) then comes in front. Started from the background it only
+/// blinks in the taskbar, where nobody sees it.
+fn update_clicked() {
+    let w = words();
+    let (r, file, updating) = {
+        let s = shared().lock().unwrap();
+        (s.update.clone(), s.update_file.clone(), s.updating)
+    };
+    let Some(r) = r else { return };
+    if !super::update::installed() || r.setup.is_none() {
+        super::open_path(std::path::Path::new(&r.page));
+        return;
+    }
+    if updating {
+        return;
+    }
+    if !idle() {
+        shared().lock().unwrap().update_pending = true;
+        note("Luch", w.update_waits, false);
+        return;
+    }
+    shared().lock().unwrap().update_pending = false;
+    match file {
+        Some(f) => install_update(&r, &f),
+        // Not downloaded yet (a check by hand with the automatic ones off, or a failed download): downloaded now,
+        // then offered again.
+        None => {
+            shared().lock().unwrap().updating = true;
+            std::thread::spawn(move || {
+                let got = {
+                    let _one = checking().lock().unwrap();
+                    super::update::download(&r)
+                };
+                shared().lock().unwrap().updating = false;
+                match got {
+                    Ok(f) => {
+                        shared().lock().unwrap().update_file = Some(f);
+                        offer_update(&r, w.update_ready_text);
+                    }
+                    Err(e) => {
+                        eprintln!("[luch-win] update: {e}");
+                        note(w.update_failed, &e, true);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// A notification whose click installs the update.
+fn offer_update(r: &crate::update::Release, text: &str) {
+    note(&with_version(words().update_ready, r.version), text, false);
+    UPDATE_NOTE.store(true, Ordering::Relaxed);
+}
+
+/// Starts the checked installer (Windows asks the person first); Luch then closes, the installer starts it again.
+fn install_update(r: &crate::update::Release, file: &std::path::Path) {
+    let w = words();
+    // SAFETY: our own window, to the front after the person's click, so that Windows' question comes in front too.
+    let _ = unsafe { SetForegroundWindow(hwnd()) };
+    match super::update::run_installer(file, hwnd()) {
+        Ok(()) => {
+            eprintln!(
+                "[luch-win] update: the installer of {} runs, Luch closes",
+                r.version
+            );
+            QUITTING.store(true, Ordering::Relaxed);
+            // The installer closes this Luch anyway; closing first takes the icon away cleanly.
+            // SAFETY: our own window, on its thread.
+            let _ = unsafe { DestroyWindow(hwnd()) };
+        }
+        Err(super::update::Refused::Cancelled) => {
+            eprintln!("[luch-win] update: Windows was told No")
+        }
+        Err(super::update::Refused::Failed(e)) => {
+            eprintln!("[luch-win] update: {e}");
+            crate::crash::error("update", &e);
+            note(w.update_failed, &e, true);
+        }
+    }
+}
+
+/// Asks once soon after the start and then once a day (while the person leaves it on); an update asked for during a
+/// showing is offered again when it ends.
+fn update_loop() {
+    let start = Instant::now();
+    // When it last asked in this run: once at the start, then when a day has gone by; after a failure (no network)
+    // again in an hour.
+    let mut asked: Option<Instant> = None;
+    loop {
+        std::thread::sleep(Duration::from_secs(10));
+        if QUITTING.load(Ordering::Relaxed) {
+            return;
+        }
+        let (auto, last, pending) = {
+            let s = shared().lock().unwrap();
+            (s.auto_update, s.update_checked, s.update_pending)
+        };
+        // At the start the network may not be up yet (started with Windows).
+        let started = start.elapsed() >= Duration::from_secs(20);
+        let ask = match asked {
+            None => true,
+            Some(at) => {
+                crate::update::due(last, unix_now()) && at.elapsed() >= Duration::from_secs(3600)
+            }
+        };
+        if auto && started && ask {
+            asked = Some(Instant::now());
+            check_update(false);
+        }
+        // Asked for during a showing: now that it has ended, asked again (a click brings Windows' question in front).
+        if pending && idle() {
+            let r = {
+                let mut s = shared().lock().unwrap();
+                s.update_pending = false;
+                s.update.clone()
+            };
+            if let Some(r) = r {
+                offer_update(&r, words().update_now_text);
+            }
+        }
+    }
+}
+
+/// Started for the first time since an update (or an install over an older Luch): said once.
+fn tell_if_updated() {
+    let now = crate::update::Version::current();
+    let ran = {
+        let mut s = shared().lock().unwrap();
+        std::mem::replace(&mut s.ran, now.to_string())
+    };
+    save_settings();
+    if crate::update::Version::parse(&ran).is_some_and(|before| before < now) {
+        note("Luch", &with_version(words().updated, now), false);
+    }
+}
+
 // ---- the window -----------------------------------------------------------------------------------------------
 
 static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
@@ -2327,6 +2732,8 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             let event = (lp.0 & 0xFFFF) as u32;
             if event == WM_LBUTTONUP || event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                 show_menu();
+            } else if event == NIN_BALLOONUSERCLICK && UPDATE_NOTE.swap(false, Ordering::Relaxed) {
+                update_clicked();
             }
             LRESULT(0)
         }
@@ -2356,12 +2763,28 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
+/// One tray per settings folder: the person's own, or one given with %APPDATA% (a test's, beside the person's own
+/// tray).
+fn instance_name() -> String {
+    let app = std::env::var("APPDATA").unwrap_or_default();
+    let own = std::env::var("USERPROFILE")
+        .map(|p| format!(r"{p}\AppData\Roaming"))
+        .unwrap_or_default();
+    if app.is_empty() || app.eq_ignore_ascii_case(&own) {
+        return r"Local\Luch.Tray".into();
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.to_lowercase().hash(&mut h);
+    format!(r"Local\Luch.Tray.{:016x}", h.finish())
+}
+
 /// The tray program: until Quit. A second start only says that Luch is already there.
 pub fn run() -> Result<(), String> {
     super::sys::dpi_aware();
     // SAFETY: Win32 calls on this thread with valid arguments; the window lives until the loop ends.
     unsafe {
-        let _single = CreateMutexW(None, true, w!("Local\\Luch.Tray"));
+        let _single = CreateMutexW(None, true, &HSTRING::from(instance_name()));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
@@ -2376,7 +2799,11 @@ pub fn run() -> Result<(), String> {
         }
         // Started with Windows from where it was: moved since, the entry follows it.
         if autostart_for_all() {
-            set_autostart(false); // started for everyone already: once is enough
+            // Started for everyone already: once is enough. A user's entry for another copy (a portable one) is
+            // theirs and stays.
+            if own_autostart().as_deref() == Some(autostart_entry().as_str()) {
+                set_autostart(false);
+            }
         } else if autostart() {
             set_autostart(true);
         }
@@ -2411,6 +2838,8 @@ pub fn run() -> Result<(), String> {
         WINDOW.store(h.0 as isize, Ordering::Relaxed);
         show_icon(true);
         std::thread::spawn(search_loop);
+        std::thread::spawn(update_loop);
+        tell_if_updated();
         if shared().lock().unwrap().at_start {
             std::thread::spawn(mirror_at_start);
         }

@@ -9,8 +9,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHChangeNotify, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
@@ -46,12 +47,21 @@ pub(crate) fn set_key(key: &Key) -> Result<(), String> {
     set(key)
 }
 
+/// Writes `key` under HKLM, for every user (an administrator's: the installer's).
+pub(crate) fn set_machine_key(key: &Key) -> Result<(), String> {
+    set_in(HKEY_LOCAL_MACHINE, "HKLM", key)
+}
+
 fn set(key: &Key) -> Result<(), String> {
+    set_in(HKEY_CURRENT_USER, "HKCU", key)
+}
+
+fn set_in(root: HKEY, root_name: &str, key: &Key) -> Result<(), String> {
     let mut h = HKEY::default();
-    // SAFETY: a key under HKCU, closed below.
+    // SAFETY: a key under `root`, closed below.
     let e = unsafe {
         RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             &HSTRING::from(key.path.as_str()),
             None,
             PCWSTR::null(),
@@ -62,7 +72,8 @@ fn set(key: &Key) -> Result<(), String> {
             None,
         )
     };
-    e.ok().map_err(|e| format!(r"HKCU\{}: {e}", key.path))?;
+    e.ok()
+        .map_err(|e| format!(r"{root_name}\{}: {e}", key.path))?;
     let mut result = Ok(());
     for (name, value) in &key.values {
         let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
@@ -71,7 +82,7 @@ fn set(key: &Key) -> Result<(), String> {
         // SAFETY: an open key; REG_SZ data is the string with its terminating NUL.
         let e = unsafe { RegSetValueExW(h, &name, None, REG_SZ, Some(&bytes)) };
         if let Err(e) = e.ok() {
-            result = Err(format!(r"HKCU\{} {name}: {e}", key.path));
+            result = Err(format!(r"{root_name}\{} {name}: {e}", key.path));
             break;
         }
     }
@@ -155,6 +166,46 @@ pub fn install(r: Option<Receiver>) -> Result<Vec<Receiver>, String> {
 }
 
 /// Every menu, shortcut and kept receiver gone.
+/// The installer's uninstall: Explorer's menu and the Send To shortcuts go only when they start this luch-win.exe
+/// (another copy's stay), and the person's list of TVs (`receivers`) stays with their settings and pairings.
+pub fn uninstall_if_mine() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mine = format!("{},0", exe.display());
+    let icon = menu_value(shell::MENU_KEYS[0], "Icon");
+    if icon.is_some_and(|i| i.eq_ignore_ascii_case(&mine)) {
+        remove_menus();
+        remove_links();
+        tell_explorer();
+    }
+    Ok(())
+}
+
+/// A string value under HKCU.
+fn menu_value(path: &str, name: &str) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: a REG_SZ read into `buf`, `size` its length in bytes.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(path),
+            &HSTRING::from(name),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    }
+    .ok()
+    .ok()?;
+    let n = (size as usize / 2).min(buf.len());
+    Some(
+        String::from_utf16_lossy(&buf[..n])
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
 pub fn uninstall() -> Result<(), String> {
     remove_menus();
     remove_links();

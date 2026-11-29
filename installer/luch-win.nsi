@@ -1,12 +1,18 @@
 ; Luch for Windows, installed for every user of this PC: Program Files, a Start menu shortcut for all, a firewall
-; rule so nobody is asked to let Luch hear the TVs' answers, optionally starting with Windows for everyone, and an
-; entry in Apps & features to remove it. Each user's own settings and pairings stay in their %APPDATA%\Luch.
+; rule so nobody is asked to let Luch hear the TVs' answers, the browser extension's link for every user and browser,
+; optionally starting with Windows for everyone, and an entry in Apps & features to remove it. Each user's own
+; settings and pairings stay in their %APPDATA%\Luch, through updates too.
 ;
 ;   makensis -DVERSION=0.5.0 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
+;
+; Run with /S it asks nothing (the tray's update runs it so: /S /restart, and Luch starts again when it is done).
+; Over an installed Luch it keeps its folder and whether it starts with Windows.
 
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
+!include "Sections.nsh"
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -25,9 +31,9 @@ Unicode true
 Name "${APP}"
 OutFile "${OUT}"
 InstallDir "$PROGRAMFILES64\Luch"
-InstallDirRegKey HKLM "${UNINST}" "InstallLocation"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
+BrandingText "Luch ${VERSION}"
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "Luch"
 VIAddVersionKey "FileDescription" "Luch for Windows setup"
@@ -35,13 +41,21 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 
+Var Restart
+
+; As few questions as there can be: what it is, whether it starts with Windows, done.
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\assets\luch.ico"
+!define MUI_UNICON "..\assets\luch.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "welcome.bmp"
+!define MUI_WELCOMEPAGE_TEXT "$(Welcome)"
+!define MUI_COMPONENTSPAGE_NODESC
+!define MUI_COMPONENTSPAGE_TEXT_TOP "$(Components)"
+!define MUI_FINISHPAGE_TEXT "$(Finish)"
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION StartForThisUser
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
-!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -51,35 +65,56 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 
 LangString SecApp ${LANG_ENGLISH} "Luch"
 LangString SecApp ${LANG_RUSSIAN} "Luch"
-LangString SecAuto ${LANG_ENGLISH} "Start with Windows for every user"
-LangString SecAuto ${LANG_RUSSIAN} "Запускать вместе с Windows у всех пользователей"
-LangString SecAppDesc ${LANG_ENGLISH} "The program, its Start menu shortcut and the firewall rule for finding TVs."
-LangString SecAppDesc ${LANG_RUSSIAN} "Программа, ярлык в меню «Пуск» и правило брандмауэра для поиска ТВ."
-LangString SecAutoDesc ${LANG_ENGLISH} "Luch goes into the notification area of everyone who signs in."
-LangString SecAutoDesc ${LANG_RUSSIAN} "Luch появляется в области уведомлений у каждого, кто входит в Windows."
-
-Function .onInit
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "Luch needs 64-bit Windows."
-    Abort
-  ${EndIf}
-  SetRegView 64
-FunctionEnd
-
-Function un.onInit
-  SetRegView 64
-FunctionEnd
+LangString SecAuto ${LANG_ENGLISH} "Start Luch with Windows"
+LangString SecAuto ${LANG_RUSSIAN} "Запускать Luch вместе с Windows"
+LangString Held ${LANG_ENGLISH} "Luch is still running and could not be closed. Quit Luch (its icon next to the clock) and run the setup again."
+LangString Held ${LANG_RUSSIAN} "Luch всё ещё работает, и закрыть его не удалось. Выйдите из Luch (значок у часов) и запустите установку снова."
+LangString Welcome ${LANG_ENGLISH} "Luch shows this computer's screen on your TV.$\r$\n$\r$\nClick Next, then Install."
+LangString Welcome ${LANG_RUSSIAN} "Luch показывает экран этого компьютера на телевизоре.$\r$\n$\r$\nНажмите «Далее», затем «Установить»."
+LangString Components ${LANG_ENGLISH} "Luch can start by itself when anyone signs in to Windows (it then waits next to the clock)."
+LangString Components ${LANG_RUSSIAN} "Luch может запускаться сам, когда кто-то входит в Windows (и ждать у часов)."
+LangString Finish ${LANG_ENGLISH} "Luch is installed. It waits next to the clock (the ^ arrow may hide it): click it and pick your TV.$\r$\n$\r$\nIt updates itself when a new version comes out."
+LangString Finish ${LANG_RUSSIAN} "Luch установлен. Он ждёт у часов (может прятаться под стрелкой ^): нажмите на него и выберите телевизор.$\r$\n$\r$\nКогда выйдет новая версия, он обновится сам."
+LangString KeepData ${LANG_ENGLISH} "Also remove your Luch settings and TV pairings?$\n$\nNo keeps them for when Luch is installed again."
+LangString KeepData ${LANG_RUSSIAN} "Удалить также ваши настройки Luch и сопряжения с ТВ?$\n$\n«Нет» сохранит их на случай, если Luch установят снова."
 
 ; The tray runs as the person, not elevated like this installer: started through Explorer.
 Function StartForThisUser
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\luch-win.exe"'
 FunctionEnd
 
+; Every Luch running from this folder (any user's) holds the file: closed. A copy elsewhere (portable, a developer's)
+; is left alone.
+; (By the path WMI gives: this 32-bit installer's PowerShell cannot read a 64-bit process's own.)
+!macro CloseInstalled
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'luch-win.exe' -and $$_.ExecutablePath -eq '$INSTDIR\luch-win.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+  Sleep 500
+!macroend
+
 Section "!$(SecApp)" SecMain
   SectionIn RO
-  ; A running Luch (this user's or another's) holds the file.
-  nsExec::Exec 'taskkill /im luch-win.exe /f'
-  Sleep 500
+  !insertmacro CloseInstalled
+  ; A process just closed may hold its file a moment longer: up to 5 s for it to be writable.
+  StrCpy $1 0
+  held:
+  ${If} ${FileExists} "$INSTDIR\luch-win.exe"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\luch-win.exe" a
+    ${If} ${Errors}
+      IntOp $1 $1 + 1
+      ${If} $1 < 20
+        Sleep 250
+        Goto held
+      ${EndIf}
+      ; Never a silent success with the old program left in place.
+      SetErrorLevel 2
+      IfSilent +2
+      MessageBox MB_ICONSTOP "$(Held)"
+      Abort
+    ${Else}
+      FileClose $0
+    ${EndIf}
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "/oname=luch-win.exe" "${EXE}"
   File "/oname=README.md" "..\README.md"
@@ -89,9 +124,14 @@ Section "!$(SecApp)" SecMain
   SetShellVarContext all
   CreateShortcut "$SMPROGRAMS\Luch.lnk" "$INSTDIR\luch-win.exe"
 
-  ; Finding TVs listens for mDNS answers: allowed here once, for private and domain networks.
+  ; Finding TVs listens for their mDNS answers, receiving and showing files take connections from them: allowed
+  ; here once, so Windows never asks. Every network type: a home network Windows calls Public (Windows 11 names a new
+  ; network so) has the TVs on it too.
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Luch"'
-  nsExec::Exec 'netsh advfirewall firewall add rule name="Luch" dir=in action=allow program="$INSTDIR\luch-win.exe" profile=private,domain enable=yes'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="Luch" dir=in action=allow program="$INSTDIR\luch-win.exe" profile=any enable=yes'
+
+  ; The browser extension finds luch-win for every user and browser (a browser installed later too).
+  nsExec::Exec '"$INSTDIR\luch-win.exe" browser install --all-users'
 
   WriteRegStr HKLM "${UNINST}" "DisplayName" "Luch"
   WriteRegStr HKLM "${UNINST}" "DisplayVersion" "${VERSION}"
@@ -103,32 +143,77 @@ Section "!$(SecApp)" SecMain
   WriteRegStr HKLM "${UNINST}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNINST}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST}" "NoRepair" 1
-  WriteRegDWORD HKLM "${UNINST}" "EstimatedSize" 8000
+  WriteRegDWORD HKLM "${UNINST}" "EstimatedSize" 16000
 SectionEnd
 
 Section "$(SecAuto)" SecAutostart
   WriteRegStr HKLM "${RUN}" "Luch" '"$INSTDIR\luch-win.exe" --autostart'
 SectionEnd
 
-!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(SecAppDesc)
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecAutostart} $(SecAutoDesc)
-!insertmacro MUI_FUNCTION_DESCRIPTION_END
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "Luch needs 64-bit Windows."
+    Abort
+  ${EndIf}
+  SetRegView 64
+  ; Over an installed Luch: the same folder, and Windows starts it for everyone only if it did before.
+  ReadRegStr $0 HKLM "${UNINST}" "InstallLocation"
+  ${If} $0 != ""
+    StrCpy $INSTDIR $0
+    ReadRegStr $1 HKLM "${RUN}" "Luch"
+    ${If} $1 == ""
+      !insertmacro UnselectSection ${SecAutostart}
+    ${EndIf}
+  ${EndIf}
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/restart" $R1
+  ${IfNot} ${Errors}
+    StrCpy $Restart 1
+  ${EndIf}
+FunctionEnd
+
+; The update ran it silently: the tray it closed comes back.
+Function .onInstSuccess
+  ${If} ${Silent}
+  ${AndIf} $Restart == 1
+    Call StartForThisUser
+  ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  SetRegView 64
+FunctionEnd
 
 Section "Uninstall"
-  nsExec::Exec 'taskkill /im luch-win.exe /f'
-  Sleep 500
-  ; Explorer's menu of the user removing it, as `luch-win uninstall-shell` writes it; other users' stay until they
-  ; run it themselves (their keys are in their own registry).
-  nsExec::Exec '"$INSTDIR\luch-win.exe" uninstall-shell'
+  !insertmacro CloseInstalled
+  ; Explorer's menu of the user removing it, when it starts this copy (a portable one's stays); the user's list of TVs
+  ; stays with their settings. Other users' menus stay until they remove them (their keys are in their registry).
+  nsExec::Exec '"$INSTDIR\luch-win.exe" uninstall-shell --if-this-copy'
+  nsExec::Exec '"$INSTDIR\luch-win.exe" browser uninstall --all-users'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Luch"'
   DeleteRegValue HKLM "${RUN}" "Luch"
+  ; This user's own Start with Windows (the tray's item), when it starts this copy.
+  ReadRegStr $0 HKCU "${RUN}" "Luch"
+  ${If} $0 == '"$INSTDIR\luch-win.exe" --autostart'
+    DeleteRegValue HKCU "${RUN}" "Luch"
+  ${EndIf}
   DeleteRegKey HKLM "${UNINST}"
   SetShellVarContext all
   Delete "$SMPROGRAMS\Luch.lnk"
   Delete "$INSTDIR\luch-win.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE.txt"
+  Delete "$INSTDIR\dev.luch.host.json"
+  Delete "$INSTDIR\dev.luch.host.firefox.json"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
+  SetShellVarContext current
+  RMDir /r "$TEMP\Luch-update"
+  ; The person's settings, pairings and known TVs stay unless they say otherwise (never in a silent uninstall).
+  ${IfNot} ${Silent}
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(KeepData)" IDNO keep
+    RMDir /r "$APPDATA\Luch"
+    keep:
+  ${EndIf}
 SectionEnd

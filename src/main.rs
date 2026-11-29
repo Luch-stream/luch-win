@@ -62,6 +62,10 @@ fn main() {
                 )
             }),
             cli::BrowserOp::Uninstall => luch_win::win::browser::uninstall(),
+            cli::BrowserOp::InstallForAll => luch_win::win::browser::install_for_all().map(|keys| {
+                println!("the Luch extension can reach luch-win for every user; written: {}", keys.join(", "))
+            }),
+            cli::BrowserOp::UninstallForAll => luch_win::win::browser::uninstall_for_all(),
             cli::BrowserOp::Host => luch_win::win::browser::host(),
         },
         #[cfg(windows)]
@@ -89,6 +93,10 @@ fn main() {
         }),
         #[cfg(windows)]
         Command::UninstallShell => luch_win::win::shell::uninstall(),
+        #[cfg(windows)]
+        Command::UninstallShellIfMine => luch_win::win::shell::uninstall_if_mine(),
+        #[cfg(windows)]
+        Command::Update { check } => luch_win::win::update::command(check),
         #[cfg(windows)]
         Command::Tray => luch_win::win::tray::run(),
         #[cfg(windows)]
