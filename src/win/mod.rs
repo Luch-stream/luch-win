@@ -24,6 +24,7 @@ pub mod sys;
 pub mod tray;
 pub mod view;
 pub mod wake;
+pub mod web;
 pub mod wgc;
 
 use std::net::SocketAddrV4;

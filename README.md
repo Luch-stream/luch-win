@@ -59,6 +59,11 @@ Started, Luch goes into the notification area.
 - **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
   `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link only this
   PC can reach (a private address, a login) is not passed on yet.
+- **_Web Receiver_ lets any browser on the LAN show this screen** (a TV's or a phone's browser, another computer's),
+  as luchd and the Mac app do: turned on, its submenu gives the address (`https://<this PC>:47801/`, also as a QR
+  code), and the page there, with *Watch* pressed, shows this PC's screen and plays its sound (WebCodecs, H.264).
+  The certificate is this PC's own, so the browser asks once to go on; a browser not seen before shows a code and
+  this PC asks, with the same code, whether to let it in. Allowed, it is not asked again (*Forget* in the submenu).
 - *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
   TV there is).
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
@@ -92,6 +97,8 @@ luch-win browser install|uninstall     the Luch browser extension's link to luch
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
+luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver: https://THIS-PC:47801/ in any
+                                       browser on the LAN shows this screen (a new browser is allowed here first)
 ```
 
 ## Build

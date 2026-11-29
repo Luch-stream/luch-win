@@ -75,7 +75,20 @@ impl Stream {
         }
     }
 
-    fn read_some(&self, buf: &mut [u8], slice: Duration) -> io::Result<usize> {
+    /// Bytes as they are (the web receiver's websocket frames), in one piece: no other writer comes between.
+    pub fn write_raw(&self, b: &[u8]) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => (&**s).write_all(b),
+            Stream::Tls(t, _) => {
+                let mut t = t.lock().unwrap();
+                t.write_all(b)?;
+                t.flush()
+            }
+        }
+    }
+
+    /// What has come within `slice`: WouldBlock or TimedOut when nothing has, 0 at the end of the connection.
+    pub(crate) fn read_some(&self, buf: &mut [u8], slice: Duration) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => {
                 s.set_read_timeout(Some(slice))?;

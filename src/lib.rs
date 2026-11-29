@@ -29,6 +29,7 @@ pub mod shell;
 pub mod sync;
 pub mod tx;
 pub mod wake;
+pub mod web;
 
 #[cfg(windows)]
 pub mod win;

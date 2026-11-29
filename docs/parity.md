@@ -36,7 +36,7 @@
 | Several TVs at once (groups) | ✅ | ✅ | ✅ | tray: Play on Several TVs… (the Mac's three choices: This Screen on All TVs, Music in Every Room, Screen Here, Sound There; the TVs ticked, the picture's TV); `group IP[=role]...`. One capture and encoder, each member its own socket and key; D from the members' stats (luchd's policy and test vectors), the clock answered on each member's media socket; a member that leaves is dropped, the last one out or Stop ends it on all. Adding or removing a member while it plays, the offset slider and saved per-route offsets: not yet (route presets are sent) |
 | Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx): not made, see below |
 | Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | see below |
-| A browser as the receiver (web receiver) | ✅ | ✅ | — | see below |
+| A browser as the receiver (web receiver) | ✅ | ✅ | ✅ | tray: Web Receiver (on or off, the address, Copy Address, Show QR Code, the browsers in, the ones allowed to forget); `web [--port N] [--bind IP]`. luchd's page on `https://<this PC>:47801/` (plain HTTP there is sent to HTTPS), a self-signed certificate kept in `%APPDATA%\Luch` for every address a browser came to; a new browser shows a code and this PC asks with the same code (Allow/Deny, 60 s; three refusals and an address waits an hour), an allowed one keeps an HttpOnly cookie. The session is a mirror over its websocket: control lines as text, each frame whole as a binary message, H.264 (WebCodecs) and this PC's sound; a browser that lags skips to the next keyframe |
 | Calibrate the sound delay with the microphone | ✅ | ✅ | ◐ | the arithmetic (luchd's `offsets_from_heard`, tested) is in `sync.rs`; the probe, the microphone and the detector are not; see below |
 
 ## What is left, and what each would take
@@ -58,16 +58,6 @@ that exist, and a "dummy plug" is hardware). What it would take:
   tray adds Extend to each TV's submenu, and the driver is told over a private IOCTL to add a monitor of the TV's
   size when the session starts and remove it when it ends (as luchd's `niri-virtual` and the Mac's CGVirtualDisplay).
   docs/design.md, section 7, has what Sunshine does instead (no driver of its own).
-
-**Web receiver (a browser as the TV).** luchd serves `web.html` at `https://<this PC>:47801/`; the page is a
-receiver over one websocket (the control lines as text, each media frame whole as a binary message, decoded with
-WebCodecs), and a browser is allowed with a code shown on both sides (`web_auth.rs`, `web_tls.rs`). On Windows it
-needs: a TLS listener with a self-signed certificate kept in `%APPDATA%\Luch` (rustls and rcgen are here already;
-WebCodecs needs a secure context, so plain HTTP does not do), the approval window (prompt.rs), and a session whose
-control channel and media go through the websocket instead of TCP and UDP: `control::Stream` and `tx::Tx` gain a
-websocket variant (whole frames, a bounded queue that drops a picture and asks for an IDR when the browser lags).
-The websocket of `present/ws.rs` is the start. Not done in this round: the session side touches every part of
-`run_with`, and here it could only be tried with the PC's own browser while its display was off.
 
 **Connect directly (Wi-Fi Direct, PROTOCOL 4m).** The sender finds the TV over Bluetooth LE, asks it to open a
 Wi-Fi Direct group, and joins it. Windows has both halves as WinRT: `Windows.Devices.Bluetooth.Advertisement` for

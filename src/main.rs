@@ -81,6 +81,8 @@ fn main() {
         #[cfg(windows)]
         Command::Receive(o) => luch_win::win::receive::run(&o),
         #[cfg(windows)]
+        Command::Web(w) => luch_win::win::web::command(&w),
+        #[cfg(windows)]
         Command::Sound(o) => luch_win::win::run_sound(&o),
         #[cfg(windows)]
         Command::Tv { to, msg, answer } => luch_win::win::tv_command(to, &msg, answer).map(|v| println!("{v}")),
