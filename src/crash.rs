@@ -491,7 +491,39 @@ pub fn frames(backtrace: &str) -> Vec<Frame> {
             // The boxed hook being called: `<Box<dyn Fn(&PanicHookInfo)> as Fn<…>>::call`.
             || (n.starts_with("alloc::boxed::Box<") && n.contains("PanicHookInfo"))
     };
-    let start = all.iter().position(|f| !machinery(f)).unwrap_or(all.len());
+    // The panic itself: the last of its frames above the thread's start is where the panicking code begins. Found
+    // first, as release builds on Windows can name a frame of the hook after something else (folded code:
+    // `core::ptr::drop_glue<…>`), which the walk below would take for the code that panicked.
+    let panic = |f: &Frame| {
+        let n = f.function.trim_start_matches('<');
+        [
+            "core::panicking::",
+            "rust_begin_unwind",
+            "__rustc::rust_begin_unwind",
+            "std::rt::begin_panic",
+            "std::panicking::begin_panic",
+            "std::panicking::panic_handler",
+            "std::panicking::rust_panic_with_hook",
+            "std::panicking::panic_with_hook",
+            "std::panicking::panic_fmt",
+            "std::sys::backtrace::__rust_end_short_backtrace",
+            "core::result::unwrap_failed",
+            "core::option::unwrap_failed",
+            "core::option::expect_failed",
+        ]
+        .iter()
+        .any(|p| n.starts_with(p))
+    };
+    let base = all
+        .iter()
+        .position(|f| f.function.contains("__rust_begin_short_backtrace"))
+        .unwrap_or(all.len());
+    let after_panic = all[..base].iter().rposition(panic).map_or(0, |i| i + 1);
+    let start = after_panic
+        + all[after_panic..]
+            .iter()
+            .position(|f| !machinery(f))
+            .unwrap_or(all.len() - after_panic);
     let mut out: Vec<Frame> = all.drain(start..).collect();
     if let Some(end) = out
         .iter()
@@ -1515,6 +1547,35 @@ mod tests {
   10: main
   11: __libc_start_main
 ";
+
+    /// A release build on Windows (CI): the hook's own frame named after folded code, not after the hook.
+    const WINDOWS_TRACE: &str = "   0: std::backtrace_rs::backtrace::win64::trace
+             at /rustc/abc/library/std/src/../../backtrace/src/backtrace/win64.rs:85
+   1: core::ptr::drop_glue::<luch_win::crash::Frame>
+   2: std::panicking::panic_with_hook
+             at /rustc/abc/library/std/src/panicking.rs:842
+   3: std::panicking::panic_handler::closure$0
+             at /rustc/abc/library/std/src/panicking.rs:707
+   4: std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::closure_env$0,never$>
+             at /rustc/abc/library/std/src/sys/backtrace.rs:174
+   5: std::panicking::panic_handler
+             at /rustc/abc/library/std/src/panicking.rs:698
+   6: core::panicking::panic_fmt
+             at /rustc/abc/library/core/src/panicking.rs:80
+   7: luch_crash::deep::down
+   8: luch_crash::main
+   9: std::sys::backtrace::__rust_begin_short_backtrace
+  10: main
+";
+
+    #[test]
+    fn a_misnamed_frame_of_the_hook_is_cut_with_the_panic() {
+        let f = frames(WINDOWS_TRACE);
+        assert_eq!(
+            f.iter().map(|f| f.function.as_str()).collect::<Vec<_>>(),
+            ["luch_crash::deep::down", "luch_crash::main"]
+        );
+    }
 
     #[test]
     fn a_backtrace_becomes_the_frames_below_the_panic() {
