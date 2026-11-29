@@ -70,9 +70,11 @@ Started, Luch goes into the notification area.
   or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Only a build given `LUCH_REPORT_DSN=<DSN>` (at build time,
   or in the environment) sends anything; the release builds take it from CI.
 - **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
-  `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link only this
-  PC can reach (a private address, a VPN, the page's login) is passed on through this PC: it fetches the video with
-  the page's headers and hands it to the TV, playlists (HLS, DASH) and all.
+  `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link the TV
+  cannot reach (a private address, a VPN, the page's login) is passed on through this PC, playlists (HLS, DASH) and
+  all: by default the browser fetches it (its VPN or proxy extension and its cookies apply) and luch-win hands the
+  bytes to the TV; chosen in the extension's popup, or when the browser's way fails, luch-win fetches it itself with
+  the page's headers.
 - **_Web Receiver_ lets any browser on the LAN show this screen** (a TV's or a phone's browser, another computer's),
   as luchd and the Mac app do: turned on, its submenu gives the address (`https://<this PC>:47801/`, also as a QR
   code), and the page there, with *Watch* pressed, shows this PC's screen and plays its sound (WebCodecs, H.264).

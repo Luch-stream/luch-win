@@ -15,7 +15,10 @@
 //!
 //! The TV fetches what it plays itself (`via: direct`), or, for a link only this PC reaches (`via: sender`: a private
 //! address, a VPN, the page's login), from this PC, which fetches it with the page's headers and passes it on
-//! (relay.rs), HLS playlists and DASH manifests rewritten to point back here.
+//! (relay.rs), HLS playlists and DASH manifests rewritten to point back here. `via: browser` is passed on the same
+//! way, but the browser fetches it (browser_way.rs: its proxy or VPN extension, its cookies), each request a `fetch`
+//! to the extension answered with `head`, `body` and `end` on this same pipe (luch-linux
+//! browser-extension/README.md, "The host's messages").
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -278,6 +281,8 @@ pub struct Host<W: Write + Send + 'static> {
     discover: Box<dyn Fn() -> Vec<Target> + Send + Sync>,
     /// How this PC fetches a link it passes on.
     fetch: Arc<dyn crate::relay::Fetch>,
+    /// How the browser fetches one for it (`via: browser`).
+    browser: crate::browser_way::BrowserWay,
     known: Mutex<HashMap<String, Target>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
 }
@@ -289,8 +294,10 @@ impl<W: Write + Send + 'static> Host<W> {
         discover: impl Fn() -> Vec<Target> + Send + Sync + 'static,
         fetch: Arc<dyn crate::relay::Fetch>,
     ) -> Self {
+        let out = Arc::new(Mutex::new(out));
         Host {
-            out: Arc::new(Mutex::new(out)),
+            browser: crate::browser_way::BrowserWay::new(crate::browser_way::sayer(out.clone())),
+            out,
             me,
             discover: Box::new(discover),
             fetch,
@@ -381,7 +388,13 @@ impl<W: Write + Send + 'static> Host<W> {
                     .to_string();
                 let msg = media_message(&url, &req["options"])?;
                 let target = self.target(req)?;
-                self.cast(target, msg, req["options"]["via"] == "sender")
+                let fetch: Option<Arc<dyn crate::relay::Fetch>> =
+                    match req["options"]["via"].as_str() {
+                        Some("sender") => Some(self.fetch.clone()),
+                        Some("browser") => Some(Arc::new(self.browser.clone())),
+                        _ => None,
+                    };
+                self.cast(target, msg, fetch)
             }
             "cmd" => {
                 if !req["cmd"].is_object() {
@@ -427,8 +440,13 @@ impl<W: Write + Send + 'static> Host<W> {
 
     /// Plays `msg` on `target`: a connection of its own (paired: TLS; else the TV asks its person to Allow), the
     /// message until the TV takes it, then a thread passing its media_state on to the browser. `relay`: its links are
-    /// fetched by this PC and passed on from the address the TV sees it at.
-    fn cast(&self, target: Target, msg: Value, relay: bool) -> Result<Value, String> {
+    /// fetched that way (this PC's or the browser's) and passed on from the address the TV sees this PC at.
+    fn cast(
+        &self,
+        target: Target,
+        msg: Value,
+        relay: Option<Arc<dyn crate::relay::Fetch>>,
+    ) -> Result<Value, String> {
         let id = target.id.clone();
         // A new cast to the same TV replaces the one playing: the old connection goes.
         if let Some(old) = self.sessions.lock().unwrap().remove(&id) {
@@ -450,9 +468,9 @@ impl<W: Write + Send + 'static> Host<W> {
             let _ = ch.send(&json!({"t": "bye"}));
             return r.map(|_| json!("app"));
         }
-        let (msg, relay) = if relay {
+        let (msg, relay) = if let Some(fetch) = relay {
             let me = ch.local_ip().map_err(|e| e.to_string())?;
-            let r = crate::relay::Relay::start(me, *target.to.ip(), self.fetch.clone())
+            let r = crate::relay::Relay::start(me, *target.to.ip(), fetch)
                 .map_err(|e| format!("passing the link on: {e}"))?;
             (crate::relay::relayed(&msg, &r), Some(r))
         } else {
@@ -522,6 +540,11 @@ impl<W: Write + Send + 'static> Host<W> {
     /// Until the browser closes stdin: each request on a thread of its own (a cast waits for Allow on the TV).
     pub fn run(self: Arc<Self>, input: &mut impl Read) {
         while let Ok(Some(req)) = read_frame(input) {
+            if req["t"].is_string() {
+                // The extension's answer to one of the browser's fetches: in order, right here.
+                self.browser.take(&req);
+                continue;
+            }
             let host = self.clone();
             std::thread::spawn(move || {
                 let id = req["id"].clone();
@@ -532,7 +555,8 @@ impl<W: Write + Send + 'static> Host<W> {
                 let _ = Self::say(&host.out, &msg);
             });
         }
-        // The extension let go: the casts stay on the TVs, their connections go.
+        // The extension let go: the casts stay on the TVs, their connections go, and what the browser passed on fails.
+        self.browser.close();
         for (_, s) in self.sessions.lock().unwrap().drain() {
             let _ = s.wr.write_line(&json!({"t": "bye"}));
         }
@@ -639,6 +663,13 @@ mod tests {
 
     /// A TV that plays what it is given: media_ready, one media_state, then stops when told.
     fn tv() -> (Target, std::thread::JoinHandle<Vec<Value>>) {
+        tv_telling(None)
+    }
+
+    /// The same, telling `media` messages as they come (to fetch what they name while the cast goes on).
+    fn tv_telling(
+        tell: Option<std::sync::mpsc::Sender<Value>>,
+    ) -> (Target, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let to = match l.local_addr().unwrap() {
@@ -664,6 +695,9 @@ mod tests {
                         "hello" => say(json!({"t": "welcome", "v": 0, "id": "tv", "name": "Den",
                             "model": "Pixel", "modes": ["media"], "media_types": ["video/mp4"]})),
                         "media" => {
+                            if let Some(t) = &tell {
+                                let _ = t.send(v.clone());
+                            }
                             say(json!({"t": "media_ready"}));
                             say(json!({"t": "media_state", "state": "playing", "pos": 1.0}));
                         }
@@ -788,5 +822,79 @@ mod tests {
             "{m}"
         );
         assert!(m.get("headers").is_none(), "{m}");
+    }
+
+    /// `via: browser`: the TV is given links of this PC's too, and what it asks for them the browser fetches: the
+    /// host sends a `fetch` on its pipe, the extension's answer comes in on it, the TV gets the bytes.
+    #[test]
+    fn a_link_passed_on_through_the_browser() {
+        use base64::Engine;
+        let (told, media) = std::sync::mpsc::channel();
+        let (t, rx) = tv_telling(Some(told));
+        let found = t.clone();
+        let out = Out::default();
+        let host = Arc::new(Host::new(
+            out.clone(),
+            ("pc".into(), "PC".into()),
+            move || vec![found.clone()],
+            Arc::new(crate::relay::PlainHttp),
+        ));
+        host.handle(&json!({"op": "receivers"})).unwrap();
+        let cast = json!({"op": "cast", "receiver": "tv", "items": ["https://office.test/v/clip.mp4"],
+            "options": {"title": "Office", "via": "browser", "headers": {"Referer": "https://office.test/watch"}}});
+        assert_eq!(host.handle(&cast).unwrap(), "media");
+        let m = media.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(m["via"], "sender");
+        assert!(m.get("headers").is_none(), "{m}");
+        let url = m["src"][0]["url"].as_str().unwrap().to_string();
+        assert!(url.starts_with("http://127.0.0.1:"), "{m}");
+        // The TV's request, answered by the extension through the host's pipe (its replies fed to run()).
+        let tv_fetch = std::thread::spawn(move || {
+            let (_, host_, port, path) = crate::relay::split_url(&url).unwrap();
+            let mut s = std::net::TcpStream::connect((host_.as_str(), port)).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nRange: bytes=0-3\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            s.read_to_end(&mut all).unwrap();
+            String::from_utf8_lossy(&all).into_owned()
+        });
+        let ask = loop {
+            let bytes = out.0.lock().unwrap().clone();
+            let mut r = io::Cursor::new(bytes);
+            let mut found = None;
+            while let Ok(Some(v)) = read_frame(&mut r) {
+                if v["t"] == "fetch" {
+                    found = Some(v);
+                }
+            }
+            if let Some(f) = found {
+                break f;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(ask["url"], "https://office.test/v/clip.mp4");
+        assert_eq!(ask["range"], "bytes=0-3");
+        assert_eq!(ask["referer"], "https://office.test/watch");
+        let id = ask["id"].clone();
+        let data = base64::engine::general_purpose::STANDARD.encode(b"ftyp");
+        let mut replies = Vec::new();
+        for v in [
+            json!({"t": "head", "id": id, "status": 206, "url": "https://office.test/v/clip.mp4",
+                "headers": {"content-type": "video/mp4", "content-length": "4", "content-range": "bytes 0-3/100"}}),
+            json!({"t": "body", "id": id, "data": data}),
+            json!({"t": "end", "id": id}),
+        ] {
+            write_frame(&mut replies, &v).unwrap();
+        }
+        // Not run(): at the end of its input it lets go of the casts, as when the browser closes.
+        let mut r = io::Cursor::new(replies);
+        while let Ok(Some(v)) = read_frame(&mut r) {
+            host.browser.take(&v);
+        }
+        let answer = tv_fetch.join().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 206"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nftyp"), "{answer}");
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+        rx.join().unwrap();
     }
 }

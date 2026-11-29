@@ -7,6 +7,7 @@
 //! Windows API calls.
 
 pub mod browser;
+pub mod browser_way;
 pub mod calibrate;
 pub mod cast;
 pub mod cli;
