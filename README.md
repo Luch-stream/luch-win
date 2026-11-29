@@ -4,6 +4,31 @@
 
 Receiver: [luch-android](https://github.com/Luch-stream/luch-android) · Other senders: [Linux](https://github.com/Luch-stream/luch-linux) · [macOS](https://github.com/Luch-stream/luch-linux/tree/main/macos)
 
+## Install
+
+1. **Download [luch-win-setup.exe](https://github.com/Luch-stream/luch-win/releases/latest/download/luch-win-setup.exe).**
+   If the browser says the file is not commonly downloaded: Edge: *…* → *Keep* → *Show more* → *Keep anyway*;
+   Chrome: *Keep*.
+2. **Open it.** Windows may say *Windows protected your PC*: click *More info*, then *Run anyway*. Then *Do you want
+   to allow this app from an unknown publisher to make changes to your device?*: *Yes*. Then *Next*, *Install*,
+   *Finish*.
+
+   <img src="docs/img/setup-welcome.png" width="420" alt="Luch Setup: Welcome">
+3. **Click Luch's icon next to the clock and pick your TV.** (Windows may hide it under the **^** arrow.) The TV needs
+   [Luch for Android](https://github.com/Luch-stream/luch-android); the first time it shows a code to type in here.
+
+   <img src="docs/img/tray-menu.png" width="300" alt="Luch's menu: the TVs found, then the settings">
+
+That is all: Windows does not ask about the firewall, and Luch starts with Windows.
+
+**Updates come by themselves.** Once a day Luch asks GitHub whether there is a newer Luch (nothing about this PC is
+sent), downloads it and checks it. A notification says so; a click on it, or on *Update to …* at the top of the menu,
+installs it (Windows asks once more: *Yes*) and Luch starts again. Never in the middle of a showing: asked during
+one, it waits until the showing ends and asks again. *Check for Updates Automatically* in the menu turns this off;
+*Check for Updates* asks now.
+
+<img src="docs/img/tray-update.png" width="300" alt="Update to 0.5.1 at the top of the menu">
+
 Luch («ray» in Russian) shows this PC's screen on an Android TV or projector with the latency of game streaming:
 Desktop Duplication takes the picture on the GPU, the D3D11 video processor turns it into NV12 and the card's own
 hardware encoder (NVIDIA, AMD, Intel, through Media Foundation) makes AV1, HEVC or H.264, sent the moment it is out.
@@ -15,16 +40,21 @@ Nothing else is to be installed: the encoders come with the graphics driver, the
 From the [releases](https://github.com/Luch-stream/luch-win/releases) (or the latest build of `main` in Actions):
 
 - **`luch-win-…-setup.exe` installs Luch for every user of this PC**: Program Files, a Start menu shortcut, the
-  firewall rule for finding TVs (nobody is asked about it), and, if chosen, starting with Windows for everyone. It is
-  removed in *Apps & features*; each user's settings and pairings stay in their own `%APPDATA%\Luch`.
+  firewall rule for Luch on every network type (nobody is asked about it: a home network Windows calls Public has
+  TVs too), the browser extension's link for every user and browser, and, if chosen, starting with Windows for
+  everyone. Run again over an installed Luch (or by the update) it keeps its folder and whether it starts with
+  Windows. It is removed in *Apps & features*; each user's settings, pairings and list of TVs stay in their own
+  `%APPDATA%\Luch` (unless the person removing it says to delete theirs), and Explorer's *Show on TV* goes when it
+  starts the installed copy. `/S` installs or removes it without a question.
 - **`luch-win.exe` alone runs from anywhere** (portable): it asks the firewall once, and *Start with Windows* is per
-  user.
+  user. It does not replace itself: when there is a newer Luch, its menu has *Download Luch …*, which opens the
+  release's page.
 
 Started, Luch goes into the notification area.
 
 - **Its menu lists the TVs on this network**, found with mDNS over every network interface, or by asking every
-  address of the LAN when mDNS finds nobody. The first start asks the firewall to let Luch hear the TVs' answers:
-  *Private networks* is enough.
+  address of the LAN when mDNS finds nobody. The portable copy's first start asks the firewall to let Luch hear the
+  TVs' answers (*Private networks* is enough); the installed one has its rule already.
 - **A click on a TV shows the screen there**, with the pointer and this PC's sound (*Send This PC's Sound*); the
   same click, or *Stop Showing*, ends it.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
@@ -77,7 +107,7 @@ Started, Luch goes into the notification area.
   or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Only a build given `LUCH_REPORT_DSN=<DSN>` (at build time,
   or in the environment) sends anything; the release builds take it from CI.
 - **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
-  `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link the TV
+  `luch-win browser install` has run (the installer does it for everyone): the TV plays the link itself, the page's controls follow it. A link the TV
   cannot reach (a private address, a VPN, the page's login) is passed on through this PC, playlists (HLS, DASH) and
   all: by default the browser fetches it (its VPN or proxy extension and its cookies apply) and luch-win hands the
   bytes to the TV; chosen in the extension's popup, or when the browser's way fails, luch-win fetches it itself with
@@ -120,7 +150,9 @@ luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
 luch-win reports [--log [--keep-names]]   the paired TVs' problem reports, asked for and listed; --log: their
                                        own logs too, saved as text (addresses and names replaced)
-luch-win browser install|uninstall     the Luch browser extension's link to luch-win (Chrome, Edge, Firefox...)
+luch-win browser install|uninstall [--all-users]   the Luch browser extension's link to luch-win (Chrome, Edge,
+                                       Firefox...); --all-users (as an administrator) for every user, as the installer
+luch-win update [--check]              install the newest release (the installed copy), or only say if there is one
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
@@ -134,12 +166,17 @@ luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver
 ffmpeg/build.sh                        once: FFmpeg's decoders and dav1d for the receiver, into ffmpeg/out
 cargo build --release --target x86_64-pc-windows-gnu   with mingw-w64 (from Linux or macOS, or MSYS2 on Windows)
 cargo test                             the shared parts also build and test on Linux and macOS
-makensis -DVERSION=0.4.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
+makensis -DVERSION=0.5.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
 ```
 
 `ffmpeg/build.sh` downloads FFmpeg and dav1d (checksums pinned), cross-builds them with mingw-w64, nasm, meson and
 ninja, and leaves static libraries that `build.rs` links into `luch-win.exe` (LGPL FFmpeg, BSD dav1d: no DLLs, no
 FFmpeg program). `luch-win diag` says what the graphics cards decode and encode.
+
+The update is tested against a release served from the PC itself: `LUCH_UPDATE_URL=http://127.0.0.1:8765/latest.json`
+(in the tray's or `luch-win update`'s environment) replaces GitHub's API; the JSON has GitHub's shape (`tag_name`,
+`html_url`, `assets[]` with `name`, `size`, `browser_download_url`) and lists `luch-win-vX.Y.Z-setup.exe` and
+`SHA256SUMS`, which may then be on plain http. A release is made by CI from a `v*` tag, `SHA256SUMS` included.
 
 [docs/parity.md](docs/parity.md) compares it with the Mac app and luchd, feature by feature. [docs/design.md](docs/design.md) says why each part is the way it is, from reading Sunshine, ALVR and Moonlight.
 The protocol is [PROTOCOL.md](https://github.com/Luch-stream/luch-android/blob/main/PROTOCOL.md) in luch-android.

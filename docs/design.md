@@ -628,3 +628,47 @@ receiver's `bench`, decode times within 1 ms counting as the same, then AV1, HEV
 nothing of its hardware gets its bench's `prefer`, as luch-proto's `choose_codec`. A group takes the best codec every
 TV of the picture takes. The MoGo's MStar AV1 decoder benches 15.7 ms (p95 87) against HEVC's 9: HEVC there; a Pixel
 or a PC with an RTX 40 gets AV1.
+
+## 14. Installing and updating
+
+**The installer** (`installer/luch-win.nsi`, NSIS) installs for every user into Program Files. That needs an
+administrator once, and it is what lets the installer add the firewall rule: Luch listens (mDNS answers on UDP 5353,
+the receiver, files and links served to a TV), and a program without a rule makes Windows ask, an *Allow access* that
+itself needs an administrator. A per-user install would skip one Yes at install time only to have Windows ask about the
+firewall instead. The rule is for every network type: Windows 11 calls a new network Public, and a home network with
+the TVs on it is often left so; Windows' own mDNS rule is open on Public networks as well. The pages are as few as
+there can be (Welcome, the one *Start with Windows* box, Finish with *Run Luch*). Over an installed Luch it keeps the
+folder and the *Start with Windows* choice; `/S` asks nothing; it closes only the Luch running from its own folder
+(found through WMI: the 32-bit installer's PowerShell cannot read a 64-bit process's path) and fails rather than leave
+the old program in place. It registers the browser extension's host for every user (HKLM, manifests beside the
+program). Uninstalling removes all of that, Explorer's menu only when it starts the installed copy, and keeps each
+user's `%APPDATA%\Luch` (the person uninstalling is asked about theirs).
+
+What a person sees with an unsigned installer: Edge may call the download uncommon (*…*, *Keep*, *Show more*, *Keep
+anyway*); opening it, SmartScreen says *Windows protected your PC* (*More info*, *Run anyway*), and UAC asks about an
+app from an unknown publisher (*Yes*). Signing the installer and the program with a code-signing certificate would
+turn the publisher into a name and, once the certificate has a reputation, remove the SmartScreen step.
+
+**The update** (`update.rs`, `win/update.rs`, the tray): once at the start (20 s after, for the network) and then once
+a day, one GET of `api.github.com/repos/Luch-stream/luch-win/releases/latest` through WinHTTP, User-Agent `Luch`,
+nothing else sent. A newer `vX.Y.Z` (not a draft or pre-release) with `luch-win-vX.Y.Z-setup.exe` and `SHA256SUMS`
+is downloaded into `%TEMP%\Luch-update`, checked against the size GitHub gives and the SHA-256 in `SHA256SUMS`,
+read back from the disk and checked again before it is started, and its Authenticode signature checked with
+WinVerifyTrust: a signed installer must verify, and a signed luch-win never takes an unsigned one. Then one
+notification, once per version; the menu has *Update to X.Y.Z* at the top. The installer is started (`/S /restart`)
+only from the person's click, on the menu's thread right after it: UAC's question then comes to the front. Started
+from the background it only blinks in the taskbar, where nobody would see it. During a showing (a session, a file or
+a presentation being served, or a sender showing on this PC) the click waits; when the showing ends the notification
+comes again. The installer closes the tray, replaces the program, and starts the tray again as the person through
+Explorer. The new tray says once that it was updated (`ran` in `tray.json`). The portable copy is never replaced:
+its item opens the release's page.
+
+The checksum comes from the same release as the installer, so it guards against a broken or swapped download on
+the way, not against the release itself; that is what a signature is for.
+
+Tested on Windows 10 22H2 with the real installer against a release served from the PC (`LUCH_UPDATE_URL`, a
+0.5.0 and a 0.5.1 build): a tampered `SHA256SUMS` is downloaded, refused and nothing is offered; the good one is
+offered once, a click during a showing waits, *Stop Showing* brings the notification again, its click installs 0.5.1
+(the program's hash is the release's), the old tray is closed and Explorer starts the new one; *Start with Windows*
+left off stays off through an update, and uninstalling leaves the user's own files, autostart entry and another copy
+alone. A test tray runs beside the person's own with another `APPDATA`: one tray runs per settings folder.
