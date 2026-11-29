@@ -35,7 +35,7 @@
 | Present (presenter view, ink, black screen) | ✅ | ✅ | ✅ | the TV's submenu: Present…; `present --to IP FILE...`. A PDF (PROTOCOL 4g) or photos (4a) on the TV; luchd's presenter view (current and next slide, notes, timer, clock, laser, pens, undo, clear, B for black; clickers' keys) in the browser on 127.0.0.1 under a token, over a websocket; the slides drawn by Windows.Data.Pdf. Notes from a `.pdfpc` beside the PDF; the notes of `.pptx`/`.odp` and the PDF's own text annotations: not yet (luchd reads them) |
 | Several TVs at once (groups) | ✅ | ✅ | ✅ | tray: Play on Several TVs… (the Mac's three choices: This Screen on All TVs, Music in Every Room, Screen Here, Sound There; the TVs ticked, the picture's TV); `group IP[=role]...`. One capture and encoder, each member its own socket and key; D from the members' stats (luchd's policy and test vectors), the clock answered on each member's media socket; a member that leaves is dropped, the last one out or Stop ends it on all. Adding or removing a member while it plays, the offset slider and saved per-route offsets: not yet (route presets are sent) |
 | Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx): not made, see below |
-| Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | see below |
+| Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | Windows gives apps no Bluetooth LE L2CAP channel, which the request goes over: see below |
 | A browser as the receiver (web receiver) | ✅ | ✅ | ✅ | tray: Web Receiver (on or off, the address, Copy Address, Show QR Code, the browsers in, the ones allowed to forget); `web [--port N] [--bind IP]`. luchd's page on `https://<this PC>:47801/` (plain HTTP there is sent to HTTPS), a self-signed certificate kept in `%APPDATA%\Luch` for every address a browser came to; a new browser shows a code and this PC asks with the same code (Allow/Deny, 60 s; three refusals and an address waits an hour), an allowed one keeps an HttpOnly cookie. The session is a mirror over its websocket: control lines as text, each frame whole as a binary message, H.264 (WebCodecs) and this PC's sound; a browser that lags skips to the next keyframe |
 | Calibrate the sound delay with the microphone | ✅ | ✅ | ✅ | tray, while several TVs play: Calibrate the Sound with the Microphone; `group ... --calibrate`. Each member that plays sound and probes (`sync.probe`) plays four 2–6 kHz log sweeps in its turn (PROTOCOL.md 4k `probe`), the default microphone records them through WASAPI with each buffer's capture time on the pts clock, the Mac's detector (the receiver's Probe.java: analytic correlation in 1.5–7 kHz, the earliest strong peak, 12 dB over the noise, sweeps agreeing within 0.5 ms) finds each arrival, a member not heard well is asked once more louder, and luchd's `offsets_from_heard` sets each one's `offset`. The outcome in a notification. The offsets are not kept per output route yet |
 
@@ -59,8 +59,22 @@ that exist, and a "dummy plug" is hardware). What it would take:
   size when the session starts and remove it when it ends (as luchd's `niri-virtual` and the Mac's CGVirtualDisplay).
   docs/design.md, section 7, has what Sunshine does instead (no driver of its own).
 
-**Connect directly (Wi-Fi Direct, PROTOCOL 4m).** The sender finds the TV over Bluetooth LE, asks it to open a
-Wi-Fi Direct group, and joins it. Windows has both halves as WinRT: `Windows.Devices.Bluetooth.Advertisement` for
-the BLE request and `Windows.Devices.WiFiDirect` (`WiFiDirectDevice.FromIdAsync`; or, for a group in legacy mode,
-the WLAN API's `WlanConnect` with a temporary profile holding the group's passphrase). The session then runs as now over the group's interface. It needs a
-receiver to try it against (an Android TV with Luch, close by), which this round did not have.
+**Connect directly (Wi-Fi Direct, PROTOCOL 4m).** The sender finds the TV's card over Bluetooth LE, opens an LE
+L2CAP connection-oriented channel on the PSM the card gives, runs the usual TLS control channel over it and asks for
+a Wi-Fi Direct group (`{"t":"direct"}`); the TV answers with the group's name and passphrase, and the sender joins it
+as a plain Wi-Fi network. luchd does the channel with the kernel's L2CAP socket, the Mac with
+`CBPeripheral.openL2CAPChannel`.
+
+Windows stops at the second step: it has no public API for an LE L2CAP channel. WinRT's `Windows.Devices.Bluetooth`
+covers advertisements (the card could be read with `BluetoothLEAdvertisementWatcher`) and GATT, Winsock's `AF_BTH`
+sockets are RFCOMM only, and L2CAP is open only to a kernel-mode profile driver. `Windows.Devices.WiFiDirect` does not
+help either: the TV's group is made on request and never advertised for Wi-Fi Direct discovery, so there is nothing
+to find before the request. The other half is easy and is what luch-win would use: the WLAN API (`WlanSetProfile`
+with a WPA2-PSK profile of the group, `WlanConnect`, the old profile back afterwards), then a session to
+`addr:tls_port` with the pin, as to any TV.
+
+What it would take: either a transport Windows has on the receiver's side, a GATT service carrying the same TLS bytes
+(a characteristic written and one notified, about 180 bytes a write at the usual MTU: slow, but only the few lines of
+the request go over it), which is a change to the protocol and to luch-android first; or a signed kernel-mode driver
+for the channel, which is out of proportion. The `direct` request also works over TLS on the LAN, but a sender that
+has the LAN has no need of it.
