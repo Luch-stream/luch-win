@@ -38,6 +38,8 @@ Started, Luch goes into the notification area.
 - **With *Allow TV to Control This PC*, the TV's touch screen, keyboard and mouse work this PC** while it shows the
   screen (a TV or tablet that offers it): a touch is the pointer, a keyboard types as one plugged in here. Turned
   off during a session, the control is taken back at once.
+- *Problem Reports from the TVs*: the crash and error reports a paired TV keeps come over with each session, or when
+  asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
 - *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
   TV there is).
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
@@ -55,6 +57,7 @@ luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
+luch-win reports                       the paired TVs' problem reports, asked for and listed
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 ```

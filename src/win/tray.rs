@@ -49,6 +49,11 @@ const ID_SOUND: usize = 7;
 const ID_ADD: usize = 8;
 const ID_AT_START: usize = 10;
 const ID_INPUT: usize = 11;
+const ID_REPORTS_CHECK: usize = 12;
+const ID_REPORTS_FOLDER: usize = 13;
+/// A kept problem report, ID_REPORT + its place in the newest-first list.
+const ID_REPORT: usize = 500;
+const REPORTS_SHOWN: usize = 8;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
@@ -133,6 +138,11 @@ struct Words {
     forget_tv: &'static str,
     at_start: &'static str,
     allow_input: &'static str,
+    reports: &'static str,
+    reports_check: &'static str,
+    reports_folder: &'static str,
+    reports_none: &'static str,
+    reports_new: &'static str,
 }
 
 const EN: Words = Words {
@@ -193,6 +203,11 @@ const EN: Words = Words {
     forget_tv: "Forget This TV",
     at_start: "Mirror When Luch Starts",
     allow_input: "Allow TV to Control This PC",
+    reports: "Problem Reports from the TVs",
+    reports_check: "Ask the TVs Now",
+    reports_folder: "Open the Folder",
+    reports_none: "None kept",
+    reports_new: "New problem reports",
 };
 
 const RU: Words = Words {
@@ -253,6 +268,11 @@ const RU: Words = Words {
     forget_tv: "Забыть этот ТВ",
     at_start: "Показывать экран при запуске Luch",
     allow_input: "Разрешить ТВ управлять этим ПК",
+    reports: "Отчёты о проблемах с ТВ",
+    reports_check: "Спросить ТВ сейчас",
+    reports_folder: "Открыть папку",
+    reports_none: "Нет сохранённых",
+    reports_new: "Новые отчёты о проблемах",
 };
 
 fn words() -> &'static Words {
@@ -1015,6 +1035,27 @@ fn show_menu() {
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.forget));
             }
         }
+        let kept = super::reports_dir()
+            .map(|d| crate::reports::list(&d))
+            .unwrap_or_default();
+        if let Ok(sub) = CreatePopupMenu() {
+            add(sub, ID_REPORTS_CHECK, w.reports_check, false, true);
+            separator(sub);
+            if kept.is_empty() {
+                add(sub, 0, w.reports_none, false, false);
+            }
+            for (i, r) in kept.iter().take(REPORTS_SHOWN).enumerate() {
+                add(sub, ID_REPORT + i, &crate::reports::summary(r), false, true);
+            }
+            separator(sub);
+            add(sub, ID_REPORTS_FOLDER, w.reports_folder, false, true);
+            let label = if kept.is_empty() {
+                w.reports.to_string()
+            } else {
+                format!("{} ({})", w.reports, kept.len())
+            };
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+        }
         separator(menu);
         add(menu, ID_QUIT, w.quit, false, true);
 
@@ -1250,6 +1291,57 @@ fn run_command(
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_REPORTS_CHECK => {
+            let tvs: Vec<crate::control::Target> = list
+                .iter()
+                .filter(|t| !t.id.is_empty())
+                .map(|t| crate::control::Target {
+                    to: t.to,
+                    tls_port: t.tls_port,
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                })
+                .collect();
+            std::thread::spawn(move || {
+                let w = words();
+                match super::fetch_reports(&tvs, &mut TrayUi) {
+                    Ok((new, errors)) => {
+                        if let Some(e) = errors.first() {
+                            note(w.failed, e, true);
+                        }
+                        if new > 0 {
+                            note(w.reports_new, &new.to_string(), false);
+                            if let Some(dir) = super::reports_dir() {
+                                if let Some(r) = crate::reports::list(&dir).first() {
+                                    if let Ok(p) = crate::reports::write_text(&dir, r) {
+                                        super::open_path(&p);
+                                    }
+                                }
+                            }
+                        } else if errors.is_empty() {
+                            note(w.reports, w.reports_none, false);
+                        }
+                    }
+                    Err(e) => note(w.reports, &e, true),
+                }
+            });
+        }
+        ID_REPORTS_FOLDER => {
+            if let Some(d) = super::reports_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                super::open_path(&d);
+            }
+        }
+        id if (ID_REPORT..ID_REPORT + REPORTS_SHOWN).contains(&id) => {
+            if let Some(dir) = super::reports_dir() {
+                if let Some(r) = crate::reports::list(&dir).get(id - ID_REPORT) {
+                    match crate::reports::write_text(&dir, r) {
+                        Ok(p) => super::open_path(&p),
+                        Err(e) => balloon(w.failed, &e.to_string(), true),
+                    }
+                }
+            }
+        }
         ID_INPUT => {
             let mut s = shared().lock().unwrap();
             s.allow_input = !s.allow_input;

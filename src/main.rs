@@ -40,6 +40,8 @@ fn main() {
             set.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
         ),
         #[cfg(windows)]
+        Command::Reports => luch_win::win::reports_command(),
+        #[cfg(windows)]
         Command::Add(text) => luch_win::win::add_tv(&text).map(|(name, remark)| {
             println!("added {name}: it is listed in the menu and in Explorer's Show on TV");
             if let Some(r) = remark {

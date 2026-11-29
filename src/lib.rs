@@ -19,6 +19,7 @@ pub mod pace;
 pub mod pair;
 pub mod pipeline;
 pub mod quality;
+pub mod reports;
 pub mod settings;
 pub mod shell;
 pub mod tx;

@@ -84,6 +84,87 @@ pub fn tv_command(
     .map_err(|e| e.to_string())
 }
 
+/// Where the TVs' problem reports are kept.
+pub fn reports_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("Luch").join("reports"))
+}
+
+/// Opens a file or folder as Explorer would (a report in Notepad, the folder in Explorer).
+pub fn open_path(path: &std::path::Path) {
+    use windows::core::HSTRING;
+    // SAFETY: plain strings for the call.
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &HSTRING::from(path.as_os_str()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// The problem reports of every TV in `tvs` this PC is paired with (only those hand them over without asking anything
+/// on their screens): how many were new, and what went wrong on the way.
+pub fn fetch_reports(
+    tvs: &[crate::control::Target],
+    ui: &mut dyn PairUi,
+) -> Result<(usize, Vec<String>), String> {
+    let dir = reports_dir().ok_or("no %APPDATA%")?;
+    let pins = crate::pair::config_dir().map_err(|e| e.to_string())?;
+    let paired: Vec<_> = tvs
+        .iter()
+        .filter(|t| t.tls_port > 0 && crate::pair::pinned_fp(&pins, &t.id).is_some())
+        .collect();
+    if paired.is_empty() {
+        return Err("no TV paired with this PC is on: only those hand their reports over".into());
+    }
+    let (id, name) = (sender_id(), host_name());
+    let (mut new, mut errors) = (0, Vec::new());
+    for t in paired {
+        match crate::reports::fetch(&dir, t, (&id, &name), ui) {
+            Ok(n) => new += n,
+            Err(e) => errors.push(format!("{}: {e}", t.name)),
+        }
+    }
+    Ok((new, errors))
+}
+
+/// `reports`: asks the TVs found for their reports, then lists what is kept, newest first, with its text file.
+pub fn reports_command() -> Result<(), String> {
+    let tvs: Vec<crate::control::Target> = sys::find_receivers(false)
+        .into_iter()
+        .map(|(f, _)| crate::control::Target {
+            to: f.to,
+            tls_port: f.tls_port,
+            id: f.id,
+            name: f.name,
+        })
+        .collect();
+    match fetch_reports(&tvs, &mut ConsoleUi) {
+        Ok((new, errors)) => {
+            eprintln!("{new} new report(s) from the TVs");
+            for e in errors {
+                eprintln!("{e}");
+            }
+        }
+        Err(e) => eprintln!("{e}"),
+    }
+    let dir = reports_dir().ok_or("no %APPDATA%")?;
+    let all = crate::reports::list(&dir);
+    if all.is_empty() {
+        println!("no problem reports kept");
+    }
+    for r in all {
+        let file = crate::reports::write_text(&dir, &r)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        println!("{}\t{file}", crate::reports::summary(&r));
+    }
+    Ok(())
+}
+
 /// `wake`: the TVs known and how each wakes; one turned on; or what wakes it set.
 pub fn wake_command(who: Option<&str>, set: Option<(&str, &str)>) -> Result<(), String> {
     let file = wake::known_file().ok_or("no %APPDATA%")?;
@@ -205,10 +286,11 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let allowed = signals
         .allow_input
         .load(std::sync::atomic::Ordering::Relaxed);
+    // Its problem reports too, as the Mac app asks for them with every session (PROTOCOL.md 6).
     let want: &[&str] = if allowed && geo.is_some() {
-        &["mirror", "input"]
+        &["mirror", "reports", "input"]
     } else {
-        &["mirror"]
+        &["mirror", "reports"]
     };
     let mut ch = if o.guest {
         crate::control::Channel::open(o.to, o.from, &id, &host_name(), want)
@@ -266,7 +348,23 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let answer = {
         let (w, sig, granted) = (ch.writer(), signals.clone(), granted.clone());
         let area = tv_input.map_or((0, 0), |g| (g.width.max(0) as u32, g.height.max(0) as u32));
+        let model = ch.welcome["model"].as_str().unwrap_or(&tv).to_string();
         move |v: &serde_json::Value| match v["t"].as_str() {
+            Some("reports") => {
+                let items = v["items"].as_array().cloned().unwrap_or_default();
+                if let Some(dir) = reports_dir() {
+                    let (ids, new) = crate::reports::store(&dir, &model, &items);
+                    if !ids.is_empty() {
+                        let _ =
+                            w.write_line(&serde_json::json!({"t": "reports_taken", "ids": ids}));
+                    }
+                    if new > 0 {
+                        eprintln!(
+                            "[luch-win] {new} problem report(s) from {model}: luch-win reports"
+                        );
+                    }
+                }
+            }
             Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
             Some("input_request") if tv_input.is_some() => {
                 input::answer(&w, &sig, token, area, &granted)
