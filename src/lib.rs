@@ -11,6 +11,7 @@ pub mod browser_way;
 pub mod calibrate;
 pub mod cast;
 pub mod cli;
+pub mod codec;
 pub mod control;
 pub mod crash;
 pub mod find;

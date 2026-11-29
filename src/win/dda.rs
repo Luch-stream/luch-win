@@ -360,10 +360,22 @@ pub fn diag() -> String {
         let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
         // SAFETY: COM calls on valid interfaces.
         unsafe {
+            // A first picture comes at once from a lit screen; none in half a second means the display is off.
             let one = output
                 .cast::<IDXGIOutput5>()
                 .and_then(|o5| o5.DuplicateOutput1(&dev, 0, &formats))
-                .map(|_| "ok".to_string())
+                .map(|d| {
+                    let mut info = Default::default();
+                    let mut res = None;
+                    let t = std::time::Instant::now();
+                    match d.AcquireNextFrame(500, &mut info, &mut res) {
+                        Ok(()) => {
+                            let _ = d.ReleaseFrame();
+                            format!("ok, a picture in {} ms", t.elapsed().as_millis())
+                        }
+                        Err(e) => format!("ok, but no picture: {e}"),
+                    }
+                })
                 .unwrap_or_else(|e| format!("{e}"));
             let old = output
                 .cast::<IDXGIOutput1>()

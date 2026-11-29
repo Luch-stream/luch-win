@@ -364,7 +364,7 @@ fn start_is_read_as_the_protocol_says() {
     assert!(a.audio_only);
     assert!(parse_start(&json!({"mode": "audio"}), &dec, "Mac").is_err());
     assert!(parse_start(
-        &json!({"mode": "mirror", "video": {"codec": "video/av1"}}),
+        &json!({"mode": "mirror", "video": {"codec": "video/av01"}}),
         &dec,
         "Mac"
     )

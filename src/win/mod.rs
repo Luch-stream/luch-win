@@ -1,6 +1,7 @@
 //! The Windows half: Desktop Duplication in, the D3D11 video processor to NV12, the Media Foundation hardware
 //! encoder, all on the GPU that drives the monitor; then the shared pipeline, control channel and sender. As a
-//! receiver (receive.rs) the other way: Media Foundation's decoder, the video processor into a window, WASAPI.
+//! receiver (receive.rs) the other way: the card's decoder through the FFmpeg built in (decode.rs), the video
+//! processor into a window, WASAPI.
 
 pub mod announce;
 pub mod audio;
@@ -420,12 +421,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
     let ch_welcome = ch.welcome.clone();
-    let codec = session::choose_codec(&ch.welcome, &o.codec);
-    let codec = if codec == "video/hevc" {
-        "video/hevc"
-    } else {
-        "video/avc"
-    };
+    // What the TV decodes in hardware and this GPU encodes (codec.rs): AV1, HEVC, then H.264.
+    let chosen = crate::codec::choose(&ch.welcome, &o.codec, &mf::encoders(vendor));
+    let codec = chosen.mime();
     let max = ch.welcome["max"].as_str();
     let (w, h) = match (&o.size, o.quality) {
         (None, Some(q)) => q.size(&ch.welcome),
@@ -443,7 +441,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         height: h,
         fps: session::FPS,
     };
-    let mut settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
+    let mut settings = LowLatency::new(w, h, session::FPS, chosen);
     settings.kbps = crate::quality::kbps(o.kbps, (w, h));
     let mut enc = mf::MfEncoder::new(dev, ctx, screen, &settings, vendor)
         .map_err(|e| format!("encoder: {e}"))?;
@@ -565,14 +563,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         if window.is_some() { "window" } else { "mirror" },
         crate::latency::offered(&ch_welcome),
     );
-    let encoder = format!(
-        "{}_mf",
-        if codec == "video/hevc" {
-            "hevc"
-        } else {
-            "h264"
-        }
-    );
+    let encoder = settings.ffmpeg(crate::settings::Vendor::Other).0;
     let (mut since, mut bytes, mut frames, mut host_sum) =
         (std::time::Instant::now(), 0u64, 0u32, 0u64);
     let counts = pump(
@@ -614,6 +605,37 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let counts = counts?;
     eprintln!("[luch-win] done: {counts:?}");
     Ok(())
+}
+
+/// What `diag` says of the codecs: what the receiver's card decodes, and what each GPU's driver encodes.
+pub fn codecs_diag() -> String {
+    let mut out = String::from("decoding (the receiver):\n");
+    let (hw, sw) = decode::available();
+    for d in &hw {
+        out += &format!(
+            "  {} on the card: {}, up to {}x{}{}\n",
+            d.codec.label(),
+            d.decoder,
+            d.max.0,
+            d.max.1,
+            if d.ten_bit { ", 10-bit" } else { "" }
+        );
+    }
+    for c in sw.iter().filter(|c| !hw.iter().any(|d| d.codec == **c)) {
+        out += &format!("  {} on the processor\n", c.label());
+    }
+    out += "encoding (Media Foundation, the drivers' own encoders):\n";
+    for v in [
+        crate::settings::Vendor::Nvidia,
+        crate::settings::Vendor::Amd,
+        crate::settings::Vendor::Intel,
+    ] {
+        let list: Vec<&str> = mf::encoders(v).iter().map(|c| c.label()).collect();
+        if !list.is_empty() {
+            out += &format!("  {v:?}: {}\n", list.join(", "));
+        }
+    }
+    out
 }
 
 /// The picture's side of a session: a device on the GPU of the monitor (`--output`), the window shown alone if any,

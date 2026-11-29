@@ -19,7 +19,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 listed; --log: each paired TV's own log too, saved as a text file (addresses and
                                 names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc|av1] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
        luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
                                 others are its speakers unless given a role; --music: this PC's sound on all;
@@ -440,7 +440,7 @@ pub struct Options {
     pub from: Option<Ipv4Addr>,
     /// Which monitor, in DXGI order over all adapters.
     pub output: u32,
-    /// "avc", "hevc", or "" to let the receiver's bench decide.
+    /// "avc", "hevc", "av1", or "" to let the receiver's hardware and bench decide (codec.rs).
     pub codec: String,
     /// As LUCH_SIZE for luchd: unset, `auto`, or `WxH`.
     pub size: Option<String>,
@@ -505,8 +505,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--output" => o.output = v()?.parse().map_err(|_| "--output: not a number")?,
             "--codec" => {
                 o.codec = v()?;
-                if o.codec != "avc" && o.codec != "hevc" {
-                    return Err("--codec is avc or hevc".into());
+                if crate::codec::Codec::from_name(&o.codec).is_none() {
+                    return Err("--codec is avc, hevc or av1".into());
                 }
             }
             "--size" => o.size = Some(v()?),
@@ -851,7 +851,11 @@ mod tests {
     #[test]
     fn bad_values_are_refused() {
         assert!(parse(args("--to tv.local")).is_err());
-        assert!(parse(args("--to 192.168.1.20 --codec av1")).is_err());
+        assert!(parse(args("--to 192.168.1.20 --codec vp9")).is_err());
+        assert_eq!(
+            parse(args("--to 192.168.1.20 --codec av1")).unwrap().codec,
+            "av1"
+        );
         assert!(parse(args("--to 192.168.1.20 --output")).is_err());
         assert!(parse(args("--to 192.168.1.20 --loud")).is_err());
         assert!(parse(args("--to 192.168.1.20 --quality 8k")).is_err());

@@ -175,7 +175,7 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
         height: h,
         fps: session::FPS,
     };
-    let mut settings = LowLatency::new(w, h, session::FPS, false);
+    let mut settings = LowLatency::new(w, h, session::FPS, crate::codec::Codec::Avc);
     settings.kbps = crate::quality::kbps(o.kbps, (w, h));
     let mut enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
         .map_err(|e| format!("encoder: {e}"))?;

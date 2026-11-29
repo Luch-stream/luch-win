@@ -1,5 +1,5 @@
-//! This PC as a receiver (receiver/) with Windows' parts: what the welcome says it can do (the decoders Media
-//! Foundation has, the monitor's mode), the questions in small windows (prompt.rs), the picture (view.rs), the sound
+//! This PC as a receiver (receiver/) with Windows' parts: what the welcome says it can do (the codecs decoded, which
+//! of them on the graphics card, the monitor's mode), the questions in small windows (prompt.rs), the picture (view.rs), the sound
 //! (play.rs), and the mDNS announcement (announce.rs). `luch-win receive` runs it from a console; the tray's "Receive
 //! on This PC" runs the same in its own process.
 
@@ -97,22 +97,16 @@ fn display_mode() -> (u32, u32, u32) {
     }
 }
 
-/// What the welcome says (PROTOCOL.md 5): the decoders found, read from the system, no bench (it stays null, as on
-/// a TV that has not measured yet); the monitor as the display.
+/// What the welcome says (PROTOCOL.md 5): the codecs decoded (decode.rs), under `hw.video` only those the graphics
+/// card decodes, read from the card; no bench (it stays null, as on a TV that has not measured yet); the monitor as
+/// the display.
 pub fn caps() -> Value {
-    let found = super::decode::available();
+    let (hw, sw) = super::decode::available();
+    let (decoders, video) = crate::codec::receiver_caps(&hw, &sw);
     let (w, h, hz) = display_mode();
-    let mut video = serde_json::Map::new();
-    for (mime, name) in &found {
-        video.insert(
-            mime.to_string(),
-            json!({"decoder": name, "max": "3840x2160", "1080p60": true, "1080p120": true,
-                "2160p30": true, "2160p60": true, "10bit": false, "low_latency": true}),
-        );
-    }
     let current = format!("{w}x{h}@{hz}");
     json!({
-        "decoders": found.iter().map(|f| f.0).collect::<Vec<_>>(),
+        "decoders": decoders,
         "max": format!("{}x{}", w.min(3840), h.min(2160)),
         "hw": {
             "video": video,
@@ -236,7 +230,7 @@ pub fn start(o: &Options, say: Say) -> Result<Running, String> {
         })
         .unwrap_or_default();
     if decoders.is_empty() {
-        return Err("no H.264 or HEVC decoder on this PC (Media Foundation)".into());
+        return Err("no video decoder on this PC".into());
     }
     let id = receiver_id();
     let cfg = Config {

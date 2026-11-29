@@ -4,6 +4,8 @@
 
 use luch_proto::session::kbps_for;
 
+use crate::codec::Codec;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
     Nvidia,
@@ -41,17 +43,17 @@ pub struct LowLatency {
     pub height: u32,
     pub fps: u32,
     pub kbps: u32,
-    pub hevc: bool,
+    pub codec: Codec,
 }
 
 impl LowLatency {
-    pub fn new(width: u32, height: u32, fps: u32, hevc: bool) -> Self {
+    pub fn new(width: u32, height: u32, fps: u32, codec: Codec) -> Self {
         LowLatency {
             width,
             height,
             fps,
             kbps: kbps_for(width, height),
-            hevc,
+            codec,
         }
     }
 
@@ -66,11 +68,15 @@ impl LowLatency {
     /// the caller: max_b_frames 0, gop_size and keyint_min INT_MAX, AV_CODEC_FLAG_LOW_DELAY|CLOSED_GOP,
     /// rc_max_rate = bit_rate, rc_buffer_size = vbv_bits().
     pub fn ffmpeg(&self, vendor: Vendor) -> (&'static str, Vec<(&'static str, &'static str)>) {
-        let codec = |h264, hevc| if self.hevc { hevc } else { h264 };
+        let codec = |h264, hevc, av1| match self.codec {
+            Codec::Avc => h264,
+            Codec::Hevc => hevc,
+            Codec::Av1 => av1,
+        };
         match vendor {
             // Sunshine drives NVENC through the SDK (src/nvenc); through FFmpeg these are the same knobs.
             Vendor::Nvidia => (
-                codec("h264_nvenc", "hevc_nvenc"),
+                codec("h264_nvenc", "hevc_nvenc", "av1_nvenc"),
                 vec![
                     ("preset", "p1"),
                     ("tune", "ull"),
@@ -84,7 +90,7 @@ impl LowLatency {
             ),
             // Sunshine src/video.cpp:1112-1223 and config.cpp:742-751.
             Vendor::Amd => (
-                codec("h264_amf", "hevc_amf"),
+                codec("h264_amf", "hevc_amf", "av1_amf"),
                 vec![
                     ("usage", "ultralowlatency"),
                     ("rc", "cbr"),
@@ -100,7 +106,7 @@ impl LowLatency {
             ),
             // Sunshine src/video.cpp:977-1107.
             Vendor::Intel => (
-                codec("h264_qsv", "hevc_qsv"),
+                codec("h264_qsv", "hevc_qsv", "av1_qsv"),
                 vec![
                     ("preset", "veryfast"),
                     ("async_depth", "1"),
@@ -113,7 +119,7 @@ impl LowLatency {
             // Sunshine src/video.cpp:1228-1288: Media Foundation has no IDR on request through FFmpeg, see
             // `win::mf` for the direct MFT with CODECAPI_AVEncVideoForceKeyFrame.
             Vendor::Other => (
-                codec("h264_mf", "hevc_mf"),
+                codec("h264_mf", "hevc_mf", "av1_mf"),
                 vec![
                     ("hw_encoding", "1"),
                     ("rate_control", "cbr"),
@@ -130,10 +136,13 @@ mod tests {
 
     #[test]
     fn the_buffer_holds_one_frame() {
-        let s = LowLatency::new(1920, 1080, 60, false);
+        let s = LowLatency::new(1920, 1080, 60, Codec::Avc);
         assert_eq!(s.kbps, 20_000);
         assert_eq!(s.vbv_bits(), 333_333);
-        assert_eq!(LowLatency::new(3840, 2160, 60, true).vbv_bits(), 666_666);
+        assert_eq!(
+            LowLatency::new(3840, 2160, 60, Codec::Hevc).vbv_bits(),
+            666_666
+        );
     }
 
     #[test]
@@ -146,11 +155,16 @@ mod tests {
 
     #[test]
     fn every_vendor_has_its_encoder_with_one_frame_in_flight() {
-        for hevc in [false, true] {
-            let s = LowLatency::new(1920, 1080, 60, hevc);
+        for codec in [Codec::Avc, Codec::Hevc, Codec::Av1] {
+            let s = LowLatency::new(1920, 1080, 60, codec);
             for v in [Vendor::Nvidia, Vendor::Amd, Vendor::Intel, Vendor::Other] {
                 let (name, opts) = s.ffmpeg(v);
-                assert_eq!(name.starts_with("hevc_"), hevc, "{name}");
+                let prefix = match codec {
+                    Codec::Avc => "h264_",
+                    Codec::Hevc => "hevc_",
+                    Codec::Av1 => "av1_",
+                };
+                assert!(name.starts_with(prefix), "{name}");
                 let get = |k| opts.iter().find(|(o, _)| *o == k).map(|(_, v)| *v);
                 match v {
                     Vendor::Nvidia => {

@@ -70,13 +70,13 @@ const ID_WEB_QR: usize = 18;
 const ID_WEB_BROWSER: usize = 700;
 const ID_WEB_FORGET: usize = 720;
 const WEB_SHOWN: usize = 20;
-/// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
+/// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC), 3 (AV1).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
 /// The quality preset, ID_QUALITY + its index in PRESETS; the bitrate, ID_BITRATE + its index in BITRATES.
 const ID_QUALITY: usize = 300;
 const ID_BITRATE: usize = 400;
-const CODECS: [&str; 3] = ["", "avc", "hevc"];
+const CODECS: [&str; 4] = ["", "avc", "hevc", "av1"];
 const ID_TV: usize = 1000;
 /// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
 const PER_TV: usize = 16;
@@ -410,7 +410,7 @@ struct Shared {
     receive: bool,
     /// The web receiver (web.rs) while the tray runs.
     web: bool,
-    /// Which monitor (`--output`) and codec ("", "avc", "hevc") the next session takes.
+    /// Which monitor (`--output`) and codec ("", "avc", "hevc", "av1") the next session takes.
     output: u32,
     codec: String,
     /// The quality preset and the bitrate (kbit/s, 0 automatic) the next session takes.
@@ -1246,7 +1246,7 @@ fn show_menu() {
         if let Ok(sub) = CreatePopupMenu() {
             for (i, (c, label)) in CODECS
                 .iter()
-                .zip([w.codec_auto, "H.264", "HEVC"])
+                .zip([w.codec_auto, "H.264", "HEVC", "AV1"])
                 .enumerate()
             {
                 add(sub, ID_CODEC + i, label, *c == codec, true);

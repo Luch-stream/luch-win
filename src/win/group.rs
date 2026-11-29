@@ -110,7 +110,8 @@ pub fn run(
         return Err(format!("no TV of the group plays: {}", left_out.join("; ")));
     }
 
-    // One picture for all: HEVC only when every TV of the picture takes it, the smallest size any of them asks for.
+    // One picture for all: the best codec every TV of the picture takes (codec.rs), the smallest size any of them
+    // asks for.
     let video_tvs: Vec<&Value> = chans
         .iter()
         .filter(|(m, _)| m.role.video())
@@ -119,10 +120,8 @@ pub fn run(
     let mut enc = None;
     let mut video = None;
     if let (Some(pic), Some(screen), false) = (&pic, screen, video_tvs.is_empty()) {
-        let hevc = video_tvs
-            .iter()
-            .all(|w| session::choose_codec(w, &o.codec) == "video/hevc");
-        let codec = if hevc { "video/hevc" } else { "video/avc" };
+        let chosen = crate::codec::choose_common(&video_tvs, &o.codec, &mf::encoders(pic.vendor));
+        let codec = chosen.mime();
         let (w, h) = video_tvs
             .iter()
             .map(|wel| match (&o.size, o.quality) {
@@ -136,7 +135,7 @@ pub fn run(
         } else {
             (w, h)
         };
-        let mut settings = LowLatency::new(w, h, session::FPS, hevc);
+        let mut settings = LowLatency::new(w, h, session::FPS, chosen);
         settings.kbps = crate::quality::kbps(o.kbps, (w, h));
         let e = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
             .map_err(|e| format!("encoder: {e}"))?;

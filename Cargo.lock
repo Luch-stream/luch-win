@@ -177,6 +177,7 @@ version = "0.4.0"
 dependencies = [
  "audiopus_sys",
  "base64",
+ "cc",
  "flate2",
  "luch-proto",
  "qrcode",

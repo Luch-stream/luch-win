@@ -1,4 +1,4 @@
-//! The hardware H.264/HEVC encoder through Media Foundation: the one encoder API every vendor ships with its driver
+//! The hardware H.264/HEVC/AV1 encoder through Media Foundation: the one encoder API every vendor ships with its driver
 //! (NVIDIA, AMD, Intel, Qualcomm), taking D3D11 textures without a copy to the CPU. It is the first encoder because it
 //! needs no SDK; NVENC, AMF and oneVPL directly come next (docs/windows.md, "Encoders"), since their MFTs add a
 //! little latency and lack some knobs (no slice or VBV control on some drivers).
@@ -15,6 +15,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 
 use super::convert::Converter;
+use crate::codec::Codec;
 use crate::pipeline::{Encoder, Packet};
 use crate::settings::{LowLatency, Vendor};
 
@@ -41,13 +42,36 @@ fn set(codec: &ICodecAPI, api: &GUID, v: VARIANT) -> windows::core::Result<()> {
     unsafe { codec.SetValue(api, &v) }
 }
 
-/// Every hardware encoder MFT for `subtype` that takes NV12, those of `vendor` first. On a PC with two GPUs (an
-/// NVIDIA card and the processor's AMD or Intel graphics) the merit order may put the other GPU's encoder first, which
-/// cannot take our device's textures: it failed with E_OUTOFMEMORY.
+fn subtype(c: Codec) -> GUID {
+    match c {
+        Codec::Avc => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// The codecs this GPU's driver encodes in hardware (its own MFTs; with no vendor known, any hardware MFT).
+pub fn encoders(vendor: Vendor) -> Vec<Codec> {
+    // MFTEnumEx reads the registration: no MFStartup (a MFShutdown here would take Media Foundation down under an
+    // encoder another thread runs).
+    [Codec::Avc, Codec::Hevc, Codec::Av1]
+        .into_iter()
+        .filter(|c| {
+            hardware_mfts(subtype(*c), vendor).is_ok_and(|l| {
+                l.iter()
+                    .any(|(_, _, ours)| *ours || vendor.mft_id().is_none())
+            })
+        })
+        .collect()
+}
+
+/// Every hardware encoder MFT for `subtype` that takes NV12, those of `vendor` first, and whether each is the
+/// vendor's. On a PC with two GPUs (an NVIDIA card and the processor's AMD or Intel graphics) the merit order may put
+/// the other GPU's encoder first, which cannot take our device's textures: it failed with E_OUTOFMEMORY.
 fn hardware_mfts(
     subtype: GUID,
     vendor: Vendor,
-) -> windows::core::Result<Vec<(IMFActivate, String)>> {
+) -> windows::core::Result<Vec<(IMFActivate, String, bool)>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
@@ -97,7 +121,7 @@ fn hardware_mfts(
                 "no hardware encoder",
             ));
         }
-        Ok(found.into_iter().map(|(a, n, _)| (a, n)).collect())
+        Ok(found)
     }
 }
 
@@ -112,13 +136,9 @@ impl MfEncoder {
     ) -> Result<Self, String> {
         // SAFETY: MFStartup has no pointers.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| format!("MFStartup: {e}"))?;
-        let subtype = if s.hevc {
-            MFVideoFormat_HEVC
-        } else {
-            MFVideoFormat_H264
-        };
+        let subtype = subtype(s.codec);
         let mut why = Vec::new();
-        for (activate, name) in hardware_mfts(subtype, vendor).map_err(|e| format!("{e}"))? {
+        for (activate, name, _) in hardware_mfts(subtype, vendor).map_err(|e| format!("{e}"))? {
             match Self::open(&activate, name.clone(), subtype, dev, ctx, capture, s) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => {

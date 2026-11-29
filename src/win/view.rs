@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, Interface, HSTRING};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -272,31 +271,6 @@ fn open_window(
     }
 }
 
-/// A D3D11 device for decoding and drawing: video support, and protected for Media Foundation's own threads.
-fn device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-    let mut dev = None;
-    let mut ctx = None;
-    // SAFETY: out-pointers to locals.
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )?;
-        let dev: ID3D11Device = dev.unwrap();
-        let _ = dev
-            .cast::<ID3D11Multithread>()?
-            .SetMultithreadProtected(true);
-        Ok((dev, ctx.unwrap()))
-    }
-}
-
 /// The video processor for one input size and one output size.
 struct Blit {
     input: (u32, u32),
@@ -327,7 +301,7 @@ impl View {
         let (hwnd, thread) = open_window(format!("Luch: {}", s.from), (s.width, s.height))?;
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         let made = (|| -> Result<View, String> {
-            let (dev, ctx) = device().map_err(e("D3D11CreateDevice"))?;
+            let (dev, ctx) = super::decode::device().map_err(e("D3D11CreateDevice"))?;
             // SAFETY: COM calls on valid interfaces with valid descriptors; the window is ours.
             unsafe {
                 let vdev: ID3D11VideoDevice = dev.cast().map_err(e("ID3D11VideoDevice"))?;
@@ -617,7 +591,7 @@ impl VideoOut for View {
     }
 
     fn decoder(&self) -> String {
-        self.dec.name().to_string()
+        self.dec.name()
     }
 
     fn keys(&mut self) -> Vec<&'static str> {

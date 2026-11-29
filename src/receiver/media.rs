@@ -282,11 +282,13 @@ pub fn summary(c: &Counts, took: Duration) -> String {
         return format!("session: {:.0} s, {sound}", took.as_secs_f64());
     }
     format!(
-        "session: {shown} pictures in {:.0} s ({:.1} fps), decode {:.2} ms on average with {}, {} lost, {} dropped, {sound}",
+        "session: {shown} pictures in {:.0} s ({:.1} fps), decode {:.2} ms on average with {}, the sender's own \
+         {:.1} ms, {} lost, {} dropped, {sound}",
         took.as_secs_f64(),
         shown as f64 / took.as_secs_f64().max(0.001),
         c.decode_us.load(Ordering::Relaxed) as f64 / decoded as f64 / 1000.0,
         c.decoder.lock().unwrap(),
+        c.host.load(Ordering::Relaxed) as f64 / shown.max(1) as f64 / 10.0,
         c.lost.load(Ordering::Relaxed),
         c.dropped.load(Ordering::Relaxed),
     )

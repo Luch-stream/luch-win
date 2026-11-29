@@ -3,7 +3,7 @@ name = "luch-win"
 version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Luch sender for Windows: Desktop Duplication -> D3D11 NV12 -> hardware H.264/HEVC -> Luch v1 UDP"
+description = "Luch sender for Windows: Desktop Duplication -> D3D11 NV12 -> hardware H.264/HEVC/AV1 -> Luch v1 UDP"
 repository = "https://github.com/Luch-stream/luch-win"
 
 [dependencies]
@@ -20,6 +20,10 @@ base64 = "0.22"
 flate2 = "1"
 # The latency lab's QR code (latency/pattern.rs), drawn module for module as luch-latency and the receiver draw it.
 qrcode = { version = "0.14", default-features = false }
+
+[build-dependencies]
+# The receiver's decoder glue (src/win/ffdec.c), compiled against the FFmpeg headers of ffmpeg/build.sh.
+cc = "1"
 
 [target.'cfg(windows)'.dependencies]
 # Opus for the sound (win/sound.rs): libopus built from its bundled source with CMake, linked in statically.
