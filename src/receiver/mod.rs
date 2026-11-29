@@ -1,0 +1,923 @@
+//! This PC as a Luch receiver, the way the Android TV app is one (its ControlServer and MirrorSession): the plain
+//! control port for older senders, each connection asked about with Allow; the TLS port, where a sender pairs once
+//! with the code this PC shows and is let in by itself afterwards (PROTOCOL.md 3, 3a); `start` answered with the
+//! UDP ports and, over TLS, the session's media key (4); one session at a time. What the person sees and hears (the
+//! questions, the picture, the sound) is the platform's: `Host`. Everything here is plain sockets, so it is tested
+//! against this crate's own sender (control.rs, tx.rs) off Windows too.
+
+pub mod gate;
+pub mod media;
+
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use luch_proto::{VERSION, VERSION_TLS};
+use serde_json::{json, Value};
+
+use crate::control::{Reader, Stream};
+use crate::pair::{self, Failed, Fingerprint, Lines};
+use crate::tx::Seal;
+use gate::{Gate, Verdict};
+pub use media::{AudioOut, Counts, VideoOut};
+
+pub const TLS_PORT: u16 = 47802;
+/// What anyone may send before being let in (paired over TLS, or allowed on this PC).
+const FREE: [&str; 5] = ["hello", "ping", "pong", "bye", "error"];
+/// A hello must come this soon after the connection.
+const HELLO_WAIT: Duration = Duration::from_secs(10);
+/// Pinged after this long without a line; closed after IDLE.
+const PING: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(30);
+/// How long a question stays up, and how long the person has to type the code on the sender.
+const ASK: Duration = Duration::from_secs(60);
+const CODE: Duration = Duration::from_secs(120);
+
+/// Who this receiver is and where it listens.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// A UUID made once and kept (PROTOCOL.md 1a).
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    /// The plain control port (47800); 0 = any.
+    pub port: u16,
+    /// The TLS port (47802); 0 = any.
+    pub tls_port: u16,
+    /// The video port; the sound gets the next one. 0 = any free ports. Fixed ports are what a firewall rule can be
+    /// written for.
+    pub media_port: u16,
+    /// Where the certificate and the paired senders are kept.
+    pub dir: PathBuf,
+}
+
+/// The person's answer to a question on this PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Allow,
+    Deny,
+    /// Closed without an answer (or nobody answered).
+    Dismissed,
+}
+
+/// A question on the screen: answered at some point; taken down when dropped.
+pub trait Prompt: Send {
+    fn answer(&self) -> Option<Answer>;
+}
+
+/// What happened, for the person (a notification).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Allowed(String),
+    Paired(String),
+    Refused(String),
+    Showing { from: String, audio_only: bool },
+    Ended(String),
+}
+
+/// What a `start` asks for (PROTOCOL.md 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Start {
+    pub audio_only: bool,
+    /// "video/avc" or "video/hevc"; empty for sound only.
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub audio: Option<AudioFormat>,
+    /// The sender's name, for the window's title.
+    pub from: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFormat {
+    pub rate: u32,
+    pub channels: u16,
+    pub frame_ms: u32,
+}
+
+/// The platform's half: what the welcome says this PC can do, the questions, the picture and the sound.
+pub trait Host: Send + Sync + 'static {
+    /// Fields merged into the welcome: `decoders`, `max`, `hw` (PROTOCOL.md 5).
+    fn caps(&self) -> Value;
+    /// "<who> wants to show its screen here (not encrypted)": Allow or Deny.
+    fn ask_allow(&self, who: &str) -> Box<dyn Prompt>;
+    /// The pairing code, with Deny.
+    fn show_code(&self, who: &str, code: &str) -> Box<dyn Prompt>;
+    /// The picture of a session, made on the session's video thread (which then uses it).
+    fn video(&self, s: &Start) -> Result<Box<dyn VideoOut>, String>;
+    /// The sound of a session, made on its audio thread.
+    fn audio(&self, s: &Start) -> Result<Box<dyn AudioOut>, String>;
+    /// What the sender says plays (PROTOCOL.md 4d).
+    fn now_playing(&self, _v: &Value) {}
+    fn event(&self, e: Event) {
+        eprintln!("[luch-win] {e:?}");
+    }
+}
+
+/// `start` as this receiver takes it; `decoders` are the MIME types it decodes.
+pub fn parse_start(v: &Value, decoders: &[String], from: &str) -> Result<Start, String> {
+    let audio = v
+        .get("audio")
+        .filter(|a| a.is_object())
+        .map(|a| AudioFormat {
+            rate: a["rate"].as_u64().unwrap_or(48_000) as u32,
+            channels: a["channels"].as_u64().unwrap_or(2) as u16,
+            frame_ms: a["frame_ms"].as_u64().unwrap_or(5) as u32,
+        });
+    if let Some(a) = audio {
+        let codec = v["audio"]["codec"].as_str().unwrap_or("audio/opus");
+        if codec != "audio/opus" || a.rate != 48_000 || !(1..=2).contains(&a.channels) {
+            return Err(format!(
+                "sound {codec} at {} Hz, {} channels: only Opus at 48 kHz, mono or stereo",
+                a.rate, a.channels
+            ));
+        }
+    }
+    match v["mode"].as_str().unwrap_or("mirror") {
+        "audio" => {
+            if audio.is_none() {
+                return Err("mode audio needs an audio block".into());
+            }
+            Ok(Start {
+                audio_only: true,
+                codec: String::new(),
+                width: 0,
+                height: 0,
+                fps: 0,
+                audio,
+                from: from.into(),
+            })
+        }
+        "mirror" => {
+            let video = &v["video"];
+            let codec = video["codec"].as_str().unwrap_or("video/avc").to_string();
+            if !decoders.contains(&codec) {
+                return Err(format!("no decoder for {codec} here"));
+            }
+            let dim = |k: &str, d: u64| video[k].as_u64().unwrap_or(d).clamp(16, 8192) as u32;
+            Ok(Start {
+                audio_only: false,
+                codec,
+                width: dim("width", 1920),
+                height: dim("height", 1080),
+                fps: video["fps"].as_u64().unwrap_or(60).clamp(1, 240) as u32,
+                audio,
+                from: from.into(),
+            })
+        }
+        m => Err(format!("mode {m} not supported")),
+    }
+}
+
+/// A session running: its threads stop on `stop`.
+struct Running {
+    conn: u64,
+    sender: String,
+    ctl: Stream,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    /// The media port the session does not use, held so that nothing else takes it meanwhile.
+    _spare: Vec<UdpSocket>,
+}
+
+impl Running {
+    /// Stops the session's threads; whether it was still going (not ended by the person already).
+    fn end(self) -> bool {
+        let going = !self.stop.swap(true, Ordering::Relaxed);
+        for t in self.threads {
+            let _ = t.join();
+        }
+        going
+    }
+}
+
+struct Server {
+    cfg: Config,
+    host: Arc<dyn Host>,
+    tls: Option<(Arc<rustls::ServerConfig>, Fingerprint)>,
+    port: u16,
+    tls_port: u16,
+    stop: AtomicBool,
+    session: Mutex<Option<Running>>,
+    gate: Mutex<Gate>,
+    conns: Mutex<Vec<(u64, Stream)>>,
+    next: AtomicU64,
+}
+
+/// The receiver while it runs; `stop` ends it (the session, every connection, the ports).
+pub struct Receiver {
+    srv: Arc<Server>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Receiver {
+    /// Listens on the configured ports (any free one if a port is taken, as the TV does) and serves senders on
+    /// threads of its own. Without a certificate (it could not be made) only the plain port works.
+    pub fn start(cfg: Config, host: Arc<dyn Host>) -> io::Result<Receiver> {
+        let tls = match pair::Identity::load_receiver(&cfg.dir)
+            .and_then(|id| Ok((id.server_config()?, id.fp)))
+        {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("[luch-win] no TLS port, older senders only: {e}");
+                None
+            }
+        };
+        let plain = listen(cfg.port)?;
+        let secure = match &tls {
+            Some(_) => Some(listen(cfg.tls_port)?),
+            None => None,
+        };
+        let srv = Arc::new(Server {
+            port: plain.local_addr()?.port(),
+            tls_port: match &secure {
+                Some(l) => l.local_addr()?.port(),
+                None => 0,
+            },
+            cfg,
+            host,
+            tls,
+            stop: AtomicBool::new(false),
+            session: Mutex::new(None),
+            gate: Mutex::new(Gate::default()),
+            conns: Mutex::new(Vec::new()),
+            next: AtomicU64::new(1),
+        });
+        let mut threads = Vec::new();
+        for (l, secure) in [(Some(plain), false), (secure, true)] {
+            let Some(l) = l else { continue };
+            let srv = srv.clone();
+            threads.push(std::thread::spawn(move || accept(srv, l, secure)));
+        }
+        Ok(Receiver { srv, threads })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.srv.port
+    }
+
+    pub fn tls_port(&self) -> u16 {
+        self.srv.tls_port
+    }
+
+    /// Ends the session (the sender is told), closes every connection and both ports.
+    pub fn stop(self) {
+        self.srv.stop.store(true, Ordering::Relaxed);
+        if let Some(r) = self.srv.session.lock().unwrap().take() {
+            let _ = r
+                .ctl
+                .write_line(&json!({"t": "stop", "by": "receiver", "reason": "screen_closed"}));
+            let _ = r.end();
+        }
+        for (_, c) in self.srv.conns.lock().unwrap().iter() {
+            let _ = c.write_line(&json!({"t": "bye"}));
+            c.shutdown();
+        }
+        for t in self.threads {
+            let _ = t.join();
+        }
+    }
+}
+
+fn listen(port: u16) -> io::Result<TcpListener> {
+    let any = |p| TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], p)));
+    let l = any(port).or_else(|_| any(0))?;
+    // Polled, so `stop` ends the loop without a connection to wake it.
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
+fn accept(srv: Arc<Server>, l: TcpListener, secure: bool) {
+    while !srv.stop.load(Ordering::Relaxed) {
+        match l.accept() {
+            Ok((s, _)) => {
+                let srv = srv.clone();
+                std::thread::spawn(move || {
+                    let _ = s.set_nonblocking(false);
+                    if let Err(e) = serve(&srv, s, secure) {
+                        eprintln!("[luch-win] connection: {e}");
+                    }
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                eprintln!("[luch-win] accept: {e}");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+fn bad(what: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.into())
+}
+
+/// One connection's state.
+struct Conn {
+    id: u64,
+    stream: Stream,
+    peer: IpAddr,
+    local: IpAddr,
+    /// The sender's certificate (TLS only).
+    fp: Option<Fingerprint>,
+    sender_id: String,
+    name: String,
+    /// Let in: paired over TLS, or allowed on this PC for this connection. Set from the question's thread.
+    allowed: Arc<AtomicBool>,
+    /// The connection is going: the question's thread takes its question down.
+    gone: Arc<AtomicBool>,
+}
+
+fn serve(srv: &Arc<Server>, sock: TcpStream, secure: bool) -> io::Result<()> {
+    sock.set_nodelay(true)?;
+    let peer = sock.peer_addr()?.ip();
+    let local = sock.local_addr()?.ip();
+    let (stream, fp) = if secure {
+        let (config, _) = srv.tls.as_ref().ok_or_else(|| bad("no TLS"))?;
+        // A client that never finishes the handshake does not keep a thread.
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let conn = rustls::ServerConnection::new(config.clone()).map_err(io::Error::other)?;
+        let mut tls = rustls::StreamOwned::new(conn, sock);
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock)?;
+        }
+        let fp = tls
+            .conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .map(|c| pair::fingerprint(c))
+            .ok_or_else(|| bad("the sender showed no certificate"))?;
+        (Stream::tls(Box::new(tls))?, Some(fp))
+    } else {
+        (Stream::Plain(Arc::new(sock)), None)
+    };
+    let id = srv.next.fetch_add(1, Ordering::Relaxed);
+    srv.conns.lock().unwrap().push((id, stream.clone()));
+    let mut c = Conn {
+        id,
+        stream,
+        peer,
+        local,
+        fp,
+        sender_id: String::new(),
+        name: String::new(),
+        allowed: Arc::new(AtomicBool::new(false)),
+        gone: Arc::new(AtomicBool::new(false)),
+    };
+    let mut rd = Reader::new(c.stream.clone());
+    let r = lines(srv, &mut c, &mut rd);
+    c.gone.store(true, Ordering::Relaxed);
+    srv.conns.lock().unwrap().retain(|(i, _)| *i != id);
+    // The sender went: its session goes with it.
+    let mine = {
+        let mut s = srv.session.lock().unwrap();
+        if s.as_ref().is_some_and(|r| r.conn == id) {
+            s.take()
+        } else {
+            None
+        }
+    };
+    if let Some(r) = mine {
+        if r.end() {
+            srv.host.event(Event::Ended(c.name.clone()));
+        }
+    }
+    c.stream.shutdown();
+    match r {
+        // A sender that just goes away is how a connection ends.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// The connection's lines until it ends.
+fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
+    let mut heard = Instant::now();
+    let mut said_hello = false;
+    let mut pings = 0u64;
+    loop {
+        if srv.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let v = match rd.next(Some(if said_hello { PING } else { HELLO_WAIT })) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                if !said_hello || heard.elapsed() > IDLE {
+                    return Ok(());
+                }
+                pings += 1;
+                c.stream.write_line(&json!({"t": "ping", "n": pings}))?;
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("json") => {
+                c.stream
+                    .write_line(&json!({"t": "error", "code": "bad_json"}))?;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        heard = Instant::now();
+        let t = v["t"].as_str().unwrap_or("").to_string();
+        if !FREE.contains(&t.as_str()) && !c.allowed.load(Ordering::Relaxed) {
+            c.stream
+                .write_line(&json!({"t": "error", "code": "not_allowed", "for": t,
+                "detail": "allow it on this PC first"}))?;
+            continue;
+        }
+        match t.as_str() {
+            "hello" => {
+                if said_hello {
+                    continue; // one hello per connection
+                }
+                if v["probe"] == true {
+                    // Discovery asking who is here (PROTOCOL.md 1b): answered, nothing shown, nothing kept.
+                    let mut w = welcome(srv, c.fp.is_some());
+                    w["probe"] = json!(true);
+                    c.stream.write_line(&w)?;
+                    continue;
+                }
+                said_hello = true;
+                c.sender_id = v["id"].as_str().unwrap_or("").to_string();
+                c.name = v["name"]
+                    .as_str()
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| n.chars().take(64).collect())
+                    .unwrap_or_else(|| c.peer.to_string());
+                if c.sender_id.is_empty() {
+                    c.sender_id = c.peer.to_string();
+                }
+                match c.fp {
+                    Some(fp) => {
+                        if !pair::sender_paired(&srv.cfg.dir, &fp) && !admit(srv, c, rd, &fp)? {
+                            return Ok(());
+                        }
+                        c.allowed.store(true, Ordering::Relaxed);
+                        c.stream.write_line(&welcome(srv, true))?;
+                    }
+                    None => {
+                        c.stream.write_line(&welcome(srv, false))?;
+                        ask_allow(srv, c);
+                    }
+                }
+            }
+            "ping" => c.stream.write_line(&json!({"t": "pong", "n": v["n"]}))?,
+            "pong" | "error" | "stats" | "sender_stats" => {}
+            "bye" => return Ok(()),
+            "start" => start(srv, c, &v)?,
+            "stop" => {
+                let mine = {
+                    let mut s = srv.session.lock().unwrap();
+                    if s.as_ref().is_some_and(|r| r.conn == c.id) {
+                        s.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(r) = mine {
+                    if r.end() {
+                        srv.host.event(Event::Ended(c.name.clone()));
+                    }
+                }
+            }
+            // Neither is this PC's to change from afar: its volume is its person's, and it does not go to sleep.
+            "volume" => c
+                .stream
+                .write_line(&json!({"t": "error", "code": "no_volume", "for": "volume"}))?,
+            "sleep" => c.stream.write_line(
+                &json!({"t": "error", "code": "sleep_unavailable", "for": "sleep", "sleep": "no"}),
+            )?,
+            "now_playing" => {
+                if srv
+                    .session
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|r| r.conn == c.id)
+                {
+                    srv.host.now_playing(&v);
+                }
+            }
+            _ => c
+                .stream
+                .write_line(&json!({"t": "error", "code": "unknown", "for": t}))?,
+        }
+    }
+}
+
+/// The welcome (PROTOCOL.md 3, 5): who this receiver is, what it can do; `v` 1 over TLS.
+fn welcome(srv: &Server, secure: bool) -> Value {
+    let mut w = json!({
+        "t": "welcome",
+        "v": if secure { VERSION_TLS } else { VERSION },
+        "tls_port": srv.tls_port,
+        "id": srv.cfg.id,
+        "name": srv.cfg.name,
+        "model": srv.cfg.model,
+        "decoders": [],
+        "max": "1920x1080",
+        "modes": ["mirror", "audio"],
+        "sleep": "no",
+        "bench": null,
+    });
+    if let Value::Object(more) = srv.host.caps() {
+        for (k, v) in more {
+            w[k] = v;
+        }
+    }
+    w
+}
+
+/// A plain connection is asked about on this PC (on a thread of its own, so pings go on); until Allow, everything
+/// but FREE is refused. Deny or no answer ends the connection.
+fn ask_allow(srv: &Arc<Server>, c: &Conn) {
+    let key = c.peer.to_string();
+    let verdict = srv.gate.lock().unwrap().check(&[&key], Instant::now());
+    let stream = c.stream.clone();
+    let refuse = move |why: &str| {
+        let _ = stream.write_line(&json!({"t": "error", "code": "not_allowed", "detail": why}));
+        stream.shutdown();
+    };
+    match verdict {
+        Verdict::Prompt => {}
+        Verdict::Banned(d) => {
+            return refuse(&format!(
+                "refused on this PC; try again in {} min",
+                d.as_secs().div_ceil(60)
+            ))
+        }
+        Verdict::Busy(d) => {
+            return refuse(&format!(
+                "this PC is asking about someone else; try again in {} s",
+                d.as_secs().max(1)
+            ))
+        }
+    }
+    let (srv, name, allowed, gone) = (
+        srv.clone(),
+        c.name.clone(),
+        c.allowed.clone(),
+        c.gone.clone(),
+    );
+    std::thread::spawn(move || {
+        let prompt = srv.host.ask_allow(&name);
+        let until = Instant::now() + ASK;
+        let answer = loop {
+            if gone.load(Ordering::Relaxed) || srv.stop.load(Ordering::Relaxed) {
+                break None;
+            }
+            if let Some(a) = prompt.answer() {
+                break Some(a);
+            }
+            if Instant::now() > until {
+                break Some(Answer::Dismissed);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(prompt);
+        srv.gate.lock().unwrap().ended();
+        match answer {
+            Some(Answer::Allow) => {
+                allowed.store(true, Ordering::Relaxed);
+                srv.host.event(Event::Allowed(name));
+            }
+            Some(Answer::Deny) => {
+                srv.gate.lock().unwrap().strike(&[&key], Instant::now());
+                srv.host.event(Event::Refused(name));
+                refuse("refused on this PC");
+            }
+            Some(Answer::Dismissed) => refuse("not allowed on this PC"),
+            None => {}
+        }
+    });
+}
+
+/// The pairing's lines: the sender's, with pings answered; the person's Deny on the code ends it.
+struct PairLines<'a> {
+    rd: &'a mut Reader,
+    stream: &'a Stream,
+    prompt: &'a dyn Prompt,
+    /// The first commitment comes once the person has typed the code; the rest follow at once.
+    until: Instant,
+    first: bool,
+}
+
+impl Lines for PairLines<'_> {
+    fn send(&mut self, v: &Value) -> io::Result<()> {
+        self.stream.write_line(v)
+    }
+
+    fn next(&mut self) -> io::Result<Option<Value>> {
+        if !std::mem::replace(&mut self.first, false) {
+            self.until = Instant::now() + Duration::from_secs(5);
+        }
+        loop {
+            match self.prompt.answer() {
+                Some(Answer::Deny) => return Err(io::Error::other("denied")),
+                Some(_) => return Err(io::Error::other("dismissed")),
+                None => {}
+            }
+            match self.rd.next(Some(Duration::from_millis(200))) {
+                Ok(Some(v)) if v["t"] == "ping" => {
+                    self.stream.write_line(&json!({"t": "pong", "n": v["n"]}))?
+                }
+                Ok(v) => return Ok(v),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    if Instant::now() > self.until {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// A TLS sender not paired yet: the code on this PC, the code check, the sender pinned. False: refused (and told
+/// why); the caller closes the connection.
+fn admit(srv: &Arc<Server>, c: &Conn, rd: &mut Reader, fp: &Fingerprint) -> io::Result<bool> {
+    let (addr, key) = (c.peer.to_string(), pair::hex(fp));
+    let keys = [addr.as_str(), key.as_str()];
+    let refuse = |reason: &str, retry: Option<Duration>| {
+        let mut m = json!({"t": "pair_refused", "reason": reason});
+        if let Some(d) = retry {
+            m["retry_s"] = json!(d.as_secs().max(1));
+        }
+        c.stream.write_line(&m)
+    };
+    match srv.gate.lock().unwrap().check(&keys, Instant::now()) {
+        Verdict::Prompt => {}
+        Verdict::Banned(d) => return refuse("banned", Some(d)).map(|_| false),
+        Verdict::Busy(d) => return refuse("busy", Some(d)).map(|_| false),
+    }
+    let code = pair::new_code();
+    let prompt = srv
+        .host
+        .show_code(&c.name, std::str::from_utf8(&code).unwrap_or(""));
+    let r = c
+        .stream
+        .write_line(&json!({"t": "pair", "step": "code", "digits": pair::DIGITS}))
+        .map_err(|e| Failed::Io(e.to_string()))
+        .and_then(|_| {
+            let (_, me) = srv
+                .tls
+                .as_ref()
+                .expect("a TLS connection has the TLS config");
+            pair::receiver_check(
+                &mut PairLines {
+                    rd,
+                    stream: &c.stream,
+                    prompt: &*prompt,
+                    until: Instant::now() + CODE,
+                    first: true,
+                },
+                &code,
+                fp,
+                me,
+            )
+        });
+    drop(prompt);
+    srv.gate.lock().unwrap().ended();
+    let strike = || srv.gate.lock().unwrap().strike(&keys, Instant::now());
+    match r {
+        Ok(()) => {
+            pair::pin_sender(&srv.cfg.dir, fp, &c.sender_id, &c.name)?;
+            c.stream.write_line(&json!({"t": "paired"}))?;
+            srv.host.event(Event::Paired(c.name.clone()));
+            Ok(true)
+        }
+        Err(Failed::BadSender) => {
+            strike();
+            srv.host.event(Event::Refused(c.name.clone()));
+            refuse("wrong_code", None).map(|_| false)
+        }
+        Err(Failed::Io(e)) if e == "denied" => {
+            strike();
+            srv.host.event(Event::Refused(c.name.clone()));
+            refuse("denied", None).map(|_| false)
+        }
+        Err(Failed::Io(e)) if e == "dismissed" => refuse("dismissed", None).map(|_| false),
+        Err(Failed::Io(e)) if e == "timeout" => refuse("timeout", None).map(|_| false),
+        Err(_) => Ok(false),
+    }
+}
+
+fn udp(local: IpAddr, port: u16) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(
+        Domain::for_address(SocketAddr::new(local, 0)),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    // A 4K IDR is a few hundred datagrams at once.
+    let _ = s.set_recv_buffer_size(4 << 20);
+    s.bind(&SocketAddr::new(local, port).into())?;
+    Ok(s.into())
+}
+
+/// `start`: the session's sockets on the address the sender came to, its threads, `ready`.
+fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
+    let caps = srv.host.caps();
+    let decoders: Vec<String> = caps["decoders"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let failed = |detail: String| {
+        c.stream.write_line(
+            &json!({"t": "error", "code": "start_failed", "for": "start", "detail": detail}),
+        )
+    };
+    let s = match parse_start(v, &decoders, &c.name) {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    // Who may take the screen (PROTOCOL.md 4): the computer whose show it is replaces it; another one waits.
+    let old = {
+        let mut slot = srv.session.lock().unwrap();
+        match slot.as_ref() {
+            Some(r) if r.stop.load(Ordering::Relaxed) => slot.take(), // ended by itself
+            Some(r) if r.sender == c.sender_id => slot.take(),
+            Some(_) => None,
+            None => None,
+        }
+    };
+    if let Some(r) = old {
+        if r.conn != c.id {
+            let _ = r
+                .ctl
+                .write_line(&json!({"t": "stop", "by": "receiver", "reason": "replaced"}));
+        }
+        let _ = r.end();
+    }
+    if srv.session.lock().unwrap().is_some() {
+        return c
+            .stream
+            .write_line(&json!({"t": "error", "code": "busy", "for": "start"}));
+    }
+    // Both ports always: senders take a `ready` only with both (the one not used is kept open, unused).
+    let base = srv.cfg.media_port;
+    let vsock = match udp(c.local, base) {
+        Ok(x) => x,
+        Err(e) => return failed(format!("video port: {e}")),
+    };
+    let asock = match udp(c.local, if base > 0 { base + 1 } else { 0 }) {
+        Ok(x) => x,
+        Err(e) => return failed(format!("audio port: {e}")),
+    };
+    let port = |s: &UdpSocket| s.local_addr().map(|a| a.port()).unwrap_or(0);
+    let (vport, aport) = (port(&vsock), port(&asock));
+    let mut spare = Vec::new();
+    let (vsock, asock) = match (s.audio_only, s.audio.is_some()) {
+        (true, _) => {
+            spare.push(vsock);
+            (None, Some(asock))
+        }
+        (false, true) => (Some(vsock), Some(asock)),
+        (false, false) => {
+            spare.push(asock);
+            (Some(vsock), None)
+        }
+    };
+    // Over TLS the media is sealed with a key of this session, given only in the ready.
+    let key = c.fp.map(|_| {
+        use ring::rand::SecureRandom;
+        let mut k = [0u8; 16];
+        let _ = ring::rand::SystemRandom::new().fill(&mut k);
+        k
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let counts = Arc::new(Counts::default());
+    let media = |seal: Option<Seal>| media::Media {
+        stop: stop.clone(),
+        peer: c.peer,
+        seal,
+        ctl: c.stream.clone(),
+        counts: counts.clone(),
+    };
+    let mut threads = Vec::new();
+    let mut go_video = None;
+    // The picture is made on its own thread before `ready`: a sender that gets ready can send at once.
+    if let Some(sock) = vsock {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        go_video = Some(go);
+        let (host, start, m, name) = (
+            srv.host.clone(),
+            s.clone(),
+            media(key.and_then(|k| Seal::new(&k))),
+            c.name.clone(),
+        );
+        threads.push(std::thread::spawn(move || {
+            let mut out = match host.video(&start) {
+                Ok(o) => {
+                    let _ = tx.send(Ok(()));
+                    o
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            // Its first keyframe request goes after `ready`, which a sender waits for before anything else.
+            if wait.recv().is_err() {
+                return;
+            }
+            if let Some(reason) = media::video(&sock, &m, &mut *out) {
+                // The person closed the picture: the session ends here, and the sender is told.
+                m.stop.store(true, Ordering::Relaxed);
+                let _ = m
+                    .ctl
+                    .write_line(&json!({"t": "stop", "by": "receiver", "reason": reason}));
+                host.event(Event::Ended(name));
+            }
+        }));
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                stop.store(true, Ordering::Relaxed);
+                return failed(e);
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                return failed("the picture could not be opened".into());
+            }
+        }
+    }
+    if let Some(sock) = asock {
+        let (host, start, m) = (
+            srv.host.clone(),
+            s.clone(),
+            media(key.and_then(|k| Seal::new(&k))),
+        );
+        threads.push(std::thread::spawn(move || match host.audio(&start) {
+            Ok(mut out) => media::audio(&sock, &m, &mut *out),
+            Err(e) => eprintln!("[luch-win] no sound: {e}"),
+        }));
+    }
+    {
+        let (stop, counts, ctl) = (stop.clone(), counts.clone(), c.stream.clone());
+        threads.push(std::thread::spawn(move || {
+            let mut before = (0, 0, 0, 0);
+            let mut t = Instant::now();
+            let began = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                if t.elapsed() >= Duration::from_secs(1) {
+                    t = Instant::now();
+                    let _ = ctl.write_line(&media::stats(&counts, &mut before));
+                }
+            }
+            eprintln!("[luch-win] {}", media::summary(&counts, began.elapsed()));
+        }));
+    }
+    let mut ready = json!({"t": "ready", "video_port": vport, "audio_port": aport});
+    if let Some(k) = key {
+        use base64::Engine;
+        ready["crypt"] = json!("aes-128-gcm");
+        ready["key"] = json!(base64::engine::general_purpose::STANDARD.encode(k));
+    }
+    *srv.session.lock().unwrap() = Some(Running {
+        conn: c.id,
+        sender: c.sender_id.clone(),
+        ctl: c.stream.clone(),
+        stop,
+        threads,
+        _spare: spare,
+    });
+    c.stream.write_line(&ready)?;
+    if let Some(go) = go_video {
+        let _ = go.send(());
+    }
+    if let Some(cur) = caps["hw"]["display"]["current"].as_str() {
+        c.stream
+            .write_line(&json!({"t": "display", "current": cur, "rotation": 0}))?;
+    }
+    srv.host.event(Event::Showing {
+        from: c.name.clone(),
+        audio_only: s.audio_only,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

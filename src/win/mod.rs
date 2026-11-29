@@ -1,15 +1,22 @@
 //! The Windows half: Desktop Duplication in, the D3D11 video processor to NV12, the Media Foundation hardware
-//! encoder, all on the GPU that drives the monitor; then the shared pipeline, control channel and sender.
+//! encoder, all on the GPU that drives the monitor; then the shared pipeline, control channel and sender. As a
+//! receiver (receive.rs) the other way: Media Foundation's decoder, the video processor into a window, WASAPI.
 
+pub mod announce;
 pub mod audio;
 pub mod convert;
 pub mod dda;
+pub mod decode;
 pub mod media;
 pub mod mf;
+pub mod play;
+pub mod prompt;
+pub mod receive;
 pub mod shell;
 pub mod sound;
 pub mod sys;
 pub mod tray;
+pub mod view;
 pub mod wgc;
 
 use std::net::SocketAddrV4;

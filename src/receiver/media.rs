@@ -1,0 +1,454 @@
+//! A session's media as the receiver rules of PROTOCOL.md 4 say: video shards joined into access units the moment the
+//! last one is in (luch_proto's Assembler), a sealed frame opened before anything in it counts, everything dropped
+//! after a loss until an IDR, which is asked for at once and again if none comes; one Opus packet a datagram for the
+//! sound, a gap in its sequence played as concealment. Datagrams from anywhere but the control connection's address
+//! are ignored. The decoding and the playing are the platform's (`VideoOut`, `AudioOut`).
+
+use std::io;
+use std::net::{IpAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use luch_proto::wire::{Assembler, Header, F_CONFIG, HEADER, KIND_AUDIO, KIND_VIDEO};
+use serde_json::json;
+
+use crate::control::Stream;
+use crate::tx::Seal;
+
+/// The picture of a session: decodes access units and shows them. Made and used on the session's video thread.
+pub trait VideoOut {
+    /// One access unit (Annex-B). Ok(true) when a picture came out and is on the screen; an error asks for an IDR.
+    fn frame(&mut self, au: &[u8], idr: bool) -> Result<bool, String>;
+    /// Called between datagrams, at least every 10 ms: redraws after a resize; `Some(reason)` once the person closed
+    /// the picture (`back`).
+    fn idle(&mut self) -> Option<&'static str>;
+    /// The decoder's name, for stats.
+    fn decoder(&self) -> String;
+    /// Media keys pressed on the picture since the last call: `media_key` to the sender (PROTOCOL.md 4d).
+    fn keys(&mut self) -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
+/// The sound of a session, on its audio thread.
+pub trait AudioOut {
+    /// The codec-config packet (OpusHead).
+    fn config(&mut self, head: &[u8]);
+    /// One Opus packet, or None for one that never came (packet loss concealment).
+    fn packet(&mut self, p: Option<&[u8]>);
+    /// How long the sound trails what was just handed over, in ms.
+    fn latency_ms(&self) -> u32;
+}
+
+/// What a session counts, for the `stats` line once a second.
+#[derive(Default)]
+pub struct Counts {
+    pub shown: AtomicU64,
+    pub decode_us: AtomicU64,
+    pub decoded: AtomicU64,
+    /// Sum of the sender's host latency of shown frames, in 0.1 ms.
+    pub host: AtomicU64,
+    pub lost: AtomicU32,
+    pub dropped: AtomicU32,
+    pub shown_seq: AtomicU32,
+    pub audio_latency_ms: AtomicU32,
+    pub decoder: Mutex<String>,
+}
+
+/// What the media threads of one session share.
+pub struct Media {
+    pub stop: Arc<AtomicBool>,
+    /// The control connection's address: media from anywhere else is not ours.
+    pub peer: IpAddr,
+    pub seal: Option<Seal>,
+    pub ctl: Stream,
+    pub counts: Arc<Counts>,
+}
+
+/// How long to wait for an IDR asked for before asking again: about a round trip and 100 ms (PROTOCOL.md 4).
+const KEYFRAME_AGAIN: Duration = Duration::from_millis(200);
+
+/// A datagram from `sock`, from the peer only; None on a timeout or someone else's.
+fn recv<'a>(sock: &UdpSocket, peer: IpAddr, buf: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
+    match sock.recv_from(buf) {
+        Ok((n, from)) if from.ip() == peer => Ok(Some(&buf[..n])),
+        Ok(_) => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            // ConnectionReset: Windows reports an ICMP "port unreachable" for an earlier send on the next receive.
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The video thread: until `stop` or the person closes the picture. Returns the reason the receiver ended it, if it
+/// did.
+pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'static str> {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(8)));
+    *m.counts.decoder.lock().unwrap() = out.decoder();
+    let keyframe = || {
+        let _ = m.ctl.write_line(&json!({"t": "keyframe"}));
+    };
+    // The first IDR is asked for here; the Assembler waits for it without asking.
+    keyframe();
+    let mut asked = Some(Instant::now());
+    let mut asm = Assembler::new();
+    // A frame that did not open or decode: everything waits for an IDR, as after a loss.
+    let mut need_idr = false;
+    let mut buf = vec![0u8; 2048];
+    while !m.stop.load(Ordering::Relaxed) {
+        let got = match recv(sock, m.peer, &mut buf) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("[luch-win] video socket: {e}");
+                break;
+            }
+        };
+        if let Some(d) = got {
+            if let Some((h, data)) = Header::parse(d) {
+                if h.kind == KIND_VIDEO {
+                    let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
+                    let p = asm.push(&h, data);
+                    m.counts.lost.store(asm.lost, Ordering::Relaxed);
+                    if p.want_keyframe {
+                        keyframe();
+                        asked = Some(Instant::now());
+                    }
+                    if let Some(f) = p.frame {
+                        let data = match &m.seal {
+                            Some(s) => s.open(&raw, f.data),
+                            None => Some(f.data),
+                        };
+                        match data {
+                            None => {
+                                // Not ours, or damaged: a lost frame, and an IDR is needed.
+                                m.counts.lost.fetch_add(1, Ordering::Relaxed);
+                                need_idr = true;
+                                keyframe();
+                                asked = Some(Instant::now());
+                            }
+                            Some(_) if need_idr && !f.idr => {
+                                m.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Some(au) => {
+                                need_idr = false;
+                                let t0 = Instant::now();
+                                let r = out.frame(&au, f.idr);
+                                m.counts
+                                    .decode_us
+                                    .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                m.counts.decoded.fetch_add(1, Ordering::Relaxed);
+                                match r {
+                                    Ok(true) => {
+                                        m.counts.shown.fetch_add(1, Ordering::Relaxed);
+                                        m.counts.shown_seq.store(f.seq, Ordering::Relaxed);
+                                        m.counts.host.fetch_add(f.host as u64, Ordering::Relaxed);
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        eprintln!("[luch-win] decode: {e}");
+                                        need_idr = true;
+                                        keyframe();
+                                        asked = Some(Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(reason) = out.idle() {
+            return Some(reason);
+        }
+        for k in out.keys() {
+            let _ = m.ctl.write_line(&json!({"t": "media_key", "key": k}));
+        }
+        let again = asm.retry_keyframe(KEYFRAME_AGAIN.as_millis())
+            || (need_idr && asked.is_some_and(|t| t.elapsed() > KEYFRAME_AGAIN));
+        if again {
+            keyframe();
+            asked = Some(Instant::now());
+        }
+    }
+    None
+}
+
+/// `a` is later than `b`, with the counter wrapping.
+fn later(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
+}
+
+/// At most this many lost packets in a row are concealed; a longer gap is a pause, played as nothing.
+const CONCEAL: u32 = 4;
+
+/// The audio thread: until `stop`.
+pub fn audio(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut last: Option<u32> = None;
+    let mut buf = vec![0u8; 2048];
+    while !m.stop.load(Ordering::Relaxed) {
+        let d = match recv(sock, m.peer, &mut buf) {
+            Ok(Some(d)) => d,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[luch-win] audio socket: {e}");
+                break;
+            }
+        };
+        let Some((h, rest)) = Header::parse(d) else {
+            continue;
+        };
+        // One packet a datagram (PROTOCOL.md 4, "Audio").
+        if h.kind != KIND_AUDIO || h.data_shards != 1 || h.index != 0 {
+            continue;
+        }
+        if last.is_some_and(|l| !later(h.seq, l)) {
+            continue; // repeated or late
+        }
+        let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
+        let data = rest[..rest.len().min(h.len as usize)].to_vec();
+        let Some(data) = (match &m.seal {
+            Some(s) => s.open(&raw, data),
+            None => Some(data),
+        }) else {
+            continue;
+        };
+        let gap = last
+            .map(|l| h.seq.wrapping_sub(l).wrapping_sub(1))
+            .unwrap_or(0);
+        last = Some(h.seq);
+        if h.flags & F_CONFIG != 0 {
+            out.config(&data);
+            continue;
+        }
+        if gap > 0 && gap <= CONCEAL {
+            for _ in 0..gap {
+                out.packet(None);
+            }
+        }
+        out.packet(Some(&data));
+        m.counts
+            .audio_latency_ms
+            .store(out.latency_ms(), Ordering::Relaxed);
+    }
+}
+
+/// The `stats` line of the last second (PROTOCOL.md 4), from the counts now and a second ago.
+pub fn stats(c: &Counts, before: &mut (u64, u64, u64, u64)) -> serde_json::Value {
+    let now = (
+        c.shown.load(Ordering::Relaxed),
+        c.decode_us.load(Ordering::Relaxed),
+        c.decoded.load(Ordering::Relaxed),
+        c.host.load(Ordering::Relaxed),
+    );
+    let shown = now.0 - before.0;
+    let decoded = (now.2 - before.2).max(1);
+    let decode_ms = (now.1 - before.1) as f64 / decoded as f64 / 1000.0;
+    let host_ms = (now.3 - before.3) as f64 / shown.max(1) as f64 / 10.0;
+    *before = now;
+    let round = |x: f64| (x * 10.0).round() / 10.0;
+    json!({
+        "t": "stats",
+        "decode_ms": round(decode_ms),
+        "host_ms": round(host_ms),
+        "fps": shown,
+        "lost": c.lost.load(Ordering::Relaxed),
+        "dropped": c.dropped.load(Ordering::Relaxed),
+        "shown_seq": c.shown_seq.load(Ordering::Relaxed),
+        "decoder": c.decoder.lock().unwrap().clone(),
+        "audio_latency_ms": c.audio_latency_ms.load(Ordering::Relaxed),
+        "video_hold_ms": 0,
+    })
+}
+
+/// One line for the log when a session ends.
+pub fn summary(c: &Counts, took: Duration) -> String {
+    let shown = c.shown.load(Ordering::Relaxed);
+    let decoded = c.decoded.load(Ordering::Relaxed);
+    let sound = format!(
+        "sound {} ms behind",
+        c.audio_latency_ms.load(Ordering::Relaxed)
+    );
+    if decoded == 0 {
+        return format!("session: {:.0} s, {sound}", took.as_secs_f64());
+    }
+    format!(
+        "session: {shown} pictures in {:.0} s ({:.1} fps), decode {:.2} ms on average with {}, {} lost, {} dropped, {sound}",
+        took.as_secs_f64(),
+        shown as f64 / took.as_secs_f64().max(0.001),
+        c.decode_us.load(Ordering::Relaxed) as f64 / decoded as f64 / 1000.0,
+        c.decoder.lock().unwrap(),
+        c.lost.load(Ordering::Relaxed),
+        c.dropped.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::{open_udp, Tx};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+
+    /// A control connection whose far end collects what the receiver says.
+    fn ctl() -> (Stream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (b, _) = l.accept().unwrap();
+        (Stream::Plain(Arc::new(a)), b)
+    }
+
+    fn port(s: &UdpSocket) -> SocketAddrV4 {
+        match s.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The access units shown, and whether each was an IDR.
+    type Shown = Arc<Mutex<Vec<(Vec<u8>, bool)>>>;
+
+    struct Screen {
+        got: Shown,
+        stop: Arc<AtomicBool>,
+        want: usize,
+    }
+
+    impl VideoOut for Screen {
+        fn frame(&mut self, au: &[u8], idr: bool) -> Result<bool, String> {
+            let mut g = self.got.lock().unwrap();
+            g.push((au.to_vec(), idr));
+            if g.len() == self.want {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            Ok(true)
+        }
+        fn idle(&mut self) -> Option<&'static str> {
+            None
+        }
+        fn decoder(&self) -> String {
+            "test".into()
+        }
+    }
+
+    /// Sealed frames from the sender's own Tx come out whole; a P-frame before the first IDR is not shown, and the
+    /// receiver asked for a keyframe at once.
+    #[test]
+    fn sealed_video_from_the_sender_is_shown_from_the_first_idr() {
+        let key = [3u8; 16];
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (ctl, mut far) = ctl();
+        let stop = Arc::new(AtomicBool::new(false));
+        let m = Media {
+            stop: stop.clone(),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            seal: Seal::new(&key),
+            ctl,
+            counts: Arc::default(),
+        };
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut screen = Screen {
+            got: got.clone(),
+            stop: stop.clone(),
+            want: 2,
+        };
+        let to = port(&rx);
+        let sender = std::thread::spawn(move || {
+            let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+                .sealed(Some(&key));
+            let big: Vec<u8> = (0..5000).map(|i| i as u8).collect();
+            for _ in 0..50 {
+                tx.send_frame(&[9; 100], 0, 1, 2); // before any IDR: dropped
+                tx.send_frame(&big, luch_proto::wire::F_IDR, 2, 3);
+                tx.send_frame(&[7; 300], 0, 3, 4);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert_eq!(video(&rx, &m, &mut screen), None);
+        sender.join().unwrap();
+        let g = got.lock().unwrap();
+        assert_eq!(g[0].0.len(), 5000);
+        assert!(g[0].1, "the first shown is the IDR");
+        assert_eq!(g[1], (vec![7; 300], false));
+        let mut said = [0u8; 64];
+        far.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let n = std::io::Read::read(&mut far, &mut said).unwrap();
+        assert!(std::str::from_utf8(&said[..n])
+            .unwrap()
+            .contains("keyframe"));
+        let s = stats(&m.counts, &mut (0, 0, 0, 0));
+        assert_eq!(
+            (s["fps"].as_u64(), s["decoder"].as_str()),
+            (Some(2), Some("test"))
+        );
+    }
+
+    struct Speaker {
+        got: Vec<Option<Vec<u8>>>,
+        head: Vec<u8>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl AudioOut for Speaker {
+        fn config(&mut self, head: &[u8]) {
+            self.head = head.to_vec();
+        }
+        fn packet(&mut self, p: Option<&[u8]>) {
+            self.got.push(p.map(<[u8]>::to_vec));
+            if self.got.len() >= 4 {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        fn latency_ms(&self) -> u32 {
+            20
+        }
+    }
+
+    /// The config packet first, then packets; one that never came is concealed.
+    #[test]
+    fn audio_config_packets_and_a_gap() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (ctl, _far) = ctl();
+        let stop = Arc::new(AtomicBool::new(false));
+        let m = Media {
+            stop: stop.clone(),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            seal: None,
+            ctl,
+            counts: Arc::default(),
+        };
+        let to = port(&rx);
+        let tx = open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap();
+        let send = |seq: u32, flags: u8, data: &[u8]| {
+            for (h, d) in luch_proto::wire::shards(KIND_AUDIO, flags, seq, 0, 0, data) {
+                let mut p = h.to_vec();
+                p.extend_from_slice(d);
+                tx.send(&p).unwrap();
+            }
+        };
+        send(0, F_CONFIG, &luch_proto::wire::opus_head());
+        send(1, 0, &[1]);
+        send(3, 0, &[3]); // 2 is lost
+        send(4, 0, &[4]);
+        let mut sp = Speaker {
+            got: Vec::new(),
+            head: Vec::new(),
+            stop,
+        };
+        audio(&rx, &m, &mut sp);
+        assert_eq!(&sp.head[..8], b"OpusHead");
+        assert_eq!(
+            sp.got,
+            vec![Some(vec![1]), None, Some(vec![3]), Some(vec![4])]
+        );
+        assert_eq!(m.counts.audio_latency_ms.load(Ordering::Relaxed), 20);
+    }
+}

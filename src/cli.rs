@@ -15,6 +15,8 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
+       luch-win receive [--name NAME] [--port N] [--media-port N] [--no-announce]   this PC as a receiver: another
+                                computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
   pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
@@ -27,6 +29,44 @@ pub struct Cast {
     pub files: Vec<String>,
     /// Started from Explorer's menu or Send To: no console, refusals in a message box, one selection gathered.
     pub shell: bool,
+}
+
+/// `receive`: this PC as a receiver (receiver/).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Receive {
+    /// The name senders list; the computer's name when not given.
+    pub name: Option<String>,
+    /// The plain control port (47800 when not given; TLS is on 47802).
+    pub port: Option<u16>,
+    /// Fixed UDP ports for the media (video here, sound on the next), for a firewall rule; 0 = any.
+    pub media_port: u16,
+    /// Announced in mDNS (off with --no-announce: senders then find it by sweeping the subnet, or by address).
+    pub announce: bool,
+}
+
+fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
+    let mut r = Receive {
+        announce: true,
+        ..Default::default()
+    };
+    let mut it = args.into_iter();
+    while let Some(k) = it.next() {
+        let mut v = || it.next().ok_or(format!("{k} needs a value"));
+        let port = |s: String| {
+            s.parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or(format!("{k}: not a port: {s}"))
+        };
+        match k.as_str() {
+            "--name" => r.name = Some(v()?).filter(|n| !n.trim().is_empty()),
+            "--port" => r.port = Some(port(v()?)?),
+            "--media-port" => r.media_port = port(v()?)?.min(65534),
+            "--no-announce" => r.announce = false,
+            _ => return Err(format!("unknown option {k}\n{USAGE}")),
+        }
+    }
+    Ok(r)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +85,8 @@ pub enum Command {
     },
     /// The TV as this PC's speaker, no picture.
     Sound(Options),
+    /// This PC as a receiver, until the process is ended.
+    Receive(Receive),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -102,6 +144,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             }))
         }
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
+        Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         None => Ok(Command::Tray),
         Some("list") if args.len() == 1 => Ok(Command::List { scan: false }),
@@ -323,6 +366,30 @@ mod tests {
             command(args("sound --to 192.168.1.20")).unwrap(),
             Command::Sound(_)
         ));
+    }
+
+    #[test]
+    fn receive_and_its_options() {
+        assert_eq!(
+            command(args("receive")).unwrap(),
+            Command::Receive(Receive {
+                announce: true,
+                ..Default::default()
+            })
+        );
+        let Command::Receive(r) = command(args(
+            "receive --name Den --port 5000 --media-port 47810 --no-announce",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.name.as_deref(), Some("Den"));
+        assert_eq!(
+            (r.port, r.media_port, r.announce),
+            (Some(5000), 47810, false)
+        );
+        assert!(command(args("receive --port 0")).is_err());
+        assert!(command(args("receive --loud")).is_err());
     }
 
     #[test]

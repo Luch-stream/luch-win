@@ -1,0 +1,652 @@
+//! The picture of a session: a window of its own (full screen at first, as on a TV; F11, a double click or Esc
+//! switch), a flip-model swap chain, and the D3D11 video processor drawing the decoder's NV12 picture into it, scaled
+//! to fit with black bars, BT.709 limited range to full-range RGB. The same fixed-function block the sender converts
+//! with (convert.rs), the other way round: no shader code, every vendor has it.
+//!
+//! The window has a thread of its own that only pumps its messages, so moving or resizing it never stops the
+//! stream; the video thread decodes and presents, and takes a new size from the window when it changes.
+
+use std::collections::HashMap;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use windows::core::{w, Interface, HSTRING};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH, HBRUSH, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::decode::{Decoder, Picture};
+use crate::receiver::{Start, VideoOut};
+
+const WM_GO: u32 = WM_APP + 7;
+
+/// The one picture window (one session at a time): what its thread and the video thread share.
+static HWND_NOW: AtomicIsize = AtomicIsize::new(0);
+/// The client size, width << 32 | height.
+static SIZE: AtomicU64 = AtomicU64::new(0);
+static CLOSED: AtomicBool = AtomicBool::new(false);
+static FULL: AtomicBool = AtomicBool::new(false);
+/// Where the window was before it went full screen.
+static WINDOWED: Mutex<Option<RECT>> = Mutex::new(None);
+/// Media keys pressed on the window, for the sender.
+static KEYS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Who shows the picture: the window's title, with what plays there.
+static FROM: Mutex<String> = Mutex::new(String::new());
+
+/// What plays on the sender (PROTOCOL.md 4d), in the window's title.
+pub fn now_playing(v: &serde_json::Value) {
+    let h = HWND_NOW.load(Ordering::Relaxed);
+    if h == 0 {
+        return;
+    }
+    let what: Vec<&str> = ["artist", "title"]
+        .iter()
+        .filter_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    let mut title = format!("Luch: {}", FROM.lock().unwrap());
+    if !what.is_empty() {
+        title = format!("{title} \u{2014} {}", what.join(" \u{00b7} "));
+    }
+    // SAFETY: the window is ours; SetWindowText sends to its thread, which pumps its messages.
+    let _ = unsafe { SetWindowTextW(HWND(h as *mut _), &HSTRING::from(title)) };
+}
+
+/// The protocol's name for a WM_APPCOMMAND.
+fn media_key(cmd: u32) -> Option<&'static str> {
+    Some(match cmd {
+        14 => "play_pause",
+        46 => "play",
+        47 => "pause",
+        11 => "next",
+        12 => "previous",
+        13 => "stop",
+        49 => "seek_forward",
+        50 => "seek_back",
+        _ => return None,
+    })
+}
+
+fn client_size(hwnd: HWND) -> (u32, u32) {
+    let mut r = RECT::default();
+    // SAFETY: our window, a local out-pointer.
+    let _ = unsafe { GetClientRect(hwnd, &mut r) };
+    (
+        (r.right - r.left).max(1) as u32,
+        (r.bottom - r.top).max(1) as u32,
+    )
+}
+
+/// Full screen (a borderless window over the whole monitor, which keeps the flip model's low latency and lets other
+/// windows come on top), or back to where the window was.
+fn set_full(hwnd: HWND, on: bool) {
+    // SAFETY: Win32 calls on our own window, on its thread.
+    unsafe {
+        if on {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            *WINDOWED.lock().unwrap() = Some(r);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let m = mi.rcMonitor;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                m.left,
+                m.top,
+                m.right - m.left,
+                m.bottom - m.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        } else {
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize,
+            );
+            let r = WINDOWED.lock().unwrap().take().unwrap_or(RECT {
+                left: 100,
+                top: 100,
+                right: 1380,
+                bottom: 820,
+            });
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    FULL.store(on, Ordering::Relaxed);
+}
+
+extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let (w, h) = client_size(hwnd);
+            SIZE.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            set_full(hwnd, !FULL.load(Ordering::Relaxed));
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let k = wp.0 as u16;
+            if k == VK_F11.0 {
+                set_full(hwnd, !FULL.load(Ordering::Relaxed));
+            } else if k == VK_ESCAPE.0 && FULL.load(Ordering::Relaxed) {
+                set_full(hwnd, false);
+            } else {
+                // SAFETY: the default handling (Alt+F4 among it).
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR if FULL.load(Ordering::Relaxed) && (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            // No pointer over the picture in full screen.
+            // SAFETY: no arguments that matter.
+            unsafe { SetCursor(None) };
+            LRESULT(1)
+        }
+        WM_APPCOMMAND => {
+            // The keyboard's media keys, while the picture has the focus: for the sender's player.
+            match media_key(((lp.0 >> 16) as u32) & 0x0FFF) {
+                Some(k) => {
+                    KEYS.lock().unwrap().push(k);
+                    LRESULT(1)
+                }
+                // SAFETY: the default handling.
+                None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CLOSE => {
+            // The session ends; the video thread then takes the window down (WM_GO).
+            CLOSED.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        WM_GO => {
+            // SAFETY: our own window, on its thread.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: ends this thread's message loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: the default handling of everything else.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Opens the window on a thread of its own; its handle once it is up.
+fn open_window(
+    title: String,
+    aspect: (u32, u32),
+) -> Result<(HWND, std::thread::JoinHandle<()>), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    CLOSED.store(false, Ordering::Relaxed);
+    let t = std::thread::spawn(move || {
+        // SAFETY: a window made, run and destroyed on this thread.
+        unsafe {
+            let made = (|| -> windows::core::Result<HWND> {
+                let instance = GetModuleHandleW(None)?;
+                let class = w!("LuchView");
+                let wc = WNDCLASSW {
+                    style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(proc),
+                    hInstance: instance.into(),
+                    lpszClassName: class,
+                    hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    hIcon: LoadIconW(Some(instance.into()), windows::core::PCWSTR(1 as _))
+                        .unwrap_or_default(),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                // Windowed: two thirds of the screen, the stream's shape; then full screen at once.
+                let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                let w = sw * 2 / 3;
+                let h = (w as i64 * aspect.1.max(1) as i64 / aspect.0.max(1) as i64) as i32;
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    class,
+                    &HSTRING::from(title),
+                    WS_OVERLAPPEDWINDOW,
+                    (sw - w) / 2,
+                    (sh - h).max(0) / 2,
+                    w,
+                    h,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )?;
+                Ok(hwnd)
+            })();
+            let hwnd = match made {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("window: {e}")));
+                    return;
+                }
+            };
+            HWND_NOW.store(hwnd.0 as isize, Ordering::Relaxed);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            set_full(hwnd, true);
+            let _ = SetForegroundWindow(hwnd);
+            let (w, h) = client_size(hwnd);
+            SIZE.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
+            let _ = tx.send(Ok(hwnd.0 as isize));
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            HWND_NOW.store(0, Ordering::Relaxed);
+        }
+    });
+    match rx.recv() {
+        Ok(Ok(h)) => Ok((HWND(h as *mut _), t)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("the window's thread ended".into()),
+    }
+}
+
+/// A D3D11 device for decoding and drawing: video support, and protected for Media Foundation's own threads.
+fn device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut dev = None;
+    let mut ctx = None;
+    // SAFETY: out-pointers to locals.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
+        )?;
+        let dev: ID3D11Device = dev.unwrap();
+        let _ = dev
+            .cast::<ID3D11Multithread>()?
+            .SetMultithreadProtected(true);
+        Ok((dev, ctx.unwrap()))
+    }
+}
+
+/// The video processor for one input size and one output size.
+struct Blit {
+    input: (u32, u32),
+    output: (u32, u32),
+    venum: ID3D11VideoProcessorEnumerator,
+    vp: ID3D11VideoProcessor,
+    out_view: Option<ID3D11VideoProcessorOutputView>,
+    in_views: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
+}
+
+pub struct View {
+    hwnd: HWND,
+    thread: Option<std::thread::JoinHandle<()>>,
+    dev: ID3D11Device,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    chain: IDXGISwapChain1,
+    size: (u32, u32),
+    blit: Option<Blit>,
+    dec: Decoder,
+    last: Option<Picture>,
+}
+
+impl View {
+    pub fn open(s: &Start) -> Result<View, String> {
+        *FROM.lock().unwrap() = s.from.clone();
+        KEYS.lock().unwrap().clear();
+        let (hwnd, thread) = open_window(format!("Luch: {}", s.from), (s.width, s.height))?;
+        let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
+        let made = (|| -> Result<View, String> {
+            let (dev, ctx) = device().map_err(e("D3D11CreateDevice"))?;
+            // SAFETY: COM calls on valid interfaces with valid descriptors; the window is ours.
+            unsafe {
+                let vdev: ID3D11VideoDevice = dev.cast().map_err(e("ID3D11VideoDevice"))?;
+                let vctx: ID3D11VideoContext = ctx.cast().map_err(e("ID3D11VideoContext"))?;
+                let factory: IDXGIFactory2 = dev
+                    .cast::<IDXGIDevice>()
+                    .and_then(|d| d.GetAdapter())
+                    .and_then(|a| a.GetParent())
+                    .map_err(e("IDXGIFactory2"))?;
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    ..Default::default()
+                };
+                let chain = factory
+                    .CreateSwapChainForHwnd(&dev, hwnd, &desc, None, None)
+                    .map_err(e("CreateSwapChainForHwnd"))?;
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                let dec = Decoder::new(&dev, &s.codec, s.width, s.height)?;
+                Ok(View {
+                    hwnd,
+                    thread: None,
+                    dev,
+                    vdev,
+                    vctx,
+                    chain,
+                    size: (0, 0),
+                    blit: None,
+                    dec,
+                    last: None,
+                })
+            }
+        })();
+        match made {
+            Ok(mut v) => {
+                v.thread = Some(thread);
+                v.resize();
+                Ok(v)
+            }
+            Err(err) => {
+                // SAFETY: posting to our own window; its thread ends with it.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_GO, WPARAM(0), LPARAM(0)) };
+                let _ = thread.join();
+                Err(err)
+            }
+        }
+    }
+
+    /// The swap chain at the window's size, if it changed.
+    fn resize(&mut self) -> bool {
+        let s = SIZE.load(Ordering::Relaxed);
+        let size = (((s >> 32) as u32).max(1), (s as u32).max(1));
+        if size == self.size {
+            return false;
+        }
+        if let Some(b) = &mut self.blit {
+            b.out_view = None; // it holds the old buffer
+        }
+        // SAFETY: no view of the buffers is held any more.
+        let r = unsafe {
+            self.chain.ResizeBuffers(
+                0,
+                size.0,
+                size.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        };
+        if let Err(e) = r {
+            eprintln!("[luch-win] ResizeBuffers: {e}");
+            return false;
+        }
+        self.size = size;
+        true
+    }
+
+    /// The video processor for this picture and the window's size, made again when either changes.
+    fn blit(&mut self, input: (u32, u32)) -> windows::core::Result<&mut Blit> {
+        let output = self.size;
+        if self
+            .blit
+            .as_ref()
+            .is_none_or(|b| b.input != input || b.output != output)
+        {
+            let rate = DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            };
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: rate,
+                InputWidth: input.0,
+                InputHeight: input.1,
+                OutputFrameRate: rate,
+                OutputWidth: output.0,
+                OutputHeight: output.1,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+            // SAFETY: COM calls on valid interfaces with valid descriptors.
+            unsafe {
+                let venum = self.vdev.CreateVideoProcessorEnumerator(&content)?;
+                let vp = self.vdev.CreateVideoProcessor(&venum, 0)?;
+                if let Ok(v1) = self.vctx.cast::<ID3D11VideoContext1>() {
+                    v1.VideoProcessorSetStreamColorSpace1(
+                        &vp,
+                        0,
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    );
+                    v1.VideoProcessorSetOutputColorSpace1(
+                        &vp,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                    );
+                }
+                self.vctx
+                    .VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+                self.vctx.VideoProcessorSetStreamFrameFormat(
+                    &vp,
+                    0,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                );
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA {
+                            R: 0.0,
+                            G: 0.0,
+                            B: 0.0,
+                            A: 1.0,
+                        },
+                    },
+                };
+                self.vctx
+                    .VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
+                let (src, dst) = fit(input, output);
+                self.vctx
+                    .VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
+                self.vctx
+                    .VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
+                self.vctx.VideoProcessorSetOutputTargetRect(
+                    &vp,
+                    true,
+                    Some(&RECT {
+                        left: 0,
+                        top: 0,
+                        right: output.0 as i32,
+                        bottom: output.1 as i32,
+                    }),
+                );
+                self.blit = Some(Blit {
+                    input,
+                    output,
+                    venum,
+                    vp,
+                    out_view: None,
+                    in_views: HashMap::new(),
+                });
+            }
+        }
+        Ok(self.blit.as_mut().unwrap())
+    }
+
+    /// Draws `p` (or the last picture) and presents it.
+    fn draw(&mut self, p: Option<Picture>) -> Result<(), String> {
+        let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
+        if let Some(p) = p {
+            self.last = Some(p);
+        }
+        let Some(p) = self.last.as_ref() else {
+            return Ok(());
+        };
+        let (texture, slice, input) = (p.texture.clone(), p.slice, (p.width, p.height));
+        let (vdev, chain) = (self.vdev.clone(), self.chain.clone());
+        let vctx = self.vctx.clone();
+        let b = self.blit(input).map_err(e("video processor"))?;
+        // SAFETY: COM calls on valid interfaces; the stream's view reference is dropped by hand below.
+        unsafe {
+            if b.out_view.is_none() {
+                let back: ID3D11Texture2D = chain.GetBuffer(0).map_err(e("GetBuffer"))?;
+                let ov = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut view = None;
+                vdev.CreateVideoProcessorOutputView(&back, &b.venum, &ov, Some(&mut view))
+                    .map_err(e("output view"))?;
+                b.out_view = view;
+            }
+            let key = (texture.as_raw() as usize, slice);
+            if !b.in_views.contains_key(&key) {
+                if b.in_views.len() > 64 {
+                    b.in_views.clear(); // a decoder that made new textures (a stream change)
+                }
+                let iv = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: slice,
+                        },
+                    },
+                };
+                let mut view = None;
+                vdev.CreateVideoProcessorInputView(&texture, &b.venum, &iv, Some(&mut view))
+                    .map_err(e("input view"))?;
+                b.in_views.insert(key, view.unwrap());
+            }
+            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(Some(b.in_views[&key].clone())),
+                ..Default::default()
+            };
+            let streams = [stream];
+            let r = vctx.VideoProcessorBlt(&b.vp, b.out_view.as_ref().unwrap(), 0, &streams);
+            let [mut s] = streams;
+            ManuallyDrop::drop(&mut s.pInputSurface);
+            r.map_err(e("VideoProcessorBlt"))?;
+            // Sync interval 0: the newest picture goes to the compositor at once, none waits for a vblank here.
+            chain
+                .Present(0, DXGI_PRESENT(0))
+                .ok()
+                .map_err(e("Present"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The picture's visible part, and where it goes in the window: as large as fits, centred, the rest black.
+fn fit(input: (u32, u32), output: (u32, u32)) -> (RECT, RECT) {
+    let src = RECT {
+        left: 0,
+        top: 0,
+        right: input.0 as i32,
+        bottom: input.1 as i32,
+    };
+    let (iw, ih, ow, oh) = (
+        input.0 as i64,
+        input.1 as i64,
+        output.0 as i64,
+        output.1 as i64,
+    );
+    let (w, h) = if iw * oh > ih * ow {
+        (ow, (ow * ih / iw.max(1)).max(1))
+    } else {
+        ((oh * iw / ih.max(1)).max(1), oh)
+    };
+    let (x, y) = ((ow - w) / 2, (oh - h) / 2);
+    let dst = RECT {
+        left: x as i32,
+        top: y as i32,
+        right: (x + w) as i32,
+        bottom: (y + h) as i32,
+    };
+    (src, dst)
+}
+
+impl VideoOut for View {
+    fn frame(&mut self, au: &[u8], idr: bool) -> Result<bool, String> {
+        self.resize();
+        match self.dec.decode(au, idr)? {
+            Some(p) => {
+                self.draw(Some(p))?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn idle(&mut self) -> Option<&'static str> {
+        if CLOSED.load(Ordering::Relaxed) {
+            return Some("back");
+        }
+        if self.resize() {
+            if let Err(e) = self.draw(None) {
+                eprintln!("[luch-win] redraw: {e}");
+            }
+        }
+        None
+    }
+
+    fn decoder(&self) -> String {
+        self.dec.name().to_string()
+    }
+
+    fn keys(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut *KEYS.lock().unwrap())
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.last = None;
+        self.blit = None;
+        // SAFETY: posting to our own window; its thread destroys it and ends.
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_GO, WPARAM(0), LPARAM(0)) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = &self.dev;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_fits_with_bars() {
+        let (_, d) = fit((1920, 1080), (1920, 1200));
+        assert_eq!((d.left, d.top, d.right, d.bottom), (0, 60, 1920, 1140));
+        let (_, d) = fit((1440, 900), (3840, 2160));
+        assert_eq!((d.left, d.top, d.right, d.bottom), (192, 0, 3648, 2160));
+    }
+}

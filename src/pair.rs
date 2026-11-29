@@ -14,7 +14,8 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde_json::{json, Value};
 
 pub const DIGITS: usize = 6;
@@ -67,14 +68,31 @@ pub struct Identity {
 
 impl Identity {
     pub fn load(dir: &Path) -> io::Result<Self> {
-        let (cert_path, key_path) = (dir.join("sender-cert.pem"), dir.join("sender-key.pem"));
+        Self::load_as(dir, "sender", "Luch sender", Vec::new())
+    }
+
+    /// This PC as a receiver (receiver/): a certificate of its own, so a sender that paired with the PC as a TV pins
+    /// a key the PC never shows as a sender. Senders do not check the name; `luch-receiver` is what they ask for.
+    pub fn load_receiver(dir: &Path) -> io::Result<Self> {
+        Self::load_as(
+            dir,
+            "receiver",
+            "Luch receiver",
+            vec!["luch-receiver".to_string()],
+        )
+    }
+
+    fn load_as(dir: &Path, role: &str, cn: &str, names: Vec<String>) -> io::Result<Self> {
+        let (cert_path, key_path) = (
+            dir.join(format!("{role}-cert.pem")),
+            dir.join(format!("{role}-key.pem")),
+        );
         if !cert_path.exists() || !key_path.exists() {
             let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
-            let mut params =
-                rcgen::CertificateParams::new(Vec::<String>::new()).map_err(io::Error::other)?;
+            let mut params = rcgen::CertificateParams::new(names).map_err(io::Error::other)?;
             params
                 .distinguished_name
-                .push(rcgen::DnType::CommonName, "Luch sender");
+                .push(rcgen::DnType::CommonName, cn);
             // Pinned, never checked for dates; far ahead so that no TLS library minds.
             params.not_after = rcgen::date_time_ymd(2055, 1, 1);
             let cert = params.self_signed(&key).map_err(io::Error::other)?;
@@ -112,6 +130,75 @@ impl Identity {
             .with_client_auth_cert(vec![self.cert.clone()], key)
             .map_err(io::Error::other)?;
         Ok((Arc::new(config), pin))
+    }
+}
+
+impl Identity {
+    /// TLS for senders coming to this PC as a receiver: this identity as the server certificate, and every sender
+    /// asked for its own (PROTOCOL.md 3a), taken whatever it is: who it is decides the pairing, not a CA.
+    pub fn server_config(&self) -> io::Result<Arc<rustls::ServerConfig>> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let key =
+            PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes()).map_err(io::Error::other)?;
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_client_cert_verifier(Arc::new(AnySender(provider)))
+            .with_single_cert(vec![self.cert.clone()], key)
+            .map_err(io::Error::other)?;
+        Ok(Arc::new(config))
+    }
+}
+
+/// A sender's certificate is whatever it made for itself; the handshake still proves it holds the key, and its
+/// fingerprint is what the receiver pairs with.
+#[derive(Debug)]
+struct AnySender(Arc<CryptoProvider>);
+
+impl ClientCertVerifier for AnySender {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -222,6 +309,71 @@ pub fn forget(dir: &Path, id: &str) -> io::Result<bool> {
     Ok(was)
 }
 
+// ---------- senders paired with this PC as a receiver ----------
+
+/// At most this many senders are paired; the least recently used one goes (PROTOCOL.md 3a).
+pub const MAX_SENDERS: usize = 20;
+
+/// senders.json: sender certificate fingerprint (hex) -> {"id", "name", "paired", "used"} (unix times).
+pub fn senders(dir: &Path) -> HashMap<String, Value> {
+    std::fs::read(dir.join("senders.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether the sender with this certificate is paired; its last use is noted.
+pub fn sender_paired(dir: &Path, fp: &Fingerprint) -> bool {
+    let mut all = senders(dir);
+    let Some(s) = all.get_mut(&hex(fp)) else {
+        return false;
+    };
+    s["used"] = json!(unix_now());
+    let _ = std::fs::write(
+        dir.join("senders.json"),
+        serde_json::to_vec_pretty(&all).unwrap_or_default(),
+    );
+    true
+}
+
+/// Pins a sender after the code check. The same `id` with a new key replaces its old key; past MAX_SENDERS the least
+/// recently used goes.
+pub fn pin_sender(dir: &Path, fp: &Fingerprint, id: &str, name: &str) -> io::Result<()> {
+    let mut all = senders(dir);
+    all.retain(|_, v| v["id"].as_str() != Some(id));
+    let now = unix_now();
+    all.insert(
+        hex(fp),
+        json!({"id": id, "name": name, "paired": now, "used": now}),
+    );
+    while all.len() > MAX_SENDERS {
+        let oldest = all
+            .iter()
+            .min_by_key(|(_, v)| v["used"].as_u64().unwrap_or(0))
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => all.remove(&k),
+            None => break,
+        };
+    }
+    std::fs::write(dir.join("senders.json"), serde_json::to_vec_pretty(&all)?)
+}
+
+/// Forgets every sender paired with this PC as a receiver: each asks for a code again.
+pub fn forget_senders(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(dir.join("senders.json")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 // ---------- the code check ----------
 
 /// SHA-256 of "luch-pair-1" | role | round | digit (ASCII) | nonce (16) | sender fp (32) | receiver fp (32): the same
@@ -265,6 +417,8 @@ pub enum Failed {
     Refused(String, u64),
     /// The receiver's opening did not match: a wrong digit on its side, or someone in between.
     BadReceiver,
+    /// This PC as the receiver: the sender's opening did not match (a wrong code typed there, or someone in between).
+    BadSender,
     /// Nobody typed the code here.
     NoCode,
     Io(String),
@@ -309,6 +463,58 @@ pub fn code_check(
         }
     }
     expect(ch, "paired", 0).map(|_| ())
+}
+
+/// A fresh code for this PC to show while a sender pairs with it.
+pub fn new_code() -> Vec<u8> {
+    let rng = ring::rand::SystemRandom::new();
+    let mut out = Vec::with_capacity(DIGITS);
+    while out.len() < DIGITS {
+        let mut b = [0u8; 1];
+        if rng.fill(&mut b).is_err() {
+            continue;
+        }
+        // 250 = 25 * 10: anything above it would make low digits likelier.
+        if b[0] < 250 {
+            out.push(b'0' + b[0] % 10);
+        }
+    }
+    out
+}
+
+/// The receiver's half of the code check, as the TV runs it: each round the sender commits, the receiver commits,
+/// the sender opens and the receiver checks it before it opens its own. `Err(Failed::BadSender)`: a wrong code (the
+/// caller answers `wrong_code`). The caller sends `paired` itself, once it has pinned the sender.
+pub fn receiver_check(
+    ch: &mut dyn Lines,
+    code: &[u8],
+    sender: &Fingerprint,
+    me: &Fingerprint,
+) -> Result<(), Failed> {
+    let rng = ring::rand::SystemRandom::new();
+    let io = |e: io::Error| Failed::Io(e.to_string());
+    for (round, &digit) in code.iter().enumerate() {
+        let theirs = expect(ch, "pair_commit", round)?;
+        let mut nonce = [0u8; NONCE];
+        rng.fill(&mut nonce)
+            .map_err(|_| Failed::Io("no randomness".into()))?;
+        let c = commitment(RECEIVER, round, digit, &nonce, sender, me);
+        ch.send(&json!({"t": "pair_commit", "round": round, "c": hex(&c)}))
+            .map_err(io)?;
+        let open = expect(ch, "pair_open", round)?;
+        let (Some(tc), Some(tn)) = (
+            theirs["c"].as_str().and_then(unhex),
+            open["n"].as_str().and_then(unhex),
+        ) else {
+            return Err(Failed::BadSender);
+        };
+        if tn.len() != NONCE || commitment(SENDER, round, digit, &tn, sender, me)[..] != tc[..] {
+            return Err(Failed::BadSender);
+        }
+        ch.send(&json!({"t": "pair_open", "round": round, "n": hex(&nonce)}))
+            .map_err(io)?;
+    }
+    Ok(())
 }
 
 /// The next message, which must be `t` (for `round`); `pair_refused` ends it with the receiver's reason.
@@ -358,6 +564,7 @@ pub fn explain(f: &Failed, tv: &str) -> String {
         Failed::BadReceiver => format!(
             "{tv} failed the code check: the code was mistyped, or another device is in between; nothing was paired"
         ),
+        Failed::BadSender => format!("{tv} typed a wrong code: nothing was paired"),
         Failed::NoCode => "no code was typed: nothing was paired".into(),
         Failed::Io(e) => format!("pairing with {tv} broke off: {e}"),
     }

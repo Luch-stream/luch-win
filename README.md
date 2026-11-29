@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/luch.svg" width="128" alt="Luch"></p>
 
-# Luch — Windows sender
+# Luch — Windows sender (and receiver)
 
 Receiver: [luch-android](https://github.com/Luch-stream/luch-android) · Other senders: [Linux](https://github.com/Luch-stream/luch-linux) · [macOS](https://github.com/Luch-stream/luch-linux/tree/main/macos)
 
@@ -32,6 +32,12 @@ Started, Luch goes into the notification area.
   more than one monitor) and *Codec* choose what the next session takes.
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
+- **_Receive on This PC_ makes the PC a receiver too**, as the TV is: another computer (a Mac, a Linux laptop,
+  another PC) finds it, shows its screen and plays its sound here, in a full-screen window (F11, a double click or
+  Esc for a window; closing it ends the showing). An unknown sender pairs with a code this PC shows, or, without
+  encryption, is let in with *Allow*. The picture is decoded by the graphics card (H.264; HEVC with Microsoft's HEVC
+  Video Extensions). The installer's firewall rule lets senders reach it; the portable `luch-win.exe` asks the
+  firewall first.
 
 From a console:
 
@@ -43,6 +49,7 @@ luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
 luch-win diag                          what the graphics cards and monitors allow
+luch-win receive [--name NAME] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
 ```
 
 ## Build

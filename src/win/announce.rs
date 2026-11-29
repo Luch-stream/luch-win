@@ -1,0 +1,131 @@
+//! This PC as a receiver in mDNS (PROTOCOL.md 1a): `_luch._tcp` with its TXT record, through Windows' own DNS-SD
+//! (DnsServiceRegister, Windows 10 1809 and later). Windows' responder already owns port 5353 and is allowed through
+//! the firewall on private networks, so answering there ourselves would mean sharing its socket and a firewall rule
+//! for this program; the system service needs neither.
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::DNS_REQUEST_PENDING;
+use windows::Win32::NetworkManagement::Dns::{
+    DnsServiceConstructInstance, DnsServiceDeRegister, DnsServiceFreeInstance, DnsServiceRegister,
+    DNS_QUERY_REQUEST_VERSION1, DNS_SERVICE_INSTANCE, DNS_SERVICE_REGISTER_REQUEST,
+};
+
+/// The registration while it lasts; dropped, the service is withdrawn (a goodbye on the network).
+pub struct Announced {
+    req: DNS_SERVICE_REGISTER_REQUEST,
+    instance: *mut DNS_SERVICE_INSTANCE,
+    /// The completion callback's sender, kept alive as long as Windows may call it.
+    _done: Box<mpsc::SyncSender<u32>>,
+}
+
+// SAFETY: the pointers are owned by this value and used only from whichever thread drops it.
+unsafe impl Send for Announced {}
+
+unsafe extern "system" fn registered(
+    status: u32,
+    ctx: *const core::ffi::c_void,
+    instance: *const DNS_SERVICE_INSTANCE,
+) {
+    // SAFETY: `ctx` is the Box<SyncSender> of `announce`, alive until DnsServiceDeRegister; the instance Windows
+    // hands back is ours to free.
+    unsafe {
+        if !ctx.is_null() {
+            let _ = (*(ctx as *const mpsc::SyncSender<u32>)).try_send(status);
+        }
+        if !instance.is_null() {
+            DnsServiceFreeInstance(instance);
+        }
+    }
+}
+
+/// The DNS label of a service instance: mDNS takes UTF-8 up to 63 bytes, dots would split it.
+fn label(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().map(|c| if c == '.' { ' ' } else { c }) {
+        if out.len() + c.len_utf8() > 63 {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Announces `_luch._tcp` on `port` with the TXT record `txt` (v, id, name, model, dec, tls). Waits a moment for
+/// Windows to say whether it took it.
+pub fn announce(name: &str, port: u16, txt: &[(&str, String)]) -> Result<Announced, String> {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows-pc".into());
+    let service = HSTRING::from(format!("{}._luch._tcp.local", label(name)));
+    let host = HSTRING::from(format!("{host}.local"));
+    let keys: Vec<HSTRING> = txt.iter().map(|(k, _)| HSTRING::from(*k)).collect();
+    let values: Vec<HSTRING> = txt.iter().map(|(_, v)| HSTRING::from(v.as_str())).collect();
+    let kp: Vec<PCWSTR> = keys.iter().map(|k| PCWSTR(k.as_ptr())).collect();
+    let vp: Vec<PCWSTR> = values.iter().map(|v| PCWSTR(v.as_ptr())).collect();
+    // SAFETY: the strings live through the call, which copies them into the instance it returns.
+    let instance = unsafe {
+        DnsServiceConstructInstance(
+            &service,
+            &host,
+            None,
+            None,
+            port,
+            0,
+            0,
+            kp.len() as u32,
+            kp.as_ptr(),
+            vp.as_ptr(),
+        )
+    };
+    if instance.is_null() {
+        return Err("DnsServiceConstructInstance failed".into());
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let done = Box::new(tx);
+    let req = DNS_SERVICE_REGISTER_REQUEST {
+        Version: DNS_QUERY_REQUEST_VERSION1.0,
+        InterfaceIndex: 0,
+        pServiceInstance: instance,
+        pRegisterCompletionCallback: Some(registered),
+        pQueryContext: &*done as *const mpsc::SyncSender<u32> as *mut _,
+        ..Default::default()
+    };
+    // SAFETY: the request and what it points to live in the returned value until it is withdrawn.
+    let r = unsafe { DnsServiceRegister(&req, None) };
+    let a = Announced {
+        req,
+        instance,
+        _done: done,
+    };
+    if r != DNS_REQUEST_PENDING as u32 {
+        return Err(format!("DnsServiceRegister: {r}"));
+    }
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(0) | Err(_) => Ok(a),
+        Ok(e) => Err(format!("DNS-SD registration failed: {e}")),
+    }
+}
+
+impl Drop for Announced {
+    fn drop(&mut self) {
+        // SAFETY: the request registered in `announce`; Windows calls back once more (freeing its copy), then the
+        // instance made for it is freed.
+        unsafe {
+            let _ = DnsServiceDeRegister(&self.req, None);
+            std::thread::sleep(Duration::from_millis(200));
+            DnsServiceFreeInstance(self.instance);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_labels_have_no_dots_and_fit() {
+        assert_eq!(label("Den PC v1.2"), "Den PC v1 2");
+        assert!(label(&"ж".repeat(100)).len() <= 63);
+    }
+}

@@ -1,0 +1,373 @@
+//! The receiver against this crate's own sender (control.rs, tx.rs) over loopback: the plain port and its Allow, the
+//! TLS port with the code check and the pin, sealed media.
+
+use super::*;
+use crate::control::{Channel, PairUi, Target};
+use crate::tx::{open_udp, Tx};
+use luch_proto::wire::{F_IDR, KIND_VIDEO};
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+/// The access units shown, and whether each was an IDR.
+type Frames = Arc<Mutex<Vec<(Vec<u8>, bool)>>>;
+
+/// The person at this PC and the screen, as a test drives them.
+#[derive(Default)]
+struct Fake {
+    /// What the next question is answered (after a moment).
+    answer: Mutex<Option<Answer>>,
+    asked: Mutex<Vec<String>>,
+    code: Arc<Mutex<Option<String>>>,
+    frames: Frames,
+    events: Mutex<Vec<Event>>,
+}
+
+struct Answered(Option<Answer>, Instant);
+
+impl Prompt for Answered {
+    fn answer(&self) -> Option<Answer> {
+        // A person takes a moment: the connection's lines go on meanwhile.
+        self.0
+            .filter(|_| self.1.elapsed() > Duration::from_millis(300))
+    }
+}
+
+struct CodeUp(Arc<Mutex<Option<String>>>);
+
+impl Prompt for CodeUp {
+    fn answer(&self) -> Option<Answer> {
+        None
+    }
+}
+
+impl Drop for CodeUp {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+struct Screen(Frames);
+
+impl VideoOut for Screen {
+    fn frame(&mut self, au: &[u8], idr: bool) -> Result<bool, String> {
+        self.0.lock().unwrap().push((au.to_vec(), idr));
+        Ok(true)
+    }
+    fn idle(&mut self) -> Option<&'static str> {
+        None
+    }
+    fn decoder(&self) -> String {
+        "test".into()
+    }
+}
+
+impl Host for Fake {
+    fn caps(&self) -> Value {
+        json!({"decoders": ["video/avc"], "max": "1920x1080",
+            "hw": {"display": {"current": "1920x1080@60"}}})
+    }
+    fn ask_allow(&self, who: &str) -> Box<dyn Prompt> {
+        self.asked.lock().unwrap().push(who.into());
+        Box::new(Answered(*self.answer.lock().unwrap(), Instant::now()))
+    }
+    fn show_code(&self, _who: &str, code: &str) -> Box<dyn Prompt> {
+        *self.code.lock().unwrap() = Some(code.into());
+        Box::new(CodeUp(self.code.clone()))
+    }
+    fn video(&self, _s: &Start) -> Result<Box<dyn VideoOut>, String> {
+        Ok(Box::new(Screen(self.frames.clone())))
+    }
+    fn audio(&self, _s: &Start) -> Result<Box<dyn AudioOut>, String> {
+        Err("no sound in tests".into())
+    }
+    fn event(&self, e: Event) {
+        self.events.lock().unwrap().push(e);
+    }
+}
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("luch-win-recv-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn receiver(tag: &str, host: Arc<Fake>) -> (Receiver, PathBuf) {
+    let dir = temp(tag);
+    let r = Receiver::start(
+        Config {
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            name: "Windows PC".into(),
+            model: "Test".into(),
+            port: 0,
+            tls_port: 0,
+            media_port: 0,
+            dir: dir.clone(),
+        },
+        host,
+    )
+    .unwrap();
+    (r, dir)
+}
+
+fn video() -> luch_proto::control::Video {
+    luch_proto::control::Video {
+        codec: "video/avc",
+        width: 1280,
+        height: 720,
+        fps: 60,
+    }
+}
+
+/// Sends an IDR and a P-frame a few times, as a sender would while the receiver asks for its keyframe.
+fn send_frames(to: SocketAddrV4, key: Option<Vec<u8>>, rounds: usize) {
+    let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+        .sealed(key.as_deref());
+    let idr: Vec<u8> = (0..4000).map(|i| i as u8).collect();
+    for _ in 0..rounds {
+        tx.send_frame(&idr, F_IDR, 0, 1);
+        tx.send_frame(&[5; 200], 0, 0, 1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for(mut what: impl FnMut() -> bool) -> bool {
+    for _ in 0..300 {
+        if what() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// An older sender on the plain port: the welcome at once with the TLS port; `start` is refused until the person
+/// allows it, then answered with ports and no key; the picture comes from the first IDR.
+#[test]
+fn a_plain_sender_is_allowed_then_shows_its_screen() {
+    let host = Arc::new(Fake::default());
+    *host.answer.lock().unwrap() = Some(Answer::Allow);
+    let (rx, dir) = receiver("plain", host.clone());
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
+    let mut ch = Channel::open(
+        to,
+        Some(Ipv4Addr::LOCALHOST),
+        "pc-1",
+        "Linux Laptop",
+        &["mirror"],
+    )
+    .unwrap();
+    assert_eq!(ch.welcome["v"], 0);
+    assert_eq!(ch.welcome["tls_port"], rx.tls_port());
+    assert_eq!(ch.welcome["decoders"], json!(["video/avc"]));
+    let mut waited = 0;
+    let ready = ch
+        .start(Some(&video()), None, false, &mut || waited += 1)
+        .unwrap();
+    assert_eq!(waited, 1, "not allowed at first");
+    assert_eq!(host.asked.lock().unwrap().as_slice(), ["Linux Laptop"]);
+    assert!(ready.key.is_none(), "nothing sealed on the plain port");
+    send_frames(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port),
+        None,
+        10,
+    );
+    assert!(wait_for(|| host.frames.lock().unwrap().len() >= 2));
+    let f = host.frames.lock().unwrap();
+    assert!(f[0].1 && f[0].0.len() == 4000);
+    assert_eq!(f[1], (vec![5; 200], false));
+    drop(f);
+    // The receiver asked for the keyframe after ready, and says its display.
+    let mut saw = Vec::new();
+    while let Ok(Some(v)) = ch.recv(Duration::from_millis(300)) {
+        saw.push(v["t"].as_str().unwrap_or("").to_string());
+        if saw.contains(&"stats".to_string()) {
+            break;
+        }
+    }
+    assert!(
+        saw.contains(&"keyframe".into()) && saw.contains(&"display".into()),
+        "{saw:?}"
+    );
+    ch.send(&json!({"t": "volume", "step": 1})).unwrap();
+    ch.send(&json!({"t": "nonsense"})).unwrap();
+    let mut errors = Vec::new();
+    while let Ok(Some(v)) = ch.recv(Duration::from_millis(500)) {
+        if v["t"] == "error" {
+            errors.push(format!(
+                "{}/{}",
+                v["code"].as_str().unwrap(),
+                v["for"].as_str().unwrap()
+            ));
+            if errors.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(errors, ["no_volume/volume", "unknown/nonsense"]);
+    ch.send(&json!({"t": "stop"})).unwrap();
+    assert!(wait_for(|| host
+        .events
+        .lock()
+        .unwrap()
+        .contains(&Event::Ended("Linux Laptop".into()))));
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_plain_sender_denied_is_told_and_closed() {
+    let host = Arc::new(Fake::default());
+    *host.answer.lock().unwrap() = Some(Answer::Deny);
+    let (rx, dir) = receiver("deny", host.clone());
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
+    let mut ch = Channel::open(to, None, "pc-2", "Stranger", &["mirror"]).unwrap();
+    let e = ch
+        .start(Some(&video()), None, false, &mut || {})
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("refused") || e.to_string().contains("closed"),
+        "{e}"
+    );
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The sender keeps its identity and pins under APPDATA, one variable for the whole process: the tests that pair
+/// take turns.
+static SENDER_HOME: Mutex<()> = Mutex::new(());
+
+/// The code typed on the sender, read off this PC's screen.
+struct Typist(Arc<Mutex<Option<String>>>, bool);
+
+impl PairUi for Typist {
+    fn asking_on_tv(&mut self, _: &str) {}
+    fn code(&mut self, _: &str) -> Option<String> {
+        let mut code = None;
+        wait_for(|| {
+            code = self.0.lock().unwrap().clone();
+            code.is_some()
+        });
+        let code = code?;
+        if self.1 {
+            // A typo in the last digit.
+            let last = code.as_bytes()[5];
+            return Some(format!(
+                "{}{}",
+                &code[..5],
+                if last == b'9' { 0 } else { last - b'0' + 1 }
+            ));
+        }
+        Some(code)
+    }
+}
+
+/// A TLS sender pairs with the code shown here, is let in by itself the next time, and its media is sealed with the
+/// session's key.
+#[test]
+fn a_sender_pairs_over_tls_and_its_media_is_sealed() {
+    let host = Arc::new(Fake::default());
+    let (rx, dir) = receiver("tls", host.clone());
+    // The sender's own pins go to a folder of this test.
+    let _turn = SENDER_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    let sender_dir = temp("tls-sender");
+    std::env::set_var("APPDATA", &sender_dir);
+    let target = Target {
+        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        tls_port: rx.tls_port(),
+        id: "00000000-0000-4000-8000-000000000001".into(),
+        name: "Windows PC".into(),
+    };
+    let mut typist = Typist(host.code.clone(), false);
+    let mut ch =
+        Channel::connect(&target, None, "pc-3", "Mac", &["mirror"], true, &mut typist).unwrap();
+    assert!(ch.is_tls());
+    assert_eq!(ch.welcome["v"], 1);
+    assert!(
+        host.code.lock().unwrap().is_none(),
+        "the code is taken down"
+    );
+    assert!(host
+        .events
+        .lock()
+        .unwrap()
+        .contains(&Event::Paired("Mac".into())));
+    let ready = ch
+        .start(Some(&video()), None, false, &mut || panic!("asked"))
+        .unwrap();
+    let key = ready.key.clone().expect("a media key over TLS");
+    assert_eq!(key.len(), 16);
+    // A frame sealed with another key is lost; the session's own is shown.
+    let vto = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port);
+    send_frames(vto, Some(vec![1; 16]), 10);
+    assert!(host.frames.lock().unwrap().is_empty());
+    // A new Tx counts from 0 again: its first 20 frames are as old as those, the rest are new.
+    send_frames(vto, Some(key), 20);
+    assert!(wait_for(|| host.frames.lock().unwrap().len() >= 2));
+    assert_eq!(host.frames.lock().unwrap()[0].0.len(), 4000);
+    drop(ch);
+    // Paired now: no code the second time.
+    let mut nobody = Typist(Arc::new(Mutex::new(None)), false);
+    let ch =
+        Channel::connect(&target, None, "pc-3", "Mac", &["mirror"], true, &mut nobody).unwrap();
+    assert_eq!(ch.welcome["v"], 1);
+    drop(ch);
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(sender_dir).unwrap();
+}
+
+#[test]
+fn a_wrong_code_pairs_nothing() {
+    let host = Arc::new(Fake::default());
+    let (rx, dir) = receiver("wrong", host.clone());
+    let _turn = SENDER_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    let sender_dir = temp("wrong-sender");
+    std::env::set_var("APPDATA", &sender_dir);
+    let target = Target {
+        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        tls_port: rx.tls_port(),
+        id: "00000000-0000-4000-8000-000000000002".into(),
+        name: "Windows PC".into(),
+    };
+    let mut typist = Typist(host.code.clone(), true);
+    let e = Channel::connect(&target, None, "pc-4", "Mac", &["mirror"], true, &mut typist)
+        .err()
+        .expect("refused");
+    assert!(e.to_string().contains("code"), "{e}");
+    assert!(pair::senders(&dir).is_empty());
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(sender_dir);
+}
+
+#[test]
+fn start_is_read_as_the_protocol_says() {
+    let dec = vec!["video/avc".to_string(), "video/hevc".to_string()];
+    let s = parse_start(
+        &json!({"t": "start", "mode": "mirror", "video": {"codec": "video/hevc", "width": 3840, "height": 2160,
+            "fps": 60}, "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5}}),
+        &dec,
+        "Mac",
+    )
+    .unwrap();
+    assert_eq!(
+        (s.codec.as_str(), s.width, s.height, s.audio_only),
+        ("video/hevc", 3840, 2160, false)
+    );
+    assert_eq!(s.audio.unwrap().frame_ms, 5);
+    let a = parse_start(
+        &json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2}}),
+        &dec,
+        "Mac",
+    )
+    .unwrap();
+    assert!(a.audio_only);
+    assert!(parse_start(&json!({"mode": "audio"}), &dec, "Mac").is_err());
+    assert!(parse_start(
+        &json!({"mode": "mirror", "video": {"codec": "video/av1"}}),
+        &dec,
+        "Mac"
+    )
+    .is_err());
+    assert!(parse_start(&json!({"mode": "photo"}), &dec, "Mac").is_err());
+}

@@ -46,6 +46,7 @@ const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_SOUND: usize = 7;
 const ID_ADD: usize = 8;
+const ID_RECEIVE: usize = 10;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
@@ -107,6 +108,8 @@ struct Words {
     code_title: &'static str,
     code_text: &'static str,
     cancel: &'static str,
+    receive: &'static str,
+    receive_failed: &'static str,
 }
 
 const EN: Words = Words {
@@ -147,6 +150,8 @@ const EN: Words = Words {
     code_title: "Pair with",
     code_text: "Type the code the TV shows:",
     cancel: "Cancel",
+    receive: "Receive on This PC",
+    receive_failed: "Could not receive on this PC",
 };
 
 const RU: Words = Words {
@@ -187,6 +192,8 @@ const RU: Words = Words {
     code_title: "Сопряжение с",
     code_text: "Введите код с экрана ТВ:",
     cancel: "Отмена",
+    receive: "Принимать на этом ПК",
+    receive_failed: "Не удалось принимать на этом ПК",
 };
 
 fn words() -> &'static Words {
@@ -215,6 +222,8 @@ struct Shared {
     watch_device: bool,
     /// This PC's sound on the TV too: on unless the person turned it off.
     no_sound: bool,
+    /// This PC as a receiver too (receive.rs), while the tray runs.
+    receive: bool,
     /// Which monitor (`--output`) and codec ("", "avc", "hevc") the next session takes.
     output: u32,
     codec: String,
@@ -265,18 +274,27 @@ fn load_settings() {
     s.no_sound = !v["sound"].as_bool().unwrap_or(true);
     s.output = v["output"].as_u64().unwrap_or(0) as u32;
     s.codec = v["codec"].as_str().unwrap_or("").to_string();
+    s.receive = v["receive"].as_bool().unwrap_or(false);
 }
 
 fn save_settings() {
-    let (watch, sound, output, codec) = {
+    let (watch, sound, output, codec, receive) = {
         let s = shared().lock().unwrap();
-        (s.watch_device, !s.no_sound, s.output, s.codec.clone())
+        (
+            s.watch_device,
+            !s.no_sound,
+            s.output,
+            s.codec.clone(),
+            s.receive,
+        )
     };
     if let Some(f) = settings_file() {
         let _ = f.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(
             f,
-            serde_json::json!({ "watch_device": watch, "sound": sound, "output": output, "codec": codec }).to_string(),
+            serde_json::json!({ "watch_device": watch, "sound": sound, "output": output, "codec": codec,
+                "receive": receive })
+            .to_string(),
         );
     }
 }
@@ -706,6 +724,13 @@ fn show_menu() {
         }
         add(menu, ID_SOUND, w.sound, sound, true);
         add(menu, ID_WATCH, w.watch, watch, true);
+        add(
+            menu,
+            ID_RECEIVE,
+            w.receive,
+            shared().lock().unwrap().receive,
+            true,
+        );
         // Installed for everyone with Windows starting it for all: shown, not changed from here.
         let for_all = autostart_for_all();
         add(
@@ -952,9 +977,19 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
                 ),
             }
         }
+        ID_RECEIVE => {
+            let on = {
+                let mut s = shared().lock().unwrap();
+                s.receive = !s.receive;
+                s.receive
+            };
+            save_settings();
+            std::thread::spawn(move || set_receiving(on));
+        }
         ID_QUIT => {
             QUITTING.store(true, Ordering::Relaxed);
             stop_session();
+            set_receiving(false);
             // SAFETY: our own window, on its thread.
             let _ = unsafe { DestroyWindow(hwnd()) };
         }
@@ -1005,6 +1040,42 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
                     }
                 }
                 _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---- this PC as a receiver ------------------------------------------------------------------------------------
+
+/// The receiver while "Receive on This PC" is on.
+fn receiving() -> &'static Mutex<Option<super::receive::Running>> {
+    static R: OnceLock<Mutex<Option<super::receive::Running>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(None))
+}
+
+/// Starts or stops this PC as a receiver; what senders do on it is said in notifications.
+fn set_receiving(on: bool) {
+    let mut r = receiving().lock().unwrap();
+    match (on, r.is_some()) {
+        (true, false) => {
+            let o = super::receive::Options {
+                announce: true,
+                ..Default::default()
+            };
+            match super::receive::start(&o, Box::new(|who, what| note(who, what, false))) {
+                Ok(run) => *r = Some(run),
+                Err(e) => {
+                    note(words().receive_failed, &e, true);
+                    shared().lock().unwrap().receive = false;
+                    drop(r);
+                    save_settings();
+                }
+            }
+        }
+        (false, true) => {
+            if let Some(run) = r.take() {
+                run.stop();
             }
         }
         _ => {}
@@ -1262,6 +1333,9 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         load_settings();
+        if shared().lock().unwrap().receive {
+            std::thread::spawn(|| set_receiving(true));
+        }
         // Started with Windows from where it was: moved since, the entry follows it.
         if autostart_for_all() {
             set_autostart(false); // started for everyone already: once is enough

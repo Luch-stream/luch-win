@@ -39,6 +39,8 @@ fn main() {
         #[cfg(windows)]
         Command::Tray => luch_win::win::tray::run(),
         #[cfg(windows)]
+        Command::Receive(o) => luch_win::win::receive::run(&o),
+        #[cfg(windows)]
         Command::Sound(o) => luch_win::win::run_sound(&o),
         #[cfg(windows)]
         Command::Tv { to, msg, answer } => luch_win::win::tv_command(to, &msg, answer).map(|v| println!("{v}")),
