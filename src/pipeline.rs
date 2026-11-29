@@ -59,6 +59,8 @@ pub struct Signals {
     pub allow_input: AtomicBool,
     /// The latency lab is wanted (PROTOCOL.md 4j): its page here and the receiver's pattern there.
     pub latency: AtomicBool,
+    /// A group's sound calibration with the microphone is wanted (PROTOCOL.md 4k); taken when it begins.
+    pub calibrate: AtomicBool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

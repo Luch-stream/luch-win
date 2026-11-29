@@ -203,7 +203,7 @@ impl ClientCertVerifier for AnySender {
 }
 
 /// The private key: only its owner may read it. On Windows %APPDATA% is the user's own already.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);

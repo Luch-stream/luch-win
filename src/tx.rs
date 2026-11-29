@@ -10,6 +10,11 @@ use luch_proto::wire::{self, HEADER, SHARD};
 /// Where datagrams go: a UDP socket, or a list in tests.
 pub trait Datagram {
     fn send(&self, b: &[u8]) -> io::Result<usize>;
+    /// One message per frame, the header and the whole frame (the web receiver's websocket, luchd's `Out::Ws`):
+    /// no shards, since the connection keeps order and loses nothing.
+    fn whole(&self) -> bool {
+        false
+    }
 }
 
 impl Datagram for UdpSocket {
@@ -174,6 +179,23 @@ impl<D: Datagram> Tx<D> {
             }
             None => data,
         };
+        if self.out.whole() {
+            let mut msg = Vec::with_capacity(HEADER + data.len());
+            msg.extend_from_slice(&wire::header(
+                self.kind,
+                flags,
+                0,
+                1,
+                seq,
+                pts_us as u32,
+                data.len() as u32,
+                host,
+            ));
+            msg[22..24].copy_from_slice(&delay);
+            msg.extend_from_slice(data);
+            let _ = self.out.send(&msg);
+            return;
+        }
         let mut pkt = Vec::with_capacity(HEADER + SHARD);
         for (i, (h, chunk)) in
             wire::shards(self.kind, flags, seq, pts_us as u32, host, data).enumerate()
@@ -316,6 +338,40 @@ mod tests {
         }
         assert_eq!(seen[0], (F_IDR | crate::sync::F_TIMELINE, 1505));
         assert_eq!(seen[1], (0, 2000));
+    }
+
+    struct Whole(std::cell::RefCell<Vec<Vec<u8>>>);
+    impl Datagram for Whole {
+        fn send(&self, b: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().push(b.to_vec());
+            Ok(b.len())
+        }
+        fn whole(&self) -> bool {
+            true
+        }
+    }
+
+    /// The web receiver's page reads one message per frame: the header, then `len` bytes of it.
+    #[test]
+    fn a_whole_frame_is_one_message() {
+        let mut tx = Tx::new(Whole(Default::default()), KIND_VIDEO);
+        let frame: Vec<u8> = (0..SHARD * 3 + 5).map(|i| i as u8).collect();
+        tx.send_frame(&frame, F_IDR, 1234, 7);
+        tx.send_frame(b"delta", 0, 1250, 7);
+        let got = tx.out.0.borrow();
+        assert_eq!(got.len(), 2);
+        let (h, data) = Header::parse(&got[0]).unwrap();
+        assert_eq!(
+            (h.kind, h.flags, h.seq, h.pts_us),
+            (KIND_VIDEO, F_IDR, 0, 1234)
+        );
+        assert_eq!(
+            u32::from_be_bytes(got[0][16..20].try_into().unwrap()) as usize,
+            frame.len()
+        );
+        assert_eq!(data, &frame[..]);
+        assert_eq!(&got[1][HEADER..], b"delta");
+        assert_eq!(Header::parse(&got[1]).unwrap().0.seq, 1);
     }
 
     struct Failing(std::cell::Cell<usize>);

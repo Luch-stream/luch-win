@@ -7,6 +7,7 @@
 //! Windows API calls.
 
 pub mod browser;
+pub mod calibrate;
 pub mod cast;
 pub mod cli;
 pub mod control;
@@ -15,6 +16,7 @@ pub mod gather;
 pub mod input;
 pub mod latency;
 pub mod link;
+pub mod logs;
 pub mod mdns;
 pub mod nowplaying;
 pub mod pace;
@@ -23,12 +25,14 @@ pub mod pipeline;
 pub mod present;
 pub mod quality;
 pub mod receiver;
+pub mod relay;
 pub mod reports;
 pub mod settings;
 pub mod shell;
 pub mod sync;
 pub mod tx;
 pub mod wake;
+pub mod web;
 
 #[cfg(windows)]
 pub mod win;

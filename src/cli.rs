@@ -15,17 +15,22 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
                                 Brave, Vivaldi, Chromium, Firefox; for this user)
        luch-win windows         the windows --window can show (handle and title)
-       luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
+       luch-win reports [--log [--keep-names]]   the TVs' problem reports: asked of the paired TVs found, then
+                                listed; --log: each paired TV's own log too, saved as a text file (addresses and
+                                names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
-       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
-                                others are its speakers unless given a role; --music: this PC's sound on all)
+                                others are its speakers unless given a role; --music: this PC's sound on all;
+                                --calibrate: once playing, each one's sound delay measured with the microphone)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
                                 presenter view in the browser here: next slide, notes, timer, laser, ink, black
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
+       luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver: https://THIS-PC:47801/
+                                in any browser on the LAN shows this screen (a new browser is allowed here)
        luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce]   this PC as a receiver: another
                                 computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
@@ -45,6 +50,48 @@ pub struct Cast {
     pub files: Vec<String>,
     /// Started from Explorer's menu or Send To: no console, refusals in a message box, one selection gathered.
     pub shell: bool,
+}
+
+/// `web`: a browser as the receiver (web/), until Ctrl-C.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Web {
+    /// 47801 when not given (luchd's and the Mac's).
+    pub port: u16,
+    /// Where to listen: every interface when not given; 127.0.0.1 keeps it to this PC.
+    pub bind: Ipv4Addr,
+    /// What each session takes (its `to` is unused).
+    pub options: Options,
+}
+
+fn web(args: impl IntoIterator<Item = String>) -> Result<Web, String> {
+    let (mut port, mut bind, mut rest) = (luch_proto::WEB_PORT, Ipv4Addr::UNSPECIFIED, Vec::new());
+    let mut it = args.into_iter();
+    while let Some(k) = it.next() {
+        match k.as_str() {
+            "--port" => {
+                let v = it.next().ok_or("--port needs a value")?;
+                port = v
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or(format!("--port: not a port: {v}"))?;
+            }
+            "--bind" => {
+                let v = it.next().ok_or("--bind needs a value")?;
+                bind = v
+                    .parse()
+                    .map_err(|_| format!("--bind: not an IPv4 address: {v}"))?;
+            }
+            "--to" => return Err("web takes no --to: the browsers come here".into()),
+            _ => rest.push(k),
+        }
+    }
+    rest.extend(["--to".to_string(), "0.0.0.0:0".to_string()]);
+    Ok(Web {
+        port,
+        bind,
+        options: parse(rest)?,
+    })
 }
 
 /// `receive`: this PC as a receiver (receiver/).
@@ -108,14 +155,20 @@ pub enum Command {
     Sound(Options),
     /// This PC as a receiver, until the process is ended.
     Receive(Receive),
+    /// A browser as the receiver (the web receiver), until the process is ended.
+    Web(Web),
     /// Turn a known TV on; with `set`, keep its MAC or its remote's Bluetooth signal (hex) for that; with no TV,
     /// the TVs known and how each can be woken.
     Wake {
         who: Option<String>,
         set: Option<(String, String)>,
     },
-    /// The TVs' problem reports (PROTOCOL.md 6).
-    Reports,
+    /// The TVs' problem reports (PROTOCOL.md 6); `--log`: their logs too (6a), addresses and names replaced unless
+    /// `--keep-names`.
+    Reports {
+        log: bool,
+        keep_names: bool,
+    },
     /// The windows `--window` can show.
     Windows,
     /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
@@ -219,9 +272,23 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         )),
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
+        Some("web") => web(args.into_iter().skip(1)).map(Command::Web),
         Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
-        Some("reports") if args.len() == 1 => Ok(Command::Reports),
+        Some("reports") => {
+            let (mut log, mut keep_names) = (false, false);
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--log" => log = true,
+                    "--keep-names" => keep_names = true,
+                    o => return Err(format!("unknown option {o}\n{USAGE}")),
+                }
+            }
+            if keep_names && !log {
+                return Err("--keep-names goes with --log".into());
+            }
+            Ok(Command::Reports { log, keep_names })
+        }
         Some("windows") if args.len() == 1 => Ok(Command::Windows),
         Some("browser") => match args.get(1).map(String::as_str) {
             Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
@@ -275,6 +342,8 @@ pub struct Group {
     pub mode: crate::sync::Mode,
     /// `--music`: this PC's sound on every member, no picture.
     pub sound_only: bool,
+    /// `--calibrate`: once it plays, the sound's delay measured with this PC's microphone (PROTOCOL.md 4k).
+    pub calibrate: bool,
     pub options: Options,
 }
 
@@ -294,10 +363,12 @@ const VALUED: [&str; 9] = [
 fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
     use crate::sync::{Mode, Role};
     let (mut members, mut rest, mut mode, mut music) = (Vec::new(), Vec::new(), None, false);
+    let mut calibrate = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--music" => music = true,
+            "--calibrate" => calibrate = true,
             "--mode" => {
                 let m = it.next().ok_or("--mode needs a value")?;
                 mode = Some(
@@ -348,6 +419,7 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
         members,
         mode,
         sound_only: music,
+        calibrate,
         options: parse(o)?,
     })
 }
@@ -611,7 +683,21 @@ mod tests {
             Command::List { scan: true }
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
-        assert_eq!(command(args("reports")).unwrap(), Command::Reports);
+        assert_eq!(
+            command(args("reports")).unwrap(),
+            Command::Reports {
+                log: false,
+                keep_names: false
+            }
+        );
+        assert_eq!(
+            command(args("reports --log --keep-names")).unwrap(),
+            Command::Reports {
+                log: true,
+                keep_names: true
+            }
+        );
+        assert!(command(args("reports --keep-names")).is_err());
         assert_eq!(command(args("windows")).unwrap(), Command::Windows);
         assert_eq!(
             command(args("browser install")).unwrap(),
@@ -677,6 +763,26 @@ mod tests {
     }
 
     #[test]
+    fn the_web_receiver_and_its_options() {
+        let Command::Web(w) = command(args("web")).unwrap() else {
+            panic!()
+        };
+        assert_eq!((w.port, w.bind), (47801, Ipv4Addr::UNSPECIFIED));
+        assert!(w.options.sound);
+        let Command::Web(w) = command(args(
+            "web --port 47811 --bind 127.0.0.1 --no-sound --quality 720p",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!((w.port, w.bind), (47811, Ipv4Addr::LOCALHOST));
+        assert!(!w.options.sound);
+        assert_eq!(w.options.quality, Some(crate::quality::Preset::Low));
+        assert!(command(args("web --to 192.168.1.2")).is_err());
+        assert!(command(args("web --bind nowhere")).is_err());
+    }
+
+    #[test]
     fn a_group_of_tvs() {
         use crate::sync::{Mode, Role};
         let Command::Group(g) = command(args(
@@ -707,7 +813,14 @@ mod tests {
             panic!()
         };
         assert!(g.sound_only && g.members.iter().all(|m| m.1 == Role::Audio));
+        assert!(!g.calibrate);
         assert_eq!(g.mode, Mode::Interactive);
+        let Command::Group(g) =
+            command(args("group --music --calibrate 192.168.1.20 192.168.1.21")).unwrap()
+        else {
+            panic!()
+        };
+        assert!(g.calibrate);
         assert!(command(args("group 192.168.1.20")).is_err());
         assert!(command(args("group 192.168.1.20 192.168.1.21=loud")).is_err());
     }

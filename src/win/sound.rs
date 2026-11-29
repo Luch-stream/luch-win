@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use super::audio::{self, CHANNELS, RATE};
-use crate::tx::{open_udp, Tx};
+use crate::tx::{open_udp, Datagram, Tx};
 
 const APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
 const SET_BITRATE: i32 = 4002;
@@ -89,7 +89,8 @@ fn head(pre_skip: u16) -> [u8; 19] {
 
 /// Every receiver the sound goes to, each with its own socket, key and D: one, or the members of a group (who may
 /// leave while it plays), by receiver id.
-pub type Sinks = Arc<Mutex<Vec<(String, Tx<UdpSocket>)>>>;
+/// A browser's websocket (web/) is one too.
+pub type Sinks<D = UdpSocket> = Arc<Mutex<Vec<(String, Tx<D>)>>>;
 
 /// Sends the sound to `to` until `stop`, on a thread of its own; frame times count from `base_us` on the QPC clock
 /// (the picture's). Fails at once if the encoder cannot be made; later failures end the sound only.
@@ -115,8 +116,8 @@ pub fn send(
 }
 
 /// `send` to every receiver in `sinks`: one capture and one encoder, each frame to all of them.
-pub fn send_many(
-    sinks: Sinks,
+pub fn send_many<D: Datagram + Send + 'static>(
+    sinks: Sinks<D>,
     qos: Option<super::sys::Qos>,
     base_us: u64,
     stop: Arc<AtomicBool>,

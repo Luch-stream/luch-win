@@ -41,7 +41,12 @@ struct Playing {
     report: Arc<Mutex<sync::Report>>,
     route: Option<String>,
     present: bool,
+    /// It plays the calibration's sweeps (`sync.probe` in its welcome).
+    probe: bool,
 }
+
+/// What the group says to its person while it plays (a calibration's outcome).
+pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Plays to `members` until `signals.stop` or until every member has left. `sound_only`: no picture captured at all
 /// (Music in Every Room). The members that cannot be reached or refuse are left out, with a note; at least one
@@ -53,6 +58,7 @@ pub fn run(
     o: &Options,
     signals: Arc<Signals>,
     ui: &mut dyn PairUi,
+    say: Say,
 ) -> Result<(), String> {
     sys::dpi_aware();
     // SAFETY: once per thread, before any COM call.
@@ -166,6 +172,8 @@ pub fn run(
     let clock_stop = Arc::new(AtomicBool::new(false));
     let mut clocks = Vec::new();
     let mut playing: Vec<Playing> = Vec::new();
+    // The members' answers to a calibration's probes, from their channels' readers.
+    let inbox = Arc::new(crate::calibrate::Inbox::default());
     for (m, mut ch) in chans {
         // The TV's own name, rather than the address a command line gave.
         let tv = ch.welcome["name"]
@@ -234,10 +242,13 @@ pub fn run(
         let report = Arc::new(Mutex::new(sync::Report::default()));
         let member_signals = Arc::new(Signals::default());
         let r = report.clone();
+        let probe = ch.welcome["sync"]["probe"] == true;
+        let (inbox, who) = (inbox.clone(), member_id.clone());
         let ctl = match ch.follow(member_signals.clone(), move |v: &Value| {
             match v["t"].as_str() {
                 Some("stats") => *r.lock().unwrap() = sync::Report::from_stats(v),
                 Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
+                Some("probe_done") | Some("error") => inbox.put(&who, v),
                 _ => {}
             }
         }) {
@@ -265,6 +276,7 @@ pub fn run(
             report,
             route: None,
             present: true,
+            probe,
         });
     }
     if playing.is_empty() {
@@ -352,6 +364,61 @@ pub fn run(
         })
     };
 
+    // A calibration with the microphone when asked for (the tray, `--calibrate`), while the group plays on.
+    let calibrator = {
+        let (playing, signals, da, clock, inbox) = (
+            playing.clone(),
+            signals.clone(),
+            da.clone(),
+            clock.clone(),
+            inbox.clone(),
+        );
+        std::thread::spawn(move || {
+            while !signals.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                if !signals.calibrate.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                let members: Vec<crate::calibrate::Member> = playing
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p.present && p.role.audio() && p.probe)
+                    .map(|p| {
+                        let ctl = p.ctl.clone();
+                        crate::calibrate::Member {
+                            id: p.id.clone(),
+                            name: p.name.clone(),
+                            send: Box::new(move |v| ctl.write_line(v).is_ok()),
+                        }
+                    })
+                    .collect();
+                say(&format!(
+                    "calibrating {} receivers with the microphone: keep the room quiet",
+                    members.len()
+                ));
+                let now = || clock.now_us().saturating_sub(base) as i64;
+                let d = || da.load(Ordering::Relaxed) as f64 / 10.0;
+                let sleep = |us: i64| std::thread::sleep(Duration::from_micros(us.max(0) as u64));
+                let g = crate::calibrate::Group {
+                    members: &members,
+                    inbox: &inbox,
+                    now_us: &now,
+                    d_ms: &d,
+                    sleep_us: &sleep,
+                };
+                let mut mic = super::calibrate::Wasapi::new(base);
+                match crate::calibrate::run(&g, &mut mic, &crate::calibrate::STANDARD) {
+                    Ok(out) => {
+                        let lines: Vec<String> = out.iter().map(|o| o.line()).collect();
+                        say(&lines.join("\n"));
+                    }
+                    Err(e) => say(&format!("calibration: {e}")),
+                }
+            }
+        })
+    };
+
     let result = match (pic, enc) {
         (Some(pic), Some(mut enc)) => {
             let open = || match first.take() {
@@ -388,6 +455,7 @@ pub fn run(
         let _ = t.join();
     }
     let _ = watcher.join();
+    let _ = calibrator.join();
     for t in clocks {
         let _ = t.join();
     }

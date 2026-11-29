@@ -1,5 +1,6 @@
-//! The little of RFC 6455 the presenter view needs: the handshake's accept key, text frames both ways, ping and
-//! close. Messages are small JSON lines; a fragmented message is joined, anything over 1 MiB ends the connection.
+//! The little of RFC 6455 the presenter view and the web receiver need: the handshake's accept key, text frames both
+//! ways, binary frames out (the web receiver's media), ping and close. Messages from the browser are small JSON
+//! lines; a fragmented message is joined, anything over 1 MiB ends the connection.
 
 use std::io::{self, Read, Write};
 
@@ -43,6 +44,21 @@ fn frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
 /// A text message from the server (unmasked).
 pub fn write_text(w: &mut impl Write, text: &str) -> io::Result<()> {
     w.write_all(&frame(1, text.as_bytes(), None))
+}
+
+/// A binary message from the server (unmasked): a media frame of the web receiver.
+pub fn write_binary(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    w.write_all(&frame(2, data, None))
+}
+
+/// The server's close frame.
+pub fn write_close(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(&frame(0x8, &[], None))
+}
+
+/// The server's frame, made (a text or binary one), for a writer that sends it later.
+pub fn server_frame(binary: bool, payload: &[u8]) -> Vec<u8> {
+    frame(if binary { 2 } else { 1 }, payload, None)
 }
 
 /// One frame: fin, opcode, payload (unmasked).
@@ -115,6 +131,12 @@ pub fn read_text<S: Read + Write>(s: &mut S) -> io::Result<Option<String>> {
 /// The browser's side, for tests: a masked text frame.
 pub fn write_client_text(w: &mut impl Write, text: &str) -> io::Result<()> {
     w.write_all(&frame(1, text.as_bytes(), Some([0x12, 0x34, 0x56, 0x78])))
+}
+
+/// The browser's side, for tests: the next frame from the server, its opcode and payload.
+pub fn read_server_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+    let (_, op, data) = read_frame(r)?;
+    Ok((op, data))
 }
 
 /// The browser's side, for tests: the next text frame from the server.

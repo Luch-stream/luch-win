@@ -54,7 +54,7 @@ fn main() {
             cli::BrowserOp::Host => luch_win::win::browser::host(),
         },
         #[cfg(windows)]
-        Command::Reports => luch_win::win::reports_command(),
+        Command::Reports { log, keep_names } => luch_win::win::reports_command(log, !keep_names),
         #[cfg(windows)]
         Command::Group(g) => luch_win::win::group_command(&g),
         #[cfg(windows)]
@@ -80,6 +80,8 @@ fn main() {
         Command::Tray => luch_win::win::tray::run(),
         #[cfg(windows)]
         Command::Receive(o) => luch_win::win::receive::run(&o),
+        #[cfg(windows)]
+        Command::Web(w) => luch_win::win::web::command(&w),
         #[cfg(windows)]
         Command::Sound(o) => luch_win::win::run_sound(&o),
         #[cfg(windows)]

@@ -13,8 +13,9 @@
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end.
 //! A failure answers {"id":n,"error":"<reason>"}.
 //!
-//! The TV fetches what it plays itself (`via: direct`); passing a stream on through this PC (`via: sender`, a page
-//! behind a VPN or a login) is not done here yet and is refused with a reason.
+//! The TV fetches what it plays itself (`via: direct`), or, for a link only this PC reaches (`via: sender`: a private
+//! address, a VPN, the page's login), from this PC, which fetches it with the page's headers and passes it on
+//! (relay.rs), HLS playlists and DASH manifests rewritten to point back here.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -159,11 +160,6 @@ pub fn media_message(url: &str, o: &Value) -> Result<Value, String> {
         // The page may only cast links, never this computer's files.
         return Err("only http and https links are cast from a browser".into());
     }
-    if o["via"] == "sender" {
-        return Err("this link is to be passed on through this PC (a private address, or the page's login), which \
-                    luch-win does not do yet: the TV can only fetch links from the internet"
-            .into());
-    }
     let start = o["start"].as_f64().unwrap_or(0.0).max(0.0);
     if let Some((id, t)) = youtube(url) {
         let start = if start > 0.0 { start } else { t };
@@ -271,6 +267,8 @@ struct Session {
     state: Value,
     /// Ended from here: the reader says nothing more.
     stopped: bool,
+    /// What passes the links on (`via: sender`); it stops with the session.
+    _relay: Option<crate::relay::Relay>,
 }
 
 /// One browser's host: the TVs it found and the casts it started.
@@ -278,6 +276,8 @@ pub struct Host<W: Write + Send + 'static> {
     out: Arc<Mutex<W>>,
     me: (String, String),
     discover: Box<dyn Fn() -> Vec<Target> + Send + Sync>,
+    /// How this PC fetches a link it passes on.
+    fetch: Arc<dyn crate::relay::Fetch>,
     known: Mutex<HashMap<String, Target>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
 }
@@ -287,11 +287,13 @@ impl<W: Write + Send + 'static> Host<W> {
         out: W,
         me: (String, String),
         discover: impl Fn() -> Vec<Target> + Send + Sync + 'static,
+        fetch: Arc<dyn crate::relay::Fetch>,
     ) -> Self {
         Host {
             out: Arc::new(Mutex::new(out)),
             me,
             discover: Box::new(discover),
+            fetch,
             known: Mutex::new(HashMap::new()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -379,7 +381,7 @@ impl<W: Write + Send + 'static> Host<W> {
                     .to_string();
                 let msg = media_message(&url, &req["options"])?;
                 let target = self.target(req)?;
-                self.cast(target, msg)
+                self.cast(target, msg, req["options"]["via"] == "sender")
             }
             "cmd" => {
                 if !req["cmd"].is_object() {
@@ -424,8 +426,9 @@ impl<W: Write + Send + 'static> Host<W> {
     }
 
     /// Plays `msg` on `target`: a connection of its own (paired: TLS; else the TV asks its person to Allow), the
-    /// message until the TV takes it, then a thread passing its media_state on to the browser.
-    fn cast(&self, target: Target, msg: Value) -> Result<Value, String> {
+    /// message until the TV takes it, then a thread passing its media_state on to the browser. `relay`: its links are
+    /// fetched by this PC and passed on from the address the TV sees it at.
+    fn cast(&self, target: Target, msg: Value, relay: bool) -> Result<Value, String> {
         let id = target.id.clone();
         // A new cast to the same TV replaces the one playing: the old connection goes.
         if let Some(old) = self.sessions.lock().unwrap().remove(&id) {
@@ -447,6 +450,14 @@ impl<W: Write + Send + 'static> Host<W> {
             let _ = ch.send(&json!({"t": "bye"}));
             return r.map(|_| json!("app"));
         }
+        let (msg, relay) = if relay {
+            let me = ch.local_ip().map_err(|e| e.to_string())?;
+            let r = crate::relay::Relay::start(me, *target.to.ip(), self.fetch.clone())
+                .map_err(|e| format!("passing the link on: {e}"))?;
+            (crate::relay::relayed(&msg, &r), Some(r))
+        } else {
+            (msg, None)
+        };
         crate::cast::shown(&mut ch, &msg, &mut |_| {})?;
         let wr = ch.writer();
         self.sessions.lock().unwrap().insert(
@@ -455,6 +466,7 @@ impl<W: Write + Send + 'static> Host<W> {
                 wr: wr.clone(),
                 state: json!({}),
                 stopped: false,
+                _relay: relay,
             },
         );
         let (out, sessions) = (self.out.clone(), self.sessions.clone());
@@ -600,7 +612,6 @@ mod tests {
             json!([{"url": "https://cdn.example/1080.mp4", "h": 1080}])
         );
         assert!(media_message("file:///C:/a.mp4", &json!({})).is_err());
-        assert!(media_message("https://192.168.1.2/a.mp4", &json!({"via": "sender"})).is_err());
     }
 
     #[test]
@@ -696,9 +707,12 @@ mod tests {
         let (t, rx) = tv();
         let out = Out::default();
         let found = t.clone();
-        let host = Host::new(out.clone(), ("pc".into(), "PC".into()), move || {
-            vec![found.clone()]
-        });
+        let host = Host::new(
+            out.clone(),
+            ("pc".into(), "PC".into()),
+            move || vec![found.clone()],
+            Arc::new(crate::relay::PlainHttp),
+        );
         let list = host.handle(&json!({"op": "receivers"})).unwrap();
         assert_eq!(list[0]["id"], "tv");
         assert_eq!(list[0]["media"], true);
@@ -746,5 +760,33 @@ mod tests {
         }
         // one for the cast, one for each media_cmd (the state asked for, the pause)
         assert_eq!(events, ["playing", "paused", "paused"]);
+    }
+
+    /// `via: sender`: the TV is given links of this PC's, the page's headers stay here.
+    #[test]
+    fn a_link_passed_on_through_this_pc() {
+        let (t, rx) = tv();
+        let found = t.clone();
+        let host = Host::new(
+            Out::default(),
+            ("pc".into(), "PC".into()),
+            move || vec![found.clone()],
+            Arc::new(crate::relay::PlainHttp),
+        );
+        host.handle(&json!({"op": "receivers"})).unwrap();
+        let cast = json!({"op": "cast", "receiver": "tv", "items": ["http://10.8.0.1/live/master.m3u8"],
+            "options": {"title": "Live", "via": "sender", "headers": {"Cookie": "s=1"}}});
+        assert_eq!(host.handle(&cast).unwrap(), "media");
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+        let got = rx.join().unwrap();
+        let m = got.iter().find(|v| v["t"] == "media").unwrap();
+        assert_eq!(m["via"], "sender");
+        let url = m["src"][0]["url"].as_str().unwrap();
+        assert!(
+            url.starts_with("http://127.0.0.1:") && url.ends_with("/master.m3u8"),
+            "{m}"
+        );
+        assert!(m.get("headers").is_none(), "{m}");
     }
 }

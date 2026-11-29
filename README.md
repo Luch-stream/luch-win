@@ -35,6 +35,9 @@ Started, Luch goes into the notification area.
   speakers) or *Screen Here, Sound There* (the picture on one TV at once, its sound on the others, waiting for it).
   Receivers that keep time (Luch for Android) play together to a few milliseconds; older ones play as soon as they
   can. *Stop Showing* stops them all; a TV that leaves by itself is dropped and the others play on.
+  While they play, *Calibrate the Sound with the Microphone* has each TV that plays sound chirp a few times in turn,
+  hears them with this PC's microphone, and sets each one's delay so that all are heard together (a soundbar's or a
+  projector's own processing included); keep the room quiet for the few seconds it takes.
 - **_Latency Lab_** (the TV's submenu while it shows the screen; `--latency`) opens a page in the browser that counts
   this screen's refreshes in Gray code under a QR code of how the stream is set up, while the TV draws its own
   pattern over the picture: film both with a phone at 240 fps and luch-linux's `luch-latency` reads glass-to-glass
@@ -56,9 +59,17 @@ Started, Luch goes into the notification area.
   off during a session, the control is taken back at once.
 - *Problem Reports from the TVs*: the crash and error reports a paired TV keeps come over with each session, or when
   asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
+  *Save the TVs' Logs* there asks each paired TV for its own Luch log and opens it as a text file, addresses and
+  names replaced (`luch-win reports --log`; `--keep-names` keeps them), for a problem report made by hand.
 - **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
   `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link only this
-  PC can reach (a private address, a login) is not passed on yet.
+  PC can reach (a private address, a VPN, the page's login) is passed on through this PC: it fetches the video with
+  the page's headers and hands it to the TV, playlists (HLS, DASH) and all.
+- **_Web Receiver_ lets any browser on the LAN show this screen** (a TV's or a phone's browser, another computer's),
+  as luchd and the Mac app do: turned on, its submenu gives the address (`https://<this PC>:47801/`, also as a QR
+  code), and the page there, with *Watch* pressed, shows this PC's screen and plays its sound (WebCodecs, H.264).
+  The certificate is this PC's own, so the browser asks once to go on; a browser not seen before shows a code and
+  this PC asks, with the same code, whether to let it in. Allowed, it is not asked again (*Forget* in the submenu).
 - *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
   TV there is).
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
@@ -80,18 +91,21 @@ luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--gu
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
         [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
 luch-win windows                       the windows --window can show
-luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
+luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
                                        several TVs in step (the first: picture and sound; the others its speakers)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win present --to IP FILE...       a PDF or photos as slides, the presenter view in the browser here
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
-luch-win reports                       the paired TVs' problem reports, asked for and listed
+luch-win reports [--log [--keep-names]]   the paired TVs' problem reports, asked for and listed; --log: their
+                                       own logs too, saved as text (addresses and names replaced)
 luch-win browser install|uninstall     the Luch browser extension's link to luch-win (Chrome, Edge, Firefox...)
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
+luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver: https://THIS-PC:47801/ in any
+                                       browser on the LAN shows this screen (a new browser is allowed here first)
 ```
 
 ## Build

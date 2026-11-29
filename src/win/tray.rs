@@ -51,11 +51,23 @@ const ID_AT_START: usize = 10;
 const ID_INPUT: usize = 11;
 const ID_REPORTS_CHECK: usize = 12;
 const ID_REPORTS_FOLDER: usize = 13;
+/// The paired TVs' own logs (PROTOCOL.md 6a), saved as text files and opened.
+const ID_REPORTS_LOG: usize = 19;
+/// While several TVs play: their sound's delay measured with the microphone.
+const ID_CALIBRATE: usize = 20;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
 const ID_RECEIVE: usize = 14;
 const ID_GROUP: usize = 15;
+/// The web receiver: on or off, its address copied, its QR code; a browser in (ID_WEB_BROWSER + its place) and an
+/// allowed one forgotten (ID_WEB_FORGET + its place).
+const ID_WEB: usize = 16;
+const ID_WEB_COPY: usize = 17;
+const ID_WEB_QR: usize = 18;
+const ID_WEB_BROWSER: usize = 700;
+const ID_WEB_FORGET: usize = 720;
+const WEB_SHOWN: usize = 20;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
@@ -152,6 +164,8 @@ struct Words {
     reports_folder: &'static str,
     reports_none: &'static str,
     reports_new: &'static str,
+    reports_log: &'static str,
+    calibrate: &'static str,
     one_window: &'static str,
     no_windows: &'static str,
     several: &'static str,
@@ -227,6 +241,8 @@ const EN: Words = Words {
     reports_folder: "Open the Folder",
     reports_none: "None kept",
     reports_new: "New problem reports",
+    reports_log: "Save the TVs' Logs (Addresses and Names Hidden)",
+    calibrate: "Calibrate the Sound with the Microphone",
     one_window: "One Window",
     no_windows: "No windows to show",
     several: "Play on Several TVs…",
@@ -322,6 +338,8 @@ const RU: Words = Words {
     reports_folder: "Открыть папку",
     reports_none: "Нет сохранённых",
     reports_new: "Новые отчёты о проблемах",
+    reports_log: "Сохранить журналы ТВ (без адресов и имён)",
+    calibrate: "Выровнять звук по микрофону",
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
     several: "Показать на нескольких ТВ…",
@@ -369,6 +387,10 @@ struct Session {
     sound_only: bool,
     /// One window alone instead of the monitor.
     window: Option<isize>,
+    /// A browser's (the web receiver), by its id, instead of a TV.
+    web: Option<String>,
+    /// Several TVs at once (it can be calibrated with the microphone).
+    group: bool,
     signals: Arc<Signals>,
 }
 
@@ -381,6 +403,8 @@ struct Shared {
     no_sound: bool,
     /// This PC as a receiver too (receive.rs), while the tray runs.
     receive: bool,
+    /// The web receiver (web.rs) while the tray runs.
+    web: bool,
     /// Which monitor (`--output`) and codec ("", "avc", "hevc") the next session takes.
     output: u32,
     codec: String,
@@ -412,6 +436,7 @@ impl Default for Shared {
             allow_input: false,
             last: None,
             receive: false,
+            web: false,
         }
     }
 }
@@ -469,6 +494,7 @@ fn load_settings() {
     s.at_start = v["mirror_at_start"].as_bool().unwrap_or(false);
     s.allow_input = v["allow_input"].as_bool().unwrap_or(false);
     s.receive = v["receive"].as_bool().unwrap_or(false);
+    s.web = v["web_receiver"].as_bool().unwrap_or(false);
     s.last = (|| {
         let l = &v["last_tv"];
         Some((
@@ -492,6 +518,7 @@ fn save_settings() {
             "mirror_at_start": s.at_start,
             "allow_input": s.allow_input,
             "receive": s.receive,
+            "web_receiver": s.web,
             "last_tv": s.last.as_ref().map(|(id, name, to)| {
                 serde_json::json!({"id": id, "name": name, "to": to.to_string()})
             }),
@@ -875,6 +902,8 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             to,
             sound_only,
             window,
+            web: None,
+            group: false,
             signals: signals.clone(),
         });
         signals
@@ -980,6 +1009,8 @@ fn start_group(list: Vec<Tv>) {
             to: lead.to,
             sound_only: plan.sound_only,
             window: None,
+            web: None,
+            group: true,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -999,6 +1030,7 @@ fn start_group(list: Vec<Tv>) {
             &o,
             signals,
             &mut TrayUi,
+            Arc::new(|text: &str| note(words().calibrate, text, false)),
         );
         shared().lock().unwrap().session = None;
         match r {
@@ -1165,6 +1197,15 @@ fn show_menu() {
         if showing.is_some() {
             add(menu, ID_STOP, w.stop, false, true);
         }
+        let group = shared()
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .is_some_and(|m| m.group);
+        if group {
+            add(menu, ID_CALIBRATE, w.calibrate, false, true);
+        }
         add(menu, ID_SEARCH, w.search, false, true);
         add(menu, ID_ADD, w.add_tv, false, true);
         add(menu, ID_GROUP, w.several, false, list.len() >= 2);
@@ -1225,6 +1266,7 @@ fn show_menu() {
             shared().lock().unwrap().receive,
             true,
         );
+        let web_browsers = web_menu(menu);
         // Installed for everyone with Windows starting it for all: shown, not changed from here.
         let for_all = autostart_for_all();
         add(
@@ -1249,6 +1291,7 @@ fn show_menu() {
             .unwrap_or_default();
         if let Ok(sub) = CreatePopupMenu() {
             add(sub, ID_REPORTS_CHECK, w.reports_check, false, true);
+            add(sub, ID_REPORTS_LOG, w.reports_log, false, true);
             separator(sub);
             if kept.is_empty() {
                 add(sub, 0, w.reports_none, false, false);
@@ -1283,6 +1326,13 @@ fn show_menu() {
         );
         let _ = PostMessageW(Some(hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        if let Some(b) = (cmd.0 as usize)
+            .checked_sub(ID_WEB_BROWSER)
+            .and_then(|i| web_browsers.get(i))
+        {
+            start_web_session(b.clone());
+            return;
+        }
         run_command(
             cmd.0 as usize,
             &list,
@@ -1527,6 +1577,11 @@ fn run_command(
         ID_STOP => {
             std::thread::spawn(stop_session);
         }
+        ID_CALIBRATE => {
+            if let Some(m) = &shared().lock().unwrap().session {
+                m.signals.calibrate.store(true, Ordering::Relaxed);
+            }
+        }
         ID_SEARCH => {
             let (lock, cv) = search_now();
             *lock.lock().unwrap() = true;
@@ -1574,6 +1629,32 @@ fn run_command(
                             }
                         } else if errors.is_empty() {
                             note(w.reports, w.reports_none, false);
+                        }
+                    }
+                    Err(e) => note(w.reports, &e, true),
+                }
+            });
+        }
+        ID_REPORTS_LOG => {
+            let tvs: Vec<crate::control::Target> = list
+                .iter()
+                .filter(|t| !t.id.is_empty())
+                .map(|t| crate::control::Target {
+                    to: t.to,
+                    tls_port: t.tls_port,
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                })
+                .collect();
+            std::thread::spawn(move || {
+                let w = words();
+                match super::fetch_logs(&tvs, true, &mut TrayUi) {
+                    Ok((files, errors)) => {
+                        if let Some(e) = errors.first() {
+                            note(w.failed, e, true);
+                        }
+                        for f in &files {
+                            super::open_path(f);
                         }
                     }
                     Err(e) => note(w.reports, &e, true),
@@ -1664,10 +1745,37 @@ fn run_command(
             save_settings();
             std::thread::spawn(move || set_receiving(on));
         }
+        ID_WEB => {
+            let on = {
+                let mut s = shared().lock().unwrap();
+                s.web = !s.web;
+                s.web
+            };
+            save_settings();
+            std::thread::spawn(move || set_web(on));
+        }
+        ID_WEB_COPY => {
+            if let Some(url) = web_address() {
+                super::web::copy(&url);
+            }
+        }
+        ID_WEB_QR => {
+            if let Some(url) = web_address() {
+                super::web::show_qr(&url);
+            }
+        }
+        id if (ID_WEB_FORGET..ID_WEB_FORGET + WEB_SHOWN).contains(&id) => {
+            if let Ok(dir) = crate::pair::config_dir() {
+                if let Some(b) = crate::web::auth::list(&dir).get(id - ID_WEB_FORGET) {
+                    let _ = crate::web::auth::forget(&dir, b["id"].as_str().unwrap_or(""));
+                }
+            }
+        }
         ID_QUIT => {
             QUITTING.store(true, Ordering::Relaxed);
             stop_session();
             set_receiving(false);
+            set_web(false);
             // SAFETY: our own window, on its thread.
             let _ = unsafe { DestroyWindow(hwnd()) };
         }
@@ -1781,6 +1889,170 @@ fn set_receiving(on: bool) {
         }
         _ => {}
     }
+}
+
+// ---- the web receiver -----------------------------------------------------------------------------------------
+
+fn web_server() -> &'static Mutex<Option<crate::web::Server>> {
+    static W: OnceLock<Mutex<Option<crate::web::Server>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(None))
+}
+
+/// The web receiver's address while it runs.
+fn web_address() -> Option<String> {
+    let port = web_server().lock().unwrap().as_ref()?.port;
+    super::web::address(port)
+}
+
+/// The tray's side of the web receiver: the question in a window, a browser let in shown the screen at once.
+struct TrayWeb;
+
+impl crate::web::Host for TrayWeb {
+    fn ask(&self, name: &str, address: &str, code: &str) -> Option<bool> {
+        super::web::ask_person(name, address, code)
+    }
+    fn arrived(&self, b: Arc<crate::web::Browser>) {
+        if b.mode != "none" {
+            start_web_session(b);
+        } else {
+            note(super::web::words().came, &b.label(), false);
+        }
+    }
+    fn gone(&self, _b: &crate::web::Browser) {}
+}
+
+fn set_web(on: bool) {
+    let mut server = web_server().lock().unwrap();
+    match (on, server.is_some()) {
+        (true, false) => match super::web::serve(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            luch_proto::WEB_PORT,
+            Arc::new(TrayWeb),
+        ) {
+            Ok(s) => *server = Some(s),
+            Err(e) => {
+                note(super::web::words().failed, &e, true);
+                shared().lock().unwrap().web = false;
+                drop(server);
+                save_settings();
+            }
+        },
+        (false, true) => {
+            if let Some(s) = server.take() {
+                s.stop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The screen in a browser let in, as a session like a TV's (Stop ends it).
+fn start_web_session(b: Arc<crate::web::Browser>) {
+    std::thread::spawn(move || {
+        stop_session();
+        let signals = Arc::new(Signals::default());
+        let name = b.label();
+        shared().lock().unwrap().session = Some(Session {
+            name: name.clone(),
+            to: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+            sound_only: false,
+            window: None,
+            web: Some(b.id.clone()),
+            group: false,
+            signals: signals.clone(),
+        });
+        note("", "", false);
+        let o = session_options(
+            &Tv {
+                name: name.clone(),
+                to: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+                id: b.id.clone(),
+                tls_port: 0,
+            },
+            None,
+        );
+        let r = super::web::run_session(&b, &o, signals);
+        shared().lock().unwrap().session = None;
+        let w = words();
+        match r {
+            Ok(()) => note(&name, w.ended, false),
+            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+        }
+    });
+}
+
+/// The Web Receiver submenu: on or off, the address to open on the TV, its QR code, the browsers in (a click shows
+/// the screen there) and the ones allowed (a click forgets one). The browsers listed, in the order of their items.
+fn web_menu(menu: HMENU) -> Vec<Arc<crate::web::Browser>> {
+    let ww = super::web::words();
+    let on = shared().lock().unwrap().web;
+    let browsers = web_server()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.browsers())
+        .unwrap_or_default();
+    let showing = shared()
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .and_then(|s| s.web.clone());
+    // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
+    unsafe {
+        let Ok(sub) = CreatePopupMenu() else {
+            return Vec::new();
+        };
+        add(sub, ID_WEB, ww.on, on, true);
+        if on {
+            separator(sub);
+            match web_address() {
+                Some(url) => {
+                    add(sub, 0, ww.open_on_tv, false, false);
+                    add(sub, 0, &url, false, false);
+                    add(sub, ID_WEB_COPY, ww.copy, false, true);
+                    add(sub, ID_WEB_QR, ww.qr, false, true);
+                }
+                None => add(sub, 0, ww.no_network, false, false),
+            }
+            if !browsers.is_empty() {
+                separator(sub);
+                for (i, b) in browsers.iter().take(WEB_SHOWN).enumerate() {
+                    let here = showing.as_deref() == Some(b.id.as_str());
+                    add(
+                        sub,
+                        ID_WEB_BROWSER + i,
+                        &format!("{} {}", ww.show_on, b.label()),
+                        here,
+                        true,
+                    );
+                }
+            }
+        }
+        let allowed = crate::pair::config_dir()
+            .map(|d| crate::web::auth::list(&d))
+            .unwrap_or_default();
+        if !allowed.is_empty() {
+            separator(sub);
+            add(sub, 0, ww.allowed, false, false);
+            for (i, b) in allowed.iter().take(WEB_SHOWN).enumerate() {
+                add(
+                    sub,
+                    ID_WEB_FORGET + i,
+                    &format!(
+                        "{} {} ({})",
+                        ww.forget,
+                        b["name"].as_str().unwrap_or("?"),
+                        b["address"].as_str().unwrap_or("")
+                    ),
+                    false,
+                    true,
+                );
+            }
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(ww.title));
+    }
+    browsers
 }
 
 // ---- the code window ------------------------------------------------------------------------------------------
@@ -2042,6 +2314,9 @@ pub fn run() -> Result<(), String> {
         load_settings();
         if shared().lock().unwrap().receive {
             std::thread::spawn(|| set_receiving(true));
+        }
+        if shared().lock().unwrap().web {
+            std::thread::spawn(|| set_web(true));
         }
         // Started with Windows from where it was: moved since, the entry follows it.
         if autostart_for_all() {
