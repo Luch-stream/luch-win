@@ -51,6 +51,8 @@ const ID_AT_START: usize = 10;
 const ID_INPUT: usize = 11;
 const ID_REPORTS_CHECK: usize = 12;
 const ID_REPORTS_FOLDER: usize = 13;
+/// The paired TVs' own logs (PROTOCOL.md 6a), saved as text files and opened.
+const ID_REPORTS_LOG: usize = 19;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -160,6 +162,7 @@ struct Words {
     reports_folder: &'static str,
     reports_none: &'static str,
     reports_new: &'static str,
+    reports_log: &'static str,
     one_window: &'static str,
     no_windows: &'static str,
     several: &'static str,
@@ -235,6 +238,7 @@ const EN: Words = Words {
     reports_folder: "Open the Folder",
     reports_none: "None kept",
     reports_new: "New problem reports",
+    reports_log: "Save the TVs' Logs (Addresses and Names Hidden)",
     one_window: "One Window",
     no_windows: "No windows to show",
     several: "Play on Several TVs…",
@@ -330,6 +334,7 @@ const RU: Words = Words {
     reports_folder: "Открыть папку",
     reports_none: "Нет сохранённых",
     reports_new: "Новые отчёты о проблемах",
+    reports_log: "Сохранить журналы ТВ (без адресов и имён)",
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
     several: "Показать на нескольких ТВ…",
@@ -1267,6 +1272,7 @@ fn show_menu() {
             .unwrap_or_default();
         if let Ok(sub) = CreatePopupMenu() {
             add(sub, ID_REPORTS_CHECK, w.reports_check, false, true);
+            add(sub, ID_REPORTS_LOG, w.reports_log, false, true);
             separator(sub);
             if kept.is_empty() {
                 add(sub, 0, w.reports_none, false, false);
@@ -1599,6 +1605,32 @@ fn run_command(
                             }
                         } else if errors.is_empty() {
                             note(w.reports, w.reports_none, false);
+                        }
+                    }
+                    Err(e) => note(w.reports, &e, true),
+                }
+            });
+        }
+        ID_REPORTS_LOG => {
+            let tvs: Vec<crate::control::Target> = list
+                .iter()
+                .filter(|t| !t.id.is_empty())
+                .map(|t| crate::control::Target {
+                    to: t.to,
+                    tls_port: t.tls_port,
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                })
+                .collect();
+            std::thread::spawn(move || {
+                let w = words();
+                match super::fetch_logs(&tvs, true, &mut TrayUi) {
+                    Ok((files, errors)) => {
+                        if let Some(e) = errors.first() {
+                            note(w.failed, e, true);
+                        }
+                        for f in &files {
+                            super::open_path(f);
                         }
                     }
                     Err(e) => note(w.reports, &e, true),

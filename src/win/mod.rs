@@ -191,8 +191,56 @@ pub fn fetch_reports(
     Ok((new, errors))
 }
 
-/// `reports`: asks the TVs found for their reports, then lists what is kept, newest first, with its text file.
-pub fn reports_command() -> Result<(), String> {
+/// The local time as file names take it: "20261128-140509".
+pub fn stamp() -> String {
+    // SAFETY: no arguments; a plain struct back.
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+/// The own logs of every TV in `tvs` this PC is paired with (PROTOCOL.md 6a), each kept as a text file with the
+/// reports; addresses and names replaced when `hide`. The files, and what went wrong on the way.
+pub fn fetch_logs(
+    tvs: &[crate::control::Target],
+    hide: bool,
+    ui: &mut dyn PairUi,
+) -> Result<(Vec<std::path::PathBuf>, Vec<String>), String> {
+    let dir = reports_dir().ok_or("no %APPDATA%")?;
+    let pins = crate::pair::config_dir().map_err(|e| e.to_string())?;
+    let paired: Vec<_> = tvs
+        .iter()
+        .filter(|t| t.tls_port > 0 && crate::pair::pinned_fp(&pins, &t.id).is_some())
+        .collect();
+    if paired.is_empty() {
+        return Err("no TV paired with this PC is on: only those hand their logs over".into());
+    }
+    let (id, name) = (sender_id(), host_name());
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let me = crate::logs::Me {
+        id: &id,
+        name: &name,
+        user: &user,
+        home: &home,
+        hide,
+    };
+    let stamp = stamp();
+    let (mut files, mut errors) = (Vec::new(), Vec::new());
+    for t in paired {
+        match crate::logs::fetch(&dir, t, &me, &stamp, ui) {
+            Ok(p) => files.push(p),
+            Err(e) => errors.push(format!("{}: {e}", t.name)),
+        }
+    }
+    Ok((files, errors))
+}
+
+/// `reports`: asks the TVs found for their reports (`log`: and their logs), then lists what is kept, newest first,
+/// with its text file.
+pub fn reports_command(log: bool, hide: bool) -> Result<(), String> {
     let tvs: Vec<crate::control::Target> = sys::find_receivers(false)
         .into_iter()
         .map(|(f, _)| crate::control::Target {
@@ -210,6 +258,19 @@ pub fn reports_command() -> Result<(), String> {
             }
         }
         Err(e) => eprintln!("{e}"),
+    }
+    if log {
+        match fetch_logs(&tvs, hide, &mut ConsoleUi) {
+            Ok((files, errors)) => {
+                for f in files {
+                    println!("log\t{}", f.display());
+                }
+                for e in errors {
+                    eprintln!("{e}");
+                }
+            }
+            Err(e) => eprintln!("{e}"),
+        }
     }
     let dir = reports_dir().ok_or("no %APPDATA%")?;
     let all = crate::reports::list(&dir);

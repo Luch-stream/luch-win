@@ -15,7 +15,9 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
                                 Brave, Vivaldi, Chromium, Firefox; for this user)
        luch-win windows         the windows --window can show (handle and title)
-       luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
+       luch-win reports [--log [--keep-names]]   the TVs' problem reports: asked of the paired TVs found, then
+                                listed; --log: each paired TV's own log too, saved as a text file (addresses and
+                                names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
        luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
@@ -160,8 +162,12 @@ pub enum Command {
         who: Option<String>,
         set: Option<(String, String)>,
     },
-    /// The TVs' problem reports (PROTOCOL.md 6).
-    Reports,
+    /// The TVs' problem reports (PROTOCOL.md 6); `--log`: their logs too (6a), addresses and names replaced unless
+    /// `--keep-names`.
+    Reports {
+        log: bool,
+        keep_names: bool,
+    },
     /// The windows `--window` can show.
     Windows,
     /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
@@ -268,7 +274,20 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("web") => web(args.into_iter().skip(1)).map(Command::Web),
         Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
-        Some("reports") if args.len() == 1 => Ok(Command::Reports),
+        Some("reports") => {
+            let (mut log, mut keep_names) = (false, false);
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--log" => log = true,
+                    "--keep-names" => keep_names = true,
+                    o => return Err(format!("unknown option {o}\n{USAGE}")),
+                }
+            }
+            if keep_names && !log {
+                return Err("--keep-names goes with --log".into());
+            }
+            Ok(Command::Reports { log, keep_names })
+        }
         Some("windows") if args.len() == 1 => Ok(Command::Windows),
         Some("browser") => match args.get(1).map(String::as_str) {
             Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
@@ -658,7 +677,21 @@ mod tests {
             Command::List { scan: true }
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
-        assert_eq!(command(args("reports")).unwrap(), Command::Reports);
+        assert_eq!(
+            command(args("reports")).unwrap(),
+            Command::Reports {
+                log: false,
+                keep_names: false
+            }
+        );
+        assert_eq!(
+            command(args("reports --log --keep-names")).unwrap(),
+            Command::Reports {
+                log: true,
+                keep_names: true
+            }
+        );
+        assert!(command(args("reports --keep-names")).is_err());
         assert_eq!(command(args("windows")).unwrap(), Command::Windows);
         assert_eq!(
             command(args("browser install")).unwrap(),

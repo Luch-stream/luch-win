@@ -56,6 +56,8 @@ Started, Luch goes into the notification area.
   off during a session, the control is taken back at once.
 - *Problem Reports from the TVs*: the crash and error reports a paired TV keeps come over with each session, or when
   asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
+  *Save the TVs' Logs* there asks each paired TV for its own Luch log and opens it as a text file, addresses and
+  names replaced (`luch-win reports --log`; `--keep-names` keeps them), for a problem report made by hand.
 - **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
   `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link only this
   PC can reach (a private address, a VPN, the page's login) is passed on through this PC: it fetches the video with
@@ -93,7 +95,8 @@ luch-win present --to IP FILE...       a PDF or photos as slides, the presenter 
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
-luch-win reports                       the paired TVs' problem reports, asked for and listed
+luch-win reports [--log [--keep-names]]   the paired TVs' problem reports, asked for and listed; --log: their
+                                       own logs too, saved as text (addresses and names replaced)
 luch-win browser install|uninstall     the Luch browser extension's link to luch-win (Chrome, Edge, Firefox...)
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow

@@ -15,6 +15,7 @@ pub mod gather;
 pub mod input;
 pub mod latency;
 pub mod link;
+pub mod logs;
 pub mod mdns;
 pub mod nowplaying;
 pub mod pace;
