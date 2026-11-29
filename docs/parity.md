@@ -34,7 +34,49 @@
 | Latency lab | ✅ | ✅ | ✅ | the TV's submenu while showing: Latency Lab; `--latency`. luchd's page (Gray-code vsync counter and the QR code of how the stream is set up, luch-latency's pattern and its golden QR test) served on 127.0.0.1 and opened in the browser; the receiver draws its own pattern (PROTOCOL 4j). `sender_stats` now go to the receiver once a second |
 | Present (presenter view, ink, black screen) | ✅ | ✅ | ✅ | the TV's submenu: Present…; `present --to IP FILE...`. A PDF (PROTOCOL 4g) or photos (4a) on the TV; luchd's presenter view (current and next slide, notes, timer, clock, laser, pens, undo, clear, B for black; clickers' keys) in the browser on 127.0.0.1 under a token, over a websocket; the slides drawn by Windows.Data.Pdf. Notes from a `.pdfpc` beside the PDF; the notes of `.pptx`/`.odp` and the PDF's own text annotations: not yet (luchd reads them) |
 | Several TVs at once (groups) | ✅ | ✅ | ✅ | tray: Play on Several TVs… (the Mac's three choices: This Screen on All TVs, Music in Every Room, Screen Here, Sound There; the TVs ticked, the picture's TV); `group IP[=role]...`. One capture and encoder, each member its own socket and key; D from the members' stats (luchd's policy and test vectors), the clock answered on each member's media socket; a member that leaves is dropped, the last one out or Stop ends it on all. Adding or removing a member while it plays, the offset slider and saved per-route offsets: not yet (route presets are sent) |
-| Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx) |
-| Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | |
-| A browser as the receiver (web receiver) | ✅ | ✅ | — | |
-| Calibrate the sound delay with the microphone | ✅ | ✅ | — | |
+| Extend the desktop to the TV | ✅ | ✅ | — | needs an indirect display driver (IddCx): not made, see below |
+| Connect directly (Wi-Fi Direct) | ✅ | ✅ | — | see below |
+| A browser as the receiver (web receiver) | ✅ | ✅ | — | see below |
+| Calibrate the sound delay with the microphone | ✅ | ✅ | ◐ | the arithmetic (luchd's `offsets_from_heard`, tested) is in `sync.rs`; the probe, the microphone and the detector are not; see below |
+
+## What is left, and what each would take
+
+**Extend the desktop (a second monitor that only the TV shows).** Windows adds a monitor only through a display
+driver: since Windows 10 an *indirect display driver*, a user-mode UMDF 2 driver on the IddCx class extension
+(`IddCxAdapterInitAsync`, `IddCxMonitorCreate`/`Arrival` with an EDID or a mode list of our own, a swap chain per
+monitor whose frames the driver takes with `IddCxSwapChainReleaseAndAcquireBuffer`). luch-win cannot do it from user
+code: there is no API for a process to add a monitor (`ChangeDisplaySettingsEx` only changes the modes of monitors
+that exist, and a "dummy plug" is hardware). What it would take:
+
+- the driver itself (C/C++ against the WDK; Microsoft's IddSampleDriver is the starting point; the open
+  virtual-display drivers that Sunshine's forks bundle show the same shape), with modes up to the TV's (4K, 120 Hz);
+- **signing**: a driver loads on a normal Windows only when signed through Microsoft's attestation (an EV
+  code-signing certificate and a Partner Center account) or with test signing turned on (`bcdedit /set testsigning
+  on`, a watermark, Secure Boot off): this is why it is not done here;
+- an installer step (`pnputil /add-driver`, a device node made with `SwDeviceCreate` or devcon) and an uninstall;
+- luch-win's side is small once a monitor appears: it is an output like any other, so DDA or WGC captures it, the
+  tray adds Extend to each TV's submenu, and the driver is told over a private IOCTL to add a monitor of the TV's
+  size when the session starts and remove it when it ends (as luchd's `niri-virtual` and the Mac's CGVirtualDisplay).
+  docs/design.md, section 7, has what Sunshine does instead (no driver of its own).
+
+**Web receiver (a browser as the TV).** luchd serves `web.html` at `https://<this PC>:47801/`; the page is a
+receiver over one websocket (the control lines as text, each media frame whole as a binary message, decoded with
+WebCodecs), and a browser is allowed with a code shown on both sides (`web_auth.rs`, `web_tls.rs`). On Windows it
+needs: a TLS listener with a self-signed certificate kept in `%APPDATA%\Luch` (rustls and rcgen are here already;
+WebCodecs needs a secure context, so plain HTTP does not do), the approval window (prompt.rs), and a session whose
+control channel and media go through the websocket instead of TCP and UDP: `control::Stream` and `tx::Tx` gain a
+websocket variant (whole frames, a bounded queue that drops a picture and asks for an IDR when the browser lags).
+The websocket of `present/ws.rs` is the start. Not done in this round: the session side touches every part of
+`run_with`, and here it could only be tried with the PC's own browser while its display was off.
+
+**Connect directly (Wi-Fi Direct, PROTOCOL 4m).** The sender finds the TV over Bluetooth LE, asks it to open a
+Wi-Fi Direct group, and joins it. Windows has both halves as WinRT: `Windows.Devices.Bluetooth.Advertisement` for
+the BLE request and `Windows.Devices.WiFiDirect` (`WiFiDirectDevice.FromIdAsync`; or, for a group in legacy mode,
+the WLAN API's `WlanConnect` with a temporary profile holding the group's passphrase). The session then runs as now over the group's interface. It needs a
+receiver to try it against (an Android TV with Luch, close by), which this round did not have.
+
+**Calibrate with the microphone (PROTOCOL 4k, calibration).** During a group session the sender asks each member
+to play log sweeps (`probe`), records them with the PC's microphone (WASAPI capture of the default input), finds
+each sweep's arrival by cross-correlating with the known sweep (the Mac's `AcousticProbe.swift`), and sets each
+member's `offset` from `offsets_from_heard` (already in `sync.rs`). Needs receivers that keep time and play probes
+(Luch for Android) and a quiet room to try it in; the microphone permission prompt is the person's to answer.
