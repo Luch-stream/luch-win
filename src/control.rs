@@ -372,12 +372,12 @@ impl Channel {
     /// again every 1.5 s for a minute, as the Mac app does; `waiting` is called once, when that begins.
     pub fn start(
         &mut self,
-        video: &control::Video,
+        video: Option<&control::Video>,
         audio: Option<&Value>,
         watch_device: bool,
         waiting: &mut dyn FnMut(),
     ) -> io::Result<Ready> {
-        let mut start = control::start(Some(video), audio);
+        let mut start = control::start(video, audio);
         control::watch_device(&mut start, watch_device);
         let until = std::time::Instant::now() + ALLOW_WAIT;
         let mut told = false;
@@ -437,6 +437,43 @@ impl Channel {
             signals.stop.store(true, Ordering::Relaxed);
         });
         Ok(wr)
+    }
+}
+
+/// One command to a TV outside a session (PROTOCOL.md 4c, 4e: `volume`, `sleep`): connected as for mirroring (paired,
+/// TLS), the message sent, the first answer of a type in `answers` (or an `error`) returned, then bye.
+pub fn command(
+    target: &Target,
+    local: Option<Ipv4Addr>,
+    id: &str,
+    name: &str,
+    msg: &Value,
+    answers: &[&str],
+    ui: &mut dyn PairUi,
+) -> io::Result<Value> {
+    let mut ch = Channel::connect(target, local, id, name, &[], true, ui)?;
+    ch.send(msg)?;
+    let until = Instant::now() + ANSWER;
+    loop {
+        let left = until
+            .checked_duration_since(Instant::now())
+            .ok_or_else(timed_out)?;
+        let v = ch
+            .recv(left)?
+            .ok_or_else(|| bad("the receiver closed the connection".into()))?;
+        let t = v["t"].as_str().unwrap_or("");
+        if t == "error" && v["for"] == msg["t"] {
+            let _ = ch.send(&json!({"t": "bye"}));
+            return Err(bad(v["detail"]
+                .as_str()
+                .or(v["code"].as_str())
+                .unwrap_or("refused")
+                .to_string()));
+        }
+        if answers.contains(&t) {
+            let _ = ch.send(&json!({"t": "bye"}));
+            return Ok(v);
+        }
     }
 }
 
@@ -535,7 +572,7 @@ mod tests {
             "video/avc"
         );
         assert_eq!(
-            ch.start(&video(), None, false, &mut || {}).unwrap(),
+            ch.start(Some(&video()), None, false, &mut || {}).unwrap(),
             Ready {
                 video_port: 47802,
                 audio_port: 47803,
@@ -598,7 +635,8 @@ mod tests {
         let mut ch = Channel::open(addr, None, "id-1", "Windows PC", &["mirror"]).unwrap();
         let mut told = 0;
         assert_eq!(
-            ch.start(&video(), None, false, &mut || told += 1).unwrap(),
+            ch.start(Some(&video()), None, false, &mut || told += 1)
+                .unwrap(),
             Ready {
                 video_port: 47802,
                 audio_port: 47803,
@@ -610,11 +648,105 @@ mod tests {
         assert_eq!(tv.join().unwrap(), 2);
     }
 
+    struct Nobody;
+    impl PairUi for Nobody {
+        fn asking_on_tv(&mut self, _: &str) {}
+        fn code(&mut self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// A TV that answers one command: volume with its new level, sleep with sleeping or an error.
+    fn command_tv(answer: Value) -> (SocketAddrV4, std::thread::JoinHandle<Vec<Value>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut got = Vec::new();
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let reply = match v["t"].as_str() {
+                    Some("hello") => {
+                        Some(json!({"t": "welcome", "v": 0, "id": "tv", "name": "TV"}))
+                    }
+                    Some("bye") => {
+                        got.push(v);
+                        break;
+                    }
+                    _ => Some(answer.clone()),
+                };
+                got.push(v);
+                if let Some(r) = reply {
+                    wr.write_all(control::line(&r).as_bytes()).unwrap();
+                }
+            }
+            got
+        });
+        (addr, h)
+    }
+
+    fn plain(to: SocketAddrV4) -> Target {
+        Target {
+            to,
+            tls_port: 0,
+            id: "tv".into(),
+            name: "TV".into(),
+        }
+    }
+
+    #[test]
+    fn a_command_gets_its_answer_and_says_bye() {
+        let (addr, tv) = command_tv(json!({"t": "volume", "level": 35, "muted": false}));
+        let v = command(
+            &plain(addr),
+            None,
+            "pc",
+            "PC",
+            &json!({"t": "volume", "step": 1}),
+            &["volume"],
+            &mut Nobody,
+        )
+        .unwrap();
+        assert_eq!(v["level"], 35);
+        let got = tv.join().unwrap();
+        let kinds: Vec<&str> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["hello", "volume", "bye"]);
+        assert_eq!(got[1]["step"], 1);
+    }
+
+    #[test]
+    fn a_refused_command_says_why() {
+        let (addr, tv) = command_tv(
+            json!({"t": "error", "code": "sleep_unavailable", "for": "sleep", "sleep": "off"}),
+        );
+        let e = command(
+            &plain(addr),
+            None,
+            "pc",
+            "PC",
+            &json!({"t": "sleep"}),
+            &["sleeping"],
+            &mut Nobody,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("sleep_unavailable"), "{e}");
+        tv.join().unwrap();
+    }
+
     #[test]
     fn a_refused_start_is_an_error() {
         let (addr, rx) = receiver(vec![json!({"t": "error", "code": "start_failed"})]);
         let mut ch = Channel::open(addr, None, "id-1", "Linux Laptop", &["mirror"]).unwrap();
-        let e = ch.start(&video(), None, true, &mut || {}).unwrap_err();
+        let e = ch
+            .start(Some(&video()), None, true, &mut || {})
+            .unwrap_err();
         assert!(e.to_string().contains("start_failed"), "{e}");
         drop(ch);
         let got = rx.join().unwrap();

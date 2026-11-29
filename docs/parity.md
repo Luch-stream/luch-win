@@ -16,9 +16,9 @@
 | Show on TV from the file manager | ✅ | ✅ | ✅ | Explorer's menu and Send To |
 | Command line | ✅ | ✅ | ✅ | `list`, `mirror`, `cast`, `diag` |
 | The PC's sound on the TV | ✅ | ✅ | ✅ | WASAPI loopback, Opus 5 ms, sealed; silence sent as zeros in 5 ms steps |
-| Sound only (TV as a speaker) | ✅ | ✅ | — | with the sound |
-| TV volume: louder, quieter, level | ✅ | ✅ | — | control messages only |
-| Turn the TV off | ✅ | ✅ | — | `sleep` |
+| Sound only (TV as a speaker) | ✅ | ✅ | ✅ | tray: the TV's submenu; `sound --to IP` |
+| TV volume: louder, quieter, level | ✅ | ✅ | ✅ | tray; `volume up/down/mute/N --to IP` |
+| Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |
 | Turn the TV on | ✅ | ✅ | — | Wake-on-LAN; the remote's Bluetooth signal through another Luch device |
 | Which monitor | ✅ | ✅ | ◐ | `--output N` only; a menu next |
 | Quality, bitrate, codec | ✅ | ✅ | ◐ | codec on the command line; a menu next |

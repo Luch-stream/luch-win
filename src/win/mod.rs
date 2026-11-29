@@ -48,6 +48,35 @@ pub fn run(o: &Options) -> Result<(), String> {
     run_with(o, Arc::new(Signals::default()), &mut ConsoleUi)
 }
 
+/// `sound`: the TV as this PC's speaker, from a console.
+pub fn run_sound(o: &Options) -> Result<(), String> {
+    run_sound_only(o, Arc::new(Signals::default()), &mut ConsoleUi)
+}
+
+/// `volume`, `sleep`: one command to the TV from a console, paired as for mirroring.
+pub fn tv_command(
+    to: SocketAddrV4,
+    msg: &serde_json::Value,
+    answer: &str,
+) -> Result<serde_json::Value, String> {
+    let target = crate::control::Target {
+        to,
+        tls_port: 0,
+        id: String::new(),
+        name: String::new(),
+    };
+    crate::control::command(
+        &target,
+        None,
+        &sender_id(),
+        &host_name(),
+        msg,
+        &[answer],
+        &mut ConsoleUi,
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// The console's side of pairing: what the TV asks, and the code typed here.
 struct ConsoleUi;
 
@@ -125,7 +154,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     );
     let ready = ch
         .start(
-            &video,
+            Some(&video),
             o.sound.then(sound::start_block).as_ref(),
             o.watch_device,
             &mut || ui.asking_on_tv(&tv),
@@ -185,5 +214,63 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     eprintln!("[luch-win] done: {counts:?}");
+    Ok(())
+}
+
+/// Sound only (PROTOCOL.md 4d): the TV as this PC's speaker, no picture, until `signals.stop`.
+pub fn run_sound_only(
+    o: &Options,
+    signals: Arc<Signals>,
+    ui: &mut dyn PairUi,
+) -> Result<(), String> {
+    // SAFETY: once per thread, before any COM call.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(|e| format!("CoInitializeEx: {e}"))?;
+    let id = sender_id();
+    let target = crate::control::Target {
+        to: o.to,
+        tls_port: o.tls_port,
+        id: o.receiver_id.clone(),
+        name: o.receiver_name.clone(),
+    };
+    let mut ch = if o.guest {
+        crate::control::Channel::open(o.to, o.from, &id, &host_name(), &["audio"])
+    } else {
+        crate::control::Channel::connect(&target, o.from, &id, &host_name(), &["audio"], true, ui)
+    }
+    .map_err(|e| format!("control channel: {e}"))?;
+    let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
+    if !ch.welcome["modes"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(|x| x == "audio"))
+    {
+        return Err(format!("{tv} cannot play sound only"));
+    }
+    let ready = ch
+        .start(None, Some(&sound::start_block()), false, &mut || {
+            ui.asking_on_tv(&tv)
+        })
+        .map_err(|e| format!("start: {e}"))?;
+    if ready.audio_port == 0 {
+        return Err(format!("{tv} gave no port for the sound"));
+    }
+    let ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
+    let clock = sys::Qpc::new();
+    let base = crate::pipeline::Clock::now_us(&clock);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = sound::send(
+        o.from,
+        SocketAddrV4::new(*o.to.ip(), ready.audio_port),
+        ready.key.clone(),
+        base,
+        stop.clone(),
+    )?;
+    while !signals.stop.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = t.join();
+    let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     Ok(())
 }

@@ -39,6 +39,10 @@ fn main() {
         #[cfg(windows)]
         Command::Tray => luch_win::win::tray::run(),
         #[cfg(windows)]
+        Command::Sound(o) => luch_win::win::run_sound(&o),
+        #[cfg(windows)]
+        Command::Tv { to, msg, answer } => luch_win::win::tv_command(to, &msg, answer).map(|v| println!("{v}")),
+        #[cfg(windows)]
         Command::List { scan } => {
             let lans = luch_win::win::sys::lan_addresses();
             eprintln!("asking from: {}", lans.iter().map(|l| l.0.to_string()).collect::<Vec<_>>().join(", "));

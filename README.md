@@ -27,6 +27,8 @@ Started, Luch goes into the notification area.
   same click, or *Stop Showing*, ends it.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
+- Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Louder*, *Quieter*, *Mute*, *Turn Off the
+  TV* and *Forget Pairing*.
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 
@@ -36,6 +38,9 @@ From a console:
 luch-win list [--scan]                 the TVs on this network
 luch-win mirror --to IP [--guest] [--no-sound]   show the screen (--guest: no pairing, Allow each time)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
+luch-win sound --to IP                 the TV as this PC's speaker
+luch-win volume up|down|mute|unmute|0..100 --to IP
+luch-win sleep --to IP                 turn the TV off
 luch-win diag                          what the graphics cards and monitors allow
 ```
 

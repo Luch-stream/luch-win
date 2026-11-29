@@ -8,6 +8,9 @@ use crate::shell;
 
 pub const USAGE: &str = "usage: luch-win                 Luch in the notification area (a double click)
        luch-win list [--scan]   the receivers on this network (--scan: ask every address, not mDNS)
+       luch-win sound --to IP   the TV as this PC's speaker, no picture
+       luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
+       luch-win sleep --to IP   turn the TV off
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
@@ -39,6 +42,14 @@ pub enum Command {
     /// The receivers on the LAN, as `luchctl list`; `--scan` asks every address instead of mDNS.
     List {
         scan: bool,
+    },
+    /// The TV as this PC's speaker, no picture.
+    Sound(Options),
+    /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
+    Tv {
+        to: SocketAddrV4,
+        msg: serde_json::Value,
+        answer: &'static str,
     },
 }
 
@@ -94,6 +105,36 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         None => Ok(Command::Tray),
         Some("list") if args.len() == 1 => Ok(Command::List { scan: false }),
+        Some("sound") => parse(args.into_iter().skip(1)).map(Command::Sound),
+        Some("sleep") => {
+            let o = parse(args.into_iter().skip(1))?;
+            Ok(Command::Tv {
+                to: o.to,
+                msg: serde_json::json!({"t": "sleep"}),
+                answer: "sleeping",
+            })
+        }
+        Some("volume") => {
+            let what = args.get(1).cloned().ok_or(format!(
+                "volume what? up, down, mute, unmute or 0..100\n{USAGE}"
+            ))?;
+            let msg = match what.as_str() {
+                "up" => serde_json::json!({"t": "volume", "step": 1}),
+                "down" => serde_json::json!({"t": "volume", "step": -1}),
+                "mute" => serde_json::json!({"t": "volume", "muted": true}),
+                "unmute" => serde_json::json!({"t": "volume", "muted": false}),
+                n => match n.parse::<u8>() {
+                    Ok(level) if level <= 100 => serde_json::json!({"t": "volume", "level": level}),
+                    _ => return Err(format!("volume: up, down, mute, unmute or 0..100, not {n}")),
+                },
+            };
+            let o = parse(args.into_iter().skip(2))?;
+            Ok(Command::Tv {
+                to: o.to,
+                msg,
+                answer: "volume",
+            })
+        }
         Some("list") if args.len() == 2 && args[1] == "--scan" => Ok(Command::List { scan: true }),
         Some("--autostart") if args.len() == 1 => Ok(Command::Tray),
         Some("mirror") => parse(args.into_iter().skip(1)).map(Command::Mirror),
@@ -259,6 +300,29 @@ mod tests {
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
         assert!(command(args("list --loud")).is_err());
+        assert_eq!(
+            command(args("volume up --to 192.168.1.20")).unwrap(),
+            Command::Tv {
+                to: "192.168.1.20:47800".parse().unwrap(),
+                msg: serde_json::json!({"t": "volume", "step": 1}),
+                answer: "volume"
+            }
+        );
+        assert!(
+            matches!(command(args("volume 40 --to 192.168.1.20")).unwrap(), Command::Tv { msg, .. } if msg["level"] == 40)
+        );
+        assert!(command(args("volume loud --to 192.168.1.20")).is_err());
+        assert!(matches!(
+            command(args("sleep --to 192.168.1.20")).unwrap(),
+            Command::Tv {
+                answer: "sleeping",
+                ..
+            }
+        ));
+        assert!(matches!(
+            command(args("sound --to 192.168.1.20")).unwrap(),
+            Command::Sound(_)
+        ));
     }
 
     #[test]

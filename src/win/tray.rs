@@ -46,7 +46,16 @@ const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_SOUND: usize = 7;
 const ID_TV: usize = 1000;
-const ID_FORGET: usize = 2000;
+/// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
+const PER_TV: usize = 16;
+const TV_SHOW: usize = 0;
+const TV_SOUND_ONLY: usize = 1;
+const TV_LOUDER: usize = 2;
+const TV_QUIETER: usize = 3;
+const TV_MUTE: usize = 4;
+const TV_OFF: usize = 5;
+const TV_FORGET: usize = 6;
+const ID_FORGET: usize = 9000;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
 const KEEP: Duration = Duration::from_secs(70);
@@ -70,6 +79,15 @@ struct Words {
     started: &'static str,
     paired: &'static str,
     sound: &'static str,
+    show_screen: &'static str,
+    sound_only: &'static str,
+    louder: &'static str,
+    quieter: &'static str,
+    mute: &'static str,
+    turn_off: &'static str,
+    turned_off: &'static str,
+    volume: &'static str,
+    muted: &'static str,
     forget: &'static str,
     forgotten: &'static str,
     code_title: &'static str,
@@ -93,6 +111,15 @@ const EN: Words = Words {
     started: "Luch is in the notification area: click it to pick a TV",
     paired: "Paired: from now on it lets this PC in by itself",
     sound: "Send This PC's Sound",
+    show_screen: "Show the Screen",
+    sound_only: "Sound Only (as a Speaker)",
+    louder: "Louder",
+    quieter: "Quieter",
+    mute: "Mute",
+    turn_off: "Turn Off the TV",
+    turned_off: "Turned off",
+    volume: "Volume",
+    muted: ", muted",
     forget: "Forget Pairing",
     forgotten: "Forgotten: the next time it shows a code again",
     code_title: "Pair with",
@@ -116,6 +143,15 @@ const RU: Words = Words {
     started: "Luch в области уведомлений: нажмите на значок, чтобы выбрать ТВ",
     paired: "Сопряжено: дальше ТВ будет пускать этот ПК сам",
     sound: "Передавать звук ПК",
+    show_screen: "Показать экран",
+    sound_only: "Только звук (как колонка)",
+    louder: "Громче",
+    quieter: "Тише",
+    mute: "Без звука",
+    turn_off: "Выключить ТВ",
+    turned_off: "Выключен",
+    volume: "Громкость",
+    muted: ", без звука",
     forget: "Забыть сопряжение",
     forgotten: "Забыто: в следующий раз ТВ снова покажет код",
     code_title: "Сопряжение с",
@@ -136,6 +172,8 @@ fn words() -> &'static Words {
 struct Session {
     name: String,
     to: SocketAddrV4,
+    /// The TV as a speaker only, no picture.
+    sound_only: bool,
     signals: Arc<Signals>,
 }
 
@@ -473,7 +511,7 @@ fn stop_session() {
     }
 }
 
-fn start_session(tv: Tv) {
+fn start_session(tv: Tv, sound_only: bool) {
     let Tv {
         name,
         to,
@@ -488,6 +526,7 @@ fn start_session(tv: Tv) {
             s.session = Some(Session {
                 name: name.clone(),
                 to,
+                sound_only,
                 signals: signals.clone(),
             });
             (s.watch_device, !s.no_sound)
@@ -508,7 +547,11 @@ fn start_session(tv: Tv) {
             sound,
         };
         let w = words();
-        let r = super::run_with(&o, signals.clone(), &mut TrayUi);
+        let r = if sound_only {
+            super::run_sound_only(&o, signals.clone(), &mut TrayUi)
+        } else {
+            super::run_with(&o, signals.clone(), &mut TrayUi)
+        };
         shared().lock().unwrap().session = None;
         match r {
             Ok(()) => note(&name, w.ended, false),
@@ -542,7 +585,9 @@ fn show_menu() {
     let (showing, watch, sound) = {
         let s = shared().lock().unwrap();
         (
-            s.session.as_ref().map(|m| (m.name.clone(), m.to)),
+            s.session
+                .as_ref()
+                .map(|m| (m.name.clone(), m.to, m.sound_only)),
             s.watch_device,
             !s.no_sound,
         )
@@ -551,16 +596,47 @@ fn show_menu() {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         match &showing {
-            Some((name, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
+            Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
             None => add(menu, 0, "Luch", false, false),
         }
         separator(menu);
         if list.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
+        let paired_ids: Vec<String> = paired_list().into_iter().map(|p| p.0).collect();
         for (i, tv) in list.iter().enumerate() {
-            let on = showing.as_ref().is_some_and(|(_, t)| *t == tv.to);
-            add(menu, ID_TV + i, &tv.name, on, true);
+            let on = showing.as_ref().filter(|(_, t, _)| *t == tv.to);
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            let base = ID_TV + i * PER_TV;
+            add(
+                sub,
+                base + TV_SHOW,
+                w.show_screen,
+                on.is_some_and(|o| !o.2),
+                true,
+            );
+            add(
+                sub,
+                base + TV_SOUND_ONLY,
+                w.sound_only,
+                on.is_some_and(|o| o.2),
+                true,
+            );
+            separator(sub);
+            add(sub, base + TV_LOUDER, w.louder, false, true);
+            add(sub, base + TV_QUIETER, w.quieter, false, true);
+            add(sub, base + TV_MUTE, w.mute, false, true);
+            separator(sub);
+            add(sub, base + TV_OFF, w.turn_off, false, true);
+            if paired_ids.contains(&tv.id) {
+                add(sub, base + TV_FORGET, w.forget, false, true);
+            }
+            let label = if on.is_some() {
+                format!("● {}", tv.name)
+            } else {
+                tv.name.clone()
+            };
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
         }
         separator(menu);
         if showing.is_some() {
@@ -607,8 +683,52 @@ fn show_menu() {
         );
         let _ = PostMessageW(Some(hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        run_command(cmd.0 as usize, &list, showing.map(|(_, to)| to));
+        run_command(
+            cmd.0 as usize,
+            &list,
+            showing.map(|(_, to, only)| (to, only)),
+        );
     }
+}
+
+/// One command to a TV (volume, sleep) on a thread of its own; its answer said in a notification.
+fn tv_command(tv: Tv, msg: serde_json::Value) {
+    std::thread::spawn(move || {
+        let w = words();
+        let target = crate::control::Target {
+            to: tv.to,
+            tls_port: tv.tls_port,
+            id: tv.id.clone(),
+            name: tv.name.clone(),
+        };
+        let answers: &[&str] = if msg["t"] == "sleep" {
+            &["sleeping"]
+        } else {
+            &["volume"]
+        };
+        let id = super::sender_id();
+        match crate::control::command(
+            &target,
+            None,
+            &id,
+            &super::host_name(),
+            &msg,
+            answers,
+            &mut TrayUi,
+        ) {
+            Ok(v) if v["t"] == "sleeping" => note(&tv.name, w.turned_off, false),
+            Ok(v) => {
+                let level = v["level"].as_u64().unwrap_or(0);
+                let muted = v["muted"].as_bool().unwrap_or(false);
+                note(
+                    &tv.name,
+                    &format!("{}: {level}%{}", w.volume, if muted { w.muted } else { "" }),
+                    false,
+                )
+            }
+            Err(e) => note(w.failed, &format!("{}: {e}", tv.name), true),
+        }
+    });
 }
 
 /// The receivers this PC paired with: (id, name).
@@ -624,7 +744,7 @@ fn paired_list() -> Vec<(String, String)> {
     all
 }
 
-fn run_command(cmd: usize, list: &[Tv], showing: Option<SocketAddrV4>) {
+fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
     let w = words();
     match cmd {
         0 => {}
@@ -684,13 +804,44 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<SocketAddrV4>) {
                 balloon(name, w.forgotten, false);
             }
         }
-        id if id >= ID_TV => {
-            if let Some(tv) = list.get(id - ID_TV) {
-                if showing == Some(tv.to) {
+        id if (ID_TV..ID_FORGET).contains(&id) => {
+            let Some(tv) = list.get((id - ID_TV) / PER_TV) else {
+                return;
+            };
+            let this = showing.filter(|(to, _)| *to == tv.to);
+            match (id - ID_TV) % PER_TV {
+                TV_SHOW if this.is_some_and(|t| !t.1) => {
                     std::thread::spawn(stop_session);
-                } else {
-                    start_session(tv.clone());
                 }
+                TV_SHOW => start_session(tv.clone(), false),
+                TV_SOUND_ONLY if this.is_some_and(|t| t.1) => {
+                    std::thread::spawn(stop_session);
+                }
+                TV_SOUND_ONLY => start_session(tv.clone(), true),
+                TV_LOUDER => tv_command(tv.clone(), serde_json::json!({"t": "volume", "step": 1})),
+                TV_QUIETER => {
+                    tv_command(tv.clone(), serde_json::json!({"t": "volume", "step": -1}))
+                }
+                TV_MUTE => tv_command(
+                    tv.clone(),
+                    serde_json::json!({"t": "volume", "muted": true}),
+                ),
+                TV_OFF => {
+                    let (tv, showing_here) = (tv.clone(), this.is_some());
+                    std::thread::spawn(move || {
+                        if showing_here {
+                            stop_session();
+                        }
+                        tv_command(tv, serde_json::json!({"t": "sleep"}));
+                    });
+                }
+                TV_FORGET => {
+                    if let Ok(dir) = crate::pair::config_dir() {
+                        let _ = crate::pair::forget(&dir, &tv.id);
+                        balloon(&tv.name, w.forgotten, false);
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}
