@@ -186,11 +186,13 @@ struct Running {
 }
 
 impl Running {
-    fn end(self) {
-        self.stop.store(true, Ordering::Relaxed);
+    /// Stops the session's threads; whether it was still going (not ended by the person already).
+    fn end(self) -> bool {
+        let going = !self.stop.swap(true, Ordering::Relaxed);
         for t in self.threads {
             let _ = t.join();
         }
+        going
     }
 }
 
@@ -270,7 +272,7 @@ impl Receiver {
             let _ = r
                 .ctl
                 .write_line(&json!({"t": "stop", "by": "receiver", "reason": "screen_closed"}));
-            r.end();
+            let _ = r.end();
         }
         for (_, c) in self.srv.conns.lock().unwrap().iter() {
             let _ = c.write_line(&json!({"t": "bye"}));
@@ -383,11 +385,25 @@ fn serve(srv: &Arc<Server>, sock: TcpStream, secure: bool) -> io::Result<()> {
         }
     };
     if let Some(r) = mine {
-        r.end();
-        srv.host.event(Event::Ended(c.name.clone()));
+        if r.end() {
+            srv.host.event(Event::Ended(c.name.clone()));
+        }
     }
     c.stream.shutdown();
-    r
+    match r {
+        // A sender that just goes away is how a connection ends.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 /// The connection's lines until it ends.
@@ -475,8 +491,9 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
                     }
                 };
                 if let Some(r) = mine {
-                    r.end();
-                    srv.host.event(Event::Ended(c.name.clone()));
+                    if r.end() {
+                        srv.host.event(Event::Ended(c.name.clone()));
+                    }
                 }
             }
             "now_playing" => {
@@ -743,7 +760,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
                 .ctl
                 .write_line(&json!({"t": "stop", "by": "receiver", "reason": "replaced"}));
         }
-        r.end();
+        let _ = r.end();
     }
     if srv.session.lock().unwrap().is_some() {
         return c
@@ -855,6 +872,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
         threads.push(std::thread::spawn(move || {
             let mut before = (0, 0, 0, 0);
             let mut t = Instant::now();
+            let began = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 if t.elapsed() >= Duration::from_secs(1) {
@@ -862,6 +880,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
                     let _ = ctl.write_line(&media::stats(&counts, &mut before));
                 }
             }
+            eprintln!("[luch-win] {}", media::summary(&counts, began.elapsed()));
         }));
     }
     let mut ready = json!({"t": "ready", "video_port": vport, "audio_port": aport});

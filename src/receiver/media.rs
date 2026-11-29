@@ -263,6 +263,22 @@ pub fn stats(c: &Counts, before: &mut (u64, u64, u64, u64)) -> serde_json::Value
     })
 }
 
+/// One line for the log when a session ends.
+pub fn summary(c: &Counts, took: Duration) -> String {
+    let shown = c.shown.load(Ordering::Relaxed);
+    let decoded = c.decoded.load(Ordering::Relaxed).max(1);
+    format!(
+        "session: {shown} pictures in {:.0} s ({:.1} fps), decode {:.2} ms on average with {}, {} lost, {} dropped, sound {} ms behind",
+        took.as_secs_f64(),
+        shown as f64 / took.as_secs_f64().max(0.001),
+        c.decode_us.load(Ordering::Relaxed) as f64 / decoded as f64 / 1000.0,
+        c.decoder.lock().unwrap(),
+        c.lost.load(Ordering::Relaxed),
+        c.dropped.load(Ordering::Relaxed),
+        c.audio_latency_ms.load(Ordering::Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
