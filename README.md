@@ -35,6 +35,8 @@ Started, Luch goes into the notification area.
 - **A TV seen before that is off now is listed as *· off*, with *Turn On***: Wake-on-LAN (its MAC is noted while it
   is on), or its remote's Bluetooth signal, sent by another Luch device that is on, for a TV that leaves the network
   in standby (XGIMI). What is known is kept in `%APPDATA%\Luch\known.json`, the same fields as the Mac app's.
+- *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
+  TV there is).
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 

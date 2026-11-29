@@ -27,7 +27,7 @@
 | What plays: title, artist, album, cover, position | ✅ | ✅ | ✅ | Windows' system media controls, sent on change |
 | The TV's remote: media keys on the PC | ✅ | ✅ | ✅ | to the player itself; the keyboard's media keys otherwise |
 | The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |
-| Mirror when Luch starts | ✅ | ✅ | — | |
+| Mirror when Luch starts | ✅ | ✅ | ✅ | tray: to the TV last shown on, once it is found (90 s), or the only TV found |
 | Problem reports from the TV | ✅ | ✅ | — | |
 | Browser extension (native host) | ✅ | ✅ | — | |
 | One window | ✅ | ✅ | — | Windows.Graphics.Capture |

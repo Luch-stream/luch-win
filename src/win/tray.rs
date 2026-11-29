@@ -47,6 +47,7 @@ const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_SOUND: usize = 7;
 const ID_ADD: usize = 8;
+const ID_AT_START: usize = 10;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
@@ -129,6 +130,7 @@ struct Words {
     no_way: &'static str,
     no_way_xgimi: &'static str,
     forget_tv: &'static str,
+    at_start: &'static str,
 }
 
 const EN: Words = Words {
@@ -187,6 +189,7 @@ const EN: Words = Words {
     no_way: "No way to wake it known yet: show something on it once while it is on",
     no_way_xgimi: "Leaves the network in standby: only its remote's Bluetooth signal wakes it",
     forget_tv: "Forget This TV",
+    at_start: "Mirror When Luch Starts",
 };
 
 const RU: Words = Words {
@@ -245,6 +248,7 @@ const RU: Words = Words {
     no_way: "Пока не известно, как его включить: покажите на нём что-нибудь, пока он включён",
     no_way_xgimi: "В режиме ожидания уходит из сети: будит только сигнал его пульта по Bluetooth",
     forget_tv: "Забыть этот ТВ",
+    at_start: "Показывать экран при запуске Luch",
 };
 
 fn words() -> &'static Words {
@@ -278,6 +282,10 @@ struct Shared {
     /// The quality preset and the bitrate (kbit/s, 0 automatic) the next session takes.
     quality: Preset,
     kbps: u32,
+    /// Mirror to the last TV shown on (or the only one found) when Luch starts.
+    at_start: bool,
+    /// The TV the screen was last shown on: (id, name, address).
+    last: Option<(String, String, SocketAddrV4)>,
 }
 
 impl Default for Shared {
@@ -293,6 +301,8 @@ impl Default for Shared {
             // 1080p, as before there was a choice.
             quality: Preset::Balanced,
             kbps: 0,
+            at_start: false,
+            last: None,
         }
     }
 }
@@ -347,6 +357,15 @@ fn load_settings() {
         .and_then(Preset::parse)
         .unwrap_or(Preset::Balanced);
     s.kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
+    s.at_start = v["mirror_at_start"].as_bool().unwrap_or(false);
+    s.last = (|| {
+        let l = &v["last_tv"];
+        Some((
+            l["id"].as_str()?.to_string(),
+            l["name"].as_str()?.to_string(),
+            l["to"].as_str()?.parse().ok()?,
+        ))
+    })();
 }
 
 fn save_settings() {
@@ -359,6 +378,10 @@ fn save_settings() {
             "codec": s.codec,
             "quality": s.quality.short(),
             "kbps": s.kbps,
+            "mirror_at_start": s.at_start,
+            "last_tv": s.last.as_ref().map(|(id, name, to)| {
+                serde_json::json!({"id": id, "name": name, "to": to.to_string()})
+            }),
         })
     };
     if let Some(f) = settings_file() {
@@ -673,6 +696,40 @@ fn search_loop() {
     }
 }
 
+/// How long after the start Luch waits for the TV to mirror to: a TV just turned on takes a while to be found.
+const AT_START_WAIT: Duration = Duration::from_secs(90);
+
+/// "Mirror When Luch Starts": the screen to the TV it was last shown on once that TV is found (by its id, or its
+/// address for one added by address), or, with none kept, to the only TV found; nothing when a session was started
+/// by hand meanwhile or there are several TVs and no last one.
+fn mirror_at_start() {
+    let until = Instant::now() + AT_START_WAIT;
+    let last = shared().lock().unwrap().last.clone();
+    while Instant::now() < until && !QUITTING.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+        if shared().lock().unwrap().session.is_some() {
+            return;
+        }
+        let found: Vec<Tv> = tvs().into_iter().filter(|t| !t.id.is_empty()).collect();
+        if let Some(tv) = pick_at_start(&found, last.as_ref()) {
+            start_session(tv, false);
+            return;
+        }
+    }
+}
+
+fn pick_at_start(found: &[Tv], last: Option<&(String, String, SocketAddrV4)>) -> Option<Tv> {
+    match last {
+        Some((id, _, to)) => found
+            .iter()
+            .find(|t| &t.id == id)
+            .or_else(|| found.iter().find(|t| t.to == *to))
+            .cloned(),
+        None if found.len() == 1 => found.first().cloned(),
+        None => None,
+    }
+}
+
 /// Ends the running session, if any, and waits a moment for it to let go of the screen and the encoder.
 fn stop_session() {
     let signals = shared()
@@ -718,6 +775,10 @@ fn start_session(tv: Tv, sound_only: bool) {
             )
         };
         let (watch_device, sound, output, codec, quality, kbps) = watch_device;
+        if !sound_only {
+            shared().lock().unwrap().last = Some((id.clone(), name.clone(), to));
+            save_settings();
+        }
         note("", "", false); // the icon turns amber
         let o = Options {
             to,
@@ -918,6 +979,8 @@ fn show_menu() {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.bitrate));
         }
         add(menu, ID_SOUND, w.sound, sound, true);
+        let at_start = shared().lock().unwrap().at_start;
+        add(menu, ID_AT_START, w.at_start, at_start, true);
         add(menu, ID_WATCH, w.watch, watch, true);
         // Installed for everyone with Windows starting it for all: shown, not changed from here.
         let for_all = autostart_for_all();
@@ -1173,6 +1236,12 @@ fn run_command(
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_AT_START => {
+            let mut s = shared().lock().unwrap();
+            s.at_start = !s.at_start;
+            drop(s);
+            save_settings();
+        }
         ID_ADD => {
             std::thread::spawn(add_tv);
         }
@@ -1583,6 +1652,9 @@ pub fn run() -> Result<(), String> {
         WINDOW.store(h.0 as isize, Ordering::Relaxed);
         show_icon(true);
         std::thread::spawn(search_loop);
+        if shared().lock().unwrap().at_start {
+            std::thread::spawn(mirror_at_start);
+        }
         // Started by hand (not with Windows): where it went, said once.
         if !std::env::args().any(|a| a == "--autostart") {
             balloon("Luch", words().started, false);
