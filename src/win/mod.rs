@@ -148,20 +148,26 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     } else {
         "video/avc"
     };
-    let (w, h) = session::session_size(o.size.as_deref(), ch.welcome["max"].as_str());
+    let max = ch.welcome["max"].as_str();
+    let (w, h) = match (&o.size, o.quality) {
+        (None, Some(q)) => q.size(&ch.welcome),
+        (size, _) => session::session_size(size.as_deref(), max),
+    };
     let video = control::Video {
         codec,
         width: w,
         height: h,
         fps: session::FPS,
     };
-    let settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
+    let mut settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
+    settings.kbps = crate::quality::kbps(o.kbps, (w, h));
     let mut enc = mf::MfEncoder::new(&dev, &ctx, screen, &settings, vendor)
         .map_err(|e| format!("encoder: {e}"))?;
     eprintln!(
-        "[luch-win] {}x{} -> {w}x{h} {codec} with {} ({vendor:?})",
+        "[luch-win] {}x{} -> {w}x{h} {codec} {} kbit/s with {} ({vendor:?})",
         screen.0,
         screen.1,
+        settings.kbps,
         enc.name()
     );
     let ready = ch

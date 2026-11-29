@@ -12,10 +12,12 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win sound --to IP   the TV as this PC's speaker, no picture
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
+  --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
+  20M for Mbit/s; automatic by default (it grows with the size).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
   pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
@@ -161,6 +163,10 @@ pub struct Options {
     pub codec: String,
     /// As LUCH_SIZE for luchd: unset, `auto`, or `WxH`.
     pub size: Option<String>,
+    /// The Mac's quality preset (`--quality`); `size` beats it, and with neither the picture is 1080p.
+    pub quality: Option<crate::quality::Preset>,
+    /// kbit/s; 0 is the size's own (`kbps_for`).
+    pub kbps: u32,
     /// Ask for the receiver's heat badge (PROTOCOL.md 5); off by default.
     pub watch_device: bool,
     /// The receiver's id, name and TLS port when discovery said them; else asked on its plain port.
@@ -181,6 +187,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         output: 0,
         codec: String::new(),
         size: None,
+        quality: None,
+        kbps: 0,
         watch_device: false,
         receiver_id: String::new(),
         receiver_name: String::new(),
@@ -212,6 +220,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 }
             }
             "--size" => o.size = Some(v()?),
+            "--quality" | "--preset" => {
+                let t = v()?;
+                o.quality = Some(
+                    crate::quality::Preset::parse(&t)
+                        .ok_or(format!("--quality is auto, 720p, 1080p, 2k or 4k, not {t}"))?,
+                )
+            }
+            "--bitrate" => {
+                let t = v()?;
+                o.kbps = crate::quality::parse_bitrate(&t)
+                    .ok_or(format!("--bitrate: kbit/s (1000..200000) or 20M, not {t}"))?
+            }
             "--watch-device" => o.watch_device = true,
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
@@ -250,6 +270,11 @@ mod tests {
         assert_eq!((o.output, o.codec.as_str()), (1, "hevc"));
         assert_eq!(o.size.as_deref(), Some("auto"));
         assert!(o.watch_device);
+        let q = parse(args("--to 192.168.1.20 --quality 2k --bitrate 30M")).unwrap();
+        assert_eq!(q.quality, Some(crate::quality::Preset::High));
+        assert_eq!(q.kbps, 30_000);
+        let d = parse(args("--to 192.168.1.20")).unwrap();
+        assert_eq!((d.quality, d.kbps), (None, 0));
     }
 
     #[test]
@@ -343,5 +368,7 @@ mod tests {
         assert!(parse(args("--to 192.168.1.20 --codec av1")).is_err());
         assert!(parse(args("--to 192.168.1.20 --output")).is_err());
         assert!(parse(args("--to 192.168.1.20 --loud")).is_err());
+        assert!(parse(args("--to 192.168.1.20 --quality 8k")).is_err());
+        assert!(parse(args("--to 192.168.1.20 --bitrate fast")).is_err());
     }
 }

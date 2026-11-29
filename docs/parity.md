@@ -21,7 +21,7 @@
 | Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |
 | Turn the TV on | ✅ | ✅ | — | Wake-on-LAN; the remote's Bluetooth signal through another Luch device |
 | Which monitor | ✅ | ✅ | ✅ | tray: Screen (with more than one monitor); `--output N` |
-| Quality, bitrate, codec | ✅ | ✅ | ◐ | codec: tray and `--codec`; quality and bitrate not yet |
+| Quality, bitrate, codec | ✅ | ✅ | ✅ | tray: Quality (Auto · the TV's screen, 720p, 1080p, 2K, 4K, in the TV's aspect), Bitrate (automatic or 10–80 Mbit/s), Codec; `--quality`, `--bitrate`, `--codec`, `--size` |
 | Show a file from the menu | ✅ | ✅ | ✅ | the TV's submenu: Show File… |
 | Add a TV by address or QR link | ✅ | ✅ | ✅ | tray: Add TV by Address or Link… (a link on the clipboard comes filled in); `add LINK\|IP`; its id and token checked against the TV's welcome |
 | What plays: title, artist, album, cover, position | ✅ | ✅ | ✅ | Windows' system media controls, sent on change |

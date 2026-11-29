@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::cli::Options;
 use crate::mdns::Found;
 use crate::pipeline::Signals;
+use crate::quality::{Preset, BITRATES, PRESETS};
 use crate::shell::{self, Key};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -49,6 +50,9 @@ const ID_ADD: usize = 8;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
+/// The quality preset, ID_QUALITY + its index in PRESETS; the bitrate, ID_BITRATE + its index in BITRATES.
+const ID_QUALITY: usize = 300;
+const ID_BITRATE: usize = 400;
 const CODECS: [&str; 3] = ["", "avc", "hevc"];
 const ID_TV: usize = 1000;
 /// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
@@ -99,6 +103,10 @@ struct Words {
     screen: &'static str,
     codec: &'static str,
     codec_auto: &'static str,
+    quality: &'static str,
+    /// Auto, Low, Balanced, High, Max (as PRESETS).
+    presets: [&'static str; 5],
+    bitrate: &'static str,
     turned_off: &'static str,
     volume: &'static str,
     muted: &'static str,
@@ -139,6 +147,15 @@ const EN: Words = Words {
     screen: "Screen",
     codec: "Codec",
     codec_auto: "Automatic",
+    quality: "Quality",
+    presets: [
+        "Auto · the TV's Screen",
+        "Low · 720p",
+        "Balanced · 1080p",
+        "High · 2K",
+        "Max · 4K",
+    ],
+    bitrate: "Bitrate",
     turned_off: "Turned off",
     volume: "Volume",
     muted: ", muted",
@@ -179,6 +196,15 @@ const RU: Words = Words {
     screen: "Экран",
     codec: "Кодек",
     codec_auto: "Автоматически",
+    quality: "Качество",
+    presets: [
+        "Авто · экран ТВ",
+        "Низкое · 720p",
+        "Среднее · 1080p",
+        "Высокое · 2K",
+        "Максимум · 4K",
+    ],
+    bitrate: "Битрейт",
     turned_off: "Выключен",
     volume: "Громкость",
     muted: ", без звука",
@@ -207,7 +233,6 @@ struct Session {
     signals: Arc<Signals>,
 }
 
-#[derive(Default)]
 struct Shared {
     found: Vec<(Found, Instant)>,
     session: Option<Session>,
@@ -218,6 +243,26 @@ struct Shared {
     /// Which monitor (`--output`) and codec ("", "avc", "hevc") the next session takes.
     output: u32,
     codec: String,
+    /// The quality preset and the bitrate (kbit/s, 0 automatic) the next session takes.
+    quality: Preset,
+    kbps: u32,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            found: Vec::new(),
+            session: None,
+            notes: Vec::new(),
+            watch_device: false,
+            no_sound: false,
+            output: 0,
+            codec: String::new(),
+            // 1080p, as before there was a choice.
+            quality: Preset::Balanced,
+            kbps: 0,
+        }
+    }
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -265,19 +310,28 @@ fn load_settings() {
     s.no_sound = !v["sound"].as_bool().unwrap_or(true);
     s.output = v["output"].as_u64().unwrap_or(0) as u32;
     s.codec = v["codec"].as_str().unwrap_or("").to_string();
+    s.quality = v["quality"]
+        .as_str()
+        .and_then(Preset::parse)
+        .unwrap_or(Preset::Balanced);
+    s.kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
 }
 
 fn save_settings() {
-    let (watch, sound, output, codec) = {
+    let v = {
         let s = shared().lock().unwrap();
-        (s.watch_device, !s.no_sound, s.output, s.codec.clone())
+        serde_json::json!({
+            "watch_device": s.watch_device,
+            "sound": !s.no_sound,
+            "output": s.output,
+            "codec": s.codec,
+            "quality": s.quality.short(),
+            "kbps": s.kbps,
+        })
     };
     if let Some(f) = settings_file() {
         let _ = f.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(
-            f,
-            serde_json::json!({ "watch_device": watch, "sound": sound, "output": output, "codec": codec }).to_string(),
-        );
+        let _ = std::fs::write(f, v.to_string());
     }
 }
 
@@ -564,9 +618,16 @@ fn start_session(tv: Tv, sound_only: bool) {
                 sound_only,
                 signals: signals.clone(),
             });
-            (s.watch_device, !s.no_sound, s.output, s.codec.clone())
+            (
+                s.watch_device,
+                !s.no_sound,
+                s.output,
+                s.codec.clone(),
+                s.quality,
+                s.kbps,
+            )
         };
-        let (watch_device, sound, output, codec) = watch_device;
+        let (watch_device, sound, output, codec, quality, kbps) = watch_device;
         note("", "", false); // the icon turns amber
         let o = Options {
             to,
@@ -574,6 +635,8 @@ fn start_session(tv: Tv, sound_only: bool) {
             output,
             codec,
             size: None,
+            quality: Some(quality),
+            kbps,
             watch_device,
             receiver_id: id,
             receiver_name: name.clone(),
@@ -703,6 +766,26 @@ fn show_menu() {
                 add(sub, ID_CODEC + i, label, *c == codec, true);
             }
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.codec));
+        }
+        let (quality, kbps) = {
+            let s = shared().lock().unwrap();
+            (s.quality, s.kbps)
+        };
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (p, label)) in PRESETS.iter().zip(w.presets).enumerate() {
+                add(sub, ID_QUALITY + i, label, *p == quality, true);
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.quality));
+        }
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, k) in BITRATES.iter().enumerate() {
+                let label = match k {
+                    0 => w.codec_auto.to_string(),
+                    k => format!("{} Mbit/s", k / 1000),
+                };
+                add(sub, ID_BITRATE + i, &label, *k == kbps, true);
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.bitrate));
         }
         add(menu, ID_SOUND, w.sound, sound, true);
         add(menu, ID_WATCH, w.watch, watch, true);
@@ -963,6 +1046,14 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
         }
         id if (ID_CODEC..ID_CODEC + CODECS.len()).contains(&id) => {
             shared().lock().unwrap().codec = CODECS[id - ID_CODEC].to_string();
+            save_settings();
+        }
+        id if (ID_QUALITY..ID_QUALITY + PRESETS.len()).contains(&id) => {
+            shared().lock().unwrap().quality = PRESETS[id - ID_QUALITY];
+            save_settings();
+        }
+        id if (ID_BITRATE..ID_BITRATE + BITRATES.len()).contains(&id) => {
+            shared().lock().unwrap().kbps = BITRATES[id - ID_BITRATE];
             save_settings();
         }
         ID_EXPLORER => {

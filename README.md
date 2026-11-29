@@ -30,7 +30,8 @@ Started, Luch goes into the notification area.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
-  more than one monitor) and *Codec* choose what the next session takes.
+  more than one monitor), *Codec*, *Quality* (720p to 4K in the TV's aspect, or the TV's own screen) and *Bitrate*
+  choose what the next session takes.
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 
@@ -40,6 +41,7 @@ From a console:
 luch-win list [--scan]                 the TVs on this network
 luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://connect?...) or its address
 luch-win mirror --to IP [--guest] [--no-sound]   show the screen (--guest: no pairing, Allow each time)
+        [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
