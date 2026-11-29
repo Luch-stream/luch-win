@@ -32,6 +32,9 @@ Started, Luch goes into the notification area.
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
   more than one monitor), *Codec*, *Quality* (720p to 4K in the TV's aspect, or the TV's own screen) and *Bitrate*
   choose what the next session takes.
+- **A TV seen before that is off now is listed as *· off*, with *Turn On***: Wake-on-LAN (its MAC is noted while it
+  is on), or its remote's Bluetooth signal, sent by another Luch device that is on, for a TV that leaves the network
+  in standby (XGIMI). What is known is kept in `%APPDATA%\Luch\known.json`, the same fields as the Mac app's.
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 
@@ -46,6 +49,7 @@ luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
+luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 ```
 

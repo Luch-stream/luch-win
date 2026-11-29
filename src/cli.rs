@@ -12,6 +12,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win sound --to IP   the TV as this PC's speaker, no picture
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
+       luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
@@ -48,6 +49,12 @@ pub enum Command {
     },
     /// The TV as this PC's speaker, no picture.
     Sound(Options),
+    /// Turn a known TV on; with `set`, keep its MAC or its remote's Bluetooth signal (hex) for that; with no TV,
+    /// the TVs known and how each can be woken.
+    Wake {
+        who: Option<String>,
+        set: Option<(String, String)>,
+    },
     /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
     Add(String),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
@@ -106,6 +113,29 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
                 (None, Some(_)) => return Err("--name goes with --to".into()),
             }))
         }
+        Some("wake") => match &args[1..] {
+            [] => Ok(Command::Wake {
+                who: None,
+                set: None,
+            }),
+            [who] => Ok(Command::Wake {
+                who: Some(who.clone()),
+                set: None,
+            }),
+            [who, set, kind, value] if set == "set" && (kind == "mac" || kind == "ble") => {
+                Ok(Command::Wake {
+                    who: Some(who.clone()),
+                    set: Some((kind.clone(), value.clone())),
+                })
+            }
+            [who, set, kind] if set == "set" && (kind == "mac" || kind == "ble") => {
+                Ok(Command::Wake {
+                    who: Some(who.clone()),
+                    set: Some((kind.clone(), String::new())),
+                })
+            }
+            _ => Err(format!("wake TV, or wake TV set mac|ble VALUE\n{USAGE}")),
+        },
         Some("add") if args.len() == 2 => Ok(Command::Add(args[1].clone())),
         Some("add") => Err(format!(
             "add what? a TV's link (luch://connect?...) or address\n{USAGE}"
@@ -316,6 +346,21 @@ mod tests {
             Command::Add("luch://connect?host=192.168.1.20&t=0badf00d".into())
         );
         assert!(command(args("add")).is_err());
+        assert_eq!(
+            command(args("wake Den")).unwrap(),
+            Command::Wake {
+                who: Some("Den".into()),
+                set: None
+            }
+        );
+        assert_eq!(
+            command(args("wake Den set ble 0102")).unwrap(),
+            Command::Wake {
+                who: Some("Den".into()),
+                set: Some(("ble".into(), "0102".into()))
+            }
+        );
+        assert!(command(args("wake Den set wifi x")).is_err());
         assert_eq!(
             command(args("uninstall-shell")).unwrap(),
             Command::UninstallShell

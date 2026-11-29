@@ -19,7 +19,7 @@
 | Sound only (TV as a speaker) | ✅ | ✅ | ✅ | tray: the TV's submenu; `sound --to IP` |
 | TV volume: louder, quieter, level | ✅ | ✅ | ✅ | tray; `volume up/down/mute/N --to IP` |
 | Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |
-| Turn the TV on | ✅ | ✅ | — | Wake-on-LAN; the remote's Bluetooth signal through another Luch device |
+| Turn the TV on | ✅ | ✅ | ✅ | every TV seen is kept in `known.json` with its MAC (GetIpNetTable2); one that is off is listed as "· off" with Turn On: Wake-on-LAN, and the remote's Bluetooth signal through a paired Luch device that is on (PROTOCOL 4l) when one was learned (by luchd or the Mac app; `wake TV set ble HEX`); `wake [TV]`. Learning the remote here: not yet |
 | Which monitor | ✅ | ✅ | ✅ | tray: Screen (with more than one monitor); `--output N` |
 | Quality, bitrate, codec | ✅ | ✅ | ✅ | tray: Quality (Auto · the TV's screen, 720p, 1080p, 2K, 4K, in the TV's aspect), Bitrate (automatic or 10–80 Mbit/s), Codec; `--quality`, `--bitrate`, `--codec`, `--size` |
 | Show a file from the menu | ✅ | ✅ | ✅ | the TV's submenu: Show File… |

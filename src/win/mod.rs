@@ -10,6 +10,7 @@ pub mod shell;
 pub mod sound;
 pub mod sys;
 pub mod tray;
+pub mod wake;
 pub mod wgc;
 
 use std::net::SocketAddrV4;
@@ -76,6 +77,53 @@ pub fn tv_command(
         &mut ConsoleUi,
     )
     .map_err(|e| e.to_string())
+}
+
+/// `wake`: the TVs known and how each wakes; one turned on; or what wakes it set.
+pub fn wake_command(who: Option<&str>, set: Option<(&str, &str)>) -> Result<(), String> {
+    let file = wake::known_file().ok_or("no %APPDATA%")?;
+    let mut all = crate::wake::load(&file);
+    let Some(who) = who else {
+        if all.is_empty() {
+            println!("no TV known yet: they are noted when found (luch-win list, or the tray)");
+        }
+        for (id, r) in &all {
+            let ways = crate::wake::methods(r);
+            println!(
+                "{}\t{}\t{}\t{}",
+                r["name"].as_str().unwrap_or(id),
+                r["address"].as_str().unwrap_or(""),
+                id,
+                if ways.is_empty() {
+                    "-".to_string()
+                } else {
+                    ways.join(",")
+                }
+            );
+        }
+        return Ok(());
+    };
+    let id = crate::wake::find(&all, who)
+        .map(|(id, _)| id.clone())
+        .ok_or(format!("no TV known as {who} (luch-win wake lists them)"))?;
+    if let Some((kind, value)) = set {
+        crate::wake::set(&mut all, &id, kind, value)?;
+        crate::wake::save(&file, &all).map_err(|e| format!("{}: {e}", file.display()))?;
+        println!("{kind} kept for {who}");
+        return Ok(());
+    }
+    let relays: Vec<crate::control::Target> = sys::find_receivers(false)
+        .into_iter()
+        .map(|(f, _)| crate::control::Target {
+            to: f.to,
+            tls_port: f.tls_port,
+            id: f.id,
+            name: f.name,
+        })
+        .collect();
+    let how = wake::wake(&id, &relays, &mut ConsoleUi)?;
+    println!("turning {who} on: {}", how.join(", "));
+    Ok(())
 }
 
 /// A TV added by its QR code's link or its address: asked who it is (the link checked against it) and kept with the

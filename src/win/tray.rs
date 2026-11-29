@@ -65,6 +65,11 @@ const TV_MUTE: usize = 4;
 const TV_OFF: usize = 5;
 const TV_FORGET: usize = 6;
 const TV_FILE: usize = 7;
+/// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
+const ID_OFF: usize = 6000;
+const PER_OFF: usize = 4;
+const OFF_WAKE: usize = 0;
+const OFF_FORGET: usize = 1;
 const ID_FORGET: usize = 9000;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
@@ -115,6 +120,15 @@ struct Words {
     code_title: &'static str,
     code_text: &'static str,
     cancel: &'static str,
+    off: &'static str,
+    turn_on: &'static str,
+    turning_on: &'static str,
+    by: &'static str,
+    wol: &'static str,
+    ble: &'static str,
+    no_way: &'static str,
+    no_way_xgimi: &'static str,
+    forget_tv: &'static str,
 }
 
 const EN: Words = Words {
@@ -164,6 +178,15 @@ const EN: Words = Words {
     code_title: "Pair with",
     code_text: "Type the code the TV shows:",
     cancel: "Cancel",
+    off: "off",
+    turn_on: "Turn On",
+    turning_on: "Turning on",
+    by: "By",
+    wol: "Wake-on-LAN",
+    ble: "the remote's Bluetooth signal, sent by another Luch device",
+    no_way: "No way to wake it known yet: show something on it once while it is on",
+    no_way_xgimi: "Leaves the network in standby: only its remote's Bluetooth signal wakes it",
+    forget_tv: "Forget This TV",
 };
 
 const RU: Words = Words {
@@ -213,6 +236,15 @@ const RU: Words = Words {
     code_title: "Сопряжение с",
     code_text: "Введите код с экрана ТВ:",
     cancel: "Отмена",
+    off: "выключен",
+    turn_on: "Включить",
+    turning_on: "Включаю",
+    by: "Через",
+    wol: "Wake-on-LAN",
+    ble: "сигнал пульта по Bluetooth, через другое устройство с Luch",
+    no_way: "Пока не известно, как его включить: покажите на нём что-нибудь, пока он включён",
+    no_way_xgimi: "В режиме ожидания уходит из сети: будит только сигнал его пульта по Bluetooth",
+    forget_tv: "Забыть этот ТВ",
 };
 
 fn words() -> &'static Words {
@@ -531,8 +563,12 @@ fn tvs() -> Vec<Tv> {
         })
         .collect();
     drop(s);
+    let off: Vec<String> = asleep()
+        .into_iter()
+        .filter_map(|(_, r)| r["address"].as_str().map(String::from))
+        .collect();
     for r in super::shell::receivers() {
-        if !out.iter().any(|t| t.to.ip() == r.to.ip()) {
+        if !out.iter().any(|t| t.to.ip() == r.to.ip()) && !off.contains(&r.to.ip().to_string()) {
             out.push(Tv {
                 name: r.name,
                 to: r.to,
@@ -542,6 +578,59 @@ fn tvs() -> Vec<Tv> {
         }
     }
     out
+}
+
+/// The TVs seen before that are not found now (off, or away): (id, what is known of it), by name.
+fn asleep() -> Vec<(String, serde_json::Value)> {
+    let now = Instant::now();
+    let here: Vec<String> = shared()
+        .lock()
+        .unwrap()
+        .found
+        .iter()
+        .filter(|(_, at)| now.duration_since(*at) < KEEP)
+        .map(|(f, _)| f.id.clone())
+        .collect();
+    let mut out: Vec<_> = super::wake::known()
+        .into_iter()
+        .filter(|(id, _)| !here.contains(id))
+        .collect();
+    out.sort_by_key(|(_, r)| r["name"].as_str().unwrap_or("").to_lowercase());
+    out
+}
+
+/// "Turn On": the magic packet, and the remote's signal through a paired TV that is on, said in a notification; the
+/// TVs searched for again once it has had time to start.
+fn wake_tv(id: String, name: String) {
+    std::thread::spawn(move || {
+        let w = words();
+        let relays: Vec<crate::control::Target> = tvs()
+            .into_iter()
+            .filter(|t| !t.id.is_empty())
+            .map(|t| crate::control::Target {
+                to: t.to,
+                tls_port: t.tls_port,
+                id: t.id,
+                name: t.name,
+            })
+            .collect();
+        match super::wake::wake(&id, &relays, &mut TrayUi) {
+            Ok(how) => {
+                note(
+                    &name,
+                    &format!("{}: {}", w.turning_on, how.join(", ")),
+                    false,
+                );
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_secs(10));
+                    let (lock, cv) = search_now();
+                    *lock.lock().unwrap() = true;
+                    cv.notify_one();
+                }
+            }
+            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+        }
+    });
 }
 
 /// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window.
@@ -566,6 +655,7 @@ fn search_loop() {
         }
         {
             let list = super::sys::find_receivers(false);
+            super::wake::remember(&list.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
             let now = Instant::now();
             let mut s = shared().lock().unwrap();
             for (f, _) in list {
@@ -692,13 +782,14 @@ fn show_menu() {
     };
     // SAFETY: a popup menu made, shown and destroyed here, on the window's thread.
     unsafe {
+        let sleeping = asleep();
         let Ok(menu) = CreatePopupMenu() else { return };
         match &showing {
             Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
             None => add(menu, 0, "Luch", false, false),
         }
         separator(menu);
-        if list.is_empty() {
+        if list.is_empty() && sleeping.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
         let paired_ids: Vec<String> = paired_list().into_iter().map(|p| p.0).collect();
@@ -736,6 +827,45 @@ fn show_menu() {
                 tv.name.clone()
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+        }
+        for (i, (_, r)) in sleeping
+            .iter()
+            .enumerate()
+            .take((ID_FORGET - ID_OFF) / PER_OFF)
+        {
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            let base = ID_OFF + i * PER_OFF;
+            let ways = crate::wake::methods(r);
+            add(sub, base + OFF_WAKE, w.turn_on, false, !ways.is_empty());
+            let how = if ways.is_empty() {
+                if r["model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains("xgimi")
+                {
+                    w.no_way_xgimi.to_string()
+                } else {
+                    w.no_way.to_string()
+                }
+            } else {
+                let names: Vec<&str> = ways
+                    .iter()
+                    .map(|m| if *m == "wol" { w.wol } else { w.ble })
+                    .collect();
+                format!("{} {}", w.by, names.join(" + "))
+            };
+            add(sub, 0, &how, false, false);
+            separator(sub);
+            add(sub, base + OFF_FORGET, w.forget_tv, false, true);
+            let name = r["name"].as_str().unwrap_or("TV");
+            // greyed in look only: a disabled popup would not open
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                sub.0 as usize,
+                &HSTRING::from(format!("{name} · {}", w.off)),
+            );
         }
         separator(menu);
         if showing.is_some() {
@@ -829,6 +959,7 @@ fn show_menu() {
         run_command(
             cmd.0 as usize,
             &list,
+            &sleeping,
             showing.map(|(_, to, only)| (to, only)),
         );
     }
@@ -1012,7 +1143,12 @@ fn paired_list() -> Vec<(String, String)> {
     all
 }
 
-fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
+fn run_command(
+    cmd: usize,
+    list: &[Tv],
+    sleeping: &[(String, serde_json::Value)],
+    showing: Option<(SocketAddrV4, bool)>,
+) {
     let w = words();
     match cmd {
         0 => {}
@@ -1091,7 +1227,24 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
                 balloon(name, w.forgotten, false);
             }
         }
-        id if (ID_TV..ID_FORGET).contains(&id) => {
+        id if (ID_OFF..ID_FORGET).contains(&id) => {
+            let Some((tv_id, r)) = sleeping.get((id - ID_OFF) / PER_OFF) else {
+                return;
+            };
+            let name = r["name"].as_str().unwrap_or("TV").to_string();
+            match (id - ID_OFF) % PER_OFF {
+                OFF_WAKE => wake_tv(tv_id.clone(), name),
+                OFF_FORGET => {
+                    if let Some(f) = super::wake::known_file() {
+                        let mut all = crate::wake::load(&f);
+                        all.remove(tv_id);
+                        let _ = crate::wake::save(&f, &all);
+                    }
+                }
+                _ => {}
+            }
+        }
+        id if (ID_TV..ID_OFF).contains(&id) => {
             let Some(tv) = list.get((id - ID_TV) / PER_TV) else {
                 return;
             };

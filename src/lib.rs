@@ -21,6 +21,7 @@ pub mod quality;
 pub mod settings;
 pub mod shell;
 pub mod tx;
+pub mod wake;
 
 #[cfg(windows)]
 pub mod win;
