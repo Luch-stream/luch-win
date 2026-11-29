@@ -276,6 +276,9 @@ impl Drop for Timer {
 /// Windows Server; then nothing is marked.
 pub struct Qos(HANDLE);
 
+// SAFETY: a qWAVE handle is not tied to the thread that made it; the sound thread keeps its flow while it sends.
+unsafe impl Send for Qos {}
+
 impl Qos {
     pub fn new() -> Option<Self> {
         let v = QOS_VERSION {

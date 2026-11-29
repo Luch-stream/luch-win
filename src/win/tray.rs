@@ -44,6 +44,7 @@ const ID_WATCH: usize = 3;
 const ID_AUTOSTART: usize = 4;
 const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
+const ID_SOUND: usize = 7;
 const ID_TV: usize = 1000;
 const ID_FORGET: usize = 2000;
 
@@ -68,6 +69,7 @@ struct Words {
     explorer_done: &'static str,
     started: &'static str,
     paired: &'static str,
+    sound: &'static str,
     forget: &'static str,
     forgotten: &'static str,
     code_title: &'static str,
@@ -90,6 +92,7 @@ const EN: Words = Words {
     explorer_done: "\"Show on TV\" is in Explorer's menu and in Send To for",
     started: "Luch is in the notification area: click it to pick a TV",
     paired: "Paired: from now on it lets this PC in by itself",
+    sound: "Send This PC's Sound",
     forget: "Forget Pairing",
     forgotten: "Forgotten: the next time it shows a code again",
     code_title: "Pair with",
@@ -112,6 +115,7 @@ const RU: Words = Words {
     explorer_done: "«Показать на ТВ» теперь в меню Проводника и в «Отправить» для",
     started: "Luch в области уведомлений: нажмите на значок, чтобы выбрать ТВ",
     paired: "Сопряжено: дальше ТВ будет пускать этот ПК сам",
+    sound: "Передавать звук ПК",
     forget: "Забыть сопряжение",
     forgotten: "Забыто: в следующий раз ТВ снова покажет код",
     code_title: "Сопряжение с",
@@ -141,6 +145,8 @@ struct Shared {
     session: Option<Session>,
     notes: Vec<(String, String, bool)>,
     watch_device: bool,
+    /// This PC's sound on the TV too: on unless the person turned it off.
+    no_sound: bool,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -183,14 +189,22 @@ fn load_settings() {
         .and_then(|f| std::fs::read_to_string(f).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    shared().lock().unwrap().watch_device = v["watch_device"].as_bool().unwrap_or(false);
+    let mut s = shared().lock().unwrap();
+    s.watch_device = v["watch_device"].as_bool().unwrap_or(false);
+    s.no_sound = !v["sound"].as_bool().unwrap_or(true);
 }
 
 fn save_settings() {
-    let watch = shared().lock().unwrap().watch_device;
+    let (watch, sound) = {
+        let s = shared().lock().unwrap();
+        (s.watch_device, !s.no_sound)
+    };
     if let Some(f) = settings_file() {
         let _ = f.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(f, serde_json::json!({ "watch_device": watch }).to_string());
+        let _ = std::fs::write(
+            f,
+            serde_json::json!({ "watch_device": watch, "sound": sound }).to_string(),
+        );
     }
 }
 
@@ -466,8 +480,9 @@ fn start_session(tv: Tv) {
                 to,
                 signals: signals.clone(),
             });
-            s.watch_device
+            (s.watch_device, !s.no_sound)
         };
+        let (watch_device, sound) = watch_device;
         note("", "", false); // the icon turns amber
         let o = Options {
             to,
@@ -480,6 +495,7 @@ fn start_session(tv: Tv) {
             receiver_name: name.clone(),
             tls_port,
             guest: false,
+            sound,
         };
         let w = words();
         let r = super::run_with(&o, signals.clone(), &mut TrayUi);
@@ -513,11 +529,12 @@ fn separator(menu: HMENU) {
 fn show_menu() {
     let w = words();
     let list = tvs();
-    let (showing, watch) = {
+    let (showing, watch, sound) = {
         let s = shared().lock().unwrap();
         (
             s.session.as_ref().map(|m| (m.name.clone(), m.to)),
             s.watch_device,
+            !s.no_sound,
         )
     };
     // SAFETY: a popup menu made, shown and destroyed here, on the window's thread.
@@ -541,6 +558,7 @@ fn show_menu() {
         }
         add(menu, ID_SEARCH, w.search, false, true);
         separator(menu);
+        add(menu, ID_SOUND, w.sound, sound, true);
         add(menu, ID_WATCH, w.watch, watch, true);
         add(menu, ID_AUTOSTART, w.autostart, autostart(), true);
         add(menu, ID_EXPLORER, w.explorer, false, !list.is_empty());
@@ -603,6 +621,12 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<SocketAddrV4>) {
         ID_WATCH => {
             let mut s = shared().lock().unwrap();
             s.watch_device = !s.watch_device;
+            drop(s);
+            save_settings();
+        }
+        ID_SOUND => {
+            let mut s = shared().lock().unwrap();
+            s.no_sound = !s.no_sound;
             drop(s);
             save_settings();
         }

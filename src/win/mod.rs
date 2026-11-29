@@ -6,6 +6,7 @@ pub mod convert;
 pub mod dda;
 pub mod mf;
 pub mod shell;
+pub mod sound;
 pub mod sys;
 pub mod tray;
 pub mod wgc;
@@ -123,7 +124,12 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         enc.name()
     );
     let ready = ch
-        .start(&video, o.watch_device, &mut || ui.asking_on_tv(&tv))
+        .start(
+            &video,
+            o.sound.then(sound::start_block).as_ref(),
+            o.watch_device,
+            &mut || ui.asking_on_tv(&tv),
+        )
         .map_err(|e| format!("start: {e}"))?;
     let vport = ready.video_port;
     let ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
@@ -136,7 +142,27 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     }
     let mut video_tx = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());
     let clock = sys::Qpc::new();
-    let mut base = None;
+    // One start for the picture's and the sound's times (PROTOCOL.md 4: one clock for video and audio).
+    let base = crate::pipeline::Clock::now_us(&clock);
+    let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sound = match (o.sound, ready.audio_port) {
+        (true, port) if port > 0 => {
+            match sound::send(
+                o.from,
+                SocketAddrV4::new(*o.to.ip(), port),
+                ready.key.clone(),
+                base,
+                sound_stop.clone(),
+            ) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    eprintln!("[luch-win] no sound: {e}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let open = || match first.take() {
         Some(c) => Ok(c),
         None => dda::Dda::open(&dev, &ctx, &output),
@@ -148,11 +174,14 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         session::FPS,
         &signals,
         |p, at, host| {
-            let base = *base.get_or_insert(at);
             let flags = if p.idr { wire::F_IDR } else { 0 };
-            video_tx.send_frame(&p.data, flags, at - base, host);
+            video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
         },
     )?;
+    sound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = sound {
+        let _ = t.join();
+    }
     // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     eprintln!("[luch-win] done: {counts:?}");

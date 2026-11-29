@@ -373,10 +373,11 @@ impl Channel {
     pub fn start(
         &mut self,
         video: &control::Video,
+        audio: Option<&Value>,
         watch_device: bool,
         waiting: &mut dyn FnMut(),
     ) -> io::Result<Ready> {
-        let mut start = control::start(Some(video), None);
+        let mut start = control::start(Some(video), audio);
         control::watch_device(&mut start, watch_device);
         let until = std::time::Instant::now() + ALLOW_WAIT;
         let mut told = false;
@@ -534,7 +535,7 @@ mod tests {
             "video/avc"
         );
         assert_eq!(
-            ch.start(&video(), false, &mut || {}).unwrap(),
+            ch.start(&video(), None, false, &mut || {}).unwrap(),
             Ready {
                 video_port: 47802,
                 audio_port: 47803,
@@ -597,7 +598,7 @@ mod tests {
         let mut ch = Channel::open(addr, None, "id-1", "Windows PC", &["mirror"]).unwrap();
         let mut told = 0;
         assert_eq!(
-            ch.start(&video(), false, &mut || told += 1).unwrap(),
+            ch.start(&video(), None, false, &mut || told += 1).unwrap(),
             Ready {
                 video_port: 47802,
                 audio_port: 47803,
@@ -613,7 +614,7 @@ mod tests {
     fn a_refused_start_is_an_error() {
         let (addr, rx) = receiver(vec![json!({"t": "error", "code": "start_failed"})]);
         let mut ch = Channel::open(addr, None, "id-1", "Linux Laptop", &["mirror"]).unwrap();
-        let e = ch.start(&video(), true, &mut || {}).unwrap_err();
+        let e = ch.start(&video(), None, true, &mut || {}).unwrap_err();
         assert!(e.to_string().contains("start_failed"), "{e}");
         drop(ch);
         let got = rx.join().unwrap();

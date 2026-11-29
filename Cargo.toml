@@ -18,6 +18,8 @@ ring = "0.17"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
+# Opus for the sound (win/sound.rs): libopus built from its bundled source with CMake, linked in statically.
+audiopus_sys = { version = "0.2.2", features = ["static"] }
 uuid = { version = "1", features = ["v4"] }
 
 # The capture, encode and audio code. Everything else builds and tests on Linux.

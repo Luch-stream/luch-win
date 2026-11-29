@@ -16,7 +16,8 @@ of `main` in Actions) and start it: Luch goes into the notification area.
 - **Its menu lists the TVs on this network**, found with mDNS over every network interface, or by asking every
   address of the LAN when mDNS finds nobody. The first start asks the firewall to let Luch hear the TVs' answers:
   *Private networks* is enough.
-- **A click on a TV shows the screen there**, with the pointer; the same click, or *Stop Showing*, ends it.
+- **A click on a TV shows the screen there**, with the pointer and this PC's sound (*Send This PC's Sound*); the
+  same click, or *Stop Showing*, ends it.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
@@ -26,7 +27,7 @@ From a console:
 
 ```
 luch-win list [--scan]                 the TVs on this network
-luch-win mirror --to IP [--guest]      show the screen (--guest: no pairing, the TV asks Allow each time)
+luch-win mirror --to IP [--guest] [--no-sound]   show the screen (--guest: no pairing, Allow each time)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win diag                          what the graphics cards and monitors allow
 ```

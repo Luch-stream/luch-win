@@ -8,7 +8,7 @@ use crate::shell;
 
 pub const USAGE: &str = "usage: luch-win                 Luch in the notification area (a double click)
        luch-win list [--scan]   the receivers on this network (--scan: ask every address, not mDNS)
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device] [--guest]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
@@ -121,6 +121,8 @@ pub struct Options {
     pub tls_port: u16,
     /// `--guest`: the plain connection the TV asks Allow for, no pairing (a TV that is not one's own).
     pub guest: bool,
+    /// This PC's sound on the TV too (on by default; `--no-sound`).
+    pub sound: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -136,6 +138,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         receiver_name: String::new(),
         tls_port: 0,
         guest: false,
+        sound: true,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -163,6 +166,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--size" => o.size = Some(v()?),
             "--watch-device" => o.watch_device = true,
             "--guest" => o.guest = true,
+            "--no-sound" => o.sound = false,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
