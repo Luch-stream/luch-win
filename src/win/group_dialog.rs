@@ -73,6 +73,15 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 LRESULT(0)
             }
+            // Labels, boxes and buttons on the window's own white, not the dialog grey.
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let dc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut _);
+                windows::Win32::Graphics::Gdi::SetBkMode(
+                    dc,
+                    windows::Win32::Graphics::Gdi::TRANSPARENT,
+                );
+                LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -104,8 +113,8 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
         let k = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
         let px = |v: i32| v * k / 96;
         let n = tvs.len() as i32;
-        let height = 20 + 3 * 46 + 30 + n * 26 + 70 + 60;
-        let (cw, ch) = (px(440), px(height + 40));
+        let height = 12 + 3 * 46 + 30 + n * 26 + 58 + 44;
+        let (cw, ch) = (px(500), px(height + 40));
         let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
         let win = CreateWindowExW(
@@ -171,17 +180,17 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
                 w!("BUTTON"),
                 title,
                 RADIO | WS_TABSTOP.0 | group,
-                (16, y, 400, 22),
+                (16, y, 460, 22),
                 ID_PRESET + i as i32,
                 bold.0,
             );
-            child(w!("STATIC"), detail, 0, (36, y + 22, 380, 20), -1, small.0);
+            child(w!("STATIC"), detail, 0, (36, y + 22, 440, 20), -1, small.0);
             radios.push(r);
             y += 46;
         }
         SendMessageW(radios[0], BM_SETCHECK, Some(WPARAM(1)), None);
         y += 6;
-        child(w!("STATIC"), t.tvs, 0, (16, y, 400, 22), -1, normal.0);
+        child(w!("STATIC"), t.tvs, 0, (16, y, 460, 22), -1, normal.0);
         y += 24;
         let mut boxes = Vec::new();
         for (i, name) in tvs.iter().enumerate() {
@@ -189,7 +198,7 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
                 w!("BUTTON"),
                 name,
                 CHECK | WS_TABSTOP.0 | if i == 0 { WS_GROUP.0 } else { 0 },
-                (24, y, 390, 22),
+                (24, y, 450, 22),
                 ID_TV + i as i32,
                 normal.0,
             );
@@ -210,7 +219,7 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
             w!("COMBOBOX"),
             "",
             0x3 /* CBS_DROPDOWNLIST */ | WS_TABSTOP.0 | WS_VSCROLL.0 | WS_GROUP.0,
-            (190, y, 226, 200),
+            (190, y, 286, 200),
             ID_PICTURE,
             normal.0,
         );
@@ -229,7 +238,7 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
             w!("BUTTON"),
             t.play,
             0x1 /* BS_DEFPUSHBUTTON */ | WS_TABSTOP.0 | WS_GROUP.0,
-            (196, y, 108, 32),
+            (256, y, 108, 32),
             IDOK.0,
             normal.0,
         );
@@ -237,7 +246,7 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
             w!("BUTTON"),
             t.cancel,
             WS_TABSTOP.0,
-            (312, y, 104, 32),
+            (372, y, 104, 32),
             IDCANCEL.0,
             normal.0,
         );
