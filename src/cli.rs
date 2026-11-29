@@ -14,9 +14,10 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win sleep --to IP   turn the TV off
        luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
                                 Brave, Vivaldi, Chromium, Firefox; for this user)
+       luch-win windows         the windows --window can show (handle and title)
        luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--watch-device] [--input] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
@@ -24,6 +25,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
+  --window: one window alone (its title, or a part of it only one window has; or its handle), at its own size.
   --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
@@ -103,6 +105,8 @@ pub enum Command {
     },
     /// The TVs' problem reports (PROTOCOL.md 6).
     Reports,
+    /// The windows `--window` can show.
+    Windows,
     /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
     Browser(BrowserOp),
     /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
@@ -197,6 +201,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         Some("reports") if args.len() == 1 => Ok(Command::Reports),
+        Some("windows") if args.len() == 1 => Ok(Command::Windows),
         Some("browser") => match args.get(1).map(String::as_str) {
             Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
             Some("uninstall") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Uninstall)),
@@ -278,6 +283,8 @@ pub struct Options {
     pub sound: bool,
     /// `--input`: the TV may control this PC (PROTOCOL.md 4i).
     pub input: bool,
+    /// `--window`: one window alone instead of a monitor, by its title or handle (win/wgc.rs).
+    pub window: Option<String>,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -297,6 +304,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         guest: false,
         sound: true,
         input: false,
+        window: None,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -338,11 +346,45 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
             "--input" => o.input = true,
+            "--window" => o.window = Some(v()?).filter(|w| !w.trim().is_empty()),
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
     o.to = to.ok_or(USAGE)?;
     Ok(o)
+}
+
+/// The window `--window` names among `all` (handle, title): its handle as a number (decimal or 0x hex), its whole
+/// title (any case), or a part of the title that only one window has.
+pub fn pick_window(all: &[(isize, String)], spec: &str) -> Result<isize, String> {
+    let spec = spec.trim();
+    let number = match spec.strip_prefix("0x").or_else(|| spec.strip_prefix("0X")) {
+        Some(hex) => isize::from_str_radix(hex, 16).ok(),
+        None => spec.parse::<isize>().ok(),
+    };
+    if let Some(h) = number.filter(|h| *h != 0) {
+        return Ok(h);
+    }
+    let low = spec.to_lowercase();
+    if let Some((h, _)) = all.iter().find(|(_, t)| t.to_lowercase() == low) {
+        return Ok(*h);
+    }
+    let some: Vec<&(isize, String)> = all
+        .iter()
+        .filter(|(_, t)| t.to_lowercase().contains(&low))
+        .collect();
+    match some.as_slice() {
+        [(h, _)] => Ok(*h),
+        [] => Err(format!("no window has \"{spec}\" in its title")),
+        many => Err(format!(
+            "{} windows have \"{spec}\" in their titles: {}",
+            many.len(),
+            many.iter()
+                .map(|(h, t)| format!("{t} ({h})"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +498,7 @@ mod tests {
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
         assert_eq!(command(args("reports")).unwrap(), Command::Reports);
+        assert_eq!(command(args("windows")).unwrap(), Command::Windows);
         assert_eq!(
             command(args("browser install")).unwrap(),
             Command::Browser(BrowserOp::Install)
@@ -516,6 +559,29 @@ mod tests {
         );
         assert!(command(args("receive --port 0")).is_err());
         assert!(command(args("receive --loud")).is_err());
+    }
+
+    #[test]
+    fn a_window_by_title_or_handle() {
+        let all = vec![
+            (100, "Notepad - notes.txt".to_string()),
+            (200, "Firefox".to_string()),
+            (300, "Firefox Developer Tools".to_string()),
+        ];
+        assert_eq!(pick_window(&all, "notepad"), Ok(100));
+        assert_eq!(
+            pick_window(&all, "firefox"),
+            Ok(200),
+            "the whole title first"
+        );
+        assert_eq!(pick_window(&all, "Developer"), Ok(300));
+        assert_eq!(pick_window(&all, "0x12c"), Ok(300));
+        assert_eq!(pick_window(&all, "200"), Ok(200));
+        assert!(pick_window(&all, "fire").unwrap_err().contains("2 windows"));
+        assert!(pick_window(&all, "Word").is_err());
+        let o = parse(args("--to 192.168.1.20 --window Notepad")).unwrap();
+        assert_eq!(o.window.as_deref(), Some("Notepad"));
+        assert_eq!(parse(args("--to 192.168.1.20")).unwrap().window, None);
     }
 
     #[test]

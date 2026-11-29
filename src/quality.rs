@@ -117,9 +117,59 @@ pub fn kbps(chosen: u32, size: (u32, u32)) -> u32 {
     }
 }
 
+/// A window shown alone (`--window`): sent at its own size, or scaled down to fit `limit` (the TV's size for the
+/// quality chosen) with its aspect kept; even sides for 4:2:0, at least 64 each for the encoders. The receiver fits
+/// the picture onto its screen, so a small window is not blown up here.
+pub fn fit_window(window: (u32, u32), limit: (u32, u32)) -> (u32, u32) {
+    let (ww, wh) = (window.0.max(1) as f64, window.1.max(1) as f64);
+    let k = (limit.0 as f64 / ww).min(limit.1 as f64 / wh).min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(64);
+    (even(ww * k), even(wh * k))
+}
+
+/// Where a picture of size `input` goes inside `output` with its aspect kept, centred: left, top, width, height.
+pub fn fit_rect(input: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (iw, ih) = (input.0.max(1) as u64, input.1.max(1) as u64);
+    let (ow, oh) = (output.0 as u64, output.1 as u64);
+    // The side that limits fills the frame; the other is scaled the same.
+    let (w, h) = if ow * ih <= oh * iw {
+        (ow, (ow * ih / iw).min(oh))
+    } else {
+        ((oh * iw / ih).min(ow), oh)
+    };
+    (
+        ((ow - w) / 2) as u32,
+        ((oh - h) / 2) as u32,
+        w as u32,
+        h as u32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_keeps_its_size_and_aspect() {
+        // small enough: its own size, made even
+        assert_eq!(fit_window((801, 601), (1920, 1080)), (800, 600));
+        // too big: scaled down to the limit, the aspect kept
+        assert_eq!(fit_window((2560, 1400), (1920, 1080)), (1920, 1050));
+        assert_eq!(fit_window((1000, 3000), (1920, 1080)), (360, 1080));
+        // never below what encoders take
+        assert_eq!(fit_window((20, 10), (1920, 1080)), (64, 64));
+    }
+
+    #[test]
+    fn a_resized_window_is_fitted_into_the_frame() {
+        assert_eq!(fit_rect((800, 600), (800, 600)), (0, 0, 800, 600));
+        // wider now: bars above and below
+        assert_eq!(fit_rect((1600, 600), (800, 600)), (0, 150, 800, 300));
+        // taller now: bars left and right
+        assert_eq!(fit_rect((400, 600), (800, 600)), (200, 0, 400, 600));
+        // smaller with the same aspect: scaled up to fill it
+        assert_eq!(fit_rect((400, 300), (800, 600)), (0, 0, 800, 600));
+    }
 
     #[test]
     fn presets_by_name() {

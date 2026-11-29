@@ -74,7 +74,11 @@ secure desktop. Two settings follow Sunshine:
   (`win/display_base.cpp:95-97`).
 - `factory->IsCurrent()` is checked for mode and HDR changes (`:266-271`).
 
-WGC will be added for window mirroring and for outputs where DDA fails. `luch-win/src/win/wgc.rs` holds the plan.
+WGC shows one window (`--window`, the tray's One Window; `src/win/wgc.rs`). The session's frame is the window's size
+when it began (fitted into the quality chosen, its aspect kept); a window resized later is scaled into that frame by
+the video processor, black around it, so the encoder never restarts. A minimized window starts at its restored size
+and sends nothing until it comes back. The session ends when the window closes (`IsWindow`: the item's `Closed` does
+not come for a window whose process was killed). Outputs where DDA fails are not taken over by WGC yet.
 
 ## 3. Keeping the frame on the GPU
 

@@ -79,6 +79,9 @@ const PER_OFF: usize = 4;
 const OFF_WAKE: usize = 0;
 const OFF_FORGET: usize = 1;
 const ID_FORGET: usize = 9000;
+/// One Window in a TV's submenu: TV i's window j is ID_WINDOW + i * PER_TV_WINDOWS + j.
+const ID_WINDOW: usize = 20_000;
+const PER_TV_WINDOWS: usize = 200;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
 const KEEP: Duration = Duration::from_secs(70);
@@ -146,6 +149,8 @@ struct Words {
     reports_folder: &'static str,
     reports_none: &'static str,
     reports_new: &'static str,
+    one_window: &'static str,
+    no_windows: &'static str,
 }
 
 const EN: Words = Words {
@@ -213,6 +218,8 @@ const EN: Words = Words {
     reports_folder: "Open the Folder",
     reports_none: "None kept",
     reports_new: "New problem reports",
+    one_window: "One Window",
+    no_windows: "No windows to show",
 };
 
 const RU: Words = Words {
@@ -280,6 +287,8 @@ const RU: Words = Words {
     reports_folder: "Открыть папку",
     reports_none: "Нет сохранённых",
     reports_new: "Новые отчёты о проблемах",
+    one_window: "Одно окно",
+    no_windows: "Нет окон для показа",
 };
 
 fn words() -> &'static Words {
@@ -297,6 +306,8 @@ struct Session {
     to: SocketAddrV4,
     /// The TV as a speaker only, no picture.
     sound_only: bool,
+    /// One window alone instead of the monitor.
+    window: Option<isize>,
     signals: Arc<Signals>,
 }
 
@@ -753,7 +764,7 @@ fn mirror_at_start() {
         }
         let found: Vec<Tv> = tvs().into_iter().filter(|t| !t.id.is_empty()).collect();
         if let Some(tv) = pick_at_start(&found, last.as_ref()) {
-            start_session(tv, false);
+            start_session(tv, false, None);
             return;
         }
     }
@@ -788,7 +799,7 @@ fn stop_session() {
     }
 }
 
-fn start_session(tv: Tv, sound_only: bool) {
+fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
     let Tv {
         name,
         to,
@@ -805,6 +816,7 @@ fn start_session(tv: Tv, sound_only: bool) {
                 name: name.clone(),
                 to,
                 sound_only,
+                window,
                 signals: signals.clone(),
             });
             (
@@ -838,6 +850,7 @@ fn start_session(tv: Tv, sound_only: bool) {
             sound,
             // the session's signals carry it, and follow the menu during the session
             input: false,
+            window: window.map(|h| h.to_string()),
         };
         let w = words();
         let r = if sound_only {
@@ -875,7 +888,7 @@ fn separator(menu: HMENU) {
 fn show_menu() {
     let w = words();
     let list = tvs();
-    let (showing, watch, sound) = {
+    let (showing, watch, sound, shown_window) = {
         let s = shared().lock().unwrap();
         (
             s.session
@@ -883,7 +896,13 @@ fn show_menu() {
                 .map(|m| (m.name.clone(), m.to, m.sound_only)),
             s.watch_device,
             !s.no_sound,
+            s.session.as_ref().and_then(|m| m.window),
         )
+    };
+    let windows = if super::wgc::supported() {
+        super::wgc::windows()
+    } else {
+        Vec::new()
     };
     // SAFETY: a popup menu made, shown and destroyed here, on the window's thread.
     unsafe {
@@ -906,9 +925,26 @@ fn show_menu() {
                 sub,
                 base + TV_SHOW,
                 w.show_screen,
-                on.is_some_and(|o| !o.2),
+                on.is_some_and(|o| !o.2) && shown_window.is_none(),
                 true,
             );
+            if super::wgc::supported() && i < 200 {
+                if let Ok(wins) = CreatePopupMenu() {
+                    if windows.is_empty() {
+                        add(wins, 0, w.no_windows, false, false);
+                    }
+                    for (j, (h, title)) in windows.iter().take(PER_TV_WINDOWS).enumerate() {
+                        let mut t: String = title.chars().take(60).collect();
+                        if t.len() < title.len() {
+                            t.push('…');
+                        }
+                        let here = on.is_some() && shown_window == Some(*h);
+                        add(wins, ID_WINDOW + i * PER_TV_WINDOWS + j, &t, here, true);
+                    }
+                    let _ =
+                        AppendMenuW(sub, MF_POPUP, wins.0 as usize, &HSTRING::from(w.one_window));
+                }
+            }
             add(
                 sub,
                 base + TV_SOUND_ONLY,
@@ -1098,6 +1134,7 @@ fn show_menu() {
             &list,
             &sleeping,
             showing.map(|(_, to, only)| (to, only)),
+            &windows,
         );
     }
 }
@@ -1285,10 +1322,20 @@ fn run_command(
     list: &[Tv],
     sleeping: &[(String, serde_json::Value)],
     showing: Option<(SocketAddrV4, bool)>,
+    windows: &[(isize, String)],
 ) {
     let w = words();
     match cmd {
         0 => {}
+        id if id >= ID_WINDOW => {
+            let (i, j) = (
+                (id - ID_WINDOW) / PER_TV_WINDOWS,
+                (id - ID_WINDOW) % PER_TV_WINDOWS,
+            );
+            if let (Some(tv), Some((h, _))) = (list.get(i), windows.get(j)) {
+                start_session(tv.clone(), false, Some(*h));
+            }
+        }
         ID_STOP => {
             std::thread::spawn(stop_session);
         }
@@ -1469,11 +1516,11 @@ fn run_command(
                 TV_SHOW if this.is_some_and(|t| !t.1) => {
                     std::thread::spawn(stop_session);
                 }
-                TV_SHOW => start_session(tv.clone(), false),
+                TV_SHOW => start_session(tv.clone(), false, None),
                 TV_SOUND_ONLY if this.is_some_and(|t| t.1) => {
                     std::thread::spawn(stop_session);
                 }
-                TV_SOUND_ONLY => start_session(tv.clone(), true),
+                TV_SOUND_ONLY => start_session(tv.clone(), true, None),
                 TV_LOUDER => tv_command(tv.clone(), serde_json::json!({"t": "volume", "step": 1})),
                 TV_QUIETER => {
                     tv_command(tv.clone(), serde_json::json!({"t": "volume", "step": -1}))

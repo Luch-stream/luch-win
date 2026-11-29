@@ -263,24 +263,43 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
+    // One window alone (wgc.rs), or the monitor (DDA). The window's picture is made on the first monitor's GPU: the
+    // system brings it over from whichever draws it.
+    let window = o.window.as_deref().map(wgc::find).transpose()?;
     let (adapter, output, vendor) =
         dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
     let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-    // The monitor in the virtual desktop, where the TV's input goes (PROTOCOL.md 4i).
-    // SAFETY: a COM call on a valid output; the description is an owned value.
-    let geo = unsafe { output.GetDesc() }
-        .map(|d| {
-            let r = d.DesktopCoordinates;
-            crate::input::Geometry {
-                left: r.left,
-                top: r.top,
-                width: r.right - r.left,
-                height: r.bottom - r.top,
-            }
-        })
-        .ok();
-    let first = dda::Dda::open(&dev, &ctx, &output)?;
+    // Where the picture is in the virtual desktop, where the TV's input goes (PROTOCOL.md 4i): the monitor, or the
+    // window where it was when the session began.
+    let geo = match window {
+        Some(h) => wgc::bounds(windows::Win32::Foundation::HWND(h as *mut _)),
+        // SAFETY: a COM call on a valid output; the description is an owned value.
+        None => unsafe { output.GetDesc() }
+            .map(|d| d.DesktopCoordinates)
+            .ok(),
+    }
+    .map(|r| crate::input::Geometry {
+        left: r.left,
+        top: r.top,
+        width: r.right - r.left,
+        height: r.bottom - r.top,
+    });
+    let open_source = || -> Result<Source, String> {
+        match window {
+            Some(h) => wgc::Wgc::open(&dev, &ctx, h).map(Source::Window),
+            None => dda::Dda::open(&dev, &ctx, &output).map(Source::Screen),
+        }
+    };
+    let first = open_source()?;
     let screen = crate::pipeline::Capture::size(&first);
+    if let Some(h) = window {
+        eprintln!(
+            "[luch-win] the window \"{}\", {}x{}",
+            wgc::title(h),
+            screen.0,
+            screen.1
+        );
+    }
     let mut first = Some(first);
 
     let id = sender_id();
@@ -317,6 +336,12 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let (w, h) = match (&o.size, o.quality) {
         (None, Some(q)) => q.size(&ch.welcome),
         (size, _) => session::session_size(size.as_deref(), max),
+    };
+    // A window at its own size and aspect, within that.
+    let (w, h) = if window.is_some() {
+        crate::quality::fit_window(screen, (w, h))
+    } else {
+        (w, h)
     };
     let video = control::Video {
         codec,
@@ -435,7 +460,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let open = || match first.take() {
         Some(c) => Ok(c),
-        None => dda::Dda::open(&dev, &ctx, &output),
+        None => open_source(),
     };
     let counts = pump(
         open,
@@ -447,16 +472,44 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             let flags = if p.idr { wire::F_IDR } else { 0 };
             video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
         },
-    )?;
+    );
     sound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = sound {
         let _ = t.join();
     }
-    // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
+    // Ended here (the tray's Stop, the window closed, a failure): the receiver is told, and closes its screen at once.
     playing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
+    let counts = counts?;
     eprintln!("[luch-win] done: {counts:?}");
     Ok(())
+}
+
+/// What a session shows: a monitor through Desktop Duplication, or one window through Windows.Graphics.Capture.
+enum Source {
+    Screen(dda::Dda),
+    Window(wgc::Wgc),
+}
+
+impl crate::pipeline::Capture for Source {
+    type Frame = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Source::Screen(c) => c.size(),
+            Source::Window(c) => c.size(),
+        }
+    }
+
+    fn next(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<crate::pipeline::Captured<Self::Frame>, crate::pipeline::CaptureError> {
+        match self {
+            Source::Screen(c) => c.next(timeout),
+            Source::Window(c) => c.next(timeout),
+        }
+    }
 }
 
 /// Sound only (PROTOCOL.md 4d): the TV as this PC's speaker, no picture, until `signals.stop`.

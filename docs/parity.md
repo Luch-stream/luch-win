@@ -30,7 +30,7 @@
 | Mirror when Luch starts | ✅ | ✅ | ✅ | tray: to the TV last shown on, once it is found (90 s), or the only TV found |
 | Problem reports from the TV | ✅ | ✅ | — | |
 | Browser extension (native host) | ✅ | ✅ | ◐ | `browser install` (HKCU keys of Chrome, Edge, Brave, Vivaldi, Chromium, Firefox that have run here); luch-win is the host: TVs, cast (the TV fetches the link; YouTube in its app), state, play/pause/seek, stop. Passing a stream on through the PC (`via: sender`): not yet |
-| One window | ✅ | ✅ | — | Windows.Graphics.Capture |
+| One window | ✅ | ✅ | ✅ | Windows.Graphics.Capture: the TV's submenu, One Window (the windows Alt+Tab lists); `--window TITLE\|HWND`, `windows`. At its own size, fitted into the quality chosen; resized, it is scaled into the session's frame; closing it ends the session. Windows 10 draws a yellow border around it (Windows 11 lets it go) |
 | Latency lab | ✅ | ✅ | — | |
 | Present (presenter view, ink, black screen) | ✅ | ✅ | — | |
 | Several TVs at once (groups) | ✅ | ✅ | — | |

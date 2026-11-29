@@ -27,6 +27,9 @@ Started, Luch goes into the notification area.
   same click, or *Stop Showing*, ends it.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
+- **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
+  wherever it is on the desktop and whatever covers it; made bigger or smaller, it stays fitted on the TV, and
+  closing it ends the showing. Windows 10 draws a yellow frame around a window being shown; Windows 11 does not.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
@@ -62,6 +65,8 @@ luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://co
 luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
         time; --input: the TV may control this PC)
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
+        [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
+luch-win windows                       the windows --window can show
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
