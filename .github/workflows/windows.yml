@@ -11,35 +11,55 @@ permissions:
   contents: write
 
 jobs:
+  # The Windows build is made on Linux with mingw-w64 (the x86_64-pc-windows-gnu target), as on Forgejo and for
+  # development: FFmpeg, built in statically for the receiver's decoders (ffmpeg/build.sh), builds there the same way.
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     # The automatic crash reports' address (crash.rs, built in with option_env!; empty in forks: nothing is sent).
     env:
       LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
     steps:
       - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake nsis zip \
+            nasm meson ninja-build
       - uses: dtolnay/rust-toolchain@stable
+        with: { targets: x86_64-pc-windows-gnu }
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        id: ffmpeg
+        with:
+          path: ffmpeg/out
+          key: ffmpeg-${{ hashFiles('ffmpeg/build.sh') }}
+      - name: FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: ffmpeg/build.sh x86_64-pc-windows-gnu
       - name: Build
-        run: cargo build --release --locked
-      - name: Test
-        run: cargo test --release --locked
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Build the tests
+        run: |
+          mkdir tests-win
+          cargo test --release --locked --target x86_64-pc-windows-gnu --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true) | .executable' | xargs -I{} cp {} tests-win/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luch-win-tests
+          path: tests-win/
       - name: Package
-        shell: bash
         run: |
-          name="luch-win-${GITHUB_REF_NAME//\//-}-x86_64"
+          ref="$(echo "$GITHUB_REF_NAME" | tr / -)"
+          name="luch-win-$ref-x86_64"
           mkdir -p "$name"
-          cp target/release/luch-win.exe README.md LICENSE "$name/"
-          7z a "$name.zip" "$name" >/dev/null
-          echo "PKG=$name.zip" >> "$GITHUB_ENV"
-      - name: Installer
-        shell: bash
-        run: |
-          choco install nsis -y --no-progress >/dev/null
+          cp target/x86_64-pc-windows-gnu/release/luch-win.exe README.md LICENSE "$name/"
+          zip -qr "$name.zip" "$name"
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          setup="luch-win-${GITHUB_REF_NAME//\//-}-setup.exe"
-          "/c/Program Files (x86)/NSIS/makensis.exe" -V2 -DVERSION="$version" -DEXE="$(cygpath -w "$PWD/target/release/luch-win.exe")" \
-            -DOUT="$(cygpath -w "$PWD/$setup")" installer/luch-win.nsi
+          setup="luch-win-$ref-setup.exe"
+          makensis -V2 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
+            -DOUT="$PWD/$setup" installer/luch-win.nsi
+          echo "PKG=$name.zip" >> "$GITHUB_ENV"
           echo "SETUP=$setup" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
@@ -49,12 +69,24 @@ jobs:
             ${{ env.SETUP }}
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
           gh release upload "$GITHUB_REF_NAME" "$PKG" "$SETUP" --clobber
+
+  # The tests built above, run on Windows itself.
+  test-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: luch-win-tests
+          path: tests-win
+      - name: Test
+        shell: bash
+        run: for t in tests-win/*.exe; do echo "== $t"; "$t" || exit 1; done
 
   # The shared parts (protocol, discovery, pairing, sending) are tested off Windows too, as a Linux sender runs them.
   test-linux:

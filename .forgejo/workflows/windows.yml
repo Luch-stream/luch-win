@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
 
 jobs:
-  # A Linux runner makes the Windows build with mingw-w64 (the x86_64-pc-windows-gnu target) and the installer with
-  # NSIS: the same program as GitHub's MSVC build, its shared parts tested here on Linux.
+  # A Linux runner makes the Windows build with mingw-w64 (the x86_64-pc-windows-gnu target), FFmpeg for the
+  # receiver's decoders included (ffmpeg/build.sh), and the installer with NSIS: the same program as GitHub's build,
+  # its shared parts tested here on Linux.
   build:
     runs-on: als-huge
     container:
@@ -19,13 +20,15 @@ jobs:
       - name: Install tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake nsis zip
+          apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake nsis zip nasm meson ninja-build
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
             --target x86_64-pc-windows-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - name: Test
         run: cargo test --locked
+      - name: FFmpeg
+        run: ffmpeg/build.sh x86_64-pc-windows-gnu
       - name: Build
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
