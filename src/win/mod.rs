@@ -62,6 +62,9 @@ pub fn run(o: &Options) -> Result<(), String> {
     signals
         .allow_input
         .store(o.input, std::sync::atomic::Ordering::Relaxed);
+    signals
+        .latency
+        .store(o.latency, std::sync::atomic::Ordering::Relaxed);
     run_with(o, signals, &mut ConsoleUi)
 }
 
@@ -321,6 +324,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
+    let ch_welcome = ch.welcome.clone();
     let codec = session::choose_codec(&ch.welcome, &o.codec);
     let codec = if codec == "video/hevc" {
         "video/hevc"
@@ -457,6 +461,25 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         Some(c) => Ok(c),
         None => pic.open(),
     };
+    // The session's numbers, once a second: to the receiver (`sender_stats`, PROTOCOL.md 4) and to the latency lab.
+    let stats = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    let lab = latency_lab(
+        ctl.clone(),
+        signals.clone(),
+        stats.clone(),
+        if window.is_some() { "window" } else { "mirror" },
+        crate::latency::offered(&ch_welcome),
+    );
+    let encoder = format!(
+        "{}_mf",
+        if codec == "video/hevc" {
+            "hevc"
+        } else {
+            "h264"
+        }
+    );
+    let (mut since, mut bytes, mut frames, mut host_sum) =
+        (std::time::Instant::now(), 0u64, 0u32, 0u64);
     let counts = pump(
         open,
         &mut enc,
@@ -466,8 +489,26 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         |p, at, host| {
             let flags = if p.idr { wire::F_IDR } else { 0 };
             video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
+            bytes += p.data.len() as u64;
+            frames += 1;
+            host_sum += host as u64;
+            let secs = since.elapsed().as_secs_f64();
+            if secs >= 1.0 {
+                let s = serde_json::json!({"t": "sender_stats",
+                    "host_ms": (host_sum as f64 / frames.max(1) as f64).round() / 10.0,
+                    "fps": (frames as f64 / secs * 10.0).round() / 10.0,
+                    "mbps": (bytes as f64 * 8.0 / secs / 1e5).round() / 10.0,
+                    "encoder": encoder, "res": format!("{w}x{h}")});
+                let _ = ctl.write_line(&s);
+                *stats.lock().unwrap() = serde_json::json!({"sender": s});
+                (since, bytes, frames, host_sum) = (std::time::Instant::now(), 0, 0, 0);
+            }
         },
     );
+    signals
+        .latency
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = lab.join();
     sound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(t) = sound {
         let _ = t.join();
@@ -627,6 +668,50 @@ pub fn run_sound_only(
     playing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     Ok(())
+}
+
+/// The latency lab while the session runs (PROTOCOL.md 4j): whenever `signals.latency` turns on, the receiver is
+/// asked for its pattern and this PC's page opens in the browser; off, the pattern goes and the page stops being
+/// served (it keeps counting with what it has). Ends with the session.
+fn latency_lab(
+    ctl: crate::control::Stream,
+    signals: Arc<Signals>,
+    stats: Arc<std::sync::Mutex<serde_json::Value>>,
+    mode: &'static str,
+    offered: bool,
+) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let mut lab: Option<crate::latency::Lab> = None;
+        loop {
+            let stop = signals.stop.load(Ordering::Relaxed);
+            let want = signals.latency.load(Ordering::Relaxed) && !stop;
+            if want && lab.is_none() {
+                if !offered {
+                    eprintln!("[luch-win] the receiver draws no latency pattern (an older one): this PC's page only");
+                }
+                let _ = ctl.write_line(&crate::latency::message(true));
+                let s = stats.clone();
+                match crate::latency::Lab::open(Arc::new(move || {
+                    (s.lock().unwrap().clone(), mode.to_string())
+                })) {
+                    Ok(l) => {
+                        eprintln!("[luch-win] latency lab: {} (a click: full screen)", l.url);
+                        open_path(std::path::Path::new(&l.url));
+                        lab = Some(l);
+                    }
+                    Err(e) => eprintln!("[luch-win] latency lab: {e}"),
+                }
+            } else if !want && lab.is_some() {
+                let _ = ctl.write_line(&crate::latency::message(false));
+                lab = None;
+            }
+            if stop {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })
 }
 
 /// Tells the TV what plays here while the session runs; the returned flag ends it. The cover goes out from a file

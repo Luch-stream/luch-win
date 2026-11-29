@@ -17,7 +17,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win windows         the windows --window can show (handle and title)
        luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
        luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
                                 others are its speakers unless given a role; --music: this PC's sound on all)
@@ -29,6 +29,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
   --window: one window alone (its title, or a part of it only one window has; or its handle), at its own size.
+  --latency: the latency lab: a page here that counts this screen's refreshes, the TV's own pattern over the picture.
   --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
@@ -378,6 +379,8 @@ pub struct Options {
     pub input: bool,
     /// `--window`: one window alone instead of a monitor, by its title or handle (win/wgc.rs).
     pub window: Option<String>,
+    /// `--latency`: the latency lab from the start (PROTOCOL.md 4j).
+    pub latency: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -398,6 +401,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         sound: true,
         input: false,
         window: None,
+        latency: false,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -439,6 +443,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
             "--input" => o.input = true,
+            "--latency" => o.latency = true,
             "--window" => o.window = Some(v()?).filter(|w| !w.trim().is_empty()),
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
@@ -509,6 +514,7 @@ mod tests {
         assert_eq!(o.size.as_deref(), Some("auto"));
         assert!(o.watch_device);
         assert!(parse(args("--to 192.168.1.20 --input")).unwrap().input);
+        assert!(parse(args("--to 192.168.1.20 --latency")).unwrap().latency);
         let q = parse(args("--to 192.168.1.20 --quality 2k --bitrate 30M")).unwrap();
         assert_eq!(q.quality, Some(crate::quality::Preset::High));
         assert_eq!(q.kbps, 30_000);

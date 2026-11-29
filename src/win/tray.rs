@@ -74,6 +74,7 @@ const TV_MUTE: usize = 4;
 const TV_OFF: usize = 5;
 const TV_FORGET: usize = 6;
 const TV_FILE: usize = 7;
+const TV_LATENCY: usize = 8;
 /// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
 const ID_OFF: usize = 6000;
 const PER_OFF: usize = 4;
@@ -153,6 +154,7 @@ struct Words {
     one_window: &'static str,
     no_windows: &'static str,
     several: &'static str,
+    latency: &'static str,
     group: super::group_dialog::Texts,
     tick_two: &'static str,
 }
@@ -225,6 +227,7 @@ const EN: Words = Words {
     one_window: "One Window",
     no_windows: "No windows to show",
     several: "Play on Several TVs…",
+    latency: "Latency Lab",
     group: super::group_dialog::Texts {
         title: "Play on Several TVs",
         presets: [
@@ -317,6 +320,7 @@ const RU: Words = Words {
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
     several: "Показать на нескольких ТВ…",
+    latency: "Лаборатория задержки",
     group: super::group_dialog::Texts {
         title: "Показать на нескольких ТВ",
         presets: [
@@ -917,6 +921,7 @@ fn session_options(tv: &Tv, window: Option<isize>) -> Options {
         // the session's signals carry it, and follow the menu during the session
         input: false,
         window: window.map(|h| h.to_string()),
+        latency: false,
     }
 }
 
@@ -1029,6 +1034,12 @@ fn show_menu() {
             s.session.as_ref().and_then(|m| m.window),
         )
     };
+    let lab_on = shared()
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .is_some_and(|m| m.signals.latency.load(Ordering::Relaxed));
     let windows = if super::wgc::supported() {
         super::wgc::windows()
     } else {
@@ -1083,6 +1094,10 @@ fn show_menu() {
                 true,
             );
             add(sub, base + TV_FILE, w.show_file, false, true);
+            // While the screen is shown here: the page that counts this screen's refreshes, the TV's pattern on it.
+            if on.is_some_and(|o| !o.2) {
+                add(sub, base + TV_LATENCY, w.latency, lab_on, true);
+            }
             separator(sub);
             add(sub, base + TV_LOUDER, w.louder, false, true);
             add(sub, base + TV_QUIETER, w.quieter, false, true);
@@ -1671,6 +1686,11 @@ fn run_command(
                     });
                 }
                 TV_FILE => show_files(tv.clone()),
+                TV_LATENCY => {
+                    if let Some(m) = &shared().lock().unwrap().session {
+                        m.signals.latency.fetch_xor(true, Ordering::Relaxed);
+                    }
+                }
                 TV_FORGET => {
                     if let Ok(dir) = crate::pair::config_dir() {
                         let _ = crate::pair::forget(&dir, &tv.id);

@@ -35,6 +35,10 @@ Started, Luch goes into the notification area.
   speakers) or *Screen Here, Sound There* (the picture on one TV at once, its sound on the others, waiting for it).
   Receivers that keep time (Luch for Android) play together to a few milliseconds; older ones play as soon as they
   can. *Stop Showing* stops them all; a TV that leaves by itself is dropped and the others play on.
+- **_Latency Lab_** (the TV's submenu while it shows the screen; `--latency`) opens a page in the browser that counts
+  this screen's refreshes in Gray code under a QR code of how the stream is set up, while the TV draws its own
+  pattern over the picture: film both with a phone at 240 fps and luch-linux's `luch-latency` reads glass-to-glass
+  latency off the video (luch-linux `docs/latency-lab.md`).
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
