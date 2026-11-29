@@ -11,8 +11,11 @@ use luch_win::cli::{self, Command};
 use luch_win::gather;
 
 fn main() {
+    // A browser starting the extension's host gives it pipes: no console for it.
     #[cfg(windows)]
-    if std::env::args().len() > 1 {
+    if std::env::args().len() > 1
+        && !luch_win::browser::started_by_browser(&std::env::args().skip(1).collect::<Vec<_>>())
+    {
         attach_console();
     }
     let cmd = match cli::command(std::env::args().skip(1)) {
@@ -35,6 +38,31 @@ fn main() {
             );
         }),
         #[cfg(windows)]
+        Command::Wake { who, set } => luch_win::win::wake_command(
+            who.as_deref(),
+            set.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
+        ),
+        #[cfg(windows)]
+        Command::Browser(op) => match op {
+            cli::BrowserOp::Install => luch_win::win::browser::install().map(|keys| {
+                println!(
+                    "the Luch extension can reach luch-win now (restart the browser); written: {}",
+                    keys.join(", ")
+                )
+            }),
+            cli::BrowserOp::Uninstall => luch_win::win::browser::uninstall(),
+            cli::BrowserOp::Host => luch_win::win::browser::host(),
+        },
+        #[cfg(windows)]
+        Command::Reports => luch_win::win::reports_command(),
+        #[cfg(windows)]
+        Command::Add(text) => luch_win::win::add_tv(&text).map(|(name, remark)| {
+            println!("added {name}: it is listed in the menu and in Explorer's Show on TV");
+            if let Some(r) = remark {
+                eprintln!("{r}");
+            }
+        }),
+        #[cfg(windows)]
         Command::UninstallShell => luch_win::win::shell::uninstall(),
         #[cfg(windows)]
         Command::Tray => luch_win::win::tray::run(),
@@ -49,6 +77,7 @@ fn main() {
             let lans = luch_win::win::sys::lan_addresses();
             eprintln!("asking from: {}", lans.iter().map(|l| l.0.to_string()).collect::<Vec<_>>().join(", "));
             let found = luch_win::win::sys::find_receivers(scan);
+            luch_win::win::wake::remember(&found.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
             if found.is_empty() {
                 eprintln!("no receivers found (Luch open on the TV? the same network? the firewall allowing luch-win?)");
             }

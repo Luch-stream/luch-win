@@ -55,6 +55,8 @@ pub trait Clock {
 pub struct Signals {
     pub want_idr: AtomicBool,
     pub stop: AtomicBool,
+    /// The person lets the TV control this PC (PROTOCOL.md 4i); changed during a session by the tray.
+    pub allow_input: AtomicBool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

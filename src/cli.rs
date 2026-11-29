@@ -8,15 +8,23 @@ use crate::shell;
 
 pub const USAGE: &str = "usage: luch-win                 Luch in the notification area (a double click)
        luch-win list [--scan]   the receivers on this network (--scan: ask every address, not mDNS)
+       luch-win add LINK|IP[:PORT]   add a TV by the link of its QR code (luch://connect?...) or its address
        luch-win sound --to IP   the TV as this PC's speaker, no picture
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--size WxH|auto] [--watch-device] [--guest] [--no-sound]
+       luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
+                                Brave, Vivaldi, Chromium, Firefox; for this user)
+       luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
+       luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--input] [--guest] [--no-sound]
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
        luch-win receive [--name NAME] [--port N] [--media-port N] [--no-announce]   this PC as a receiver: another
                                 computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
+  --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
+  20M for Mbit/s; automatic by default (it grows with the size).
+  --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
   pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
@@ -87,6 +95,18 @@ pub enum Command {
     Sound(Options),
     /// This PC as a receiver, until the process is ended.
     Receive(Receive),
+    /// Turn a known TV on; with `set`, keep its MAC or its remote's Bluetooth signal (hex) for that; with no TV,
+    /// the TVs known and how each can be woken.
+    Wake {
+        who: Option<String>,
+        set: Option<(String, String)>,
+    },
+    /// The TVs' problem reports (PROTOCOL.md 6).
+    Reports,
+    /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
+    Browser(BrowserOp),
+    /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
+    Add(String),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -97,6 +117,9 @@ pub enum Command {
 
 pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut args: Vec<String> = args.into_iter().collect();
+    if crate::browser::started_by_browser(&args) {
+        return Ok(Command::Browser(BrowserOp::Host));
+    }
     match args.first().map(String::as_str) {
         Some("cast") => {
             let (mut to, mut from, mut files, mut from_shell) = (None, None, Vec::new(), false);
@@ -143,9 +166,43 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
                 (None, Some(_)) => return Err("--name goes with --to".into()),
             }))
         }
+        Some("wake") => match &args[1..] {
+            [] => Ok(Command::Wake {
+                who: None,
+                set: None,
+            }),
+            [who] => Ok(Command::Wake {
+                who: Some(who.clone()),
+                set: None,
+            }),
+            [who, set, kind, value] if set == "set" && (kind == "mac" || kind == "ble") => {
+                Ok(Command::Wake {
+                    who: Some(who.clone()),
+                    set: Some((kind.clone(), value.clone())),
+                })
+            }
+            [who, set, kind] if set == "set" && (kind == "mac" || kind == "ble") => {
+                Ok(Command::Wake {
+                    who: Some(who.clone()),
+                    set: Some((kind.clone(), String::new())),
+                })
+            }
+            _ => Err(format!("wake TV, or wake TV set mac|ble VALUE\n{USAGE}")),
+        },
+        Some("add") if args.len() == 2 => Ok(Command::Add(args[1].clone())),
+        Some("add") => Err(format!(
+            "add what? a TV's link (luch://connect?...) or address\n{USAGE}"
+        )),
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
+        Some("reports") if args.len() == 1 => Ok(Command::Reports),
+        Some("browser") => match args.get(1).map(String::as_str) {
+            Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
+            Some("uninstall") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Uninstall)),
+            Some("host") => Ok(Command::Browser(BrowserOp::Host)),
+            _ => Err(format!("browser install or browser uninstall\n{USAGE}")),
+        },
         None => Ok(Command::Tray),
         Some("list") if args.len() == 1 => Ok(Command::List { scan: false }),
         Some("sound") => parse(args.into_iter().skip(1)).map(Command::Sound),
@@ -185,6 +242,14 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserOp {
+    Install,
+    Uninstall,
+    /// Started by a browser: native messaging on stdin and stdout.
+    Host,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// The receiver's control port.
@@ -197,6 +262,10 @@ pub struct Options {
     pub codec: String,
     /// As LUCH_SIZE for luchd: unset, `auto`, or `WxH`.
     pub size: Option<String>,
+    /// The Mac's quality preset (`--quality`); `size` beats it, and with neither the picture is 1080p.
+    pub quality: Option<crate::quality::Preset>,
+    /// kbit/s; 0 is the size's own (`kbps_for`).
+    pub kbps: u32,
     /// Ask for the receiver's heat badge (PROTOCOL.md 5); off by default.
     pub watch_device: bool,
     /// The receiver's id, name and TLS port when discovery said them; else asked on its plain port.
@@ -207,6 +276,8 @@ pub struct Options {
     pub guest: bool,
     /// This PC's sound on the TV too (on by default; `--no-sound`).
     pub sound: bool,
+    /// `--input`: the TV may control this PC (PROTOCOL.md 4i).
+    pub input: bool,
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -217,12 +288,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         output: 0,
         codec: String::new(),
         size: None,
+        quality: None,
+        kbps: 0,
         watch_device: false,
         receiver_id: String::new(),
         receiver_name: String::new(),
         tls_port: 0,
         guest: false,
         sound: true,
+        input: false,
     };
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
@@ -248,9 +322,22 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
                 }
             }
             "--size" => o.size = Some(v()?),
+            "--quality" | "--preset" => {
+                let t = v()?;
+                o.quality = Some(
+                    crate::quality::Preset::parse(&t)
+                        .ok_or(format!("--quality is auto, 720p, 1080p, 2k or 4k, not {t}"))?,
+                )
+            }
+            "--bitrate" => {
+                let t = v()?;
+                o.kbps = crate::quality::parse_bitrate(&t)
+                    .ok_or(format!("--bitrate: kbit/s (1000..200000) or 20M, not {t}"))?
+            }
             "--watch-device" => o.watch_device = true,
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
+            "--input" => o.input = true,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
@@ -286,6 +373,12 @@ mod tests {
         assert_eq!((o.output, o.codec.as_str()), (1, "hevc"));
         assert_eq!(o.size.as_deref(), Some("auto"));
         assert!(o.watch_device);
+        assert!(parse(args("--to 192.168.1.20 --input")).unwrap().input);
+        let q = parse(args("--to 192.168.1.20 --quality 2k --bitrate 30M")).unwrap();
+        assert_eq!(q.quality, Some(crate::quality::Preset::High));
+        assert_eq!(q.kbps, 30_000);
+        let d = parse(args("--to 192.168.1.20")).unwrap();
+        assert_eq!((d.quality, d.kbps), (None, 0));
     }
 
     #[test]
@@ -323,6 +416,26 @@ mod tests {
         );
         assert!(command(args("install-shell --name Den")).is_err());
         assert_eq!(
+            command(args("add luch://connect?host=192.168.1.20&t=0badf00d")).unwrap(),
+            Command::Add("luch://connect?host=192.168.1.20&t=0badf00d".into())
+        );
+        assert!(command(args("add")).is_err());
+        assert_eq!(
+            command(args("wake Den")).unwrap(),
+            Command::Wake {
+                who: Some("Den".into()),
+                set: None
+            }
+        );
+        assert_eq!(
+            command(args("wake Den set ble 0102")).unwrap(),
+            Command::Wake {
+                who: Some("Den".into()),
+                set: Some(("ble".into(), "0102".into()))
+            }
+        );
+        assert!(command(args("wake Den set wifi x")).is_err());
+        assert_eq!(
             command(args("uninstall-shell")).unwrap(),
             Command::UninstallShell
         );
@@ -342,6 +455,19 @@ mod tests {
             Command::List { scan: true }
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
+        assert_eq!(command(args("reports")).unwrap(), Command::Reports);
+        assert_eq!(
+            command(args("browser install")).unwrap(),
+            Command::Browser(BrowserOp::Install)
+        );
+        assert_eq!(
+            command(args(
+                "chrome-extension://enoggfebgncdlpimolmheljkneecempd/ --parent-window=0"
+            ))
+            .unwrap(),
+            Command::Browser(BrowserOp::Host)
+        );
+        assert!(command(args("browser")).is_err());
         assert!(command(args("list --loud")).is_err());
         assert_eq!(
             command(args("volume up --to 192.168.1.20")).unwrap(),
@@ -398,5 +524,7 @@ mod tests {
         assert!(parse(args("--to 192.168.1.20 --codec av1")).is_err());
         assert!(parse(args("--to 192.168.1.20 --output")).is_err());
         assert!(parse(args("--to 192.168.1.20 --loud")).is_err());
+        assert!(parse(args("--to 192.168.1.20 --quality 8k")).is_err());
+        assert!(parse(args("--to 192.168.1.20 --bitrate fast")).is_err());
     }
 }

@@ -19,17 +19,17 @@
 | Sound only (TV as a speaker) | ✅ | ✅ | ✅ | tray: the TV's submenu; `sound --to IP` |
 | TV volume: louder, quieter, level | ✅ | ✅ | ✅ | tray; `volume up/down/mute/N --to IP` |
 | Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |
-| Turn the TV on | ✅ | ✅ | — | Wake-on-LAN; the remote's Bluetooth signal through another Luch device |
+| Turn the TV on | ✅ | ✅ | ✅ | every TV seen is kept in `known.json` with its MAC (GetIpNetTable2); one that is off is listed as "· off" with Turn On: Wake-on-LAN, and the remote's Bluetooth signal through a paired Luch device that is on (PROTOCOL 4l) when one was learned (by luchd or the Mac app; `wake TV set ble HEX`); `wake [TV]`. Learning the remote here: not yet |
 | Which monitor | ✅ | ✅ | ✅ | tray: Screen (with more than one monitor); `--output N` |
-| Quality, bitrate, codec | ✅ | ✅ | ◐ | codec: tray and `--codec`; quality and bitrate not yet |
+| Quality, bitrate, codec | ✅ | ✅ | ✅ | tray: Quality (Auto · the TV's screen, 720p, 1080p, 2K, 4K, in the TV's aspect), Bitrate (automatic or 10–80 Mbit/s), Codec; `--quality`, `--bitrate`, `--codec`, `--size` |
 | Show a file from the menu | ✅ | ✅ | ✅ | the TV's submenu: Show File… |
-| Add a TV by address or QR link | ✅ | ✅ | ◐ | by address: tray and `install-shell --to`; the QR link not yet |
+| Add a TV by address or QR link | ✅ | ✅ | ✅ | tray: Add TV by Address or Link… (a link on the clipboard comes filled in); `add LINK\|IP`; its id and token checked against the TV's welcome |
 | What plays: title, artist, album, cover, position | ✅ | ✅ | ✅ | Windows' system media controls, sent on change |
 | The TV's remote: media keys on the PC | ✅ | ✅ | ✅ | to the player itself; the keyboard's media keys otherwise |
-| The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |
-| Mirror when Luch starts | ✅ | ✅ | — | |
+| The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | ✅ | tray: Allow TV to Control This PC (also during a session); `--input`. SendInput onto the monitor shown: the first finger or the stylus is the pointer, mouse, wheel and touchpad scrolling, keys by scan code; no gamepad (needs a driver) |
+| Mirror when Luch starts | ✅ | ✅ | ✅ | tray: to the TV last shown on, once it is found (90 s), or the only TV found |
 | Problem reports from the TV | ✅ | ✅ | — | |
-| Browser extension (native host) | ✅ | ✅ | — | |
+| Browser extension (native host) | ✅ | ✅ | ◐ | `browser install` (HKCU keys of Chrome, Edge, Brave, Vivaldi, Chromium, Firefox that have run here); luch-win is the host: TVs, cast (the TV fetches the link; YouTube in its app), state, play/pause/seek, stop. Passing a stream on through the PC (`via: sender`): not yet |
 | One window | ✅ | ✅ | — | Windows.Graphics.Capture |
 | Latency lab | ✅ | ✅ | — | |
 | Present (presenter view, ink, black screen) | ✅ | ✅ | — | |

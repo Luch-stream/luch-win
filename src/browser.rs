@@ -1,0 +1,750 @@
+//! The browser extension's host (luch-linux browser-extension, Chrome and Firefox native messaging), as luchctl's
+//! native.rs speaks it to luchd. Windows has no daemon to pass requests on to, so this process is the sender itself:
+//! the browser starts it, keeps it while the extension is connected, and each cast's session lives here.
+//!
+//! Each message is a 4-byte native-endian length and then JSON.
+//! In:  {"id":1,"op":"receivers"}  → {"id":1,"ok":[{"id","name","model","connected","mirroring","media","kind",
+//!                                                   "media_types"}]}
+//!      {"id":2,"op":"cast","receiver":R,"items":[url],"options":{...}} → {"id":2,"ok":"media"}
+//!      {"id":3,"op":"cmd","receiver":R,"cmd":{"do":"pause"}}  → {"id":3,"ok":true}
+//!      {"id":4,"op":"state","receiver":R}  → {"id":4,"ok":{the last media_state, or {}}}
+//!      {"id":5,"op":"stop","receiver":R}   → {"id":5,"ok":true}
+//!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.4.0"}
+//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end.
+//! A failure answers {"id":n,"error":"<reason>"}.
+//!
+//! The TV fetches what it plays itself (`via: direct`); passing a stream on through this PC (`via: sender`, a page
+//! behind a VPN or a login) is not done here yet and is refused with a reason.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::control::{Channel, PairUi, Stream, Target};
+
+pub const HOST: &str = "dev.luch.host";
+/// The id Chromium gives the extension, fixed by the `key` in its manifest.json.
+pub const CHROME_ID: &str = "enoggfebgncdlpimolmheljkneecempd";
+pub const FIREFOX_ID: &str = "luch@toxblh.github.io";
+/// Browsers cap a message to the host at 4 GB and from it at 1 MB; ours are small.
+const MAX_IN: u32 = 1024 * 1024;
+/// The headers a TV takes along when it fetches (PROTOCOL.md 4b).
+const PASSED_HEADERS: [&str; 5] = ["Referer", "User-Agent", "Origin", "Cookie", "Authorization"];
+
+pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let n = u32::from_ne_bytes(len);
+    if n > MAX_IN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message too long",
+        ));
+    }
+    let mut buf = vec![0u8; n as usize];
+    r.read_exact(&mut buf)?;
+    serde_json::from_slice(&buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn write_frame(w: &mut impl Write, v: &Value) -> io::Result<()> {
+    let s = v.to_string();
+    w.write_all(&(s.len() as u32).to_ne_bytes())?;
+    w.write_all(s.as_bytes())?;
+    w.flush()
+}
+
+/// Started by a browser: Chrome and its kin pass the extension's origin, Firefox the manifest and the extension id.
+pub fn started_by_browser(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a.starts_with("chrome-extension://") || a == FIREFOX_ID)
+}
+
+/// The host manifest a browser reads.
+pub fn manifest(path: &str, firefox: bool) -> Value {
+    let mut m = json!({
+        "name": HOST,
+        "description": "Luch: cast a video from a web page to a TV",
+        "path": path,
+        "type": "stdio",
+    });
+    if firefox {
+        m["allowed_extensions"] = json!([FIREFOX_ID]);
+    } else {
+        m["allowed_origins"] = json!([format!("chrome-extension://{CHROME_ID}/")]);
+    }
+    m
+}
+
+/// Where each browser looks for the manifest of a host, under HKCU: (key, Firefox's manifest).
+pub const REGISTRY: [(&str, bool); 6] = [
+    (
+        r"Software\Google\Chrome\NativeMessagingHosts\dev.luch.host",
+        false,
+    ),
+    (
+        r"Software\Chromium\NativeMessagingHosts\dev.luch.host",
+        false,
+    ),
+    (
+        r"Software\Microsoft\Edge\NativeMessagingHosts\dev.luch.host",
+        false,
+    ),
+    (
+        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\dev.luch.host",
+        false,
+    ),
+    (
+        r"Software\Vivaldi\NativeMessagingHosts\dev.luch.host",
+        false,
+    ),
+    (r"Software\Mozilla\NativeMessagingHosts\dev.luch.host", true),
+];
+
+/// The browser's own key a host key sits under (`Software\Google\Chrome` for Chrome's): there when it has run here.
+pub fn vendor_key(key: &str) -> &str {
+    key.split_once(r"\NativeMessagingHosts")
+        .map_or(key, |(v, _)| v)
+}
+
+/// A YouTube video's id and start (s): it plays in the TV's own YouTube app (PROTOCOL.md 4f).
+pub fn youtube(url: &str) -> Option<(String, f64)> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.trim_start_matches("www.").trim_start_matches("m.");
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let param = |k: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
+    };
+    let id = match host {
+        "youtu.be" => path.split('/').next()?.to_string(),
+        "youtube.com" | "music.youtube.com" if path == "watch" => param("v")?.to_string(),
+        "youtube.com" => path
+            .strip_prefix("shorts/")
+            .or(path.strip_prefix("live/"))?
+            .to_string(),
+        _ => return None,
+    };
+    let ok = id.len() == 11
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let start = param("t")
+        .map(|t| t.trim_end_matches('s'))
+        .and_then(|t| t.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    ok.then_some((id, start))
+}
+
+fn is_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+/// The message that plays `url` on the TV with the page's `options` (title, start, mime, rate, paused, poster,
+/// headers, subs, sources), as luchd builds it for a link the TV fetches itself.
+pub fn media_message(url: &str, o: &Value) -> Result<Value, String> {
+    if !is_url(url) {
+        // The page may only cast links, never this computer's files.
+        return Err("only http and https links are cast from a browser".into());
+    }
+    if o["via"] == "sender" {
+        return Err("this link is to be passed on through this PC (a private address, or the page's login), which \
+                    luch-win does not do yet: the TV can only fetch links from the internet"
+            .into());
+    }
+    let start = o["start"].as_f64().unwrap_or(0.0).max(0.0);
+    if let Some((id, t)) = youtube(url) {
+        let start = if start > 0.0 { start } else { t };
+        return Ok(json!({"t": "open_app", "app": "youtube", "id": id, "start": start}));
+    }
+    let mime = o["mime"].as_str().unwrap_or("");
+    let mut first = json!({"url": url});
+    if !mime.is_empty() {
+        first["mime"] = json!(mime);
+    }
+    let mut src: Vec<Value> = o["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["url"].as_str().is_some_and(is_url))
+        .take(12)
+        .map(|s| {
+            let mut e = json!({"url": s["url"]});
+            for k in ["mime", "w", "h", "codec"] {
+                if !s[k].is_null() {
+                    e[k] = s[k].clone();
+                }
+            }
+            if e["mime"].is_null() && !mime.is_empty() {
+                e["mime"] = json!(mime);
+            }
+            e
+        })
+        .collect();
+    if src.is_empty() {
+        src.push(first);
+    }
+    let title = o["title"].as_str().map(String::from).unwrap_or_else(|| {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name.rsplit_once('.').map_or(name, |(a, _)| a).to_string()
+    });
+    let mut msg = json!({"t": "media", "via": "direct", "src": src, "title": title});
+    if start > 0.0 {
+        msg["start"] = json!(start);
+    }
+    if o["paused"] == true {
+        msg["paused"] = json!(true);
+    }
+    if let Some(r) = o["rate"].as_f64() {
+        msg["rate"] = json!(r);
+    }
+    if let Some(p) = o["poster"].as_str().filter(|p| is_url(p)) {
+        msg["poster"] = json!(p);
+    }
+    let headers: serde_json::Map<String, Value> = o["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| {
+            let name = PASSED_HEADERS.iter().find(|n| n.eq_ignore_ascii_case(k))?;
+            let v = v.as_str().filter(|s| !s.contains(['\r', '\n']))?;
+            Some((name.to_string(), json!(v)))
+        })
+        .collect();
+    if !headers.is_empty() {
+        msg["headers"] = Value::Object(headers);
+    }
+    let subs: Vec<Value> = o["subs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| is_url(s))
+        .enumerate()
+        .map(|(n, s)| {
+            let name = s
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(s)
+                .rsplit('/')
+                .next()
+                .unwrap_or(s);
+            let mime = if name.ends_with(".srt") {
+                "application/x-subrip"
+            } else {
+                "text/vtt"
+            };
+            json!({"id": format!("s{n}"), "url": s, "mime": mime, "label": name})
+        })
+        .collect();
+    if !subs.is_empty() {
+        msg["subs"] = json!(subs);
+    }
+    Ok(msg)
+}
+
+/// Nobody to type a pairing code: a paired TV is reached over TLS, another asks its person to Allow.
+struct NoCode;
+
+impl PairUi for NoCode {
+    fn asking_on_tv(&mut self, _: &str) {}
+    fn code(&mut self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+struct Session {
+    wr: Stream,
+    state: Value,
+    /// Ended from here: the reader says nothing more.
+    stopped: bool,
+}
+
+/// One browser's host: the TVs it found and the casts it started.
+pub struct Host<W: Write + Send + 'static> {
+    out: Arc<Mutex<W>>,
+    me: (String, String),
+    discover: Box<dyn Fn() -> Vec<Target> + Send + Sync>,
+    known: Mutex<HashMap<String, Target>>,
+    sessions: Arc<Mutex<HashMap<String, Session>>>,
+}
+
+impl<W: Write + Send + 'static> Host<W> {
+    pub fn new(
+        out: W,
+        me: (String, String),
+        discover: impl Fn() -> Vec<Target> + Send + Sync + 'static,
+    ) -> Self {
+        Host {
+            out: Arc::new(Mutex::new(out)),
+            me,
+            discover: Box::new(discover),
+            known: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn say(out: &Mutex<W>, v: &Value) -> io::Result<()> {
+        write_frame(&mut *out.lock().unwrap(), v)
+    }
+
+    fn find(&self) -> Vec<Target> {
+        let list = (self.discover)();
+        let mut k = self.known.lock().unwrap();
+        for t in &list {
+            k.insert(t.id.clone(), t.clone());
+        }
+        list
+    }
+
+    fn target(&self, req: &Value) -> Result<Target, String> {
+        let id = req["receiver"].as_str().ok_or("no receiver")?;
+        if let Some(t) = self.known.lock().unwrap().get(id) {
+            return Ok(t.clone());
+        }
+        self.find()
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("no TV {id} on this network now"))
+    }
+
+    fn session_writer(&self, req: &Value) -> Result<Stream, String> {
+        let id = req["receiver"].as_str().ok_or("no receiver")?;
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| s.wr.clone())
+            .ok_or_else(|| "nothing is cast to that TV from this browser".into())
+    }
+
+    /// One request; the answer's `ok` value or the reason it failed.
+    pub fn handle(&self, req: &Value) -> Result<Value, String> {
+        match req["op"].as_str().unwrap_or("") {
+            "version" => Ok(json!(env!("CARGO_PKG_VERSION"))),
+            "receivers" => {
+                let list = self.find();
+                let me = self.me.clone();
+                // Whether each plays media and what, from a probe's welcome (nothing shows on the TV), all at once.
+                let rows: Vec<Value> = std::thread::scope(|s| {
+                    let handles: Vec<_> = list
+                        .iter()
+                        .map(|t| {
+                            let me = &me;
+                            s.spawn(move || {
+                                Channel::probe(t.to, None, &me.0, &me.1, None)
+                                    .map(|(_, w)| w)
+                                    .unwrap_or(Value::Null)
+                            })
+                        })
+                        .collect();
+                    list.iter()
+                        .zip(handles)
+                        .map(|(t, h)| {
+                            let w = h.join().unwrap_or(Value::Null);
+                            let media = w["modes"]
+                                .as_array()
+                                .map(|m| json!(m.iter().any(|x| x == "media")))
+                                .unwrap_or(Value::Null);
+                            json!({"id": t.id, "name": t.name, "model": w["model"].as_str().unwrap_or(""),
+                                "connected": self.sessions.lock().unwrap().contains_key(&t.id),
+                                "mirroring": false, "media": media, "kind": "luch",
+                                "media_types": w["media_types"].clone()})
+                        })
+                        .collect()
+                });
+                Ok(Value::Array(rows))
+            }
+            "cast" => {
+                let url = req["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find(|s| is_url(s))
+                    .ok_or("nothing to cast")?
+                    .to_string();
+                let msg = media_message(&url, &req["options"])?;
+                let target = self.target(req)?;
+                self.cast(target, msg)
+            }
+            "cmd" => {
+                if !req["cmd"].is_object() {
+                    return Err("no cmd".into());
+                }
+                let mut m = req["cmd"].clone();
+                m["t"] = json!("media_cmd");
+                self.session_writer(req)?
+                    .write_line(&m)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!(true))
+            }
+            "state" => {
+                let wr = self.session_writer(req)?;
+                let _ = wr.write_line(&json!({"t": "media_cmd", "do": "state"}));
+                let id = req["receiver"].as_str().unwrap_or("");
+                Ok(self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|s| s.state.clone())
+                    .map(|mut v| {
+                        if let Some(o) = v.as_object_mut() {
+                            o.remove("t");
+                        }
+                        v
+                    })
+                    .unwrap_or(json!({})))
+            }
+            "stop" => {
+                let id = req["receiver"].as_str().ok_or("no receiver")?;
+                if let Some(mut s) = self.sessions.lock().unwrap().remove(id) {
+                    s.stopped = true;
+                    let _ = s.wr.write_line(&json!({"t": "stop"}));
+                    let _ = s.wr.write_line(&json!({"t": "bye"}));
+                }
+                Ok(json!(true))
+            }
+            op => Err(format!("unknown op {op}")),
+        }
+    }
+
+    /// Plays `msg` on `target`: a connection of its own (paired: TLS; else the TV asks its person to Allow), the
+    /// message until the TV takes it, then a thread passing its media_state on to the browser.
+    fn cast(&self, target: Target, msg: Value) -> Result<Value, String> {
+        let id = target.id.clone();
+        // A new cast to the same TV replaces the one playing: the old connection goes.
+        if let Some(old) = self.sessions.lock().unwrap().remove(&id) {
+            let _ = old.wr.write_line(&json!({"t": "bye"}));
+        }
+        let mut ch = Channel::connect(
+            &target,
+            None,
+            &self.me.0,
+            &self.me.1,
+            &["media"],
+            false,
+            &mut NoCode,
+        )
+        .map_err(|e| format!("{}: {e}", target.name))?;
+        if msg["t"] == "open_app" {
+            // The TV's own app plays it, outside Luch: no state to follow.
+            let r = crate::cast::shown_as(&mut ch, &msg, "app_opened", &mut |_| {});
+            let _ = ch.send(&json!({"t": "bye"}));
+            return r.map(|_| json!("app"));
+        }
+        crate::cast::shown(&mut ch, &msg, &mut |_| {})?;
+        let wr = ch.writer();
+        self.sessions.lock().unwrap().insert(
+            id.clone(),
+            Session {
+                wr: wr.clone(),
+                state: json!({}),
+                stopped: false,
+            },
+        );
+        let (out, sessions) = (self.out.clone(), self.sessions.clone());
+        std::thread::spawn(move || {
+            loop {
+                let line = ch.recv(Duration::from_secs(40));
+                let mine =
+                    |s: &HashMap<String, Session>| s.get(&id).is_some_and(|x| x.wr.same(&wr));
+                match line {
+                    Ok(Some(v)) if v["t"] == "media_state" => {
+                        let mut s = sessions.lock().unwrap();
+                        if !mine(&s) {
+                            return;
+                        }
+                        if let Some(x) = s.get_mut(&id) {
+                            x.state = v.clone();
+                        }
+                        drop(s);
+                        let mut state = v.clone();
+                        if let Some(o) = state.as_object_mut() {
+                            o.remove("t");
+                        }
+                        let _ = Self::say(
+                            &out,
+                            &json!({"event": "state", "receiver": id, "state": state}),
+                        );
+                    }
+                    Ok(Some(v)) if v["t"] != "stop" && v["t"] != "bye" => {}
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        if !mine(&sessions.lock().unwrap()) {
+                            return;
+                        }
+                    }
+                    _ => {
+                        // Stopped on the TV (Back, the end, another show) or the TV gone.
+                        let mut s = sessions.lock().unwrap();
+                        if mine(&s) {
+                            s.remove(&id);
+                            drop(s);
+                            let _ = Self::say(
+                                &out,
+                                &json!({"event": "state", "receiver": id, "state": {"state": "stopped"}}),
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(json!("media"))
+    }
+
+    /// Until the browser closes stdin: each request on a thread of its own (a cast waits for Allow on the TV).
+    pub fn run(self: Arc<Self>, input: &mut impl Read) {
+        while let Ok(Some(req)) = read_frame(input) {
+            let host = self.clone();
+            std::thread::spawn(move || {
+                let id = req["id"].clone();
+                let msg = match host.handle(&req) {
+                    Ok(v) => json!({"id": id, "ok": v}),
+                    Err(e) => json!({"id": id, "error": e}),
+                };
+                let _ = Self::say(&host.out, &msg);
+            });
+        }
+        // The extension let go: the casts stay on the TVs, their connections go.
+        for (_, s) in self.sessions.lock().unwrap().drain() {
+            let _ = s.wr.write_line(&json!({"t": "bye"}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_round_trip_and_end() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &json!({"id": 1, "op": "receivers"})).unwrap();
+        write_frame(&mut buf, &json!({"id": 2, "op": "état"})).unwrap();
+        let mut r = io::Cursor::new(buf);
+        assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "receivers");
+        assert_eq!(read_frame(&mut r).unwrap().unwrap()["op"], "état");
+        assert!(read_frame(&mut r).unwrap().is_none());
+        let mut big = io::Cursor::new((MAX_IN + 1).to_ne_bytes().to_vec());
+        assert!(read_frame(&mut big).is_err());
+    }
+
+    #[test]
+    fn who_starts_the_host() {
+        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(started_by_browser(&a(&[
+            &format!("chrome-extension://{CHROME_ID}/"),
+            "--parent-window=0"
+        ])));
+        assert!(started_by_browser(&a(&[r"C:\x\firefox.json", FIREFOX_ID])));
+        assert!(!started_by_browser(&a(&["list"])));
+        let m = manifest(r"C:\Luch\luch-win.exe", false);
+        assert_eq!(m["name"], HOST);
+        assert_eq!(
+            m["allowed_origins"][0],
+            format!("chrome-extension://{CHROME_ID}/")
+        );
+        assert_eq!(manifest("x", true)["allowed_extensions"][0], FIREFOX_ID);
+        assert_eq!(vendor_key(REGISTRY[0].0), r"Software\Google\Chrome");
+        assert_eq!(vendor_key(REGISTRY[5].0), r"Software\Mozilla");
+    }
+
+    #[test]
+    fn a_link_to_play() {
+        let o = json!({"title": "Clip", "start": 12.5, "via": "direct", "mime": "video/mp4", "rate": 1.5,
+            "paused": true, "poster": "https://cdn.example/p.jpg",
+            "headers": {"referer": "https://site.example/", "Host": "evil", "Cookie": "a=1\r\nX: y"},
+            "subs": ["https://cdn.example/a.en.vtt", "file:///etc/passwd"]});
+        let m = media_message("https://cdn.example/v.mp4", &o).unwrap();
+        assert_eq!(m["t"], "media");
+        assert_eq!(
+            m["src"],
+            json!([{"url": "https://cdn.example/v.mp4", "mime": "video/mp4"}])
+        );
+        assert_eq!(
+            (m["start"].as_f64(), m["rate"].as_f64()),
+            (Some(12.5), Some(1.5))
+        );
+        assert_eq!(m["paused"], true);
+        assert_eq!(
+            m["headers"],
+            json!({"Referer": "https://site.example/"}),
+            "only the passed, clean ones"
+        );
+        assert_eq!(m["subs"].as_array().unwrap().len(), 1);
+        let plain = media_message("https://cdn.example/path/movie.mkv?x=1", &json!({})).unwrap();
+        assert_eq!(plain["title"], "movie");
+        assert!(plain.get("headers").is_none());
+        let several = media_message(
+            "https://cdn.example/360.mp4",
+            &json!({"sources": [{"url": "https://cdn.example/1080.mp4", "h": 1080}, {"url": "file:///x"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            several["src"],
+            json!([{"url": "https://cdn.example/1080.mp4", "h": 1080}])
+        );
+        assert!(media_message("file:///C:/a.mp4", &json!({})).is_err());
+        assert!(media_message("https://192.168.1.2/a.mp4", &json!({"via": "sender"})).is_err());
+    }
+
+    #[test]
+    fn youtube_plays_in_its_app() {
+        assert_eq!(
+            youtube("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s"),
+            Some(("dQw4w9WgXcQ".into(), 42.0))
+        );
+        assert_eq!(
+            youtube("https://youtu.be/dQw4w9WgXcQ"),
+            Some(("dQw4w9WgXcQ".into(), 0.0))
+        );
+        assert_eq!(
+            youtube("https://youtube.com/shorts/dQw4w9WgXcQ"),
+            Some(("dQw4w9WgXcQ".into(), 0.0))
+        );
+        assert_eq!(youtube("https://example.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(youtube("https://www.youtube.com/watch?v=short"), None);
+        let m = media_message("https://youtu.be/dQw4w9WgXcQ", &json!({"start": 7.0})).unwrap();
+        assert_eq!(
+            m,
+            json!({"t": "open_app", "app": "youtube", "id": "dQw4w9WgXcQ", "start": 7.0})
+        );
+    }
+
+    /// A TV that plays what it is given: media_ready, one media_state, then stops when told.
+    fn tv() -> (Target, std::thread::JoinHandle<Vec<Value>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let h = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            // the probe of "receivers", then the cast's own connection
+            for _ in 0..2 {
+                let (s, _) = l.accept().unwrap();
+                let mut rd = BufReader::new(s.try_clone().unwrap());
+                let mut wr = s;
+                let mut say = |v: Value| {
+                    wr.write_all(luch_proto::control::line(&v).as_bytes())
+                        .unwrap()
+                };
+                let mut line = String::new();
+                while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                    let v: Value = serde_json::from_str(&line).unwrap();
+                    line.clear();
+                    match v["t"].as_str().unwrap_or("") {
+                        "hello" => say(json!({"t": "welcome", "v": 0, "id": "tv", "name": "Den",
+                            "model": "Pixel", "modes": ["media"], "media_types": ["video/mp4"]})),
+                        "media" => {
+                            say(json!({"t": "media_ready"}));
+                            say(json!({"t": "media_state", "state": "playing", "pos": 1.0}));
+                        }
+                        "media_cmd" => {
+                            say(json!({"t": "media_state", "state": "paused", "pos": 2.0}))
+                        }
+                        "stop" => {
+                            got.push(v);
+                            break;
+                        }
+                        "bye" if got.is_empty() => break,
+                        _ => {}
+                    }
+                    got.push(v);
+                }
+            }
+            got
+        });
+        let t = Target {
+            to,
+            tls_port: 0,
+            id: "tv".into(),
+            name: "Den".into(),
+        };
+        (t, h)
+    }
+
+    #[derive(Clone, Default)]
+    struct Out(Arc<Mutex<Vec<u8>>>);
+    impl Write for Out {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn list_cast_command_and_stop() {
+        let (t, rx) = tv();
+        let out = Out::default();
+        let found = t.clone();
+        let host = Host::new(out.clone(), ("pc".into(), "PC".into()), move || {
+            vec![found.clone()]
+        });
+        let list = host.handle(&json!({"op": "receivers"})).unwrap();
+        assert_eq!(list[0]["id"], "tv");
+        assert_eq!(list[0]["media"], true);
+        assert_eq!(list[0]["media_types"], json!(["video/mp4"]));
+        assert_eq!(list[0]["connected"], false);
+        let cast = json!({"op": "cast", "receiver": "tv", "items": ["https://cdn.example/v.mp4"],
+            "options": {"title": "Clip", "via": "direct"}});
+        assert_eq!(host.handle(&cast).unwrap(), "media");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            host.handle(&json!({"op": "state", "receiver": "tv"}))
+                .unwrap()["state"],
+            "playing"
+        );
+        assert_eq!(
+            host.handle(&json!({"op": "cmd", "receiver": "tv", "cmd": {"do": "pause"}}))
+                .unwrap(),
+            true
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            host.handle(&json!({"op": "stop", "receiver": "tv"}))
+                .unwrap(),
+            true
+        );
+        assert!(host
+            .handle(&json!({"op": "cmd", "receiver": "tv", "cmd": {"do": "play"}}))
+            .is_err());
+        let got = rx.join().unwrap();
+        let kinds: Vec<&str> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
+        assert!(
+            kinds.ends_with(&["media", "media_cmd", "media_cmd", "stop"]),
+            "{kinds:?}"
+        );
+        assert_eq!(
+            got.iter().find(|v| v["t"] == "media").unwrap()["src"][0]["url"],
+            "https://cdn.example/v.mp4"
+        );
+        // the browser heard the states as events
+        let bytes = out.0.lock().unwrap().clone();
+        let mut r = io::Cursor::new(bytes);
+        let mut events = Vec::new();
+        while let Ok(Some(v)) = read_frame(&mut r) {
+            events.push(v["state"]["state"].as_str().unwrap_or("").to_string());
+        }
+        // one for the cast, one for each media_cmd (the state asked for, the pause)
+        assert_eq!(events, ["playing", "paused", "paused"]);
+    }
+}

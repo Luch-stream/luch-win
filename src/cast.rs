@@ -307,23 +307,33 @@ fn timed_out(e: &io::Error) -> bool {
 
 /// The receiver asks its person about this computer and answers not_allowed until they press Allow, saying nothing
 /// when they do, so the message is sent again every 1.5 s for a minute (as the Mac's Engine does); Deny closes.
-fn shown(ch: &mut Channel, msg: &Value, step: &mut dyn FnMut(Step)) -> Result<(), String> {
+pub fn shown(ch: &mut Channel, msg: &Value, step: &mut dyn FnMut(Step)) -> Result<(), String> {
     let kind = msg["t"].as_str().unwrap_or("").to_string();
-    let ready = format!("{kind}_ready");
+    shown_as(ch, msg, &format!("{kind}_ready"), step)
+}
+
+/// `shown`, for a message whose taking is said by `ready` (`open_app` is answered by `app_opened`).
+pub fn shown_as(
+    ch: &mut Channel,
+    msg: &Value,
+    ready: &str,
+    step: &mut dyn FnMut(Step),
+) -> Result<(), String> {
+    let kind = msg["t"].as_str().unwrap_or("").to_string();
     let until = Instant::now() + Duration::from_secs(60);
     let mut told = false;
     while Instant::now() < until {
         ch.send(msg).map_err(|e| e.to_string())?;
         let answer = loop {
             match ch.recv(Duration::from_secs(5)) {
-                Ok(Some(v)) if v["t"] == ready.as_str() || v["t"] == "error" => break v,
+                Ok(Some(v)) if v["t"] == ready || v["t"] == "error" => break v,
                 Ok(Some(_)) => {}
                 Ok(None) => return Err("refused on the TV".into()),
                 Err(e) if timed_out(&e) => return Err("the receiver did not answer".into()),
                 Err(e) => return Err(e.to_string()),
             }
         };
-        if answer["t"] == ready.as_str() {
+        if answer["t"] == ready {
             step(Step::Showing(kind));
             return Ok(());
         }

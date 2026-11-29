@@ -4,9 +4,11 @@
 
 pub mod announce;
 pub mod audio;
+pub mod browser;
 pub mod convert;
 pub mod dda;
 pub mod decode;
+pub mod input;
 pub mod media;
 pub mod mf;
 pub mod play;
@@ -17,6 +19,7 @@ pub mod sound;
 pub mod sys;
 pub mod tray;
 pub mod view;
+pub mod wake;
 pub mod wgc;
 
 use std::net::SocketAddrV4;
@@ -53,7 +56,11 @@ pub fn host_name() -> String {
 }
 
 pub fn run(o: &Options) -> Result<(), String> {
-    run_with(o, Arc::new(Signals::default()), &mut ConsoleUi)
+    let signals = Arc::new(Signals::default());
+    signals
+        .allow_input
+        .store(o.input, std::sync::atomic::Ordering::Relaxed);
+    run_with(o, signals, &mut ConsoleUi)
 }
 
 /// `sound`: the TV as this PC's speaker, from a console.
@@ -83,6 +90,145 @@ pub fn tv_command(
         &mut ConsoleUi,
     )
     .map_err(|e| e.to_string())
+}
+
+/// Where the TVs' problem reports are kept.
+pub fn reports_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("Luch").join("reports"))
+}
+
+/// Opens a file or folder as Explorer would (a report in Notepad, the folder in Explorer).
+pub fn open_path(path: &std::path::Path) {
+    use windows::core::HSTRING;
+    // SAFETY: plain strings for the call.
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &HSTRING::from(path.as_os_str()),
+            None,
+            None,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// The problem reports of every TV in `tvs` this PC is paired with (only those hand them over without asking anything
+/// on their screens): how many were new, and what went wrong on the way.
+pub fn fetch_reports(
+    tvs: &[crate::control::Target],
+    ui: &mut dyn PairUi,
+) -> Result<(usize, Vec<String>), String> {
+    let dir = reports_dir().ok_or("no %APPDATA%")?;
+    let pins = crate::pair::config_dir().map_err(|e| e.to_string())?;
+    let paired: Vec<_> = tvs
+        .iter()
+        .filter(|t| t.tls_port > 0 && crate::pair::pinned_fp(&pins, &t.id).is_some())
+        .collect();
+    if paired.is_empty() {
+        return Err("no TV paired with this PC is on: only those hand their reports over".into());
+    }
+    let (id, name) = (sender_id(), host_name());
+    let (mut new, mut errors) = (0, Vec::new());
+    for t in paired {
+        match crate::reports::fetch(&dir, t, (&id, &name), ui) {
+            Ok(n) => new += n,
+            Err(e) => errors.push(format!("{}: {e}", t.name)),
+        }
+    }
+    Ok((new, errors))
+}
+
+/// `reports`: asks the TVs found for their reports, then lists what is kept, newest first, with its text file.
+pub fn reports_command() -> Result<(), String> {
+    let tvs: Vec<crate::control::Target> = sys::find_receivers(false)
+        .into_iter()
+        .map(|(f, _)| crate::control::Target {
+            to: f.to,
+            tls_port: f.tls_port,
+            id: f.id,
+            name: f.name,
+        })
+        .collect();
+    match fetch_reports(&tvs, &mut ConsoleUi) {
+        Ok((new, errors)) => {
+            eprintln!("{new} new report(s) from the TVs");
+            for e in errors {
+                eprintln!("{e}");
+            }
+        }
+        Err(e) => eprintln!("{e}"),
+    }
+    let dir = reports_dir().ok_or("no %APPDATA%")?;
+    let all = crate::reports::list(&dir);
+    if all.is_empty() {
+        println!("no problem reports kept");
+    }
+    for r in all {
+        let file = crate::reports::write_text(&dir, &r)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        println!("{}\t{file}", crate::reports::summary(&r));
+    }
+    Ok(())
+}
+
+/// `wake`: the TVs known and how each wakes; one turned on; or what wakes it set.
+pub fn wake_command(who: Option<&str>, set: Option<(&str, &str)>) -> Result<(), String> {
+    let file = wake::known_file().ok_or("no %APPDATA%")?;
+    let mut all = crate::wake::load(&file);
+    let Some(who) = who else {
+        if all.is_empty() {
+            println!("no TV known yet: they are noted when found (luch-win list, or the tray)");
+        }
+        for (id, r) in &all {
+            let ways = crate::wake::methods(r);
+            println!(
+                "{}\t{}\t{}\t{}",
+                r["name"].as_str().unwrap_or(id),
+                r["address"].as_str().unwrap_or(""),
+                id,
+                if ways.is_empty() {
+                    "-".to_string()
+                } else {
+                    ways.join(",")
+                }
+            );
+        }
+        return Ok(());
+    };
+    let id = crate::wake::find(&all, who)
+        .map(|(id, _)| id.clone())
+        .ok_or(format!("no TV known as {who} (luch-win wake lists them)"))?;
+    if let Some((kind, value)) = set {
+        crate::wake::set(&mut all, &id, kind, value)?;
+        crate::wake::save(&file, &all).map_err(|e| format!("{}: {e}", file.display()))?;
+        println!("{kind} kept for {who}");
+        return Ok(());
+    }
+    let relays: Vec<crate::control::Target> = sys::find_receivers(false)
+        .into_iter()
+        .map(|(f, _)| crate::control::Target {
+            to: f.to,
+            tls_port: f.tls_port,
+            id: f.id,
+            name: f.name,
+        })
+        .collect();
+    let how = wake::wake(&id, &relays, &mut ConsoleUi)?;
+    println!("turning {who} on: {}", how.join(", "));
+    Ok(())
+}
+
+/// A TV added by its QR code's link or its address: asked who it is (the link checked against it) and kept with the
+/// TVs of Explorer's menu, so it is listed even where mDNS does not reach. Its name, and a remark for the person.
+pub fn add_tv(text: &str) -> Result<(String, Option<String>), String> {
+    let (t, remark) = crate::link::reach(text, (&sender_id(), &host_name()))?;
+    shell::install(Some(crate::shell::Receiver {
+        name: t.name.clone(),
+        to: t.to,
+    }))?;
+    Ok((t.name, remark))
 }
 
 /// The console's side of pairing: what the TV asks, and the code typed here.
@@ -120,6 +266,19 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let (adapter, output, vendor) =
         dda::find_output(o.output).map_err(|e| format!("monitor {}: {e}", o.output))?;
     let (dev, ctx) = dda::device(&adapter).map_err(|e| format!("D3D11CreateDevice: {e}"))?;
+    // The monitor in the virtual desktop, where the TV's input goes (PROTOCOL.md 4i).
+    // SAFETY: a COM call on a valid output; the description is an owned value.
+    let geo = unsafe { output.GetDesc() }
+        .map(|d| {
+            let r = d.DesktopCoordinates;
+            crate::input::Geometry {
+                left: r.left,
+                top: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+            }
+        })
+        .ok();
     let first = dda::Dda::open(&dev, &ctx, &output)?;
     let screen = crate::pipeline::Capture::size(&first);
     let mut first = Some(first);
@@ -131,10 +290,20 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         id: o.receiver_id.clone(),
         name: o.receiver_name.clone(),
     };
-    let mut ch = if o.guest {
-        crate::control::Channel::open(o.to, o.from, &id, &host_name(), &["mirror"])
+    // "input" only when the person allows it now: else the receiver keeps its touch screen for its own controls.
+    let allowed = signals
+        .allow_input
+        .load(std::sync::atomic::Ordering::Relaxed);
+    // Its problem reports too, as the Mac app asks for them with every session (PROTOCOL.md 6).
+    let want: &[&str] = if allowed && geo.is_some() {
+        &["mirror", "reports", "input"]
     } else {
-        crate::control::Channel::connect(&target, o.from, &id, &host_name(), &["mirror"], true, ui)
+        &["mirror", "reports"]
+    };
+    let mut ch = if o.guest {
+        crate::control::Channel::open(o.to, o.from, &id, &host_name(), want)
+    } else {
+        crate::control::Channel::connect(&target, o.from, &id, &host_name(), want, true, ui)
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
@@ -144,20 +313,26 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     } else {
         "video/avc"
     };
-    let (w, h) = session::session_size(o.size.as_deref(), ch.welcome["max"].as_str());
+    let max = ch.welcome["max"].as_str();
+    let (w, h) = match (&o.size, o.quality) {
+        (None, Some(q)) => q.size(&ch.welcome),
+        (size, _) => session::session_size(size.as_deref(), max),
+    };
     let video = control::Video {
         codec,
         width: w,
         height: h,
         fps: session::FPS,
     };
-    let settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
+    let mut settings = LowLatency::new(w, h, session::FPS, codec == "video/hevc");
+    settings.kbps = crate::quality::kbps(o.kbps, (w, h));
     let mut enc = mf::MfEncoder::new(&dev, &ctx, screen, &settings, vendor)
         .map_err(|e| format!("encoder: {e}"))?;
     eprintln!(
-        "[luch-win] {}x{} -> {w}x{h} {codec} with {} ({vendor:?})",
+        "[luch-win] {}x{} -> {w}x{h} {codec} {} kbit/s with {} ({vendor:?})",
         screen.0,
         screen.1,
+        settings.kbps,
         enc.name()
     );
     let ready = ch
@@ -169,14 +344,47 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         )
         .map_err(|e| format!("start: {e}"))?;
     let vport = ready.video_port;
+    // The TV's input on this PC (PROTOCOL.md 4i): its token, and whether it is granted now, shared by the reader of
+    // the channel (which answers `input_request`) and the reader of the datagrams.
+    let tv_input = geo.filter(|_| crate::input::offered(&ch.welcome));
+    let (token, granted) = (
+        input::token(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
     let local = ch.local_ip().ok();
-    let ctl = ch
-        .follow(signals.clone(), |v| {
-            if v["t"] == "media_key" {
-                media::press(v["key"].as_str().unwrap_or(""));
+    let answer = {
+        let (w, sig, granted) = (ch.writer(), signals.clone(), granted.clone());
+        let area = tv_input.map_or((0, 0), |g| (g.width.max(0) as u32, g.height.max(0) as u32));
+        let model = ch.welcome["model"].as_str().unwrap_or(&tv).to_string();
+        move |v: &serde_json::Value| match v["t"].as_str() {
+            Some("reports") => {
+                let items = v["items"].as_array().cloned().unwrap_or_default();
+                if let Some(dir) = reports_dir() {
+                    let (ids, new) = crate::reports::store(&dir, &model, &items);
+                    if !ids.is_empty() {
+                        let _ =
+                            w.write_line(&serde_json::json!({"t": "reports_taken", "ids": ids}));
+                    }
+                    if new > 0 {
+                        eprintln!(
+                            "[luch-win] {new} problem report(s) from {model}: luch-win reports"
+                        );
+                    }
+                }
             }
-        })
+            Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
+            Some("input_request") if tv_input.is_some() => {
+                input::answer(&w, &sig, token, area, &granted)
+            }
+            Some("input_request") => {
+                let _ = w.write_line(&crate::input::refuse());
+            }
+            _ => {}
+        }
+    };
+    let ctl = ch
+        .follow(signals.clone(), answer)
         .map_err(|e| e.to_string())?;
     let playing = now_playing(&ctl, local, *o.to.ip());
 
@@ -186,6 +394,22 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     if let Some(q) = &qos {
         q.add(&sock, false);
     }
+    eprintln!(
+        "[luch-win] the TV's input: {}",
+        match (tv_input, allowed) {
+            (Some(_), true) => "allowed",
+            (Some(_), false) => "offered, not allowed",
+            (None, _) => "not offered",
+        }
+    );
+    let _input = match (tv_input, sock.try_clone()) {
+        (Some(g), Ok(rx)) => {
+            input::Link::start(rx, g, signals.clone(), ctl.clone(), token, granted.clone())
+                .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
+                .ok()
+        }
+        _ => None,
+    };
     let mut video_tx = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());
     let clock = sys::Qpc::new();
     // One start for the picture's and the sound's times (PROTOCOL.md 4: one clock for video and audio).

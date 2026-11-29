@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::cli::Options;
 use crate::mdns::Found;
 use crate::pipeline::Signals;
+use crate::quality::{Preset, BITRATES, PRESETS};
 use crate::shell::{self, Key};
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -46,10 +47,20 @@ const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_SOUND: usize = 7;
 const ID_ADD: usize = 8;
-const ID_RECEIVE: usize = 10;
+const ID_AT_START: usize = 10;
+const ID_INPUT: usize = 11;
+const ID_REPORTS_CHECK: usize = 12;
+const ID_REPORTS_FOLDER: usize = 13;
+/// A kept problem report, ID_REPORT + its place in the newest-first list.
+const ID_REPORT: usize = 500;
+const REPORTS_SHOWN: usize = 8;
+const ID_RECEIVE: usize = 14;
 /// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
 const ID_OUTPUT: usize = 100;
 const ID_CODEC: usize = 200;
+/// The quality preset, ID_QUALITY + its index in PRESETS; the bitrate, ID_BITRATE + its index in BITRATES.
+const ID_QUALITY: usize = 300;
+const ID_BITRATE: usize = 400;
 const CODECS: [&str; 3] = ["", "avc", "hevc"];
 const ID_TV: usize = 1000;
 /// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
@@ -62,6 +73,11 @@ const TV_MUTE: usize = 4;
 const TV_OFF: usize = 5;
 const TV_FORGET: usize = 6;
 const TV_FILE: usize = 7;
+/// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
+const ID_OFF: usize = 6000;
+const PER_OFF: usize = 4;
+const OFF_WAKE: usize = 0;
+const OFF_FORGET: usize = 1;
 const ID_FORGET: usize = 9000;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
@@ -100,6 +116,10 @@ struct Words {
     screen: &'static str,
     codec: &'static str,
     codec_auto: &'static str,
+    quality: &'static str,
+    /// Auto, Low, Balanced, High, Max (as PRESETS).
+    presets: [&'static str; 5],
+    bitrate: &'static str,
     turned_off: &'static str,
     volume: &'static str,
     muted: &'static str,
@@ -110,6 +130,22 @@ struct Words {
     cancel: &'static str,
     receive: &'static str,
     receive_failed: &'static str,
+    off: &'static str,
+    turn_on: &'static str,
+    turning_on: &'static str,
+    by: &'static str,
+    wol: &'static str,
+    ble: &'static str,
+    no_way: &'static str,
+    no_way_xgimi: &'static str,
+    forget_tv: &'static str,
+    at_start: &'static str,
+    allow_input: &'static str,
+    reports: &'static str,
+    reports_check: &'static str,
+    reports_folder: &'static str,
+    reports_none: &'static str,
+    reports_new: &'static str,
 }
 
 const EN: Words = Words {
@@ -135,13 +171,22 @@ const EN: Words = Words {
     mute: "Mute",
     turn_off: "Turn Off the TV",
     show_file: "Show File…",
-    add_tv: "Add TV by Address…",
+    add_tv: "Add TV by Address or Link…",
     add_title: "Add a TV",
-    add_text: "The TV's address (as Luch shows it on the TV):",
+    add_text: "The TV's address, or the link of its QR code:",
     added: "Added: it is in the menu now",
     screen: "Screen",
     codec: "Codec",
     codec_auto: "Automatic",
+    quality: "Quality",
+    presets: [
+        "Auto · the TV's Screen",
+        "Low · 720p",
+        "Balanced · 1080p",
+        "High · 2K",
+        "Max · 4K",
+    ],
+    bitrate: "Bitrate",
     turned_off: "Turned off",
     volume: "Volume",
     muted: ", muted",
@@ -152,6 +197,22 @@ const EN: Words = Words {
     cancel: "Cancel",
     receive: "Receive on This PC",
     receive_failed: "Could not receive on this PC",
+    off: "off",
+    turn_on: "Turn On",
+    turning_on: "Turning on",
+    by: "By",
+    wol: "Wake-on-LAN",
+    ble: "the remote's Bluetooth signal, sent by another Luch device",
+    no_way: "No way to wake it known yet: show something on it once while it is on",
+    no_way_xgimi: "Leaves the network in standby: only its remote's Bluetooth signal wakes it",
+    forget_tv: "Forget This TV",
+    at_start: "Mirror When Luch Starts",
+    allow_input: "Allow TV to Control This PC",
+    reports: "Problem Reports from the TVs",
+    reports_check: "Ask the TVs Now",
+    reports_folder: "Open the Folder",
+    reports_none: "None kept",
+    reports_new: "New problem reports",
 };
 
 const RU: Words = Words {
@@ -177,13 +238,22 @@ const RU: Words = Words {
     mute: "Без звука",
     turn_off: "Выключить ТВ",
     show_file: "Показать файл…",
-    add_tv: "Добавить ТВ по адресу…",
+    add_tv: "Добавить ТВ по адресу или ссылке…",
     add_title: "Добавить ТВ",
-    add_text: "Адрес ТВ (как его показывает Luch на ТВ):",
+    add_text: "Адрес ТВ или ссылка из его QR-кода:",
     added: "Добавлен: теперь он в меню",
     screen: "Экран",
     codec: "Кодек",
     codec_auto: "Автоматически",
+    quality: "Качество",
+    presets: [
+        "Авто · экран ТВ",
+        "Низкое · 720p",
+        "Среднее · 1080p",
+        "Высокое · 2K",
+        "Максимум · 4K",
+    ],
+    bitrate: "Битрейт",
     turned_off: "Выключен",
     volume: "Громкость",
     muted: ", без звука",
@@ -194,6 +264,22 @@ const RU: Words = Words {
     cancel: "Отмена",
     receive: "Принимать на этом ПК",
     receive_failed: "Не удалось принимать на этом ПК",
+    off: "выключен",
+    turn_on: "Включить",
+    turning_on: "Включаю",
+    by: "Через",
+    wol: "Wake-on-LAN",
+    ble: "сигнал пульта по Bluetooth, через другое устройство с Luch",
+    no_way: "Пока не известно, как его включить: покажите на нём что-нибудь, пока он включён",
+    no_way_xgimi: "В режиме ожидания уходит из сети: будит только сигнал его пульта по Bluetooth",
+    forget_tv: "Забыть этот ТВ",
+    at_start: "Показывать экран при запуске Luch",
+    allow_input: "Разрешить ТВ управлять этим ПК",
+    reports: "Отчёты о проблемах с ТВ",
+    reports_check: "Спросить ТВ сейчас",
+    reports_folder: "Открыть папку",
+    reports_none: "Нет сохранённых",
+    reports_new: "Новые отчёты о проблемах",
 };
 
 fn words() -> &'static Words {
@@ -214,7 +300,6 @@ struct Session {
     signals: Arc<Signals>,
 }
 
-#[derive(Default)]
 struct Shared {
     found: Vec<(Found, Instant)>,
     session: Option<Session>,
@@ -227,6 +312,36 @@ struct Shared {
     /// Which monitor (`--output`) and codec ("", "avc", "hevc") the next session takes.
     output: u32,
     codec: String,
+    /// The quality preset and the bitrate (kbit/s, 0 automatic) the next session takes.
+    quality: Preset,
+    kbps: u32,
+    /// Mirror to the last TV shown on (or the only one found) when Luch starts.
+    at_start: bool,
+    /// The TV's touch screen, keyboard and mouse may control this PC (PROTOCOL.md 4i).
+    allow_input: bool,
+    /// The TV the screen was last shown on: (id, name, address).
+    last: Option<(String, String, SocketAddrV4)>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Shared {
+            found: Vec::new(),
+            session: None,
+            notes: Vec::new(),
+            watch_device: false,
+            no_sound: false,
+            output: 0,
+            codec: String::new(),
+            // 1080p, as before there was a choice.
+            quality: Preset::Balanced,
+            kbps: 0,
+            at_start: false,
+            allow_input: false,
+            last: None,
+            receive: false,
+        }
+    }
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -274,28 +389,45 @@ fn load_settings() {
     s.no_sound = !v["sound"].as_bool().unwrap_or(true);
     s.output = v["output"].as_u64().unwrap_or(0) as u32;
     s.codec = v["codec"].as_str().unwrap_or("").to_string();
+    s.quality = v["quality"]
+        .as_str()
+        .and_then(Preset::parse)
+        .unwrap_or(Preset::Balanced);
+    s.kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
+    s.at_start = v["mirror_at_start"].as_bool().unwrap_or(false);
+    s.allow_input = v["allow_input"].as_bool().unwrap_or(false);
     s.receive = v["receive"].as_bool().unwrap_or(false);
+    s.last = (|| {
+        let l = &v["last_tv"];
+        Some((
+            l["id"].as_str()?.to_string(),
+            l["name"].as_str()?.to_string(),
+            l["to"].as_str()?.parse().ok()?,
+        ))
+    })();
 }
 
 fn save_settings() {
-    let (watch, sound, output, codec, receive) = {
+    let v = {
         let s = shared().lock().unwrap();
-        (
-            s.watch_device,
-            !s.no_sound,
-            s.output,
-            s.codec.clone(),
-            s.receive,
-        )
+        serde_json::json!({
+            "watch_device": s.watch_device,
+            "sound": !s.no_sound,
+            "output": s.output,
+            "codec": s.codec,
+            "quality": s.quality.short(),
+            "kbps": s.kbps,
+            "mirror_at_start": s.at_start,
+            "allow_input": s.allow_input,
+            "receive": s.receive,
+            "last_tv": s.last.as_ref().map(|(id, name, to)| {
+                serde_json::json!({"id": id, "name": name, "to": to.to_string()})
+            }),
+        })
     };
     if let Some(f) = settings_file() {
         let _ = f.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(
-            f,
-            serde_json::json!({ "watch_device": watch, "sound": sound, "output": output, "codec": codec,
-                "receive": receive })
-            .to_string(),
-        );
+        let _ = std::fs::write(f, v.to_string());
     }
 }
 
@@ -495,8 +627,12 @@ fn tvs() -> Vec<Tv> {
         })
         .collect();
     drop(s);
+    let off: Vec<String> = asleep()
+        .into_iter()
+        .filter_map(|(_, r)| r["address"].as_str().map(String::from))
+        .collect();
     for r in super::shell::receivers() {
-        if !out.iter().any(|t| t.to.ip() == r.to.ip()) {
+        if !out.iter().any(|t| t.to.ip() == r.to.ip()) && !off.contains(&r.to.ip().to_string()) {
             out.push(Tv {
                 name: r.name,
                 to: r.to,
@@ -506,6 +642,59 @@ fn tvs() -> Vec<Tv> {
         }
     }
     out
+}
+
+/// The TVs seen before that are not found now (off, or away): (id, what is known of it), by name.
+fn asleep() -> Vec<(String, serde_json::Value)> {
+    let now = Instant::now();
+    let here: Vec<String> = shared()
+        .lock()
+        .unwrap()
+        .found
+        .iter()
+        .filter(|(_, at)| now.duration_since(*at) < KEEP)
+        .map(|(f, _)| f.id.clone())
+        .collect();
+    let mut out: Vec<_> = super::wake::known()
+        .into_iter()
+        .filter(|(id, _)| !here.contains(id))
+        .collect();
+    out.sort_by_key(|(_, r)| r["name"].as_str().unwrap_or("").to_lowercase());
+    out
+}
+
+/// "Turn On": the magic packet, and the remote's signal through a paired TV that is on, said in a notification; the
+/// TVs searched for again once it has had time to start.
+fn wake_tv(id: String, name: String) {
+    std::thread::spawn(move || {
+        let w = words();
+        let relays: Vec<crate::control::Target> = tvs()
+            .into_iter()
+            .filter(|t| !t.id.is_empty())
+            .map(|t| crate::control::Target {
+                to: t.to,
+                tls_port: t.tls_port,
+                id: t.id,
+                name: t.name,
+            })
+            .collect();
+        match super::wake::wake(&id, &relays, &mut TrayUi) {
+            Ok(how) => {
+                note(
+                    &name,
+                    &format!("{}: {}", w.turning_on, how.join(", ")),
+                    false,
+                );
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_secs(10));
+                    let (lock, cv) = search_now();
+                    *lock.lock().unwrap() = true;
+                    cv.notify_one();
+                }
+            }
+            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+        }
+    });
 }
 
 /// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window.
@@ -530,6 +719,7 @@ fn search_loop() {
         }
         {
             let list = super::sys::find_receivers(false);
+            super::wake::remember(&list.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
             let now = Instant::now();
             let mut s = shared().lock().unwrap();
             for (f, _) in list {
@@ -544,6 +734,40 @@ fn search_loop() {
             asked = cv.wait_timeout(asked, SEARCH_EVERY).unwrap().0;
         }
         *asked = false;
+    }
+}
+
+/// How long after the start Luch waits for the TV to mirror to: a TV just turned on takes a while to be found.
+const AT_START_WAIT: Duration = Duration::from_secs(90);
+
+/// "Mirror When Luch Starts": the screen to the TV it was last shown on once that TV is found (by its id, or its
+/// address for one added by address), or, with none kept, to the only TV found; nothing when a session was started
+/// by hand meanwhile or there are several TVs and no last one.
+fn mirror_at_start() {
+    let until = Instant::now() + AT_START_WAIT;
+    let last = shared().lock().unwrap().last.clone();
+    while Instant::now() < until && !QUITTING.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+        if shared().lock().unwrap().session.is_some() {
+            return;
+        }
+        let found: Vec<Tv> = tvs().into_iter().filter(|t| !t.id.is_empty()).collect();
+        if let Some(tv) = pick_at_start(&found, last.as_ref()) {
+            start_session(tv, false);
+            return;
+        }
+    }
+}
+
+fn pick_at_start(found: &[Tv], last: Option<&(String, String, SocketAddrV4)>) -> Option<Tv> {
+    match last {
+        Some((id, _, to)) => found
+            .iter()
+            .find(|t| &t.id == id)
+            .or_else(|| found.iter().find(|t| t.to == *to))
+            .cloned(),
+        None if found.len() == 1 => found.first().cloned(),
+        None => None,
     }
 }
 
@@ -576,15 +800,27 @@ fn start_session(tv: Tv, sound_only: bool) {
         let signals = Arc::new(Signals::default());
         let watch_device = {
             let mut s = shared().lock().unwrap();
+            signals.allow_input.store(s.allow_input, Ordering::Relaxed);
             s.session = Some(Session {
                 name: name.clone(),
                 to,
                 sound_only,
                 signals: signals.clone(),
             });
-            (s.watch_device, !s.no_sound, s.output, s.codec.clone())
+            (
+                s.watch_device,
+                !s.no_sound,
+                s.output,
+                s.codec.clone(),
+                s.quality,
+                s.kbps,
+            )
         };
-        let (watch_device, sound, output, codec) = watch_device;
+        let (watch_device, sound, output, codec, quality, kbps) = watch_device;
+        if !sound_only {
+            shared().lock().unwrap().last = Some((id.clone(), name.clone(), to));
+            save_settings();
+        }
         note("", "", false); // the icon turns amber
         let o = Options {
             to,
@@ -592,12 +828,16 @@ fn start_session(tv: Tv, sound_only: bool) {
             output,
             codec,
             size: None,
+            quality: Some(quality),
+            kbps,
             watch_device,
             receiver_id: id,
             receiver_name: name.clone(),
             tls_port,
             guest: false,
             sound,
+            // the session's signals carry it, and follow the menu during the session
+            input: false,
         };
         let w = words();
         let r = if sound_only {
@@ -647,13 +887,14 @@ fn show_menu() {
     };
     // SAFETY: a popup menu made, shown and destroyed here, on the window's thread.
     unsafe {
+        let sleeping = asleep();
         let Ok(menu) = CreatePopupMenu() else { return };
         match &showing {
             Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
             None => add(menu, 0, "Luch", false, false),
         }
         separator(menu);
-        if list.is_empty() {
+        if list.is_empty() && sleeping.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
         let paired_ids: Vec<String> = paired_list().into_iter().map(|p| p.0).collect();
@@ -692,6 +933,45 @@ fn show_menu() {
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
         }
+        for (i, (_, r)) in sleeping
+            .iter()
+            .enumerate()
+            .take((ID_FORGET - ID_OFF) / PER_OFF)
+        {
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            let base = ID_OFF + i * PER_OFF;
+            let ways = crate::wake::methods(r);
+            add(sub, base + OFF_WAKE, w.turn_on, false, !ways.is_empty());
+            let how = if ways.is_empty() {
+                if r["model"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains("xgimi")
+                {
+                    w.no_way_xgimi.to_string()
+                } else {
+                    w.no_way.to_string()
+                }
+            } else {
+                let names: Vec<&str> = ways
+                    .iter()
+                    .map(|m| if *m == "wol" { w.wol } else { w.ble })
+                    .collect();
+                format!("{} {}", w.by, names.join(" + "))
+            };
+            add(sub, 0, &how, false, false);
+            separator(sub);
+            add(sub, base + OFF_FORGET, w.forget_tv, false, true);
+            let name = r["name"].as_str().unwrap_or("TV");
+            // greyed in look only: a disabled popup would not open
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                sub.0 as usize,
+                &HSTRING::from(format!("{name} · {}", w.off)),
+            );
+        }
         separator(menu);
         if showing.is_some() {
             add(menu, ID_STOP, w.stop, false, true);
@@ -722,7 +1002,31 @@ fn show_menu() {
             }
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.codec));
         }
+        let (quality, kbps) = {
+            let s = shared().lock().unwrap();
+            (s.quality, s.kbps)
+        };
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (p, label)) in PRESETS.iter().zip(w.presets).enumerate() {
+                add(sub, ID_QUALITY + i, label, *p == quality, true);
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.quality));
+        }
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, k) in BITRATES.iter().enumerate() {
+                let label = match k {
+                    0 => w.codec_auto.to_string(),
+                    k => format!("{} Mbit/s", k / 1000),
+                };
+                add(sub, ID_BITRATE + i, &label, *k == kbps, true);
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.bitrate));
+        }
         add(menu, ID_SOUND, w.sound, sound, true);
+        let at_start = shared().lock().unwrap().at_start;
+        add(menu, ID_AT_START, w.at_start, at_start, true);
+        let allow_input = shared().lock().unwrap().allow_input;
+        add(menu, ID_INPUT, w.allow_input, allow_input, true);
         add(menu, ID_WATCH, w.watch, watch, true);
         add(
             menu,
@@ -750,6 +1054,27 @@ fn show_menu() {
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.forget));
             }
         }
+        let kept = super::reports_dir()
+            .map(|d| crate::reports::list(&d))
+            .unwrap_or_default();
+        if let Ok(sub) = CreatePopupMenu() {
+            add(sub, ID_REPORTS_CHECK, w.reports_check, false, true);
+            separator(sub);
+            if kept.is_empty() {
+                add(sub, 0, w.reports_none, false, false);
+            }
+            for (i, r) in kept.iter().take(REPORTS_SHOWN).enumerate() {
+                add(sub, ID_REPORT + i, &crate::reports::summary(r), false, true);
+            }
+            separator(sub);
+            add(sub, ID_REPORTS_FOLDER, w.reports_folder, false, true);
+            let label = if kept.is_empty() {
+                w.reports.to_string()
+            } else {
+                format!("{} ({})", w.reports, kept.len())
+            };
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+        }
         separator(menu);
         add(menu, ID_QUIT, w.quit, false, true);
 
@@ -771,6 +1096,7 @@ fn show_menu() {
         run_command(
             cmd.0 as usize,
             &list,
+            &sleeping,
             showing.map(|(_, to, only)| (to, only)),
         );
     }
@@ -816,27 +1142,61 @@ fn tv_command(tv: Tv, msg: serde_json::Value) {
     });
 }
 
-/// "Add TV by Address…": an address (or host:port) typed, the TV asked who it is, and kept with the TVs added for
-/// Explorer's menu, so it is listed even where mDNS does not reach.
+/// "Add TV by Address or Link…": an address (or host:port) typed, or the link of the QR code Luch shows on the TV
+/// (taken from the clipboard when one is there); the TV asked who it is and kept with the TVs added for Explorer's
+/// menu, so it is listed even where mDNS does not reach.
 fn add_tv() {
     let w = words();
-    let Some(typed) = ask_text(w.add_title, w.add_text, false, 64) else {
+    let clip = clipboard_text()
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.starts_with(crate::link::PREFIX))
+        .unwrap_or_default();
+    let Some(typed) = ask_text(w.add_title, w.add_text, false, 512, &clip) else {
         return;
     };
-    let to = match shell::address(typed.trim()) {
-        Ok(to) => to,
-        Err(e) => return note(w.failed, &e, true),
-    };
-    let id = super::sender_id();
-    match crate::control::Channel::ask(to, None, &id, &super::host_name()) {
-        Ok(t) => match super::shell::install(Some(shell::Receiver {
-            name: t.name.clone(),
-            to,
-        })) {
-            Ok(_) => note(&t.name, w.added, false),
-            Err(e) => note(w.failed, &e, true),
-        },
-        Err(e) => note(w.failed, &format!("{to}: {e}"), true),
+    if typed.trim().is_empty() {
+        return;
+    }
+    match super::add_tv(&typed) {
+        Ok((name, remark)) => {
+            note(&name, w.added, false);
+            if let Some(r) = remark {
+                note(&name, &r, true);
+            }
+            let (lock, cv) = search_now();
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        }
+        Err(e) => note(w.failed, &e, true),
+    }
+}
+
+/// The clipboard's text, if it holds some.
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: the clipboard opened and closed here; the text read within GlobalLock's lifetime, up to its NUL and at
+    // most 4096 characters.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while n < 4096 && *p.add(n) != 0 {
+                n += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        out
     }
 }
 
@@ -920,7 +1280,12 @@ fn paired_list() -> Vec<(String, String)> {
     all
 }
 
-fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
+fn run_command(
+    cmd: usize,
+    list: &[Tv],
+    sleeping: &[(String, serde_json::Value)],
+    showing: Option<(SocketAddrV4, bool)>,
+) {
     let w = words();
     match cmd {
         0 => {}
@@ -945,6 +1310,75 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_REPORTS_CHECK => {
+            let tvs: Vec<crate::control::Target> = list
+                .iter()
+                .filter(|t| !t.id.is_empty())
+                .map(|t| crate::control::Target {
+                    to: t.to,
+                    tls_port: t.tls_port,
+                    id: t.id.clone(),
+                    name: t.name.clone(),
+                })
+                .collect();
+            std::thread::spawn(move || {
+                let w = words();
+                match super::fetch_reports(&tvs, &mut TrayUi) {
+                    Ok((new, errors)) => {
+                        if let Some(e) = errors.first() {
+                            note(w.failed, e, true);
+                        }
+                        if new > 0 {
+                            note(w.reports_new, &new.to_string(), false);
+                            if let Some(dir) = super::reports_dir() {
+                                if let Some(r) = crate::reports::list(&dir).first() {
+                                    if let Ok(p) = crate::reports::write_text(&dir, r) {
+                                        super::open_path(&p);
+                                    }
+                                }
+                            }
+                        } else if errors.is_empty() {
+                            note(w.reports, w.reports_none, false);
+                        }
+                    }
+                    Err(e) => note(w.reports, &e, true),
+                }
+            });
+        }
+        ID_REPORTS_FOLDER => {
+            if let Some(d) = super::reports_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                super::open_path(&d);
+            }
+        }
+        id if (ID_REPORT..ID_REPORT + REPORTS_SHOWN).contains(&id) => {
+            if let Some(dir) = super::reports_dir() {
+                if let Some(r) = crate::reports::list(&dir).get(id - ID_REPORT) {
+                    match crate::reports::write_text(&dir, r) {
+                        Ok(p) => super::open_path(&p),
+                        Err(e) => balloon(w.failed, &e.to_string(), true),
+                    }
+                }
+            }
+        }
+        ID_INPUT => {
+            let mut s = shared().lock().unwrap();
+            s.allow_input = !s.allow_input;
+            // A session that runs follows at once: control granted, or taken back.
+            if let Some(m) = &s.session {
+                m.signals
+                    .allow_input
+                    .store(s.allow_input, Ordering::Relaxed);
+            }
+            drop(s);
+            save_settings();
+        }
+        ID_AT_START => {
+            let mut s = shared().lock().unwrap();
+            s.at_start = !s.at_start;
+            drop(s);
+            save_settings();
+        }
         ID_ADD => {
             std::thread::spawn(add_tv);
         }
@@ -954,6 +1388,14 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
         }
         id if (ID_CODEC..ID_CODEC + CODECS.len()).contains(&id) => {
             shared().lock().unwrap().codec = CODECS[id - ID_CODEC].to_string();
+            save_settings();
+        }
+        id if (ID_QUALITY..ID_QUALITY + PRESETS.len()).contains(&id) => {
+            shared().lock().unwrap().quality = PRESETS[id - ID_QUALITY];
+            save_settings();
+        }
+        id if (ID_BITRATE..ID_BITRATE + BITRATES.len()).contains(&id) => {
+            shared().lock().unwrap().kbps = BITRATES[id - ID_BITRATE];
             save_settings();
         }
         ID_EXPLORER => {
@@ -1001,7 +1443,24 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
                 balloon(name, w.forgotten, false);
             }
         }
-        id if (ID_TV..ID_FORGET).contains(&id) => {
+        id if (ID_OFF..ID_FORGET).contains(&id) => {
+            let Some((tv_id, r)) = sleeping.get((id - ID_OFF) / PER_OFF) else {
+                return;
+            };
+            let name = r["name"].as_str().unwrap_or("TV").to_string();
+            match (id - ID_OFF) % PER_OFF {
+                OFF_WAKE => wake_tv(tv_id.clone(), name),
+                OFF_FORGET => {
+                    if let Some(f) = super::wake::known_file() {
+                        let mut all = crate::wake::load(&f);
+                        all.remove(tv_id);
+                        let _ = crate::wake::save(&f, &all);
+                    }
+                }
+                _ => {}
+            }
+        }
+        id if (ID_TV..ID_OFF).contains(&id) => {
             let Some(tv) = list.get((id - ID_TV) / PER_TV) else {
                 return;
             };
@@ -1098,7 +1557,7 @@ extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let id = (wp.0 & 0xFFFF) as i32;
                 if id == IDOK.0 {
                     let edit = CODE.with(|c| c.borrow().1);
-                    let mut buf = [0u16; 32];
+                    let mut buf = [0u16; 1024];
                     let n = GetWindowTextW(edit, &mut buf);
                     let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
                     CODE.with(|c| c.borrow_mut().0 = Some(text));
@@ -1124,11 +1583,17 @@ extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// A small window that asks for the TV's code, on the calling thread (the session's), until OK or Cancel.
 fn ask_code(tv: &str) -> Option<String> {
     let w = words();
-    ask_text(&format!("{} {tv}", w.code_title), w.code_text, true, 7)
+    ask_text(&format!("{} {tv}", w.code_title), w.code_text, true, 7, "")
 }
 
 /// A small window asking for one line (a code: digits only, large), on the calling thread, until OK or Cancel.
-fn ask_text(title: &str, prompt: &str, numeric: bool, limit: usize) -> Option<String> {
+fn ask_text(
+    title: &str,
+    prompt: &str,
+    numeric: bool,
+    limit: usize,
+    initial: &str,
+) -> Option<String> {
     let w = words();
     // SAFETY: a window and its controls made, run and destroyed on this thread.
     unsafe {
@@ -1230,7 +1695,7 @@ fn ask_text(title: &str, prompt: &str, numeric: bool, limit: usize) -> Option<St
         );
         let edit = child(
             w!("EDIT"),
-            "",
+            initial,
             WS_TABSTOP
                 | WS_BORDER
                 | WINDOW_STYLE(if numeric {
@@ -1373,6 +1838,9 @@ pub fn run() -> Result<(), String> {
         WINDOW.store(h.0 as isize, Ordering::Relaxed);
         show_icon(true);
         std::thread::spawn(search_loop);
+        if shared().lock().unwrap().at_start {
+            std::thread::spawn(mirror_at_start);
+        }
         // Started by hand (not with Windows): where it went, said once.
         if !std::env::args().any(|a| a == "--autostart") {
             balloon("Luch", words().started, false);

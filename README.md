@@ -28,8 +28,23 @@ Started, Luch goes into the notification area.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
-  *Turn Off the TV* and *Forget Pairing*. *Add TV by Address…* lists a TV that mDNS does not reach; *Screen* (with
-  more than one monitor) and *Codec* choose what the next session takes.
+  *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
+  Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
+  more than one monitor), *Codec*, *Quality* (720p to 4K in the TV's aspect, or the TV's own screen) and *Bitrate*
+  choose what the next session takes.
+- **A TV seen before that is off now is listed as *· off*, with *Turn On***: Wake-on-LAN (its MAC is noted while it
+  is on), or its remote's Bluetooth signal, sent by another Luch device that is on, for a TV that leaves the network
+  in standby (XGIMI). What is known is kept in `%APPDATA%\Luch\known.json`, the same fields as the Mac app's.
+- **With *Allow TV to Control This PC*, the TV's touch screen, keyboard and mouse work this PC** while it shows the
+  screen (a TV or tablet that offers it): a touch is the pointer, a keyboard types as one plugged in here. Turned
+  off during a session, the control is taken back at once.
+- *Problem Reports from the TVs*: the crash and error reports a paired TV keeps come over with each session, or when
+  asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
+- **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
+  `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link only this
+  PC can reach (a private address, a login) is not passed on yet.
+- *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
+  TV there is).
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 - **_Receive on This PC_ makes the PC a receiver too**, as the TV is: another computer (a Mac, a Linux laptop,
@@ -43,11 +58,17 @@ From a console:
 
 ```
 luch-win list [--scan]                 the TVs on this network
-luch-win mirror --to IP [--guest] [--no-sound]   show the screen (--guest: no pairing, Allow each time)
+luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://connect?...) or its address
+luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
+        time; --input: the TV may control this PC)
+        [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
+luch-win reports                       the paired TVs' problem reports, asked for and listed
+luch-win browser install|uninstall     the Luch browser extension's link to luch-win (Chrome, Edge, Firefox...)
+luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 luch-win receive [--name NAME] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
 ```

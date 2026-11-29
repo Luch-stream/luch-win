@@ -6,20 +6,26 @@
 //! settings, casting files and what Explorer's menu is made of) build and are tested on Linux too; `win` holds the
 //! Windows API calls.
 
+pub mod browser;
 pub mod cast;
 pub mod cli;
 pub mod control;
 pub mod find;
 pub mod gather;
+pub mod input;
+pub mod link;
 pub mod mdns;
 pub mod nowplaying;
 pub mod pace;
 pub mod pair;
 pub mod pipeline;
+pub mod quality;
 pub mod receiver;
+pub mod reports;
 pub mod settings;
 pub mod shell;
 pub mod tx;
+pub mod wake;
 
 #[cfg(windows)]
 pub mod win;
