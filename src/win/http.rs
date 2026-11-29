@@ -215,6 +215,91 @@ impl Fetch for WinHttp {
     }
 }
 
+/// POSTs `body` to `url` (a crash report's envelope, crash.rs) with the system's proxy and certificates; the status.
+/// Each step waits `timeout` at most.
+pub fn post(
+    url: &str,
+    auth: &str,
+    body: &[u8],
+    timeout: std::time::Duration,
+) -> Result<u16, String> {
+    let (https, host, port, path) = split_url(url).ok_or("not a link")?;
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let len = u32::try_from(body.len()).map_err(|_| "too big")?;
+    // SAFETY: WinHTTP calls on handles made here, each closed when dropped; the strings and the body live through
+    // each call.
+    unsafe {
+        let session = handle(
+            WinHttpOpen(
+                w!("Luch"),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ),
+            "WinHttpOpen",
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = WinHttpSetTimeouts(session.0, ms, ms, ms, ms);
+        let connect = handle(
+            WinHttpConnect(session.0, &HSTRING::from(host), port, 0),
+            "WinHttpConnect",
+        )
+        .map_err(|e| e.to_string())?;
+        let flags = if https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let request = handle(
+            WinHttpOpenRequest(
+                connect.0,
+                w!("POST"),
+                &HSTRING::from(path),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            ),
+            "WinHttpOpenRequest",
+        )
+        .map_err(|e| e.to_string())?;
+        let headers = format!(
+            "X-Sentry-Auth: {}\r\nContent-Type: application/x-sentry-envelope\r\n",
+            auth.replace(['\r', '\n'], "")
+        );
+        let wide: Vec<u16> = headers.encode_utf16().collect();
+        WinHttpAddRequestHeaders(
+            request.0,
+            &wide,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+        )
+        .map_err(|e| e.to_string())?;
+        WinHttpSendRequest(
+            request.0,
+            None,
+            Some(body.as_ptr() as *const c_void),
+            len,
+            len,
+            0,
+        )
+        .map_err(|e| e.to_string())?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| e.to_string())?;
+        let mut status = 0u32;
+        let mut size = 4u32;
+        WinHttpQueryHeaders(
+            request.0,
+            QUERY_STATUS_CODE | QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut c_void),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(status as u16)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

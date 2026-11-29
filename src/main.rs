@@ -11,6 +11,9 @@ use luch_win::cli::{self, Command};
 use luch_win::gather;
 
 fn main() {
+    // Panics, fatal exceptions and the failures below reach the developers by themselves (crash.rs; the tray's
+    // Send Crash Reports Automatically turns it off).
+    luch_win::crash::install("luch-win", env!("CARGO_PKG_VERSION"));
     // A browser starting the extension's host gives it pipes: no console for it.
     #[cfg(windows)]
     if std::env::args().len() > 1
@@ -24,6 +27,14 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    };
+    // The commands whose failure is a session's or a feature's, not a mistyped name or a TV that is off.
+    let component = match &cmd {
+        Command::Mirror(_) | Command::Sound(_) | Command::Group(_) => Some("session"),
+        Command::Tray => Some("tray"),
+        Command::Receive(_) => Some("receive"),
+        Command::Web(_) => Some("web"),
+        _ => None,
     };
     let result = match cmd {
         Command::Cast(c) => show(c),
@@ -114,6 +125,10 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("luch-win: {e}");
+        if let Some(c) = component {
+            luch_win::crash::error(c, &e.to_string());
+            luch_win::crash::wait(std::time::Duration::from_secs(3));
+        }
         std::process::exit(1);
     }
 }

@@ -13,6 +13,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    # The automatic crash reports' address (crash.rs, built in with option_env!; empty in forks: nothing is sent).
+    env:
+      LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

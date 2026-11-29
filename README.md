@@ -61,6 +61,14 @@ Started, Luch goes into the notification area.
   asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
   *Save the TVs' Logs* there asks each paired TV for its own Luch log and opens it as a text file, addresses and
   names replaced (`luch-win reports --log`; `--keep-names` keeps them), for a problem report made by hand.
+- *Send Crash Reports Automatically* (on by default, in a build with a report address): when luch-win crashes (a
+  panic, a fatal exception) or a session or feature fails (the screen could not be shown, receiving or the web
+  receiver did not start), one short report goes to the developers' GlitchTip by itself: what failed, where in the
+  code, luch-win's version, the Windows version and the CPU architecture. Never logs, files, the user's, the PC's or
+  the TVs' names, home folders, IP, MAC or e-mail addresses; the same failure at most once an hour, 30 a day. A
+  crash is written to `%APPDATA%\Luch\crashes` first and sent then or at the next start. Unticked, nothing is kept
+  or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Only a build given `LUCH_REPORT_DSN=<DSN>` (at build time,
+  or in the environment) sends anything; the release builds take it from CI.
 - **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
   `luch-win browser install` has run: the TV plays the link itself, the page's controls follow it. A link only this
   PC can reach (a private address, a VPN, the page's login) is passed on through this PC: it fetches the video with

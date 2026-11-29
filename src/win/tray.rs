@@ -55,6 +55,8 @@ const ID_REPORTS_FOLDER: usize = 13;
 const ID_REPORTS_LOG: usize = 19;
 /// While several TVs play: their sound's delay measured with the microphone.
 const ID_CALIBRATE: usize = 20;
+/// Crash reports of this program sent by themselves (crash.rs); only in a build with a report address.
+const ID_AUTO_REPORTS: usize = 21;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -165,6 +167,7 @@ struct Words {
     reports_none: &'static str,
     reports_new: &'static str,
     reports_log: &'static str,
+    auto_reports: &'static str,
     calibrate: &'static str,
     one_window: &'static str,
     no_windows: &'static str,
@@ -242,6 +245,7 @@ const EN: Words = Words {
     reports_none: "None kept",
     reports_new: "New problem reports",
     reports_log: "Save the TVs' Logs (Addresses and Names Hidden)",
+    auto_reports: "Send Crash Reports Automatically",
     calibrate: "Calibrate the Sound with the Microphone",
     one_window: "One Window",
     no_windows: "No windows to show",
@@ -339,6 +343,7 @@ const RU: Words = Words {
     reports_none: "Нет сохранённых",
     reports_new: "Новые отчёты о проблемах",
     reports_log: "Сохранить журналы ТВ (без адресов и имён)",
+    auto_reports: "Отправлять отчёты о сбоях автоматически",
     calibrate: "Выровнять звук по микрофону",
     one_window: "Одно окно",
     no_windows: "Нет окон для показа",
@@ -457,6 +462,19 @@ fn search_now() -> &'static (Mutex<bool>, Condvar) {
 
 fn hwnd() -> HWND {
     HWND(WINDOW.load(Ordering::Relaxed) as *mut _)
+}
+
+/// A session or a feature failed: the person is told in a notification, the developers by a crash report of
+/// `component` (crash.rs) without the TV's name.
+fn failed(component: &str, title: &str, who: &str, e: &str) {
+    crate::crash::private(who);
+    crate::crash::error(component, e);
+    let text = if who.is_empty() {
+        e.to_string()
+    } else {
+        format!("{who}: {e}")
+    };
+    note(title, &text, true);
 }
 
 /// Says something in a notification, from any thread.
@@ -822,6 +840,8 @@ fn search_loop() {
             let now = Instant::now();
             let mut s = shared().lock().unwrap();
             for (f, _) in list {
+                // TVs are named after rooms and people: never in a crash report.
+                crate::crash::private(&f.name);
                 s.found.retain(|(x, _)| x.id != f.id);
                 s.found.push((f, now));
             }
@@ -932,7 +952,7 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
         shared().lock().unwrap().session = None;
         match r {
             Ok(()) => note(&name, w.ended, false),
-            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+            Err(e) => failed("session", w.failed, &name, &e.to_string()),
         }
     });
 }
@@ -1035,7 +1055,7 @@ fn start_group(list: Vec<Tv>) {
         shared().lock().unwrap().session = None;
         match r {
             Ok(()) => note(&name, w.ended, false),
-            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+            Err(e) => failed("session", w.failed, &name, &e.to_string()),
         }
     });
 }
@@ -1308,6 +1328,15 @@ fn show_menu() {
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
         }
+        if crate::crash::available() {
+            add(
+                menu,
+                ID_AUTO_REPORTS,
+                w.auto_reports,
+                crate::crash::enabled(),
+                true,
+            );
+        }
         separator(menu);
         add(menu, ID_QUIT, w.quit, false, true);
 
@@ -1502,7 +1531,7 @@ fn present_files(tv: Tv) {
         };
         let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
         if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
-            note(words().failed, &format!("{}: {e}", tv.name), true);
+            failed("present", words().failed, &tv.name, &e.to_string());
         }
     });
 }
@@ -1537,7 +1566,7 @@ fn show_files(tv: Tv) {
             },
         );
         if let Err(e) = r {
-            note(words().failed, &format!("{}: {e}", tv.name), true);
+            failed("cast", words().failed, &tv.name, &e.to_string());
         }
     });
 }
@@ -1600,6 +1629,11 @@ fn run_command(
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_AUTO_REPORTS => {
+            if let Err(e) = crate::crash::set_enabled(!crate::crash::enabled()) {
+                note(w.failed, &e.to_string(), true);
+            }
+        }
         ID_REPORTS_CHECK => {
             let tvs: Vec<crate::control::Target> = list
                 .iter()
@@ -1728,7 +1762,10 @@ fn run_command(
                 }
             }
             match error {
-                Some(e) => balloon(w.failed, &e, true),
+                Some(e) => {
+                    crate::crash::error("explorer", &e);
+                    balloon(w.failed, &e, true)
+                }
                 None => balloon(
                     "Luch",
                     &format!("{}: {}", w.explorer_done, names.join(", ")),
@@ -1875,7 +1912,7 @@ fn set_receiving(on: bool) {
             match super::receive::start(&o, Box::new(|who, what| note(who, what, false))) {
                 Ok(run) => *r = Some(run),
                 Err(e) => {
-                    note(words().receive_failed, &e, true);
+                    failed("receive", words().receive_failed, "", &e);
                     shared().lock().unwrap().receive = false;
                     drop(r);
                     save_settings();
@@ -1931,7 +1968,7 @@ fn set_web(on: bool) {
         ) {
             Ok(s) => *server = Some(s),
             Err(e) => {
-                note(super::web::words().failed, &e, true);
+                failed("web", super::web::words().failed, "", &e);
                 shared().lock().unwrap().web = false;
                 drop(server);
                 save_settings();
@@ -1976,7 +2013,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
         let w = words();
         match r {
             Ok(()) => note(&name, w.ended, false),
-            Err(e) => note(w.failed, &format!("{name}: {e}"), true),
+            Err(e) => failed("session", w.failed, &name, &e.to_string()),
         }
     });
 }

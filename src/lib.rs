@@ -11,6 +11,7 @@ pub mod calibrate;
 pub mod cast;
 pub mod cli;
 pub mod control;
+pub mod crash;
 pub mod find;
 pub mod gather;
 pub mod input;
