@@ -39,6 +39,10 @@ Started, Luch goes into the notification area.
   this screen's refreshes in Gray code under a QR code of how the stream is set up, while the TV draws its own
   pattern over the picture: film both with a phone at 240 fps and luch-linux's `luch-latency` reads glass-to-glass
   latency off the video (luch-linux `docs/latency-lab.md`).
+- **_Present…_ in a TV's submenu shows a PDF or photos as slides** with a presenter view in the browser here: the
+  current and next slide, the notes (from a `.pdfpc` file beside the PDF), a timer; the arrow keys, Page Up/Down or
+  a clicker turn the slides, the mouse over the slide is the TV's laser pointer, dragging draws on it, B blacks the
+  TV out. The TV draws the pointer and the ink itself, sharp at its own resolution.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
@@ -79,6 +83,7 @@ luch-win windows                       the windows --window can show
 luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [mirror options]
                                        several TVs in step (the first: picture and sound; the others its speakers)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
+luch-win present --to IP FILE...       a PDF or photos as slides, the presenter view in the browser here
 luch-win sound --to IP                 the TV as this PC's speaker
 luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off

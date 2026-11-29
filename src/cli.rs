@@ -22,6 +22,8 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 several TVs at once, in step (the first shows the picture and its sound; the
                                 others are its speakers unless given a role; --music: this PC's sound on all)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
+       luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
+                                presenter view in the browser here: next slide, notes, timer, laser, ink, black
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
        luch-win uninstall-shell
        luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce]   this PC as a receiver: another
@@ -90,6 +92,8 @@ fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
 pub enum Command {
     Mirror(Options),
     Cast(Cast),
+    /// A PDF or photos as slides, with the presenter view here (PROTOCOL.md 4g, 4h).
+    Present(Cast),
     InstallShell(Option<shell::Receiver>),
     UninstallShell,
     /// What DXGI sees: adapters, monitors and whether each can be duplicated.
@@ -134,7 +138,9 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         return Ok(Command::Browser(BrowserOp::Host));
     }
     match args.first().map(String::as_str) {
-        Some("cast") => {
+        Some(verb @ ("cast" | "present")) => {
+            let verb = verb.to_string();
+            let present = verb == "present";
             let (mut to, mut from, mut files, mut from_shell) = (None, None, Vec::new(), false);
             let mut it = args.drain(1..);
             while let Some(a) = it.next() {
@@ -150,14 +156,19 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
                 }
             }
             if files.is_empty() {
-                return Err(format!("cast what? a file\n{USAGE}"));
+                return Err(format!("{verb} what? a file\n{USAGE}"));
             }
-            Ok(Command::Cast(Cast {
-                to: to.ok_or(format!("cast needs --to\n{USAGE}"))?,
+            let c = Cast {
+                to: to.ok_or(format!("{verb} needs --to\n{USAGE}"))?,
                 from,
                 files,
                 shell: from_shell,
-            }))
+            };
+            Ok(if present {
+                Command::Present(c)
+            } else {
+                Command::Cast(c)
+            })
         }
         Some("install-shell") => {
             let (mut to, mut name) = (None, None);
@@ -537,6 +548,10 @@ mod tests {
         assert!(c.shell);
         assert_eq!(c.files, ["C:\\a.jpg", "C:\\b.jpg"]);
         assert!(command(args("cast --to 192.168.1.20")).is_err());
+        assert!(matches!(
+            command(args("present --to 192.168.1.20 talk.pdf")).unwrap(),
+            Command::Present(Cast { ref files, .. }) if files == &["talk.pdf"]
+        ));
         assert!(command(args("cast a.jpg")).is_err());
         assert_eq!(
             command(args("install-shell --to 192.168.1.20:5000 --name Den")).unwrap(),

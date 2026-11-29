@@ -13,7 +13,9 @@ pub mod group_dialog;
 pub mod input;
 pub mod media;
 pub mod mf;
+pub mod pdf;
 pub mod play;
+pub mod present;
 pub mod prompt;
 pub mod receive;
 pub mod shell;
@@ -90,6 +92,24 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
         &g.options,
         Arc::new(Signals::default()),
         &mut ConsoleUi,
+    )
+}
+
+/// `present`: a PDF or photos as slides on the TV, the presenter view in the browser here; until the TV's Back.
+pub fn present_command(c: &crate::cli::Cast) -> Result<(), String> {
+    let files: Vec<std::path::PathBuf> = c.files.iter().map(std::path::PathBuf::from).collect();
+    let target = crate::control::Target {
+        to: c.to,
+        tls_port: 0,
+        id: String::new(),
+        name: c.to.ip().to_string(),
+    };
+    present::run(
+        &target,
+        c.from,
+        &files,
+        &mut ConsoleUi,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )
 }
 

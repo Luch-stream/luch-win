@@ -20,6 +20,7 @@ pub mod nowplaying;
 pub mod pace;
 pub mod pair;
 pub mod pipeline;
+pub mod present;
 pub mod quality;
 pub mod receiver;
 pub mod reports;

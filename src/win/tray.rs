@@ -75,6 +75,7 @@ const TV_OFF: usize = 5;
 const TV_FORGET: usize = 6;
 const TV_FILE: usize = 7;
 const TV_LATENCY: usize = 8;
+const TV_PRESENT: usize = 9;
 /// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
 const ID_OFF: usize = 6000;
 const PER_OFF: usize = 4;
@@ -155,6 +156,8 @@ struct Words {
     no_windows: &'static str,
     several: &'static str,
     latency: &'static str,
+    present: &'static str,
+    present_filter: &'static str,
     group: super::group_dialog::Texts,
     tick_two: &'static str,
 }
@@ -228,6 +231,8 @@ const EN: Words = Words {
     no_windows: "No windows to show",
     several: "Play on Several TVs…",
     latency: "Latency Lab",
+    present: "Present…",
+    present_filter: "PDF or photos",
     group: super::group_dialog::Texts {
         title: "Play on Several TVs",
         presets: [
@@ -321,6 +326,8 @@ const RU: Words = Words {
     no_windows: "Нет окон для показа",
     several: "Показать на нескольких ТВ…",
     latency: "Лаборатория задержки",
+    present: "Презентация…",
+    present_filter: "PDF или фото",
     group: super::group_dialog::Texts {
         title: "Показать на нескольких ТВ",
         presets: [
@@ -1094,6 +1101,7 @@ fn show_menu() {
                 true,
             );
             add(sub, base + TV_FILE, w.show_file, false, true);
+            add(sub, base + TV_PRESENT, w.present, false, true);
             // While the screen is shown here: the page that counts this screen's refreshes, the TV's pattern on it.
             if on.is_some_and(|o| !o.2) {
                 add(sub, base + TV_LATENCY, w.latency, lab_on, true);
@@ -1384,19 +1392,16 @@ fn clipboard_text() -> Option<String> {
 }
 
 /// "Show File…": photos, a video, a sound or a PDF picked here, shown on `tv` as from Explorer's menu.
-fn show_files(tv: Tv) {
+/// The files chosen in Windows' Open window, several at once; None when it was cancelled.
+fn pick_files(title: &str, kind: &str, patterns: &str) -> Option<Vec<std::path::PathBuf>> {
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW,
     };
-    let w = words();
     let mut buf = vec![0u16; 32 * 1024];
-    let filter: Vec<u16> = format!(
-        "{}\0*.jpg;*.jpeg;*.png;*.webp;*.heic;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav;*.opus;*.pdf\0*.*\0*.*\0\0",
-        w.show_file
-    )
-    .encode_utf16()
-    .collect();
-    let title = HSTRING::from(format!("{} {}", w.show_file, tv.name));
+    let filter: Vec<u16> = format!("{kind}\0{patterns}\0*.*\0*.*\0\0")
+        .encode_utf16()
+        .collect();
+    let title = HSTRING::from(title);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd(),
@@ -1409,20 +1414,57 @@ fn show_files(tv: Tv) {
     };
     // SAFETY: every pointer in `ofn` points into buffers that live through the call.
     if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
-        return;
+        return None;
     }
     let parts: Vec<String> = buf
         .split(|&c| c == 0)
         .take_while(|p| !p.is_empty())
         .map(String::from_utf16_lossy)
         .collect();
-    let files: Vec<std::path::PathBuf> = match parts.as_slice() {
-        [one] => vec![one.into()],
-        [dir, names @ ..] => names
-            .iter()
-            .map(|n| std::path::Path::new(dir).join(n))
-            .collect(),
-        [] => return,
+    match parts.as_slice() {
+        [one] => Some(vec![one.into()]),
+        [dir, names @ ..] => Some(
+            names
+                .iter()
+                .map(|n| std::path::Path::new(dir).join(n))
+                .collect(),
+        ),
+        [] => None,
+    }
+}
+
+/// Present…: a PDF or photos as slides on `tv`, the presenter view in the browser here.
+fn present_files(tv: Tv) {
+    let w = words();
+    let Some(files) = pick_files(
+        &format!("{} {}", w.present.trim_end_matches('…'), tv.name),
+        w.present_filter,
+        "*.pdf;*.jpg;*.jpeg;*.png;*.webp;*.heic;*.gif",
+    ) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let target = crate::control::Target {
+            to: tv.to,
+            tls_port: tv.tls_port,
+            id: tv.id.clone(),
+            name: tv.name.clone(),
+        };
+        let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
+        if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
+            note(words().failed, &format!("{}: {e}", tv.name), true);
+        }
+    });
+}
+
+fn show_files(tv: Tv) {
+    let w = words();
+    let Some(files) = pick_files(
+        &format!("{} {}", w.show_file, tv.name),
+        w.show_file,
+        "*.jpg;*.jpeg;*.png;*.webp;*.heic;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav;*.opus;*.pdf",
+    ) else {
+        return;
     };
     std::thread::spawn(move || {
         let target = crate::control::Target {
@@ -1686,6 +1728,7 @@ fn run_command(
                     });
                 }
                 TV_FILE => show_files(tv.clone()),
+                TV_PRESENT => present_files(tv.clone()),
                 TV_LATENCY => {
                     if let Some(m) = &shared().lock().unwrap().session {
                         m.signals.latency.fetch_xor(true, Ordering::Relaxed);
