@@ -6,6 +6,9 @@
 //!
 //! A member that leaves (its Back, its screen closed) is dropped and the others play on; the last one out ends the
 //! group, as does Stop, which stops every member.
+//!
+//! With `here`, this PC's own speakers are a member too (speakers.rs): the apps' sound is played here at the same
+//! pts + D, calibrated with the others; the picture on this PC's own screen stays ahead, it is the source.
 
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -49,12 +52,14 @@ struct Playing {
 pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Plays to `members` until `signals.stop` or until every member has left. `sound_only`: no picture captured at all
-/// (Music in Every Room). The members that cannot be reached or refuse are left out, with a note; at least one
-/// must play.
+/// (Music in Every Room); `here`: this PC's speakers play in step too. The members that cannot be reached or refuse
+/// are left out, with a note; at least one must play.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     members: &[Member],
     mode: Mode,
     sound_only: bool,
+    here: bool,
     o: &Options,
     signals: Arc<Signals>,
     ui: &mut dyn PairUi,
@@ -282,11 +287,28 @@ pub fn run(
         return Err("no TV of the group answered its start".into());
     }
 
+    // This PC's speakers, a member that plays the apps' sound at the group's D (Windows 10 2004 and later).
+    let here = if !here {
+        None
+    } else if super::speakers::available() {
+        eprintln!("[luch-win] group: this PC's speakers play in step");
+        Some(super::speakers::Here::new(da.clone(), base))
+    } else {
+        say("This PC's speakers cannot play in step on this Windows (it needs Windows 10 version 2004 or later)");
+        None
+    };
+    let player = here.as_ref().map(|h| h.start());
     let sound_stop = Arc::new(AtomicBool::new(false));
-    let sound = if audio_sinks.lock().unwrap().is_empty() {
+    let sound = if audio_sinks.lock().unwrap().is_empty() && here.is_none() {
         None
     } else {
-        match sound::send_many(audio_sinks.clone(), None, base, sound_stop.clone()) {
+        match sound::send_many(
+            audio_sinks.clone(),
+            None,
+            base,
+            here.clone(),
+            sound_stop.clone(),
+        ) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("[luch-win] no sound: {e}");
@@ -298,11 +320,12 @@ pub fn run(
     // The members' keyframe requests and departures, and D once a second, on a thread of their own.
     let playing = Arc::new(Mutex::new(playing));
     let watcher = {
-        let (playing, signals, video_sinks, audio_sinks) = (
+        let (playing, signals, video_sinks, audio_sinks, here) = (
             playing.clone(),
             signals.clone(),
             video_sinks.clone(),
             audio_sinks.clone(),
+            here.clone(),
         );
         let (dv, da) = (dv.clone(), da.clone());
         std::thread::spawn(move || {
@@ -342,11 +365,12 @@ pub fn run(
                     .filter(|(r, _)| r.video())
                     .filter_map(|(_, r)| r.video_pts_ms)
                     .collect();
-                let need: Vec<f64> = live
+                let mut need: Vec<f64> = live
                     .iter()
                     .filter(|(r, _)| mode == Mode::Watching || r.audio())
                     .filter_map(|(_, r)| r.need_ms)
                     .collect();
+                need.extend(here.as_ref().and_then(|h| h.need_ms()));
                 let (v, a) = policy.update(started.elapsed().as_secs_f64(), &video_pts, &need);
                 dv.store(sync::header_units(v), Ordering::Relaxed);
                 da.store(sync::header_units(a), Ordering::Relaxed);
@@ -365,12 +389,13 @@ pub fn run(
 
     // A calibration with the microphone when asked for (the tray, `--calibrate`), while the group plays on.
     let calibrator = {
-        let (playing, signals, da, clock, inbox) = (
+        let (playing, signals, da, clock, inbox, here) = (
             playing.clone(),
             signals.clone(),
             da.clone(),
             clock.clone(),
             inbox.clone(),
+            here.clone(),
         );
         std::thread::spawn(move || {
             while !signals.stop.load(Ordering::Relaxed) {
@@ -378,7 +403,7 @@ pub fn run(
                 if !signals.calibrate.swap(false, Ordering::Relaxed) {
                     continue;
                 }
-                let members: Vec<crate::calibrate::Member> = playing
+                let mut members: Vec<crate::calibrate::Member> = playing
                     .lock()
                     .unwrap()
                     .iter()
@@ -392,6 +417,9 @@ pub fn run(
                         }
                     })
                     .collect();
+                if let Some(h) = &here {
+                    members.push(h.member(&host_name(), inbox.clone()));
+                }
                 say(&format!(
                     "calibrating {} receivers with the microphone: keep the room quiet",
                     members.len()
@@ -451,6 +479,13 @@ pub fn run(
     sound_stop.store(true, Ordering::Relaxed);
     clock_stop.store(true, Ordering::Relaxed);
     if let Some(t) = sound {
+        let _ = t.join();
+    }
+    // The apps are put back as they were once the sound's thread ends; then the player here stops.
+    if let Some(h) = &here {
+        h.stop();
+    }
+    if let Some(t) = player {
         let _ = t.join();
     }
     let _ = watcher.join();

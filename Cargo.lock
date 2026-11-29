@@ -188,6 +188,7 @@ dependencies = [
  "socket2",
  "uuid",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -111,15 +111,18 @@ pub fn send(
         Arc::new(Mutex::new(vec![(String::new(), tx)])),
         qos,
         base_us,
+        None,
         stop,
     )
 }
 
-/// `send` to every receiver in `sinks`: one capture and one encoder, each frame to all of them.
+/// `send` to every receiver in `sinks`: one capture and one encoder, each frame to all of them. With `here`, the
+/// apps' sound is taken by process loopback instead and this PC's speakers play it in step (speakers.rs).
 pub fn send_many<D: Datagram + Send + 'static>(
     sinks: Sinks<D>,
     qos: Option<super::sys::Qos>,
     base_us: u64,
+    here: Option<Arc<super::speakers::Here>>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
     let (mut enc, pre_skip) = Encoder::new()?;
@@ -134,7 +137,7 @@ pub fn send_many<D: Datagram + Send + 'static>(
         let mut pending: Vec<f32> = Vec::with_capacity(step * 4);
         let mut start_us = 0u64;
         let mut out = [0u8; 1500];
-        let r = audio::loopback(&stop, |pcm, qpc_100ns| {
+        let mut each = |pcm: &[f32], qpc_100ns: u64| {
             let at = qpc_100ns / 10;
             let expected =
                 start_us + (pending.len() / CHANNELS as usize) as u64 * 1_000_000 / RATE as u64;
@@ -153,7 +156,11 @@ pub fn send_many<D: Datagram + Send + 'static>(
                 pending.drain(..step);
                 start_us += AUDIO_FRAME_MS as u64 * 1000;
             }
-        });
+        };
+        let r = match &here {
+            Some(h) => super::speakers::capture(h, &stop, &mut each),
+            None => audio::loopback(&stop, &mut each).map_err(|e| e.to_string()),
+        };
         if let Err(e) = r {
             eprintln!("[luch-win] sound: {e}");
         }

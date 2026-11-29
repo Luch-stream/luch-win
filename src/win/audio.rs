@@ -20,7 +20,7 @@ use super::sys::Mmcss;
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 
-fn format() -> WAVEFORMATEXTENSIBLE {
+pub(super) fn format() -> WAVEFORMATEXTENSIBLE {
     let block = CHANNELS * 4;
     WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {

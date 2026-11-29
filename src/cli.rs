@@ -20,10 +20,11 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc|av1] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
-       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
+       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [--here] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
                                 others are its speakers unless given a role; --music: this PC's sound on all;
-                                --calibrate: once playing, each one's sound delay measured with the microphone)
+                                --calibrate: once playing, each one's sound delay measured with the microphone;
+                                --here: this PC's own speakers in step too, one TV is then enough)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
                                 presenter view in the browser here: next slide, notes, timer, laser, ink, black
@@ -177,6 +178,9 @@ pub enum Command {
     Add(String),
     /// Several TVs at once, in step (PROTOCOL.md 4k).
     Group(Group),
+    /// Started by a group that turned the apps down for this PC's speakers (speakers.rs): waits for that process to
+    /// end and puts back what it left turned down. Not for people.
+    SpeakersGuard(u32),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -274,6 +278,10 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
         Some("web") => web(args.into_iter().skip(1)).map(Command::Web),
         Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
+        Some("speakers-guard") if args.len() == 2 => args[1]
+            .parse()
+            .map(Command::SpeakersGuard)
+            .map_err(|_| "speakers-guard PID".to_string()),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         Some("reports") => {
             let (mut log, mut keep_names) = (false, false);
@@ -344,6 +352,8 @@ pub struct Group {
     pub sound_only: bool,
     /// `--calibrate`: once it plays, the sound's delay measured with this PC's microphone (PROTOCOL.md 4k).
     pub calibrate: bool,
+    /// `--here`: this PC's own speakers play in step with the TVs (speakers.rs).
+    pub here: bool,
     pub options: Options,
 }
 
@@ -363,12 +373,13 @@ const VALUED: [&str; 9] = [
 fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
     use crate::sync::{Mode, Role};
     let (mut members, mut rest, mut mode, mut music) = (Vec::new(), Vec::new(), None, false);
-    let mut calibrate = false;
+    let (mut calibrate, mut here) = (false, false);
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--music" => music = true,
             "--calibrate" => calibrate = true,
+            "--here" => here = true,
             "--mode" => {
                 let m = it.next().ok_or("--mode needs a value")?;
                 mode = Some(
@@ -400,8 +411,10 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
             }
         }
     }
-    if members.len() < 2 {
-        return Err(format!("a group is two TVs or more\n{USAGE}"));
+    if members.len() < if here { 1 } else { 2 } {
+        return Err(format!(
+            "a group is two TVs or more (or one and --here)\n{USAGE}"
+        ));
     }
     if music {
         for m in &mut members {
@@ -420,6 +433,7 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
         mode,
         sound_only: music,
         calibrate,
+        here,
         options: parse(o)?,
     })
 }
@@ -820,8 +834,13 @@ mod tests {
         else {
             panic!()
         };
-        assert!(g.calibrate);
+        assert!(g.calibrate && !g.here);
         assert!(command(args("group 192.168.1.20")).is_err());
+        // One TV and this PC's speakers.
+        let Command::Group(g) = command(args("group --music --here 192.168.1.20")).unwrap() else {
+            panic!()
+        };
+        assert!(g.here && g.members.len() == 1);
         assert!(command(args("group 192.168.1.20 192.168.1.21=loud")).is_err());
     }
 

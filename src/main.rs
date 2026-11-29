@@ -69,6 +69,8 @@ fn main() {
         #[cfg(windows)]
         Command::Group(g) => luch_win::win::group_command(&g),
         #[cfg(windows)]
+        Command::SpeakersGuard(pid) => luch_win::win::speakers::guard(pid),
+        #[cfg(windows)]
         Command::Present(c) => luch_win::win::present_command(&c),
         #[cfg(windows)]
         Command::Windows => {

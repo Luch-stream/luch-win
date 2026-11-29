@@ -1,6 +1,6 @@
 //! The Play on Several TVs window, as the Mac's: one of three ready choices, the TVs (all ticked to begin with: the
-//! usual wish is "everywhere"), and for Screen Here, Sound There the TV that shows the picture. No roles or modes to
-//! understand; sync.rs `plan` turns the answer into them.
+//! usual wish is "everywhere"), for Screen Here, Sound There the TV that shows the picture, and whether this PC's
+//! own speakers play in step too. No roles or modes to understand; sync.rs `plan` turns the answer into them.
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -20,6 +20,9 @@ pub struct Texts {
     pub presets: [(&'static str, &'static str); 3],
     pub tvs: &'static str,
     pub picture_on: &'static str,
+    /// This PC's speakers in step too, and the line under it.
+    pub here: &'static str,
+    pub here_detail: &'static str,
     pub play: &'static str,
     pub cancel: &'static str,
 }
@@ -27,21 +30,30 @@ pub struct Texts {
 const ID_PRESET: i32 = 100;
 const ID_TV: i32 = 200;
 const ID_PICTURE: i32 = 300;
+const ID_HERE: i32 = 400;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_GETCURSEL: u32 = 0x0147;
 const CB_SETCURSEL: u32 = 0x014E;
 
-/// What was chosen: the choice, the TVs ticked (their indexes in the list, in its order), and the picture's TV.
-pub type Answer = (Preset, Vec<usize>, Option<usize>);
+/// What was chosen: the choice, the TVs ticked (their indexes in the list, in its order), the picture's TV, and
+/// whether this PC's speakers play in step too.
+pub type Answer = (Preset, Vec<usize>, Option<usize>, bool);
 
-/// The answer once given, the choices' radio buttons, the TVs' boxes and the picture's list.
-type State = (Option<Answer>, Vec<HWND>, Vec<HWND>, HWND);
+/// The answer once given, the choices' radio buttons, the TVs' boxes, the picture's list and the speakers' box.
+type State = (Option<Answer>, Vec<HWND>, Vec<HWND>, HWND, HWND);
 
 thread_local! {
-    static STATE: std::cell::RefCell<State> =
-        const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), HWND(std::ptr::null_mut()))) };
+    static STATE: std::cell::RefCell<State> = const {
+        std::cell::RefCell::new((
+            None,
+            Vec::new(),
+            Vec::new(),
+            HWND(std::ptr::null_mut()),
+            HWND(std::ptr::null_mut()),
+        ))
+    };
 }
 
 fn checked(h: HWND) -> bool {
@@ -65,7 +77,8 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         let ticked: Vec<usize> =
                             (0..s.2.len()).filter(|i| checked(s.2[*i])).collect();
                         let pic = SendMessageW(s.3, CB_GETCURSEL, None, None).0;
-                        s.0 = Some((preset, ticked, (pic >= 0).then_some(pic as usize)));
+                        let here = checked(s.4);
+                        s.0 = Some((preset, ticked, (pic >= 0).then_some(pic as usize), here));
                     });
                     let _ = DestroyWindow(hwnd);
                 } else if id == IDCANCEL.0 {
@@ -95,8 +108,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
-/// Asks on the calling thread until Play or Cancel. `tvs`: the names, in the menu's order.
-pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
+/// Asks on the calling thread until Play or Cancel. `tvs`: the names, in the menu's order; `here`: whether this PC's
+/// speakers are ticked to begin with (as last time).
+pub fn ask(t: &Texts, tvs: &[String], here: bool) -> Option<Answer> {
     // SAFETY: a window and its controls made, run and destroyed on this thread.
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
@@ -113,7 +127,7 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
         let k = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
         let px = |v: i32| v * k / 96;
         let n = tvs.len() as i32;
-        let height = 12 + 3 * 46 + 30 + n * 26 + 58 + 44;
+        let height = 12 + 3 * 46 + 30 + n * 26 + 58 + 50 + 44;
         let (cw, ch) = (px(500), px(height + 40));
         let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
@@ -233,7 +247,27 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
             );
         }
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
-        y += 50;
+        y += 42;
+        let here_box = child(
+            w!("BUTTON"),
+            t.here,
+            CHECK | WS_TABSTOP.0 | WS_GROUP.0,
+            (16, y, 460, 22),
+            ID_HERE,
+            normal.0,
+        );
+        child(
+            w!("STATIC"),
+            t.here_detail,
+            0,
+            (36, y + 22, 440, 20),
+            -1,
+            small.0,
+        );
+        if here {
+            SendMessageW(here_box, BM_SETCHECK, Some(WPARAM(1)), None);
+        }
+        y += 58;
         child(
             w!("BUTTON"),
             t.play,
@@ -250,7 +284,7 @@ pub fn ask(t: &Texts, tvs: &[String]) -> Option<Answer> {
             IDCANCEL.0,
             normal.0,
         );
-        STATE.with(|s| *s.borrow_mut() = (None, radios, boxes, combo));
+        STATE.with(|s| *s.borrow_mut() = (None, radios, boxes, combo, here_box));
         let _ = SetForegroundWindow(win);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

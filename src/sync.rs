@@ -356,9 +356,15 @@ pub struct Plan {
 }
 
 /// The members, roles and timing for a choice: `ticked` the TVs in the order of the list, `picture` the TV that shows
-/// the picture for Split (the first ticked when it is not one of them). Two TVs at least.
-pub fn plan(preset: Preset, ticked: &[String], picture: Option<&str>) -> Result<Plan, String> {
-    if ticked.len() < 2 {
+/// the picture for Split (the first ticked when it is not one of them). Two TVs at least, or one with `here` (this
+/// PC's speakers in step: the sound's other member).
+pub fn plan(
+    preset: Preset,
+    ticked: &[String],
+    picture: Option<&str>,
+    here: bool,
+) -> Result<Plan, String> {
+    if ticked.len() < if here { 1 } else { 2 } {
         return Err("two TVs or more".into());
     }
     Ok(match preset {
@@ -408,12 +414,12 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let p = plan(Preset::Screen, &tvs, None).unwrap();
+        let p = plan(Preset::Screen, &tvs, None, false).unwrap();
         assert!(p.members.iter().all(|m| m.1 == Role::Both));
         assert_eq!((p.mode, p.sound_only), (Mode::Watching, false));
-        let p = plan(Preset::Music, &tvs, None).unwrap();
+        let p = plan(Preset::Music, &tvs, None, false).unwrap();
         assert!(p.members.iter().all(|m| m.1 == Role::Audio) && p.sound_only);
-        let p = plan(Preset::Split, &tvs, Some("kitchen")).unwrap();
+        let p = plan(Preset::Split, &tvs, Some("kitchen"), false).unwrap();
         assert_eq!(
             p.members,
             vec![
@@ -424,9 +430,13 @@ mod tests {
         );
         assert_eq!(p.mode, Mode::Interactive);
         // a picture TV that is not ticked: the first one ticked
-        let p = plan(Preset::Split, &tvs[..2], Some("hall")).unwrap();
+        let p = plan(Preset::Split, &tvs[..2], Some("hall"), false).unwrap();
         assert_eq!(p.members[0], ("den".to_string(), Role::Video));
-        assert!(plan(Preset::Screen, &tvs[..1], None).is_err());
+        assert!(plan(Preset::Screen, &tvs[..1], None, false).is_err());
+        // One TV and this PC's speakers: the picture there, its sound here too.
+        let p = plan(Preset::Split, &tvs[..1], None, true).unwrap();
+        assert_eq!(p.members, vec![("den".to_string(), Role::Video)]);
+        assert!(plan(Preset::Music, &[], None, true).is_err());
         assert_eq!(Role::parse("both"), Some(Role::Both));
         assert!(Role::Video.video() && !Role::Video.audio() && Role::Both.audio());
     }

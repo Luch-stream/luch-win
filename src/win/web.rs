@@ -199,6 +199,7 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
             Arc::new(Mutex::new(vec![(String::new(), tx)])),
             None,
             base,
+            None,
             sound_stop.clone(),
         )
         .map_err(|e| eprintln!("[luch-win] no sound: {e}"))

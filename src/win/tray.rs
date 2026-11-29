@@ -271,10 +271,12 @@ const EN: Words = Words {
         ],
         tvs: "TVs:",
         picture_on: "The picture on:",
+        here: "This PC's speakers too, in step with the TVs",
+        here_detail: "Its sound waits with theirs; this screen itself stays ahead",
         play: "Play",
         cancel: "Cancel",
     },
-    tick_two: "Tick two TVs or more",
+    tick_two: "Tick two TVs or more (or one, with this PC's speakers)",
 };
 
 const RU: Words = Words {
@@ -369,10 +371,12 @@ const RU: Words = Words {
         ],
         tvs: "ТВ:",
         picture_on: "Картинка на:",
+        here: "И колонки этого ПК, вровень с ТВ",
+        here_detail: "Его звук ждёт вместе с ними; сам этот экран остаётся впереди",
         play: "Показать",
         cancel: "Отмена",
     },
-    tick_two: "Отметьте два ТВ или больше",
+    tick_two: "Отметьте два ТВ или больше (или один, с колонками этого ПК)",
 };
 
 fn words() -> &'static Words {
@@ -422,6 +426,8 @@ struct Shared {
     allow_input: bool,
     /// The TV the screen was last shown on: (id, name, address).
     last: Option<(String, String, SocketAddrV4)>,
+    /// Play on Several TVs has this PC's speakers play in step too (speakers.rs).
+    group_here: bool,
 }
 
 impl Default for Shared {
@@ -442,6 +448,7 @@ impl Default for Shared {
             last: None,
             receive: false,
             web: false,
+            group_here: false,
         }
     }
 }
@@ -513,6 +520,7 @@ fn load_settings() {
     s.allow_input = v["allow_input"].as_bool().unwrap_or(false);
     s.receive = v["receive"].as_bool().unwrap_or(false);
     s.web = v["web_receiver"].as_bool().unwrap_or(false);
+    s.group_here = v["group_here"].as_bool().unwrap_or(false);
     s.last = (|| {
         let l = &v["last_tv"];
         Some((
@@ -537,6 +545,7 @@ fn save_settings() {
             "allow_input": s.allow_input,
             "receive": s.receive,
             "web_receiver": s.web,
+            "group_here": s.group_here,
             "last_tv": s.last.as_ref().map(|(id, name, to)| {
                 serde_json::json!({"id": id, "name": name, "to": to.to_string()})
             }),
@@ -986,12 +995,19 @@ fn start_group(list: Vec<Tv>) {
     std::thread::spawn(move || {
         let w = words();
         let names: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
-        let Some((preset, ticked, picture)) = super::group_dialog::ask(&w.group, &names) else {
+        let here_before = shared().lock().unwrap().group_here;
+        let Some((preset, ticked, picture, here)) =
+            super::group_dialog::ask(&w.group, &names, here_before)
+        else {
             return;
         };
+        if here != here_before {
+            shared().lock().unwrap().group_here = here;
+            save_settings();
+        }
         let keys: Vec<String> = ticked.iter().map(|i| i.to_string()).collect();
         let picture = picture.map(|p| p.to_string());
-        let plan = match crate::sync::plan(preset, &keys, picture.as_deref()) {
+        let plan = match crate::sync::plan(preset, &keys, picture.as_deref(), here) {
             Ok(p) => p,
             Err(_) => {
                 note(w.group.title, w.tick_two, true);
@@ -1047,6 +1063,7 @@ fn start_group(list: Vec<Tv>) {
             &members,
             plan.mode,
             plan.sound_only,
+            here,
             &o,
             signals,
             &mut TrayUi,
@@ -2349,6 +2366,8 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         load_settings();
+        // What a crash left turned down for this PC's speakers is put back first.
+        super::speakers::watch_left();
         if shared().lock().unwrap().receive {
             std::thread::spawn(|| set_receiving(true));
         }

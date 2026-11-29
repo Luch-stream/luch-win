@@ -494,6 +494,13 @@ impl Inbox {
         self.cv.notify_all();
     }
 
+    /// The first answer kept for `id`, taken out (for a caller that waits in its own way).
+    pub fn take(&self, id: &str) -> Option<Value> {
+        let mut got = self.got.lock().unwrap();
+        let list = got.get_mut(id)?;
+        (!list.is_empty()).then(|| list.remove(0))
+    }
+
     /// Each member's answer to `probe`, once all are in or at `until`.
     fn wait(&self, probe: &str, ids: &[String], until: Instant) -> HashMap<String, Value> {
         let mut got = self.got.lock().unwrap();

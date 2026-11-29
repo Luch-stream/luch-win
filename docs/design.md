@@ -246,12 +246,108 @@ Encoder MFT" (RTX 40 and later; section 13), with the same knobs and the IDR on 
 - **Local speakers.** There is no `SetMute`. Sunshine switches the default endpoint to a virtual sink ("Steam
   Streaming Speakers") with the undocumented `IPolicyConfig::SetDefaultEndpoint` (`win/audio.cpp:1131`,
   `:1173-1179`). It installs that driver if it is missing, which needs admin (`:1343-1391`). It switches back on stop
-  (`src/audio.cpp:337-349`).
+  (`src/audio.cpp:337-349`). luch-win needs no driver to keep the local speakers in step with a group instead of
+  silent: section 6a.
 - **Device changes.** Only `OnDefaultDeviceChanged` for `eRender` is acted on, and it causes a reinit
   (`win/audio.cpp:496-501`, `:726-736`).
 
 `luch-win/src/win/audio.rs` captures this way. Opus is the open part: there is no Windows system encoder for it, so
 libopus has to come from the build (vcpkg or a vendored build).
+
+## 6a. This PC's speakers in step with a group
+
+When several TVs play in step (PROTOCOL.md 4k), the PC's own speakers play everything at once and the TVs D later:
+the PC is the one running ahead. Delaying the PC's sound means taking it from the apps before the speakers play it,
+and the rule is that nothing is installed: no virtual audio device.
+
+**What Windows allows (measured on Windows 10 22H2, `examples/loopmute.rs`).** A child process played a 1 kHz tone;
+four captures listened at once: the default output's loopback, process loopback of the tone's process (Windows 10
+2004+, `ActivateAudioInterfaceAsync` with `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`, include tree), process
+loopback of everything but the listener (exclude tree), and the microphone. The tone's level in each:
+
+| | endpoint loopback | process loopback (include) | heard on the speakers |
+|---|---|---|---|
+| as it plays | −13 dBFS | −13 dBFS | yes |
+| its session muted (`ISimpleAudioVolume::SetMute`) | silent (packets flagged silent) | silent | no |
+| its session volume 0 (`SetMasterVolume(0)`) | silent | silent | no |
+| the endpoint muted (`IAudioEndpointVolume::SetMute`) | −13 dBFS | −13 dBFS | no, nor anything Luch plays |
+| the endpoint volume 0 | −13 dBFS | −13 dBFS | no, nor anything Luch plays |
+
+The captures are taken after the session's volume and mute and before the endpoint's (that output had hardware
+volume; on one with software volume the endpoint loopback is after it too). So no single switch gives "silent on
+the speakers, still in the capture": the endpoint's own mute silences Luch's playback with the apps. (The exclude
+capture heard nothing at all: excluding the listener's tree excluded its child, the tone.)
+
+But the session volume is a multiplication in float, before both loopbacks, and exact to the end:
+
+| session volume | 1 | 10⁻² | 10⁻³ | 10⁻⁴ | 10⁻⁵ | 10⁻⁶ | 10⁻⁷ |
+|---|---|---|---|---|---|---|---|
+| tone in either loopback, dBFS | −13.0 | −53.0 | −73.0 | −93.0 | −113.0 | −133.0 | −153.0 |
+| everything else in it, dBFS | — | −189 | −188 | −187 | −187 | −187 | −187 |
+
+At 10⁻⁷ an app is 140 dB down, below the last bit of any output (16-bit ends at −96 dB, a 24-bit DAC's own noise is
+about −110), and its capture multiplied by 10⁷ is the sound as it was. The whole idea, tried in the same run (the
+tone at 10⁻⁵, process loopback × 10⁵, played back by the listener): −13.0 dBFS on the output again, everything else
+−158 dBFS.
+
+Two more things the experiments showed:
+
+- Process loopback hears a process whatever output it plays to (a tone on the second output was −13 dBFS in both
+  process captures and absent from the default output's loopback). So one capture of "everything but Luch" would mix
+  in apps on other outputs, unturned: luch-win captures each app on the default output on its own (include tree).
+- Windows keeps each app's volume across its runs (by its session identifier): an app set to 0.25 that ends starts
+  at 0.25 the next time, 10⁻⁷ as well. Setting the volume on the session left behind once its process has ended does
+  not change what is kept.
+
+**How it works (`src/speakers.rs`, `src/win/speakers.rs`).** With *This PC's speakers too* (`group --here`):
+
+- Every app's session on the default output (not Luch's own, not the system sounds, which have no process) is turned
+  down to 10⁻⁷ of its volume, after its capture is open: the moment of the turn reaches the TVs as it was heard. New
+  sessions are turned down at once (`IAudioSessionNotification`), every session again every 50 ms; an app turned up
+  meanwhile (its slider, or the app itself) is turned down from its new level, which is the one put back.
+- Each app is captured by process loopback of its process tree (a child of a process already captured is in its
+  parent's capture). The captures go onto one timeline by their QPC stamps, multiplied by 10⁷; a block louder than an
+  app turned down can be (8 × 10⁻⁷) played before it was turned down and goes on as it is, for the TVs only. A time
+  is handed on once every capture has delivered past it, at most 40 ms after.
+- That sound goes to the TVs as before, and into a delay line played here on the default output at pts + D + this
+  output's offset, D the group's sound D: the player reckons when each frame it writes is played from the stream's own
+  clock (`IAudioClock::GetPosition`), as a receiver does from its track's timestamps, and keeps to it by the
+  receivers' rules (a jump beyond 20 ms, else a frame in a thousand; beyond 1 ms for the first half second, while the
+  position starts to move). Its `need_ms` (the mixer's wait, the buffer, the stream latency, 3 ms) goes into the
+  group's D like a receiver's.
+- It is a member of the calibration: it plays the sweeps of a `probe` in its own sound as a receiver does, answers
+  `probe_done` with when each played, and takes its `offset`, kept per output (`%APPDATA%\Luch\speakers.json`): a
+  Bluetooth speaker's delay, which no position reports, is what the calibration finds.
+- What is turned down is written to `%APPDATA%\Luch\speakers-turned-down` first (the volume it had, the one set, the
+  session identifier) and put back on stop, or when the default output changes (the apps then go over to the new
+  one). If Luch ends without that (a crash, Task Manager), `luch-win speakers-guard PID`, started with the capture and
+  waiting for Luch to end, puts back what is still at the level Luch set. An app that ended while turned down may
+  come back at 10⁻⁷ (Windows kept it): from the next start of Luch on, its session is put back as soon as it shows
+  (every 2 s while anything is left).
+
+**Measured (`examples/insteptest.rs`, D = 150 ms, bursts at −100 dBFS so that nothing is heard here or on a TV the
+screen is mirrored to).** The app's session went to 10⁻⁷ and back to 1.0, the journal empty after. The TVs' stream
+had the bursts at the level they were played (7.1 × 10⁻⁶ RMS, as the app's own process loopback heard them before).
+On the output's loopback each burst came 150.7 ms after it was captured, every one of them, with no drift; the
+calibration's sweeps came where the player said they played (+3.4 ms, the detector's bias on their 5 ms fade in).
+`need_ms` was 65 (22 ms buffer). An app's slider moved to 0.5 while it played: turned down to 5 × 10⁻⁸, put back at
+0.5. Luch ended by `TerminateProcess` mid-play: the guard put back the three apps it had turned down. An app kept at
+10⁻⁷ by Windows, with its line in the journal: put back to 1.0 within 2.5 s of its start.
+
+**Limits.**
+
+- Windows 10 2004 (build 19041) and later: older ones have no process loopback, and the box says so.
+- The picture on this PC's own screen is not delayed: it is the source. This is for listening around the house; with
+  the picture here, its sound is D late.
+- The Volume Mixer shows the apps at zero while it plays. An app that sets its own session volume is turned down
+  again at its new level.
+- Not in step: exclusive-mode apps, the system sounds, apps on another output, and an app another program already
+  captures by process loopback (a second capture of the same process was refused, `E_UNEXPECTED`; such an app is
+  not turned down, so it plays at once as before rather than not at all).
+- Effects that act on the level after the session volume (loudness equalization) were not tried.
+- Not measured yet: the sound in the room with the microphone (the PC's volume was kept at 4 %, at which the
+  microphone did not hear even a −10 dBFS tone), and a group on real receivers (none was reachable while this was
+  made); what lies after the DAC is the calibration's to find, as for a TV's soundbar.
 
 ## 7. Virtual displays and display modes
 

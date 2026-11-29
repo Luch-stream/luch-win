@@ -37,6 +37,10 @@ Started, Luch goes into the notification area.
   speakers) or *Screen Here, Sound There* (the picture on one TV at once, its sound on the others, waiting for it).
   Receivers that keep time (Luch for Android) play together to a few milliseconds; older ones play as soon as they
   can. *Stop Showing* stops them all; a TV that leaves by itself is dropped and the others play on.
+  *This PC's speakers too* plays the PC's own sound in step with the TVs (one TV is then enough), with nothing to
+  install (Windows 10 2004 or later): every app is turned down while it plays and Luch plays their sound itself, D
+  later, as a receiver would; the apps are put back as they were when it stops, even after a crash. The PC's own
+  screen stays ahead: it is the source (docs/design.md, 6a).
   While they play, *Calibrate the Sound with the Microphone* has each TV that plays sound chirp a few times in turn,
   hears them with this PC's microphone, and sets each one's delay so that all are heard together (a soundbar's or a
   projector's own processing included); keep the room quiet for the few seconds it takes.
@@ -106,8 +110,9 @@ luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--gu
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc|av1] [--size WxH] [--output N]
         [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
 luch-win windows                       the windows --window can show
-luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
-                                       several TVs in step (the first: picture and sound; the others its speakers)
+luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [--here] [mirror options]
+                                       several TVs in step (the first: picture and sound; the others its speakers;
+                                       --here: this PC's speakers in step too)
 luch-win cast --to IP FILE...          show photos, a video, a sound or a PDF
 luch-win present --to IP FILE...       a PDF or photos as slides, the presenter view in the browser here
 luch-win sound --to IP                 the TV as this PC's speaker

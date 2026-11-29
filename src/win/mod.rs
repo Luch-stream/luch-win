@@ -23,6 +23,7 @@ pub mod prompt;
 pub mod receive;
 pub mod shell;
 pub mod sound;
+pub mod speakers;
 pub mod sys;
 pub mod tray;
 pub mod view;
@@ -89,6 +90,8 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
             role: *role,
         })
         .collect();
+    // What a crash left turned down for this PC's speakers is put back first.
+    speakers::watch_left();
     let signals = Arc::new(Signals::default());
     if g.calibrate {
         // Once the members' clocks are in step: a few seconds after the start.
@@ -103,6 +106,7 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
         &members,
         g.mode,
         g.sound_only,
+        g.here,
         &g.options,
         signals,
         &mut ConsoleUi,
