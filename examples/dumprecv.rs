@@ -1,6 +1,7 @@
 //! A receiver without a screen, for checking a sender against this crate's receiver on any system: Allow is
 //! answered yes, the pairing code is printed, the video is written to a file as it came (Annex-B, playable with
-//! ffmpeg) and the sound is counted.
+//! ffmpeg; an AV1 stream as OBUs, `ffmpeg -f obu`), each access unit's size and IDR flag to OUT.idx (for
+//! `replay`), and the sound is counted.
 //!
 //!     cargo run --example dumprecv -- [PORT] [OUT.h264]
 //!
@@ -37,7 +38,7 @@ struct Dump {
     audio: Arc<AtomicU64>,
 }
 
-struct File(Mutex<std::fs::File>, u64, u64);
+struct File(Mutex<std::fs::File>, u64, u64, std::fs::File);
 
 impl VideoOut for File {
     fn frame(&mut self, au: &[u8], idr: bool) -> Result<bool, String> {
@@ -46,6 +47,7 @@ impl VideoOut for File {
             .unwrap()
             .write_all(au)
             .map_err(|e| e.to_string())?;
+        writeln!(self.3, "{} {}", au.len(), idr as u8).map_err(|e| e.to_string())?;
         self.1 += 1;
         self.2 += idr as u64;
         if self.1 % 60 == 1 {
@@ -82,9 +84,10 @@ impl AudioOut for Count {
 
 impl Host for Dump {
     fn caps(&self) -> Value {
-        json!({"decoders": ["video/avc", "video/hevc"], "max": "1920x1080",
+        json!({"decoders": ["video/avc", "video/hevc", "video/av01"], "max": "1920x1080",
             "hw": {"video": {"video/avc": {"max": "1920x1080", "1080p60": true},
-                             "video/hevc": {"max": "1920x1080", "1080p60": true}},
+                             "video/hevc": {"max": "1920x1080", "1080p60": true},
+                             "video/av01": {"max": "1920x1080", "1080p60": true}},
                    "audio": ["audio/opus"],
                    "display": {"current": "1920x1080@60", "modes": ["1920x1080@60"], "type": "desktop"}}})
     }
@@ -99,7 +102,8 @@ impl Host for Dump {
     fn video(&self, s: &Start) -> Result<Box<dyn VideoOut>, String> {
         eprintln!("[dumprecv] start {s:?} -> {}", self.out);
         let f = std::fs::File::create(&self.out).map_err(|e| e.to_string())?;
-        Ok(Box::new(File(Mutex::new(f), 0, 0)))
+        let idx = std::fs::File::create(format!("{}.idx", self.out)).map_err(|e| e.to_string())?;
+        Ok(Box::new(File(Mutex::new(f), 0, 0, idx)))
     }
     fn audio(&self, _s: &Start) -> Result<Box<dyn AudioOut>, String> {
         Ok(Box::new(Count(self.audio.clone())))
