@@ -71,6 +71,15 @@ impl Stream {
     pub fn is_tls(&self) -> bool {
         matches!(self, Stream::Tls(_))
     }
+
+    /// The same connection.
+    pub fn same(&self, other: &Stream) -> bool {
+        match (self, other) {
+            (Stream::Plain(a), Stream::Plain(b)) => Arc::ptr_eq(a, b),
+            (Stream::Tls(a), Stream::Tls(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 /// Lines from a `Stream`, at most MAX_LINE bytes each.

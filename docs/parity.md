@@ -29,7 +29,7 @@
 | The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | ✅ | tray: Allow TV to Control This PC (also during a session); `--input`. SendInput onto the monitor shown: the first finger or the stylus is the pointer, mouse, wheel and touchpad scrolling, keys by scan code; no gamepad (needs a driver) |
 | Mirror when Luch starts | ✅ | ✅ | ✅ | tray: to the TV last shown on, once it is found (90 s), or the only TV found |
 | Problem reports from the TV | ✅ | ✅ | — | |
-| Browser extension (native host) | ✅ | ✅ | — | |
+| Browser extension (native host) | ✅ | ✅ | ◐ | `browser install` (HKCU keys of Chrome, Edge, Brave, Vivaldi, Chromium, Firefox that have run here); luch-win is the host: TVs, cast (the TV fetches the link; YouTube in its app), state, play/pause/seek, stop. Passing a stream on through the PC (`via: sender`): not yet |
 | One window | ✅ | ✅ | — | Windows.Graphics.Capture |
 | Latency lab | ✅ | ✅ | — | |
 | Present (presenter view, ink, black screen) | ✅ | ✅ | — | |

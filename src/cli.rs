@@ -12,6 +12,8 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win sound --to IP   the TV as this PC's speaker, no picture
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
+       luch-win browser install|uninstall   the browser extension's link to this program (Chrome, Edge,
+                                Brave, Vivaldi, Chromium, Firefox; for this user)
        luch-win reports         the TVs' problem reports: asked of the paired TVs found, then listed
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--watch-device] [--input] [--guest] [--no-sound]
@@ -59,6 +61,8 @@ pub enum Command {
     },
     /// The TVs' problem reports (PROTOCOL.md 6).
     Reports,
+    /// The browser extension's host: `browser install`/`uninstall`, or started by a browser (`Host`).
+    Browser(BrowserOp),
     /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
     Add(String),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
@@ -71,6 +75,9 @@ pub enum Command {
 
 pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut args: Vec<String> = args.into_iter().collect();
+    if crate::browser::started_by_browser(&args) {
+        return Ok(Command::Browser(BrowserOp::Host));
+    }
     match args.first().map(String::as_str) {
         Some("cast") => {
             let (mut to, mut from, mut files, mut from_shell) = (None, None, Vec::new(), false);
@@ -147,6 +154,12 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         Some("reports") if args.len() == 1 => Ok(Command::Reports),
+        Some("browser") => match args.get(1).map(String::as_str) {
+            Some("install") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Install)),
+            Some("uninstall") if args.len() == 2 => Ok(Command::Browser(BrowserOp::Uninstall)),
+            Some("host") => Ok(Command::Browser(BrowserOp::Host)),
+            _ => Err(format!("browser install or browser uninstall\n{USAGE}")),
+        },
         None => Ok(Command::Tray),
         Some("list") if args.len() == 1 => Ok(Command::List { scan: false }),
         Some("sound") => parse(args.into_iter().skip(1)).map(Command::Sound),
@@ -184,6 +197,14 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("mirror") => parse(args.into_iter().skip(1)).map(Command::Mirror),
         _ => parse(args).map(Command::Mirror),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserOp {
+    Install,
+    Uninstall,
+    /// Started by a browser: native messaging on stdin and stdout.
+    Host,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +413,18 @@ mod tests {
         );
         assert_eq!(command(args("diag")).unwrap(), Command::Diag);
         assert_eq!(command(args("reports")).unwrap(), Command::Reports);
+        assert_eq!(
+            command(args("browser install")).unwrap(),
+            Command::Browser(BrowserOp::Install)
+        );
+        assert_eq!(
+            command(args(
+                "chrome-extension://enoggfebgncdlpimolmheljkneecempd/ --parent-window=0"
+            ))
+            .unwrap(),
+            Command::Browser(BrowserOp::Host)
+        );
+        assert!(command(args("browser")).is_err());
         assert!(command(args("list --loud")).is_err());
         assert_eq!(
             command(args("volume up --to 192.168.1.20")).unwrap(),

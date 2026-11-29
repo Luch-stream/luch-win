@@ -1,0 +1,113 @@
+//! `luch-win browser install`: the extension's host manifests in %APPDATA%\Luch\browser and the keys under HKCU each
+//! browser reads them by (no administrator needed); and the host itself, started by a browser (`crate::browser`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use windows::core::HSTRING;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteKeyW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
+
+use crate::browser::{self, REGISTRY};
+use crate::shell::Key;
+
+fn dir() -> Result<PathBuf, String> {
+    std::env::var_os("APPDATA")
+        .map(|d| PathBuf::from(d).join("Luch").join("browser"))
+        .ok_or_else(|| "no %APPDATA%".into())
+}
+
+/// Writes both manifests (Chromium's and Firefox's) for this luch-win.exe and points every browser's key at them.
+pub fn install() -> Result<Vec<String>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().into_owned();
+    let d = dir()?;
+    std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+    let mut files = [PathBuf::new(), PathBuf::new()];
+    for (i, firefox) in [false, true].into_iter().enumerate() {
+        let f = d.join(if firefox {
+            "dev.luch.host.firefox.json"
+        } else {
+            "dev.luch.host.json"
+        });
+        let text =
+            serde_json::to_string_pretty(&browser::manifest(&exe, firefox)).unwrap_or_default();
+        std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?;
+        files[i] = f;
+    }
+    let mut done = Vec::new();
+    for (key, firefox) in REGISTRY {
+        // Only a browser that has been on this PC (its own key there): no keys for the others.
+        if !exists(browser::vendor_key(key)) {
+            continue;
+        }
+        let f = &files[firefox as usize];
+        super::shell::set_key(&Key {
+            path: key.into(),
+            values: vec![("", f.to_string_lossy().into_owned())],
+        })?;
+        done.push(format!(r"HKCU\{key}"));
+    }
+    if done.is_empty() {
+        let _ = std::fs::remove_dir_all(&d);
+        return Err(
+            "no Chrome, Edge, Brave, Vivaldi, Chromium or Firefox has been used here yet".into(),
+        );
+    }
+    Ok(done)
+}
+
+fn exists(key: &str) -> bool {
+    let mut h = HKEY::default();
+    // SAFETY: opens a key under HKCU to read, closed at once.
+    unsafe {
+        let ok = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            None,
+            KEY_READ,
+            &mut h,
+        )
+        .is_ok();
+        if ok {
+            let _ = RegCloseKey(h);
+        }
+        ok
+    }
+}
+
+/// Every key and manifest gone.
+pub fn uninstall() -> Result<(), String> {
+    for (key, _) in REGISTRY {
+        // SAFETY: deletes a key of our own, without subkeys, under HKCU.
+        let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key)) };
+        // Its NativeMessagingHosts too when nothing else is in it (deleting a key with subkeys fails).
+        if let Some((parent, _)) = key.rsplit_once('\\') {
+            // SAFETY: as above.
+            let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(parent)) };
+        }
+    }
+    if let Ok(d) = dir() {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    Ok(())
+}
+
+/// The host, until the browser lets go: stdin and stdout are the browser's pipes.
+pub fn host() -> Result<(), String> {
+    let me = (super::sender_id(), super::host_name());
+    let h = Arc::new(browser::Host::new(std::io::stdout(), me, || {
+        super::sys::find_receivers(false)
+            .into_iter()
+            .map(|(f, _)| crate::control::Target {
+                to: f.to,
+                tls_port: f.tls_port,
+                id: f.id,
+                name: f.name,
+            })
+            .collect()
+    }));
+    h.run(&mut std::io::stdin().lock());
+    Ok(())
+}

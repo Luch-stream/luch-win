@@ -6,6 +6,7 @@
 //! settings, casting files and what Explorer's menu is made of) build and are tested on Linux too; `win` holds the
 //! Windows API calls.
 
+pub mod browser;
 pub mod cast;
 pub mod cli;
 pub mod control;

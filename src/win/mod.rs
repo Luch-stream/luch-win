@@ -2,6 +2,7 @@
 //! encoder, all on the GPU that drives the monitor; then the shared pipeline, control channel and sender.
 
 pub mod audio;
+pub mod browser;
 pub mod convert;
 pub mod dda;
 pub mod input;

@@ -11,8 +11,11 @@ use luch_win::cli::{self, Command};
 use luch_win::gather;
 
 fn main() {
+    // A browser starting the extension's host gives it pipes: no console for it.
     #[cfg(windows)]
-    if std::env::args().len() > 1 {
+    if std::env::args().len() > 1
+        && !luch_win::browser::started_by_browser(&std::env::args().skip(1).collect::<Vec<_>>())
+    {
         attach_console();
     }
     let cmd = match cli::command(std::env::args().skip(1)) {
@@ -39,6 +42,17 @@ fn main() {
             who.as_deref(),
             set.as_ref().map(|(k, v)| (k.as_str(), v.as_str())),
         ),
+        #[cfg(windows)]
+        Command::Browser(op) => match op {
+            cli::BrowserOp::Install => luch_win::win::browser::install().map(|keys| {
+                println!(
+                    "the Luch extension can reach luch-win now (restart the browser); written: {}",
+                    keys.join(", ")
+                )
+            }),
+            cli::BrowserOp::Uninstall => luch_win::win::browser::uninstall(),
+            cli::BrowserOp::Host => luch_win::win::browser::host(),
+        },
         #[cfg(windows)]
         Command::Reports => luch_win::win::reports_command(),
         #[cfg(windows)]
