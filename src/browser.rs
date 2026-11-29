@@ -9,7 +9,7 @@
 //!      {"id":3,"op":"cmd","receiver":R,"cmd":{"do":"pause"}}  → {"id":3,"ok":true}
 //!      {"id":4,"op":"state","receiver":R}  → {"id":4,"ok":{the last media_state, or {}}}
 //!      {"id":5,"op":"stop","receiver":R}   → {"id":5,"ok":true}
-//!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.0"}
+//!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.1"}
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end.
 //! A failure answers {"id":n,"error":"<reason>"}.
 //!
@@ -683,6 +683,7 @@ mod tests {
         };
         let h = std::thread::spawn(move || {
             let mut got = Vec::new();
+            let mut state = "playing";
             // the probe of "receivers", then the cast's own connection
             for _ in 0..2 {
                 let (s, _) = l.accept().unwrap();
@@ -706,8 +707,14 @@ mod tests {
                             say(json!({"t": "media_ready"}));
                             say(json!({"t": "media_state", "state": "playing", "pos": 1.0}));
                         }
+                        // "state" (the host asks while answering the extension's "state") tells what is
+                        // playing; anything else pauses. Answering "paused" to both made the test a race on a
+                        // slow runner: that answer could land before the host read its own copy.
                         "media_cmd" => {
-                            say(json!({"t": "media_state", "state": "paused", "pos": 2.0}))
+                            if v["do"] != "state" {
+                                state = "paused";
+                            }
+                            say(json!({"t": "media_state", "state": state, "pos": 2.0}))
                         }
                         "stop" => {
                             got.push(v);
@@ -798,7 +805,7 @@ mod tests {
             events.push(v["state"]["state"].as_str().unwrap_or("").to_string());
         }
         // one for the cast, one for each media_cmd (the state asked for, the pause)
-        assert_eq!(events, ["playing", "paused", "paused"]);
+        assert_eq!(events, ["playing", "playing", "paused"]);
     }
 
     /// `via: sender`: the TV is given links of this PC's, the page's headers stay here.
