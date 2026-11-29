@@ -2,7 +2,7 @@
 ; rule so nobody is asked to let Luch hear the TVs' answers, optionally starting with Windows for everyone, and an
 ; entry in Apps & features to remove it. Each user's own settings and pairings stay in their %APPDATA%\Luch.
 ;
-;   makensis -DVERSION=0.4.0 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
+;   makensis -DVERSION=0.5.0 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
 
 Unicode true
 !include "MUI2.nsh"

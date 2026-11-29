@@ -9,7 +9,7 @@
 //!      {"id":3,"op":"cmd","receiver":R,"cmd":{"do":"pause"}}  → {"id":3,"ok":true}
 //!      {"id":4,"op":"state","receiver":R}  → {"id":4,"ok":{the last media_state, or {}}}
 //!      {"id":5,"op":"stop","receiver":R}   → {"id":5,"ok":true}
-//!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.4.0"}
+//!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.0"}
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end.
 //! A failure answers {"id":n,"error":"<reason>"}.
 //!
