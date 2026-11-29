@@ -3,7 +3,7 @@
 ; optionally starting with Windows for everyone, and an entry in Apps & features to remove it. Each user's own
 ; settings and pairings stay in their %APPDATA%\Luch, through updates too.
 ;
-;   makensis -DVERSION=0.5.0 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
+;   makensis -DVERSION=0.5.1 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
 ;
 ; Run with /S it asks nothing (the tray's update runs it so: /S /restart, and Luch starts again when it is done).
 ; Over an installed Luch it keeps its folder and whether it starts with Windows.
