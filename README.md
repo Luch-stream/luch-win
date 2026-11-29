@@ -106,8 +106,9 @@ Started, Luch goes into the notification area.
   crash is written to `%APPDATA%\Luch\crashes` first and sent then or at the next start. Unticked, nothing is kept
   or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Only a build given `LUCH_REPORT_DSN=<DSN>` (at build time,
   or in the environment) sends anything; the release builds take it from CI.
-- **The Luch browser extension** (luch-linux `browser-extension`) casts a page's video to a TV through luch-win once
-  `luch-win browser install` has run (the installer does it for everyone): the TV plays the link itself, the page's controls follow it. A link the TV
+- **The Luch browser extension** (luch-linux `browser-extension`, in its releases) casts a page's video to a TV
+  through luch-win, which lets the browsers reach it each time the tray starts (the installer registers it for everyone;
+  `luch-win browser install` by hand): the TV plays the link itself, the page's controls follow it. A link the TV
   cannot reach (a private address, a VPN, the page's login) is passed on through this PC, playlists (HLS, DASH) and
   all: by default the browser fetches it (its VPN or proxy extension and its cookies apply) and luch-win hands the
   bytes to the TV; chosen in the extension's popup, or when the browser's way fails, luch-win fetches it itself with

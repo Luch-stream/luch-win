@@ -30,8 +30,10 @@ use serde_json::{json, Value};
 use crate::control::{Channel, PairUi, Stream, Target};
 
 pub const HOST: &str = "dev.luch.host";
-/// The id Chromium gives the extension, fixed by the `key` in its manifest.json.
-pub const CHROME_ID: &str = "enoggfebgncdlpimolmheljkneecempd";
+/// The ids Chromium browsers give the extension: a copy loaded unpacked has the one the `key` in its manifest.json
+/// fixes; one from the Chrome Web Store has the store's. The same list as luch-linux's luchctl/src/native.rs
+/// CHROME_IDS and luch-mac's NativeHost.swift (luch-linux browser-extension/store/README.md, "Extension ids").
+pub const CHROME_IDS: &[&str] = &["enoggfebgncdlpimolmheljkneecempd"];
 pub const FIREFOX_ID: &str = "luch@toxblh.github.io";
 /// Browsers cap a message to the host at 4 GB and from it at 1 MB; ours are small.
 const MAX_IN: u32 = 1024 * 1024;
@@ -83,7 +85,11 @@ pub fn manifest(path: &str, firefox: bool) -> Value {
     if firefox {
         m["allowed_extensions"] = json!([FIREFOX_ID]);
     } else {
-        m["allowed_origins"] = json!([format!("chrome-extension://{CHROME_ID}/")]);
+        let origins: Vec<String> = CHROME_IDS
+            .iter()
+            .map(|id| format!("chrome-extension://{id}/"))
+            .collect();
+        m["allowed_origins"] = json!(origins);
     }
     m
 }
@@ -584,17 +590,16 @@ mod tests {
     fn who_starts_the_host() {
         let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(started_by_browser(&a(&[
-            &format!("chrome-extension://{CHROME_ID}/"),
+            &format!("chrome-extension://{}/", CHROME_IDS[0]),
             "--parent-window=0"
         ])));
         assert!(started_by_browser(&a(&[r"C:\x\firefox.json", FIREFOX_ID])));
         assert!(!started_by_browser(&a(&["list"])));
         let m = manifest(r"C:\Luch\luch-win.exe", false);
         assert_eq!(m["name"], HOST);
-        assert_eq!(
-            m["allowed_origins"][0],
-            format!("chrome-extension://{CHROME_ID}/")
-        );
+        for (i, id) in CHROME_IDS.iter().enumerate() {
+            assert_eq!(m["allowed_origins"][i], format!("chrome-extension://{id}/"));
+        }
         assert_eq!(manifest("x", true)["allowed_extensions"][0], FIREFOX_ID);
         assert_eq!(vendor_key(REGISTRY[0].0), r"Software\Google\Chrome");
         assert_eq!(vendor_key(REGISTRY[5].0), r"Software\Mozilla");

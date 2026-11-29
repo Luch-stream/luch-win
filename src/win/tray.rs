@@ -2797,6 +2797,12 @@ pub fn run() -> Result<(), String> {
         if shared().lock().unwrap().web {
             std::thread::spawn(|| set_web(true));
         }
+        // The browser extension's host, for every browser here, at each start: a browser installed after Luch, or a
+        // new copy of the extension the host allows, needs nothing done by hand (HKCU: no administrator).
+        // No browser used here yet is no failure: the next start sees it.
+        std::thread::spawn(|| {
+            let _ = super::browser::install();
+        });
         // Started with Windows from where it was: moved since, the entry follows it.
         if autostart_for_all() {
             // Started for everyone already: once is enough. A user's entry for another copy (a portable one) is

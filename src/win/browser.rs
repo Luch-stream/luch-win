@@ -35,7 +35,10 @@ fn write_manifests(d: &std::path::Path) -> Result<[PathBuf; 2], String> {
         });
         let text =
             serde_json::to_string_pretty(&browser::manifest(&exe, firefox)).unwrap_or_default();
-        std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?;
+        // The tray does this at every start: a file the same as before is left alone.
+        if std::fs::read_to_string(&f).ok().as_deref() != Some(text.as_str()) {
+            std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
         files[i] = f;
     }
     Ok(files)
