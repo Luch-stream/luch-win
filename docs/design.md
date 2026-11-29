@@ -188,7 +188,8 @@ luch-win drives the MFT directly instead (`luch-win/src/win/mf.rs`):
 - `CODECAPI_AVEncVideoForceKeyFrame` for an IDR on request
 
 This works on all four vendors without an SDK, which is why it comes first. The vendor SDKs come next, because MFTs
-lack some of the knobs (VBV, slices, intra refresh).
+lack some of the knobs (VBV, slices, intra refresh). AV1 goes the same way: NVIDIA's driver registers an "NVIDIA AV1
+Encoder MFT" (RTX 40 and later; section 13), with the same knobs and the IDR on request.
 
 **Common FFmpeg settings** (Sunshine `src/video.cpp`):
 
@@ -458,14 +459,76 @@ It drops when more than 30 ms are pending (`:103-106`). A Luch receiver would us
 with the smallest period (`IAudioClient3::InitializeSharedAudioStream`).
 
 **Building it.** Write the receiver in Rust next to `luch-recv`. It would reuse `luch_proto::wire::Assembler` (as
-`luch-recv` does now) and `control`. For decoding there are two choices:
+`luch-recv` does now) and `control`. For decoding there were two choices:
 
-- FFmpeg D3D11VA (needs FFmpeg DLLs).
+- FFmpeg D3D11VA.
 - Media Foundation's hardware H.264/HEVC decoder MFT with `CODECAPI_AVLowLatencyMode`, a DXGI device manager, and
-  output sampled straight from the decoder's texture array. This needs no extra DLLs, so it comes first.
+  output sampled straight from the decoder's texture array. This needed no extra DLLs, so it came first; but
+  Windows ships only the H.264 MFT: HEVC and AV1 come from Store extensions the person has to install. FFmpeg
+  replaced it (section 13).
 
 The receiver must hold to the protocol's rules: decode a frame the moment its last shard arrives; after a loss, drop
 everything until an IDR; ask for an IDR once and again after RTT + 100 ms.
 
 **Receiver test.** Use the same matrix: decode on NVIDIA, AMD and Intel. Compare `decode_ms` with Moonlight on the
 same PC, and glass to glass with luchd sending.
+
+## 13. Codecs: AV1, and nothing to install
+
+Luch on Windows decodes and encodes on the graphics card with nothing the person installs: the encoders come with
+the graphics driver, the decoders are built into `luch-win.exe`.
+
+**Decoding (the receiver, `src/win/decode.rs`, `src/win/ffdec.c`).** FFmpeg's H.264, HEVC and AV1 decoders with the
+D3D11VA hwaccel, on the presenter's own D3D11 device, as Moonlight does (section 12). The picture comes out as a
+slice of the decoder's texture array and the video processor draws it, as it did from Media Foundation. FFmpeg and
+dav1d are built by `ffmpeg/build.sh` (FFmpeg 8.1, only `avcodec` and `avutil`, only these decoders and hwaccels, LGPL;
+dav1d 8-bit) and linked in statically: about 6 MB more in the exe, no DLLs. The settings are for the lowest latency:
+
+- `AV_CODEC_FLAG_LOW_DELAY`, one thread for the card (frame threads hold pictures back), `extra_hw_frames = 3` for
+  the picture the presenter holds;
+- every picture the decoder has is taken at once, and of those only the newest drawn (PROTOCOL.md 4);
+- a stream whose parameter sets allow reordering would make FFmpeg's HEVC decoder hold pictures back; the log says
+  so once (`the decoder holds N picture(s) back`). Streams from luch-win, the Mac and luchd do not.
+
+What the card decodes is read from it, not assumed: the D3D11 video decoder profiles (H.264 VLD, HEVC Main, AV1
+Profile 0), each checked for NV12 output and for the largest size it takes. Only those go into the welcome's
+`hw.video`; `decoders` also lists what the processor decodes (FFmpeg's H.264 and HEVC, dav1d for AV1, slice threads
+only; the picture is then copied into a texture of the decoder's kind). `luch-win diag` prints both, and
+`LUCH_DECODE=processor` keeps the card out (a driver whose decoder misbehaves). AV1 is `video/av01`, Android's name.
+
+Measured on an RTX 4070 Ti (Windows 10 22H2), the same 1080p60 clips (20 Mbit/s) replayed from the Mac
+(`examples/replay.rs`), the receiver's `decode_ms` (the calls, the card working on behind them):
+
+| | Before (Media Foundation) | After (FFmpeg D3D11VA) | On the processor |
+|---|---|---|---|
+| H.264 | 0.38–0.40 ms | 0.35–0.39 ms | 1.2 ms |
+| HEVC | not decoded (no Store extension) | 0.35–0.38 ms | 2.9 ms |
+| AV1 | not decoded | 0.44–0.47 ms | 5.4 ms (dav1d) |
+
+Waiting for the card's own completion (an event query after the decode) gave about 1 ms for H.264 with either
+decoder, and HEVC and AV1 in the same range, but the numbers were dominated by the presentation queue while the
+monitor was off; glass-to-glass with the latency lab is still to be filmed.
+
+**Encoding (the sender, `src/win/mf.rs`).** The driver's Media Foundation encoders, as before, now also for AV1:
+NVIDIA's driver ships an AV1 MFT for RTX 40 and later (the AMD iGPU of the same PC has none); other vendors' drivers
+may register theirs, and `luch-win diag` lists what each GPU's MFTs encode. `mf::encoders` takes only the capturing
+GPU's own. Through Media Foundation AV1 takes the same
+knobs as HEVC (low latency, CBR, a VBV of one frame, no B-frames, the IDR on request), and the stream is OBUs, a
+temporal unit per frame (a temporal delimiter, then the sequence header in a keyframe). The sender's own time (capture to sent), WGC of a
+moving window, 1080p60 at 20 Mbit/s:
+
+| | Before | After |
+|---|---|---|
+| H.264 (NVIDIA MFT) | 1.1 ms | 0.8–1.2 ms |
+| HEVC (NVIDIA MFT) | 0.8–0.9 ms | 0.9 ms |
+| AV1 (NVIDIA MFT) | — | 1.3 ms |
+
+With Media Foundation doing AV1 at the same latency, NVENC and AMF directly are not needed for it; they stay the
+plan for the knobs MFTs lack (section 4).
+
+**Which codec (`src/codec.rs`).** `--codec`/the *Codec* menu, if the receiver decodes it and this PC encodes it. Else
+only what the receiver decodes in hardware (`hw.video`) and this PC encodes in hardware; of those the fastest by the
+receiver's `bench`, decode times within 1 ms counting as the same, then AV1, HEVC, H.264. A receiver that says
+nothing of its hardware gets its bench's `prefer`, as luch-proto's `choose_codec`. A group takes the best codec every
+TV of the picture takes. The MoGo's MStar AV1 decoder benches 15.7 ms (p95 87) against HEVC's 9: HEVC there; a Pixel
+or a PC with an RTX 40 gets AV1.

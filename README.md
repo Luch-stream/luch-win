@@ -6,7 +6,9 @@ Receiver: [luch-android](https://github.com/Luch-stream/luch-android) · Other s
 
 Luch («ray» in Russian) shows this PC's screen on an Android TV or projector with the latency of game streaming:
 Desktop Duplication takes the picture on the GPU, the D3D11 video processor turns it into NV12 and the card's own
-hardware encoder (NVIDIA, AMD, Intel, through Media Foundation) makes H.264 or HEVC, sent the moment it is out.
+hardware encoder (NVIDIA, AMD, Intel, through Media Foundation) makes AV1, HEVC or H.264, sent the moment it is out.
+Nothing else is to be installed: the encoders come with the graphics driver, the decoders are built into
+`luch-win.exe`.
 
 ## Use
 
@@ -49,7 +51,8 @@ Started, Luch goes into the notification area.
 - Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
   *Turn Off the TV* and *Forget Pairing*. *Add TV by Address or Link…* lists a TV that mDNS does not reach, by its address or the link of the QR code its
   Luch shows (`luch://connect?…`, filled in from the clipboard); *Screen* (with
-  more than one monitor), *Codec*, *Quality* (720p to 4K in the TV's aspect, or the TV's own screen) and *Bitrate*
+  more than one monitor), *Codec* (*Automatic*: the best codec both this PC and the TV do in hardware, AV1 first,
+  then HEVC, then H.264, unless the TV measured one of them slower to decode), *Quality* (720p to 4K in the TV's aspect, or the TV's own screen) and *Bitrate*
   choose what the next session takes.
 - **A TV seen before that is off now is listed as *· off*, with *Turn On***: Wake-on-LAN (its MAC is noted while it
   is on), or its remote's Bluetooth signal, sent by another Luch device that is on, for a TV that leaves the network
@@ -87,8 +90,10 @@ Started, Luch goes into the notification area.
 - **_Receive on This PC_ makes the PC a receiver too**, as the TV is: another computer (a Mac, a Linux laptop,
   another PC) finds it, shows its screen and plays its sound here, in a full-screen window (F11, a double click or
   Esc for a window; closing it ends the showing). An unknown sender pairs with a code this PC shows, or, without
-  encryption, is let in with *Allow*. The picture is decoded by the graphics card (H.264; HEVC with Microsoft's HEVC
-  Video Extensions). The installer's firewall rule lets senders reach it; the portable `luch-win.exe` asks the
+  encryption, is let in with *Allow*. The picture is decoded by the graphics card, H.264, HEVC and AV1 alike, with
+  the FFmpeg built into luch-win (D3D11VA, on the card's own video decoder; nothing to install, no Store extension);
+  a codec the card does not decode is decoded by the processor (FFmpeg, dav1d for AV1). The PC tells senders what
+  its card decodes, so they choose what it decodes fastest. The installer's firewall rule lets senders reach it; the portable `luch-win.exe` asks the
   firewall first.
 
 From a console:
@@ -98,7 +103,7 @@ luch-win list [--scan]                 the TVs on this network
 luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://connect?...) or its address
 luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
         time; --input: the TV may control this PC)
-        [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc] [--size WxH] [--output N]
+        [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc|av1] [--size WxH] [--output N]
         [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
 luch-win windows                       the windows --window can show
 luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [mirror options]
@@ -121,11 +126,15 @@ luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver
 ## Build
 
 ```
-cargo build --release                  on Windows (MSVC)
-cargo build --release --target x86_64-pc-windows-gnu   from Linux or macOS, with mingw-w64
+ffmpeg/build.sh                        once: FFmpeg's decoders and dav1d for the receiver, into ffmpeg/out
+cargo build --release --target x86_64-pc-windows-gnu   with mingw-w64 (from Linux or macOS, or MSYS2 on Windows)
 cargo test                             the shared parts also build and test on Linux and macOS
-makensis -DVERSION=0.4.0 -DEXE=target/release/luch-win.exe installer/luch-win.nsi   the installer (NSIS 3)
+makensis -DVERSION=0.4.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
 ```
+
+`ffmpeg/build.sh` downloads FFmpeg and dav1d (checksums pinned), cross-builds them with mingw-w64, nasm, meson and
+ninja, and leaves static libraries that `build.rs` links into `luch-win.exe` (LGPL FFmpeg, BSD dav1d: no DLLs, no
+FFmpeg program). `luch-win diag` says what the graphics cards decode and encode.
 
 [docs/parity.md](docs/parity.md) compares it with the Mac app and luchd, feature by feature. [docs/design.md](docs/design.md) says why each part is the way it is, from reading Sunshine, ALVR and Moonlight.
 The protocol is [PROTOCOL.md](https://github.com/Luch-stream/luch-android/blob/main/PROTOCOL.md) in luch-android.
