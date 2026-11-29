@@ -12,7 +12,8 @@ jobs:
   build:
     runs-on: als-huge
     container:
-      image: node:22-bookworm
+      # The image the other Luch jobs on this runner use (its registry mirror serves it), pinned.
+      image: node:22-trixie@sha256:ae3b84a81a94a99f50110663c936ccda31a3bbf1e91bb6b23c638669f777a6f2
     steps:
       - name: Install tools
         run: |
