@@ -29,10 +29,21 @@ jobs:
           cp target/release/luch-win.exe README.md LICENSE "$name/"
           7z a "$name.zip" "$name" >/dev/null
           echo "PKG=$name.zip" >> "$GITHUB_ENV"
+      - name: Installer
+        shell: bash
+        run: |
+          choco install nsis -y --no-progress >/dev/null
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          setup="luch-win-${GITHUB_REF_NAME//\//-}-setup.exe"
+          "/c/Program Files (x86)/NSIS/makensis.exe" -V2 -DVERSION="$version" -DEXE="$(cygpath -w "$PWD/target/release/luch-win.exe")" \
+            -DOUT="$(cygpath -w "$PWD/$setup")" installer/luch-win.nsi
+          echo "SETUP=$setup" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: luch-win
-          path: ${{ env.PKG }}
+          path: |
+            ${{ env.PKG }}
+            ${{ env.SETUP }}
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -40,7 +51,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --generate-notes 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" "$PKG" --clobber
+          gh release upload "$GITHUB_REF_NAME" "$PKG" "$SETUP" --clobber
 
   # The shared parts (protocol, discovery, pairing, sending) are tested off Windows too, as a Linux sender runs them.
   test-linux:

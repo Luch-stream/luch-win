@@ -214,12 +214,22 @@ fn exe() -> String {
         .unwrap_or_default()
 }
 
+/// Started with Windows for this user (the tray's own item).
 fn autostart() -> bool {
+    run_entry(HKEY_CURRENT_USER)
+}
+
+/// Started with Windows for every user: the installer's choice, which only an administrator undoes.
+fn autostart_for_all() -> bool {
+    run_entry(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE)
+}
+
+fn run_entry(root: windows::Win32::System::Registry::HKEY) -> bool {
     let mut size = 0u32;
     // SAFETY: asks only for the size; no buffer.
     unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             &HSTRING::from(RUN_KEY),
             w!("Luch"),
             RRF_RT_REG_SZ,
@@ -560,7 +570,15 @@ fn show_menu() {
         separator(menu);
         add(menu, ID_SOUND, w.sound, sound, true);
         add(menu, ID_WATCH, w.watch, watch, true);
-        add(menu, ID_AUTOSTART, w.autostart, autostart(), true);
+        // Installed for everyone with Windows starting it for all: shown, not changed from here.
+        let for_all = autostart_for_all();
+        add(
+            menu,
+            ID_AUTOSTART,
+            w.autostart,
+            for_all || autostart(),
+            !for_all,
+        );
         add(menu, ID_EXPLORER, w.explorer, false, !list.is_empty());
         let paired = paired_list();
         if !paired.is_empty() {
@@ -920,7 +938,9 @@ pub fn run() -> Result<(), String> {
         }
         load_settings();
         // Started with Windows from where it was: moved since, the entry follows it.
-        if autostart() {
+        if autostart_for_all() {
+            set_autostart(false); // started for everyone already: once is enough
+        } else if autostart() {
             set_autostart(true);
         }
         let instance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandle: {e}"))?;

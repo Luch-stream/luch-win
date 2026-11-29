@@ -10,8 +10,15 @@ hardware encoder (NVIDIA, AMD, Intel, through Media Foundation) makes H.264 or H
 
 ## Use
 
-Download `luch-win.exe` from the [releases](https://github.com/Luch-stream/luch-win/releases) (or the latest build
-of `main` in Actions) and start it: Luch goes into the notification area.
+From the [releases](https://github.com/Luch-stream/luch-win/releases) (or the latest build of `main` in Actions):
+
+- **`luch-win-…-setup.exe` installs Luch for every user of this PC**: Program Files, a Start menu shortcut, the
+  firewall rule for finding TVs (nobody is asked about it), and, if chosen, starting with Windows for everyone. It is
+  removed in *Apps & features*; each user's settings and pairings stay in their own `%APPDATA%\Luch`.
+- **`luch-win.exe` alone runs from anywhere** (portable): it asks the firewall once, and *Start with Windows* is per
+  user.
+
+Started, Luch goes into the notification area.
 
 - **Its menu lists the TVs on this network**, found with mDNS over every network interface, or by asking every
   address of the LAN when mDNS finds nobody. The first start asks the firewall to let Luch hear the TVs' answers:
@@ -38,6 +45,7 @@ luch-win diag                          what the graphics cards and monitors allo
 cargo build --release                  on Windows (MSVC)
 cargo build --release --target x86_64-pc-windows-gnu   from Linux or macOS, with mingw-w64
 cargo test                             the shared parts also build and test on Linux and macOS
+makensis -DVERSION=0.4.0 -DEXE=target/release/luch-win.exe installer/luch-win.nsi   the installer (NSIS 3)
 ```
 
 [docs/parity.md](docs/parity.md) compares it with the Mac app and luchd, feature by feature. [docs/design.md](docs/design.md) says why each part is the way it is, from reading Sunshine, ALVR and Moonlight.
