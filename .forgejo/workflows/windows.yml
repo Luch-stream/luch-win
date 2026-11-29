@@ -7,17 +7,19 @@ on:
   workflow_dispatch:
 
 jobs:
-  # A Linux runner makes the Windows build with mingw-w64 (the x86_64-pc-windows-gnu target): the same program as
-  # GitHub's MSVC build, tested here on Linux for its shared parts.
+  # A Linux runner makes the Windows build with mingw-w64 (the x86_64-pc-windows-gnu target) and the installer with
+  # NSIS: the same program as GitHub's MSVC build, its shared parts tested here on Linux.
   build:
     runs-on: als-huge
     container:
-      image: altlinux.space/alt-gnome/hasherc:latest
+      image: node:22-bookworm
     steps:
       - name: Install tools
         run: |
-          apt-get update && apt-get install -y rustup mingw64-gcc zip git
-          rustup-init -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu
+          apt-get update
+          apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake nsis zip
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
+            --target x86_64-pc-windows-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
       - name: Test
@@ -28,12 +30,16 @@ jobs:
         run: cargo build --release --locked --target x86_64-pc-windows-gnu
       - name: Package
         run: |
-          name="luch-win-$(echo "$GITHUB_REF_NAME" | tr / -)-x86_64"
+          ref="$(echo "$GITHUB_REF_NAME" | tr / -)"
+          name="luch-win-$ref-x86_64"
           mkdir -p "$name"
           cp target/x86_64-pc-windows-gnu/release/luch-win.exe README.md LICENSE "$name/"
           zip -qr "$name.zip" "$name"
-          echo "PKG=$name.zip" >> "$GITHUB_ENV"
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          makensis -V2 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
+            -DOUT="$PWD/luch-win-$ref-setup.exe" installer/luch-win.nsi
+          mkdir out && mv "$name.zip" "luch-win-$ref-setup.exe" out/
       - uses: actions/upload-artifact@v3
         with:
           name: luch-win
-          path: ${{ env.PKG }}
+          path: out/
