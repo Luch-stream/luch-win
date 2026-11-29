@@ -427,3 +427,34 @@ pub fn diag() -> String {
     }
     out
 }
+
+/// The monitors as `--output` counts them (attached outputs over all adapters, in DXGI order): "1: 3840x2160".
+pub fn outputs() -> Vec<String> {
+    let mut out = Vec::new();
+    // SAFETY: COM calls on valid interfaces; out-structs are owned values.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut a = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(a) {
+            let mut o = 0;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                if let Ok(d) = output.GetDesc() {
+                    if d.AttachedToDesktop.as_bool() {
+                        let r = d.DesktopCoordinates;
+                        out.push(format!(
+                            "{}: {}x{}",
+                            out.len() + 1,
+                            r.right - r.left,
+                            r.bottom - r.top
+                        ));
+                    }
+                }
+                o += 1;
+            }
+            a += 1;
+        }
+    }
+    out
+}

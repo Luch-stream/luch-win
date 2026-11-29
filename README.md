@@ -27,8 +27,9 @@ Started, Luch goes into the notification area.
   same click, or *Stop Showing*, ends it.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
-- Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Louder*, *Quieter*, *Mute*, *Turn Off the
-  TV* and *Forget Pairing*.
+- Each TV's submenu also has *Sound Only* (the TV as this PC's speaker), *Show File…*, *Louder*, *Quieter*, *Mute*,
+  *Turn Off the TV* and *Forget Pairing*. *Add TV by Address…* lists a TV that mDNS does not reach; *Screen* (with
+  more than one monitor) and *Codec* choose what the next session takes.
 - *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 

@@ -20,10 +20,10 @@
 | TV volume: louder, quieter, level | ✅ | ✅ | ✅ | tray; `volume up/down/mute/N --to IP` |
 | Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |
 | Turn the TV on | ✅ | ✅ | — | Wake-on-LAN; the remote's Bluetooth signal through another Luch device |
-| Which monitor | ✅ | ✅ | ◐ | `--output N` only; a menu next |
-| Quality, bitrate, codec | ✅ | ✅ | ◐ | codec on the command line; a menu next |
-| Show a file from the menu | ✅ | ✅ | — | file picker into `cast` |
-| Add a TV by address or QR link | ✅ | ✅ | ◐ | `install-shell --to`; a menu item next |
+| Which monitor | ✅ | ✅ | ✅ | tray: Screen (with more than one monitor); `--output N` |
+| Quality, bitrate, codec | ✅ | ✅ | ◐ | codec: tray and `--codec`; quality and bitrate not yet |
+| Show a file from the menu | ✅ | ✅ | ✅ | the TV's submenu: Show File… |
+| Add a TV by address or QR link | ✅ | ✅ | ◐ | by address: tray and `install-shell --to`; the QR link not yet |
 | The TV's remote: media keys on the PC | ✅ | ✅ | — | play/pause, back 10 s, forward 30 s |
 | The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |
 | Mirror when Luch starts | ✅ | ✅ | — | |

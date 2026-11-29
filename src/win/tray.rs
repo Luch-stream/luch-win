@@ -45,6 +45,11 @@ const ID_AUTOSTART: usize = 4;
 const ID_EXPLORER: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_SOUND: usize = 7;
+const ID_ADD: usize = 8;
+/// The monitor to show, ID_OUTPUT + its index; the codec, ID_CODEC + 0 (auto), 1 (H.264), 2 (HEVC).
+const ID_OUTPUT: usize = 100;
+const ID_CODEC: usize = 200;
+const CODECS: [&str; 3] = ["", "avc", "hevc"];
 const ID_TV: usize = 1000;
 /// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
 const PER_TV: usize = 16;
@@ -55,6 +60,7 @@ const TV_QUIETER: usize = 3;
 const TV_MUTE: usize = 4;
 const TV_OFF: usize = 5;
 const TV_FORGET: usize = 6;
+const TV_FILE: usize = 7;
 const ID_FORGET: usize = 9000;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
@@ -85,6 +91,14 @@ struct Words {
     quieter: &'static str,
     mute: &'static str,
     turn_off: &'static str,
+    show_file: &'static str,
+    add_tv: &'static str,
+    add_title: &'static str,
+    add_text: &'static str,
+    added: &'static str,
+    screen: &'static str,
+    codec: &'static str,
+    codec_auto: &'static str,
     turned_off: &'static str,
     volume: &'static str,
     muted: &'static str,
@@ -117,6 +131,14 @@ const EN: Words = Words {
     quieter: "Quieter",
     mute: "Mute",
     turn_off: "Turn Off the TV",
+    show_file: "Show File…",
+    add_tv: "Add TV by Address…",
+    add_title: "Add a TV",
+    add_text: "The TV's address (as Luch shows it on the TV):",
+    added: "Added: it is in the menu now",
+    screen: "Screen",
+    codec: "Codec",
+    codec_auto: "Automatic",
     turned_off: "Turned off",
     volume: "Volume",
     muted: ", muted",
@@ -149,6 +171,14 @@ const RU: Words = Words {
     quieter: "Тише",
     mute: "Без звука",
     turn_off: "Выключить ТВ",
+    show_file: "Показать файл…",
+    add_tv: "Добавить ТВ по адресу…",
+    add_title: "Добавить ТВ",
+    add_text: "Адрес ТВ (как его показывает Luch на ТВ):",
+    added: "Добавлен: теперь он в меню",
+    screen: "Экран",
+    codec: "Кодек",
+    codec_auto: "Автоматически",
     turned_off: "Выключен",
     volume: "Громкость",
     muted: ", без звука",
@@ -185,6 +215,9 @@ struct Shared {
     watch_device: bool,
     /// This PC's sound on the TV too: on unless the person turned it off.
     no_sound: bool,
+    /// Which monitor (`--output`) and codec ("", "avc", "hevc") the next session takes.
+    output: u32,
+    codec: String,
 }
 
 fn shared() -> &'static Mutex<Shared> {
@@ -230,18 +263,20 @@ fn load_settings() {
     let mut s = shared().lock().unwrap();
     s.watch_device = v["watch_device"].as_bool().unwrap_or(false);
     s.no_sound = !v["sound"].as_bool().unwrap_or(true);
+    s.output = v["output"].as_u64().unwrap_or(0) as u32;
+    s.codec = v["codec"].as_str().unwrap_or("").to_string();
 }
 
 fn save_settings() {
-    let (watch, sound) = {
+    let (watch, sound, output, codec) = {
         let s = shared().lock().unwrap();
-        (s.watch_device, !s.no_sound)
+        (s.watch_device, !s.no_sound, s.output, s.codec.clone())
     };
     if let Some(f) = settings_file() {
         let _ = f.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(
             f,
-            serde_json::json!({ "watch_device": watch, "sound": sound }).to_string(),
+            serde_json::json!({ "watch_device": watch, "sound": sound, "output": output, "codec": codec }).to_string(),
         );
     }
 }
@@ -529,15 +564,15 @@ fn start_session(tv: Tv, sound_only: bool) {
                 sound_only,
                 signals: signals.clone(),
             });
-            (s.watch_device, !s.no_sound)
+            (s.watch_device, !s.no_sound, s.output, s.codec.clone())
         };
-        let (watch_device, sound) = watch_device;
+        let (watch_device, sound, output, codec) = watch_device;
         note("", "", false); // the icon turns amber
         let o = Options {
             to,
             from: None,
-            output: 0,
-            codec: String::new(),
+            output,
+            codec,
             size: None,
             watch_device,
             receiver_id: id,
@@ -622,6 +657,7 @@ fn show_menu() {
                 on.is_some_and(|o| o.2),
                 true,
             );
+            add(sub, base + TV_FILE, w.show_file, false, true);
             separator(sub);
             add(sub, base + TV_LOUDER, w.louder, false, true);
             add(sub, base + TV_QUIETER, w.quieter, false, true);
@@ -643,7 +679,31 @@ fn show_menu() {
             add(menu, ID_STOP, w.stop, false, true);
         }
         add(menu, ID_SEARCH, w.search, false, true);
+        add(menu, ID_ADD, w.add_tv, false, true);
         separator(menu);
+        let (output, codec) = {
+            let s = shared().lock().unwrap();
+            (s.output, s.codec.clone())
+        };
+        let monitors = super::dda::outputs();
+        if monitors.len() > 1 {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, m) in monitors.iter().enumerate() {
+                    add(sub, ID_OUTPUT + i, m, i as u32 == output, true);
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.screen));
+            }
+        }
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (c, label)) in CODECS
+                .iter()
+                .zip([w.codec_auto, "H.264", "HEVC"])
+                .enumerate()
+            {
+                add(sub, ID_CODEC + i, label, *c == codec, true);
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.codec));
+        }
         add(menu, ID_SOUND, w.sound, sound, true);
         add(menu, ID_WATCH, w.watch, watch, true);
         // Installed for everyone with Windows starting it for all: shown, not changed from here.
@@ -731,6 +791,97 @@ fn tv_command(tv: Tv, msg: serde_json::Value) {
     });
 }
 
+/// "Add TV by Address…": an address (or host:port) typed, the TV asked who it is, and kept with the TVs added for
+/// Explorer's menu, so it is listed even where mDNS does not reach.
+fn add_tv() {
+    let w = words();
+    let Some(typed) = ask_text(w.add_title, w.add_text, false, 64) else {
+        return;
+    };
+    let to = match shell::address(typed.trim()) {
+        Ok(to) => to,
+        Err(e) => return note(w.failed, &e, true),
+    };
+    let id = super::sender_id();
+    match crate::control::Channel::ask(to, None, &id, &super::host_name()) {
+        Ok(t) => match super::shell::install(Some(shell::Receiver {
+            name: t.name.clone(),
+            to,
+        })) {
+            Ok(_) => note(&t.name, w.added, false),
+            Err(e) => note(w.failed, &e, true),
+        },
+        Err(e) => note(w.failed, &format!("{to}: {e}"), true),
+    }
+}
+
+/// "Show File…": photos, a video, a sound or a PDF picked here, shown on `tv` as from Explorer's menu.
+fn show_files(tv: Tv) {
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW,
+    };
+    let w = words();
+    let mut buf = vec![0u16; 32 * 1024];
+    let filter: Vec<u16> = format!(
+        "{}\0*.jpg;*.jpeg;*.png;*.webp;*.heic;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav;*.opus;*.pdf\0*.*\0*.*\0\0",
+        w.show_file
+    )
+    .encode_utf16()
+    .collect();
+    let title = HSTRING::from(format!("{} {}", w.show_file, tv.name));
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd(),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST,
+        ..Default::default()
+    };
+    // SAFETY: every pointer in `ofn` points into buffers that live through the call.
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return;
+    }
+    let parts: Vec<String> = buf
+        .split(|&c| c == 0)
+        .take_while(|p| !p.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    let files: Vec<std::path::PathBuf> = match parts.as_slice() {
+        [one] => vec![one.into()],
+        [dir, names @ ..] => names
+            .iter()
+            .map(|n| std::path::Path::new(dir).join(n))
+            .collect(),
+        [] => return,
+    };
+    std::thread::spawn(move || {
+        let target = crate::control::Target {
+            to: tv.to,
+            tls_port: tv.tls_port,
+            id: tv.id.clone(),
+            name: tv.name.clone(),
+        };
+        let id = super::sender_id();
+        let r = crate::cast::run_to(
+            &target,
+            None,
+            &files,
+            &id,
+            &super::host_name(),
+            &mut |step| {
+                if let crate::cast::Step::WaitingForAllow = step {
+                    note(&tv.name, words().allow, false);
+                }
+            },
+        );
+        if let Err(e) = r {
+            note(words().failed, &format!("{}: {e}", tv.name), true);
+        }
+    });
+}
+
 /// The receivers this PC paired with: (id, name).
 fn paired_list() -> Vec<(String, String)> {
     let Ok(dir) = crate::pair::config_dir() else {
@@ -769,6 +920,17 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
             save_settings();
         }
         ID_AUTOSTART => set_autostart(!autostart()),
+        ID_ADD => {
+            std::thread::spawn(add_tv);
+        }
+        id if (ID_OUTPUT..ID_OUTPUT + 16).contains(&id) => {
+            shared().lock().unwrap().output = (id - ID_OUTPUT) as u32;
+            save_settings();
+        }
+        id if (ID_CODEC..ID_CODEC + CODECS.len()).contains(&id) => {
+            shared().lock().unwrap().codec = CODECS[id - ID_CODEC].to_string();
+            save_settings();
+        }
         ID_EXPLORER => {
             let mut names = Vec::new();
             let mut error = None;
@@ -835,6 +997,7 @@ fn run_command(cmd: usize, list: &[Tv], showing: Option<(SocketAddrV4, bool)>) {
                         tv_command(tv, serde_json::json!({"t": "sleep"}));
                     });
                 }
+                TV_FILE => show_files(tv.clone()),
                 TV_FORGET => {
                     if let Ok(dir) = crate::pair::config_dir() {
                         let _ = crate::pair::forget(&dir, &tv.id);
@@ -890,6 +1053,12 @@ extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// A small window that asks for the TV's code, on the calling thread (the session's), until OK or Cancel.
 fn ask_code(tv: &str) -> Option<String> {
     let w = words();
+    ask_text(&format!("{} {tv}", w.code_title), w.code_text, true, 7)
+}
+
+/// A small window asking for one line (a code: digits only, large), on the calling thread, until OK or Cancel.
+fn ask_text(title: &str, prompt: &str, numeric: bool, limit: usize) -> Option<String> {
+    let w = words();
     // SAFETY: a window and its controls made, run and destroyed on this thread.
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
@@ -910,7 +1079,7 @@ fn ask_code(tv: &str) -> Option<String> {
         let (cw, ch) = (px(360), px(170));
         let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
-        let title = HSTRING::from(format!("{} {tv}", w.code_title));
+        let title = HSTRING::from(title);
         let win = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
             class,
@@ -982,7 +1151,7 @@ fn ask_code(tv: &str) -> Option<String> {
         };
         let label = child(
             w!("STATIC"),
-            w.code_text,
+            prompt,
             WINDOW_STYLE(0),
             WINDOW_EX_STYLE(0),
             (16, 12, 320, 22),
@@ -993,7 +1162,11 @@ fn ask_code(tv: &str) -> Option<String> {
             "",
             WS_TABSTOP
                 | WS_BORDER
-                | WINDOW_STYLE(0x2000 /* ES_NUMBER */ | 0x1 /* ES_CENTER */),
+                | WINDOW_STYLE(if numeric {
+                    0x2000 /* ES_NUMBER */ | 0x1 /* ES_CENTER */
+                } else {
+                    0x80 /* ES_AUTOHSCROLL */
+                }),
             WINDOW_EX_STYLE(0),
             (16, 40, 200, 38),
             ID_CODE_EDIT,
@@ -1014,13 +1187,14 @@ fn ask_code(tv: &str) -> Option<String> {
             (228, 86, 112, 30),
             IDCANCEL.0,
         );
-        for (c, f) in [(label, font), (edit, big), (ok, font), (cancel, font)] {
+        let edit_font = if numeric { big } else { font };
+        for (c, f) in [(label, font), (edit, edit_font), (ok, font), (cancel, font)] {
             SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
         }
         SendMessageW(
             edit,
             0x00C5, /* EM_SETLIMITTEXT */
-            Some(WPARAM(7)),
+            Some(WPARAM(limit)),
             None,
         );
         CODE.with(|c| *c.borrow_mut() = (None, edit));
