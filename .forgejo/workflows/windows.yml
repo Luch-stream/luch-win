@@ -12,8 +12,9 @@ jobs:
   build:
     runs-on: als-huge
     container:
-      # The image the other Luch jobs on this runner use (its registry mirror serves it), pinned.
-      image: node:22-trixie@sha256:ae3b84a81a94a99f50110663c936ccda31a3bbf1e91bb6b23c638669f777a6f2
+      # From ghcr.io: the runner's Docker Hub mirror answers "manifest unknown" / "no such image" for rust, node and
+      # their pinned digests. An act runner image: Ubuntu with node for the actions.
+      image: ghcr.io/catthehacker/ubuntu:act-24.04
     steps:
       - name: Install tools
         run: |
