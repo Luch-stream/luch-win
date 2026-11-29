@@ -12,6 +12,7 @@ pub mod control;
 pub mod find;
 pub mod gather;
 pub mod mdns;
+pub mod nowplaying;
 pub mod pace;
 pub mod pair;
 pub mod pipeline;

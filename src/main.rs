@@ -59,6 +59,9 @@ fn main() {
         Command::Diag => {
             luch_win::win::sys::dpi_aware();
             print!("{}", luch_win::win::dda::diag());
+            let clock = luch_win::win::sys::Qpc::new();
+            let now = luch_win::win::media::read(&clock);
+            println!("playing now: {}", now.message(now.at_us, None));
             Ok(())
         }
         #[cfg(not(windows))]

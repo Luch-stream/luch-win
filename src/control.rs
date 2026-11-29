@@ -419,8 +419,13 @@ impl Channel {
     }
 
     /// From here on a thread reads the channel: `keyframe` asks the pipeline for an IDR, `stop`, `bye` or the end
-    /// of the connection stop it. The returned stream writes (stats, `stop` from our side).
-    pub fn follow(self, signals: Arc<Signals>) -> io::Result<Stream> {
+    /// of the connection stop it, anything else goes to `other` (the remote's `media_key`). The returned stream
+    /// writes (stats, `now_playing`, `stop` from our side).
+    pub fn follow(
+        self,
+        signals: Arc<Signals>,
+        mut other: impl FnMut(&Value) + Send + 'static,
+    ) -> io::Result<Stream> {
         let Channel { mut rd, wr, .. } = self;
         let pong = wr.clone();
         std::thread::spawn(move || {
@@ -431,7 +436,7 @@ impl Channel {
                     Some("ping") => {
                         let _ = pong.write_line(&json!({"t": "pong", "n": v["n"]}));
                     }
-                    _ => {}
+                    _ => other(&v),
                 }
             }
             signals.stop.store(true, Ordering::Relaxed);
@@ -580,7 +585,7 @@ mod tests {
             }
         );
         let signals = Arc::new(Signals::default());
-        let _wr = ch.follow(signals.clone()).unwrap();
+        let _wr = ch.follow(signals.clone(), |_| {}).unwrap();
         let got = rx.join().unwrap();
         for _ in 0..200 {
             if signals.stop.load(Ordering::Relaxed) {

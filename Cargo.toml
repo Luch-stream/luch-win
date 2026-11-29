@@ -60,4 +60,8 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Graphics_Capture",
+    "Storage_Streams",
+    "Foundation",
+    "Media_Control",
+    "Win32_System_SystemInformation",
 ]

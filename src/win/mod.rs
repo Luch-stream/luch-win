@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod convert;
 pub mod dda;
+pub mod media;
 pub mod mf;
 pub mod shell;
 pub mod sound;
@@ -161,7 +162,16 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         )
         .map_err(|e| format!("start: {e}"))?;
     let vport = ready.video_port;
-    let ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
+    // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
+    let local = ch.local_ip().ok();
+    let ctl = ch
+        .follow(signals.clone(), |v| {
+            if v["t"] == "media_key" {
+                media::press(v["key"].as_str().unwrap_or(""));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let playing = now_playing(&ctl, local, *o.to.ip());
 
     let sock =
         open_udp(o.from, SocketAddrV4::new(*o.to.ip(), vport)).map_err(|e| format!("udp: {e}"))?;
@@ -212,6 +222,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         let _ = t.join();
     }
     // Ended here (the tray's Stop): the receiver is told, and closes its screen at once.
+    playing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     eprintln!("[luch-win] done: {counts:?}");
     Ok(())
@@ -255,7 +266,16 @@ pub fn run_sound_only(
     if ready.audio_port == 0 {
         return Err(format!("{tv} gave no port for the sound"));
     }
-    let ctl = ch.follow(signals.clone()).map_err(|e| e.to_string())?;
+    // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
+    let local = ch.local_ip().ok();
+    let ctl = ch
+        .follow(signals.clone(), |v| {
+            if v["t"] == "media_key" {
+                media::press(v["key"].as_str().unwrap_or(""));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let playing = now_playing(&ctl, local, *o.to.ip());
     let clock = sys::Qpc::new();
     let base = crate::pipeline::Clock::now_us(&clock);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -271,6 +291,27 @@ pub fn run_sound_only(
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = t.join();
+    playing.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = ctl.write_line(&serde_json::json!({"t": "stop"}));
     Ok(())
+}
+
+/// Tells the TV what plays here while the session runs; the returned flag ends it. The cover goes out from a file
+/// server of its own, reachable from the TV only.
+fn now_playing(
+    ctl: &crate::control::Stream,
+    local: Option<std::net::Ipv4Addr>,
+    tv: std::net::Ipv4Addr,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = local.and_then(|ip| crate::cast::FileServer::start(ip, tv).ok());
+    let ctl = ctl.clone();
+    media::watch(
+        stop.clone(),
+        move |m| {
+            let _ = ctl.write_line(&m);
+        },
+        move |path, mime| server.as_ref().map(|s| s.share(path, mime)),
+    );
+    stop
 }

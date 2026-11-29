@@ -24,7 +24,8 @@
 | Quality, bitrate, codec | ✅ | ✅ | ◐ | codec: tray and `--codec`; quality and bitrate not yet |
 | Show a file from the menu | ✅ | ✅ | ✅ | the TV's submenu: Show File… |
 | Add a TV by address or QR link | ✅ | ✅ | ◐ | by address: tray and `install-shell --to`; the QR link not yet |
-| The TV's remote: media keys on the PC | ✅ | ✅ | — | play/pause, back 10 s, forward 30 s |
+| What plays: title, artist, album, cover, position | ✅ | ✅ | ✅ | Windows' system media controls, sent on change |
+| The TV's remote: media keys on the PC | ✅ | ✅ | ✅ | to the player itself; the keyboard's media keys otherwise |
 | The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |
 | Mirror when Luch starts | ✅ | ✅ | — | |
 | Problem reports from the TV | ✅ | ✅ | — | |
