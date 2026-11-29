@@ -132,9 +132,9 @@ const EN: Words = Words {
     mute: "Mute",
     turn_off: "Turn Off the TV",
     show_file: "Show File…",
-    add_tv: "Add TV by Address…",
+    add_tv: "Add TV by Address or Link…",
     add_title: "Add a TV",
-    add_text: "The TV's address (as Luch shows it on the TV):",
+    add_text: "The TV's address, or the link of its QR code:",
     added: "Added: it is in the menu now",
     screen: "Screen",
     codec: "Codec",
@@ -172,9 +172,9 @@ const RU: Words = Words {
     mute: "Без звука",
     turn_off: "Выключить ТВ",
     show_file: "Показать файл…",
-    add_tv: "Добавить ТВ по адресу…",
+    add_tv: "Добавить ТВ по адресу или ссылке…",
     add_title: "Добавить ТВ",
-    add_text: "Адрес ТВ (как его показывает Luch на ТВ):",
+    add_text: "Адрес ТВ или ссылка из его QR-кода:",
     added: "Добавлен: теперь он в меню",
     screen: "Экран",
     codec: "Кодек",
@@ -791,27 +791,61 @@ fn tv_command(tv: Tv, msg: serde_json::Value) {
     });
 }
 
-/// "Add TV by Address…": an address (or host:port) typed, the TV asked who it is, and kept with the TVs added for
-/// Explorer's menu, so it is listed even where mDNS does not reach.
+/// "Add TV by Address or Link…": an address (or host:port) typed, or the link of the QR code Luch shows on the TV
+/// (taken from the clipboard when one is there); the TV asked who it is and kept with the TVs added for Explorer's
+/// menu, so it is listed even where mDNS does not reach.
 fn add_tv() {
     let w = words();
-    let Some(typed) = ask_text(w.add_title, w.add_text, false, 64) else {
+    let clip = clipboard_text()
+        .map(|t| t.trim().to_string())
+        .filter(|t| t.starts_with(crate::link::PREFIX))
+        .unwrap_or_default();
+    let Some(typed) = ask_text(w.add_title, w.add_text, false, 512, &clip) else {
         return;
     };
-    let to = match shell::address(typed.trim()) {
-        Ok(to) => to,
-        Err(e) => return note(w.failed, &e, true),
-    };
-    let id = super::sender_id();
-    match crate::control::Channel::ask(to, None, &id, &super::host_name()) {
-        Ok(t) => match super::shell::install(Some(shell::Receiver {
-            name: t.name.clone(),
-            to,
-        })) {
-            Ok(_) => note(&t.name, w.added, false),
-            Err(e) => note(w.failed, &e, true),
-        },
-        Err(e) => note(w.failed, &format!("{to}: {e}"), true),
+    if typed.trim().is_empty() {
+        return;
+    }
+    match super::add_tv(&typed) {
+        Ok((name, remark)) => {
+            note(&name, w.added, false);
+            if let Some(r) = remark {
+                note(&name, &r, true);
+            }
+            let (lock, cv) = search_now();
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        }
+        Err(e) => note(w.failed, &e, true),
+    }
+}
+
+/// The clipboard's text, if it holds some.
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    // SAFETY: the clipboard opened and closed here; the text read within GlobalLock's lifetime, up to its NUL and at
+    // most 4096 characters.
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+            let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while n < 4096 && *p.add(n) != 0 {
+                n += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        out
     }
 }
 
@@ -1027,7 +1061,7 @@ extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let id = (wp.0 & 0xFFFF) as i32;
                 if id == IDOK.0 {
                     let edit = CODE.with(|c| c.borrow().1);
-                    let mut buf = [0u16; 32];
+                    let mut buf = [0u16; 1024];
                     let n = GetWindowTextW(edit, &mut buf);
                     let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
                     CODE.with(|c| c.borrow_mut().0 = Some(text));
@@ -1053,11 +1087,17 @@ extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// A small window that asks for the TV's code, on the calling thread (the session's), until OK or Cancel.
 fn ask_code(tv: &str) -> Option<String> {
     let w = words();
-    ask_text(&format!("{} {tv}", w.code_title), w.code_text, true, 7)
+    ask_text(&format!("{} {tv}", w.code_title), w.code_text, true, 7, "")
 }
 
 /// A small window asking for one line (a code: digits only, large), on the calling thread, until OK or Cancel.
-fn ask_text(title: &str, prompt: &str, numeric: bool, limit: usize) -> Option<String> {
+fn ask_text(
+    title: &str,
+    prompt: &str,
+    numeric: bool,
+    limit: usize,
+    initial: &str,
+) -> Option<String> {
     let w = words();
     // SAFETY: a window and its controls made, run and destroyed on this thread.
     unsafe {
@@ -1159,7 +1199,7 @@ fn ask_text(title: &str, prompt: &str, numeric: bool, limit: usize) -> Option<St
         );
         let edit = child(
             w!("EDIT"),
-            "",
+            initial,
             WS_TABSTOP
                 | WS_BORDER
                 | WINDOW_STYLE(if numeric {

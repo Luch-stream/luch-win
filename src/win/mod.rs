@@ -78,6 +78,17 @@ pub fn tv_command(
     .map_err(|e| e.to_string())
 }
 
+/// A TV added by its QR code's link or its address: asked who it is (the link checked against it) and kept with the
+/// TVs of Explorer's menu, so it is listed even where mDNS does not reach. Its name, and a remark for the person.
+pub fn add_tv(text: &str) -> Result<(String, Option<String>), String> {
+    let (t, remark) = crate::link::reach(text, (&sender_id(), &host_name()))?;
+    shell::install(Some(crate::shell::Receiver {
+        name: t.name.clone(),
+        to: t.to,
+    }))?;
+    Ok((t.name, remark))
+}
+
 /// The console's side of pairing: what the TV asks, and the code typed here.
 struct ConsoleUi;
 

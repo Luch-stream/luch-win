@@ -35,6 +35,13 @@ fn main() {
             );
         }),
         #[cfg(windows)]
+        Command::Add(text) => luch_win::win::add_tv(&text).map(|(name, remark)| {
+            println!("added {name}: it is listed in the menu and in Explorer's Show on TV");
+            if let Some(r) = remark {
+                eprintln!("{r}");
+            }
+        }),
+        #[cfg(windows)]
         Command::UninstallShell => luch_win::win::shell::uninstall(),
         #[cfg(windows)]
         Command::Tray => luch_win::win::tray::run(),

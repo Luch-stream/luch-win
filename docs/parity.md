@@ -23,7 +23,7 @@
 | Which monitor | ✅ | ✅ | ✅ | tray: Screen (with more than one monitor); `--output N` |
 | Quality, bitrate, codec | ✅ | ✅ | ◐ | codec: tray and `--codec`; quality and bitrate not yet |
 | Show a file from the menu | ✅ | ✅ | ✅ | the TV's submenu: Show File… |
-| Add a TV by address or QR link | ✅ | ✅ | ◐ | by address: tray and `install-shell --to`; the QR link not yet |
+| Add a TV by address or QR link | ✅ | ✅ | ✅ | tray: Add TV by Address or Link… (a link on the clipboard comes filled in); `add LINK\|IP`; its id and token checked against the TV's welcome |
 | What plays: title, artist, album, cover, position | ✅ | ✅ | ✅ | Windows' system media controls, sent on change |
 | The TV's remote: media keys on the PC | ✅ | ✅ | ✅ | to the player itself; the keyboard's media keys otherwise |
 | The TV controls the PC (touch, mouse, keys) | ✅ | ✅ | — | SendInput |

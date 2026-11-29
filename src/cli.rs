@@ -8,6 +8,7 @@ use crate::shell;
 
 pub const USAGE: &str = "usage: luch-win                 Luch in the notification area (a double click)
        luch-win list [--scan]   the receivers on this network (--scan: ask every address, not mDNS)
+       luch-win add LINK|IP[:PORT]   add a TV by the link of its QR code (luch://connect?...) or its address
        luch-win sound --to IP   the TV as this PC's speaker, no picture
        luch-win volume up|down|mute|unmute|0..100 --to IP      the TV's volume
        luch-win sleep --to IP   turn the TV off
@@ -45,6 +46,8 @@ pub enum Command {
     },
     /// The TV as this PC's speaker, no picture.
     Sound(Options),
+    /// A TV added by its QR code's link or its address, listed from then on where mDNS does not reach.
+    Add(String),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -101,6 +104,10 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
                 (None, Some(_)) => return Err("--name goes with --to".into()),
             }))
         }
+        Some("add") if args.len() == 2 => Ok(Command::Add(args[1].clone())),
+        Some("add") => Err(format!(
+            "add what? a TV's link (luch://connect?...) or address\n{USAGE}"
+        )),
         Some("uninstall-shell") if args.len() == 1 => Ok(Command::UninstallShell),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         None => Ok(Command::Tray),
@@ -279,6 +286,11 @@ mod tests {
             Command::InstallShell(None)
         );
         assert!(command(args("install-shell --name Den")).is_err());
+        assert_eq!(
+            command(args("add luch://connect?host=192.168.1.20&t=0badf00d")).unwrap(),
+            Command::Add("luch://connect?host=192.168.1.20&t=0badf00d".into())
+        );
+        assert!(command(args("add")).is_err());
         assert_eq!(
             command(args("uninstall-shell")).unwrap(),
             Command::UninstallShell

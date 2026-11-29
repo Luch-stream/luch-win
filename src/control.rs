@@ -211,11 +211,26 @@ impl Channel {
         id: &str,
         name: &str,
     ) -> io::Result<Target> {
+        Channel::probe(to, local, id, name, None).map(|(t, _)| t)
+    }
+
+    /// `ask`, with the welcome itself, and the QR code's token in the hello (PROTOCOL.md 1e: a probe does not use it
+    /// up; the welcome says whether it is this TV's).
+    pub fn probe(
+        to: SocketAddrV4,
+        local: Option<Ipv4Addr>,
+        id: &str,
+        name: &str,
+        token: Option<&str>,
+    ) -> io::Result<(Target, Value)> {
         let s = tcp(to, local)?;
         let wr = Stream::Plain(Arc::new(s));
         let mut rd = Reader::new(wr.clone());
         let mut hello = control::hello(id, name, &[]);
         hello["probe"] = json!(true);
+        if let Some(t) = token {
+            hello["token"] = json!(t);
+        }
         wr.write_line(&hello)?;
         let w = rd
             .next(Some(ANSWER))?
@@ -224,12 +239,13 @@ impl Channel {
         if w["t"] != "welcome" {
             return Err(bad(format!("expected welcome, got {w}")));
         }
-        Ok(Target {
+        let t = Target {
             to,
             tls_port: w["tls_port"].as_u64().unwrap_or(0) as u16,
             id: w["id"].as_str().unwrap_or("").into(),
             name: w["name"].as_str().unwrap_or("TV").into(),
-        })
+        };
+        Ok((t, w))
     }
 
     /// The way to a receiver this PC means to use at home: TLS, pairing with the code on the TV the first time
