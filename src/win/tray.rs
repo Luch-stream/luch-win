@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
@@ -717,15 +717,42 @@ fn set_autostart(on: bool) {
 
 // ---- the icon -------------------------------------------------------------------------------------------------
 
-/// Luch's mark, drawn at `size` pixels: a dot with a wave on each side, light for the dark taskbar, amber while
+/// Whether the taskbar is light (Windows 11's default, Windows 10's light mode): the system's own theme, not the
+/// apps' one, which can differ.
+fn light_taskbar() -> bool {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: a REG_DWORD read into `value`, `size` its length in bytes.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    };
+    read.is_ok() && value != 0
+}
+
+/// The mark's colour: near white on a dark taskbar, near black on a light one, amber while showing (a darker amber
+/// on a light taskbar, where the bright one fades into it).
+fn mark_colour(active: bool, light: bool) -> (u32, u32, u32) {
+    match (active, light) {
+        (true, false) => (0xFF, 0xB0, 0x20),
+        (true, true) => (0xC2, 0x6A, 0x00),
+        (false, false) => (0xF2, 0xF2, 0xF2),
+        (false, true) => (0x1F, 0x1F, 0x1F),
+    }
+}
+
+/// Luch's mark, drawn at `size` pixels: a dot with a wave on each side, in the taskbar's contrast colour, amber while
 /// showing.
 fn icon(size: i32, active: bool) -> HICON {
     let n = size.max(16) as usize;
-    let (r, g, b) = if active {
-        (0xFF, 0xB0, 0x20)
-    } else {
-        (0xF2, 0xF2, 0xF2)
-    };
+    let (r, g, b) = mark_colour(active, light_taskbar());
     let mut px = vec![0u32; n * n];
     let c = (n as f32 - 1.0) / 2.0;
     let unit = n as f32 / 2.0;
@@ -2726,6 +2753,16 @@ fn tell_if_updated() {
 
 static TASKBAR_CREATED: AtomicIsize = AtomicIsize::new(0);
 
+/// Whether a WM_SETTINGCHANGE names `area` (its lParam, a string or nothing).
+fn setting_is(lp: LPARAM, area: &str) -> bool {
+    if lp.0 == 0 {
+        return false;
+    }
+    // SAFETY: WM_SETTINGCHANGE's lParam, when not null, is a NUL-terminated wide string for the call's duration.
+    let name = unsafe { PCWSTR(lp.0 as *const u16).to_string() };
+    name.is_ok_and(|n| n == area)
+}
+
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => {
@@ -2743,6 +2780,11 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             for (title, text, warn) in notes.into_iter().filter(|n| !n.1.is_empty()) {
                 balloon(&title, &text, warn);
             }
+            LRESULT(0)
+        }
+        // Light or dark taskbar switched in Settings: the mark is drawn again in the new contrast colour.
+        WM_SETTINGCHANGE if setting_is(lp, "ImmersiveColorSet") => {
+            show_icon(false);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -2860,4 +2902,19 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_colour;
+
+    #[test]
+    fn the_mark_stands_out_on_either_taskbar() {
+        let lum = |(r, g, b): (u32, u32, u32)| (2126 * r + 7152 * g + 722 * b) / 10000;
+        // dark taskbar (about #202020): a light mark; light taskbar (about #F3F3F3): a dark one, amber included
+        assert!(lum(mark_colour(false, false)) > 200);
+        assert!(lum(mark_colour(false, true)) < 60);
+        assert!(lum(mark_colour(true, false)) > 150);
+        assert!(lum(mark_colour(true, true)) < 130);
+    }
 }

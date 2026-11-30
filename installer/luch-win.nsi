@@ -122,7 +122,8 @@ Section "!$(SecApp)" SecMain
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   SetShellVarContext all
-  CreateShortcut "$SMPROGRAMS\Luch.lnk" "$INSTDIR\luch-win.exe"
+  ; The icon named too (the program's first): the Start menu then never falls back to a blank one.
+  CreateShortcut "$SMPROGRAMS\Luch.lnk" "$INSTDIR\luch-win.exe" "" "$INSTDIR\luch-win.exe" 0
 
   ; Finding TVs listens for their mDNS answers, receiving and showing files take connections from them: allowed
   ; here once, so Windows never asks. Every network type: a home network Windows calls Public (Windows 11 names a new
@@ -137,7 +138,7 @@ Section "!$(SecApp)" SecMain
   WriteRegStr HKLM "${UNINST}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINST}" "Publisher" "Luch"
   WriteRegStr HKLM "${UNINST}" "URLInfoAbout" "https://github.com/Luch-stream/luch-win"
-  WriteRegStr HKLM "${UNINST}" "DisplayIcon" "$INSTDIR\luch-win.exe"
+  WriteRegStr HKLM "${UNINST}" "DisplayIcon" "$INSTDIR\luch-win.exe,0"
   WriteRegStr HKLM "${UNINST}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNINST}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${UNINST}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'

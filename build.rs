@@ -45,8 +45,9 @@ fn main() {
     }
 }
 
-/// The icon (assets/luch.ico, from assets/luch.svg) and the version block, compiled with windres (mingw-w64's, or
-/// WINDRES) and linked into the program. Without windres the program builds without them.
+/// The icon (assets/luch.ico, from assets/luch.svg: 16-64 px as BMP and only 256 as PNG, the format Windows reads
+/// everywhere) and the version block, compiled with windres (mingw-w64's, or WINDRES) and linked into the program.
+/// Without windres the program builds without them.
 fn resources() {
     println!("cargo:rerun-if-changed=assets/luch.ico");
     println!("cargo:rerun-if-env-changed=WINDRES");
