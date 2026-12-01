@@ -5,7 +5,7 @@
 //! are ignored. The decoding and the playing are the platform's (`VideoOut`, `AudioOut`).
 
 use std::io;
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +29,12 @@ pub trait VideoOut {
     fn keys(&mut self) -> Vec<&'static str> {
         Vec::new()
     }
+    /// What the person did in the picture's window since the last call, for the sender (PROTOCOL.md 4i).
+    fn input(&mut self) -> Vec<super::input::Change> {
+        Vec::new()
+    }
+    /// The sender takes this PC's input now (`true`), or no longer: the window says so.
+    fn controlling(&mut self, _on: bool) {}
 }
 
 /// The sound of a session, on its audio thread.
@@ -64,6 +70,8 @@ pub struct Media {
     pub seal: Option<Seal>,
     pub ctl: Stream,
     pub counts: Arc<Counts>,
+    /// This PC's input to the sender (PROTOCOL.md 4i), when the sender takes input at all.
+    pub input: Option<Arc<Mutex<super::input::Outgoing>>>,
 }
 
 /// How long to wait for an IDR asked for before asking again: about a round trip and 100 ms (PROTOCOL.md 4).
@@ -71,8 +79,17 @@ const KEYFRAME_AGAIN: Duration = Duration::from_millis(200);
 
 /// A datagram from `sock`, from the peer only; None on a timeout or someone else's.
 fn recv<'a>(sock: &UdpSocket, peer: IpAddr, buf: &'a mut [u8]) -> io::Result<Option<&'a [u8]>> {
+    recv_from(sock, peer, buf).map(|r| r.map(|(d, _)| d))
+}
+
+/// `recv`, with where it came from.
+fn recv_from<'a>(
+    sock: &UdpSocket,
+    peer: IpAddr,
+    buf: &'a mut [u8],
+) -> io::Result<Option<(&'a [u8], SocketAddr)>> {
     match sock.recv_from(buf) {
-        Ok((n, from)) if from.ip() == peer => Ok(Some(&buf[..n])),
+        Ok((n, from)) if from.ip() == peer => Ok(Some((&buf[..n], from))),
         Ok(_) => Ok(None),
         Err(e)
             if matches!(
@@ -104,15 +121,20 @@ pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'st
     // A frame that did not open or decode: everything waits for an IDR, as after a loss.
     let mut need_idr = false;
     let mut buf = vec![0u8; 2048];
+    // Where the video comes from: this PC's input goes back there (PROTOCOL.md 4i), through the sender's firewall
+    // as the answer of its own flow.
+    let mut sender: Option<SocketAddr> = None;
+    let mut controlling = false;
     while !m.stop.load(Ordering::Relaxed) {
-        let got = match recv(sock, m.peer, &mut buf) {
+        let got = match recv_from(sock, m.peer, &mut buf) {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("[luch-win] video socket: {e}");
                 break;
             }
         };
-        if let Some(d) = got {
+        if let Some((d, from)) = got {
+            sender.get_or_insert(from);
             if let Some((h, data)) = Header::parse(d) {
                 if h.kind == KIND_VIDEO {
                     let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
@@ -171,6 +193,22 @@ pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'st
         }
         for k in out.keys() {
             let _ = m.ctl.write_line(&json!({"t": "media_key", "key": k}));
+        }
+        if let Some(input) = &m.input {
+            let now = Instant::now();
+            let mut og = input.lock().unwrap();
+            for c in out.input() {
+                if let Some(ask) = og.apply(c, now) {
+                    let _ = m.ctl.write_line(&ask);
+                }
+            }
+            if og.granted() != controlling {
+                controlling = og.granted();
+                out.controlling(controlling);
+            }
+            if let (Some(d), Some(to)) = (og.due(now), sender) {
+                let _ = sock.send_to(&d, to);
+            }
         }
         let again = asm.retry_keyframe(KEYFRAME_AGAIN.as_millis())
             || (need_idr && asked.is_some_and(|t| t.elapsed() > KEYFRAME_AGAIN));
@@ -355,6 +393,7 @@ mod tests {
             seal: Seal::new(&key),
             ctl,
             counts: Arc::default(),
+            input: None,
         };
         let got = Arc::new(Mutex::new(Vec::new()));
         let mut screen = Screen {
@@ -426,6 +465,7 @@ mod tests {
             seal: None,
             ctl,
             counts: Arc::default(),
+            input: None,
         };
         let to = port(&rx);
         let tx = open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap();

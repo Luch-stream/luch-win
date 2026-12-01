@@ -19,6 +19,10 @@ struct Fake {
     code: Arc<Mutex<Option<String>>>,
     frames: Frames,
     events: Mutex<Vec<Event>>,
+    /// The picture's window captures input (its welcome offers it), and what the person does in it.
+    offers_input: bool,
+    input: Arc<Mutex<Vec<input::Change>>>,
+    controlling: Arc<Mutex<Vec<bool>>>,
 }
 
 struct Answered(Option<Answer>, Instant);
@@ -45,12 +49,22 @@ impl Drop for CodeUp {
     }
 }
 
-struct Screen(Frames);
+struct Screen(
+    Frames,
+    Arc<Mutex<Vec<input::Change>>>,
+    Arc<Mutex<Vec<bool>>>,
+);
 
 impl VideoOut for Screen {
     fn frame(&mut self, au: &[u8], idr: bool) -> Result<bool, String> {
         self.0.lock().unwrap().push((au.to_vec(), idr));
         Ok(true)
+    }
+    fn input(&mut self) -> Vec<input::Change> {
+        std::mem::take(&mut *self.1.lock().unwrap())
+    }
+    fn controlling(&mut self, on: bool) {
+        self.2.lock().unwrap().push(on);
     }
     fn idle(&mut self) -> Option<&'static str> {
         None
@@ -62,8 +76,14 @@ impl VideoOut for Screen {
 
 impl Host for Fake {
     fn caps(&self) -> Value {
-        json!({"decoders": ["video/avc"], "max": "1920x1080",
-            "hw": {"display": {"current": "1920x1080@60"}}})
+        let mut c = json!({"decoders": ["video/avc"], "max": "1920x1080",
+            "hw": {"display": {"current": "1920x1080@60"}}});
+        if self.offers_input {
+            for (k, v) in input::offer().as_object().unwrap() {
+                c[k] = v.clone();
+            }
+        }
+        c
     }
     fn ask_allow(&self, who: &str) -> Box<dyn Prompt> {
         self.asked.lock().unwrap().push(who.into());
@@ -74,7 +94,11 @@ impl Host for Fake {
         Box::new(CodeUp(self.code.clone()))
     }
     fn video(&self, _s: &Start) -> Result<Box<dyn VideoOut>, String> {
-        Ok(Box::new(Screen(self.frames.clone())))
+        Ok(Box::new(Screen(
+            self.frames.clone(),
+            self.input.clone(),
+            self.controlling.clone(),
+        )))
     }
     fn audio(&self, _s: &Start) -> Result<Box<dyn AudioOut>, String> {
         Err("no sound in tests".into())
@@ -446,6 +470,108 @@ fn a_sender_that_lost_its_pin_pairs_again() {
         .filter(|e| **e == Event::Paired("Mac".into()))
         .count();
     assert_eq!(paired, 2);
+    drop(ch);
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(sender_dir);
+}
+
+/// This PC drives a paired sender (PROTOCOL.md 4i): the first key asks for input, the sender grants it sealed, and
+/// what is typed then reaches the sender's video socket sealed under the session's key, from the video's own path.
+#[test]
+fn this_pcs_keys_reach_the_sender_sealed_once_granted() {
+    let host = Arc::new(Fake {
+        offers_input: true,
+        ..Default::default()
+    });
+    let (rx, dir) = receiver("input", host.clone());
+    let _turn = SENDER_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    let sender_dir = temp("input-sender");
+    std::env::set_var("APPDATA", &sender_dir);
+    let target = Target {
+        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        tls_port: rx.tls_port(),
+        id: "00000000-0000-4000-8000-000000000005".into(),
+        name: "Windows PC".into(),
+    };
+    let mut typist = Typist(host.code.clone(), false);
+    let mut ch = Channel::connect(
+        &target,
+        None,
+        "pc-7",
+        "Laptop",
+        &["mirror", "input"],
+        Unpaired::Pair,
+        &mut typist,
+    )
+    .unwrap();
+    assert_eq!(ch.welcome["input"], json!(["keyboard", "mouse", "gamepad"]));
+    assert_eq!(ch.welcome["input_sealed"], true);
+    let ready = ch
+        .start(Some(&video()), None, false, &mut || panic!("asked"))
+        .unwrap();
+    let key = ready.key.clone().unwrap();
+    let vto = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port);
+    let sock = open_udp(Some(Ipv4Addr::LOCALHOST), vto).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut tx = Tx::new(sock.try_clone().unwrap(), KIND_VIDEO).sealed(Some(&key));
+    tx.send_frame(&[7; 300], F_IDR, 0, 1);
+    host.input.lock().unwrap().push(input::Change::Key {
+        code: 30,
+        down: true,
+    });
+    let mut asked = None;
+    for _ in 0..100 {
+        match ch.recv(Duration::from_millis(50)) {
+            Ok(Some(v)) if v["t"] == "input_request" => {
+                asked = Some(v);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(asked.unwrap()["devices"], json!(["keyboard"]));
+    ch.send(&crate::input::grant(0xfeed, (1280, 720), false, true))
+        .unwrap();
+    assert!(wait_for(|| host
+        .controlling
+        .lock()
+        .unwrap()
+        .contains(&true)));
+    host.input.lock().unwrap().push(input::Change::Key {
+        code: 31,
+        down: true,
+    });
+    let k = crate::input::wire::key(&key).unwrap();
+    let mut buf = [0u8; 2048];
+    let mut held = None;
+    for _ in 0..100 {
+        tx.send_frame(&[5; 100], 0, 0, 1);
+        let Ok(n) = sock.recv(&mut buf) else { continue };
+        assert_eq!(
+            buf[1],
+            crate::input::wire::VERSION_SEALED,
+            "never in the clear"
+        );
+        let p = crate::input::wire::open(&buf[..n], Some(&k)).unwrap();
+        assert_eq!(p.token, 0xfeed);
+        if let Some(crate::input::wire::Record::Keys(keys)) = p.records.first() {
+            if !keys.held.is_empty() {
+                held = Some(keys.held.clone());
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        held,
+        Some(vec![31]),
+        "the key held before the grant is not sent"
+    );
+    assert!(host.events.lock().unwrap().contains(&Event::Control {
+        from: "Laptop".into(),
+        on: true
+    }));
     drop(ch);
     rx.stop();
     std::fs::remove_dir_all(dir).unwrap();

@@ -5,6 +5,11 @@
 //!
 //! The window has a thread of its own that only pumps its messages, so moving or resizing it never stops the
 //! stream; the video thread decodes and presents, and takes a new size from the window when it changes.
+//!
+//! A sender that takes input (PROTOCOL.md 4i) is driven from the window: its keys, the mouse over the picture (the
+//! black bars are its edges), the wheel and XInput gamepads go to `receiver::input`, which sends them once the
+//! sender grants it. Right Ctrl takes that back here and gives it again; the title says which; losing the focus
+//! lets everything go. While the sender is controlled every key goes to it (Esc, F11 and Alt+F4 too).
 
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -21,10 +26,11 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F11};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_F11};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::decode::{Decoder, Picture};
+use crate::receiver::input::{on_picture, xinput_pad, Change};
 use crate::receiver::{Start, VideoOut};
 
 const WM_GO: u32 = WM_APP + 7;
@@ -41,6 +47,92 @@ static WINDOWED: Mutex<Option<RECT>> = Mutex::new(None);
 static KEYS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// Who shows the picture: the window's title, with what plays there.
 static FROM: Mutex<String> = Mutex::new(String::new());
+/// What plays there, for the title.
+static PLAYING: Mutex<String> = Mutex::new(String::new());
+/// What the person did in the window, for the sender (PROTOCOL.md 4i).
+static INPUT: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+/// The person's own switch (Right Ctrl): this PC's input goes to the sender. On at the start of a session.
+static CAPTURE: AtomicBool = AtomicBool::new(true);
+/// The sender takes it now.
+static CONTROLLING: AtomicBool = AtomicBool::new(false);
+/// The stream's size, width << 32 | height: where the picture is in the window.
+static PIC: AtomicU64 = AtomicU64::new(0);
+/// Mouse buttons held in the window, by the record's bits: the mouse is captured while any is.
+static BUTTONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The title: who shows, what plays, and whether this PC drives it.
+fn retitle() {
+    let h = HWND_NOW.load(Ordering::Relaxed);
+    if h == 0 {
+        return;
+    }
+    let mut title = format!("Luch: {}", FROM.lock().unwrap());
+    let playing = PLAYING.lock().unwrap().clone();
+    if !playing.is_empty() {
+        title = format!("{title} \u{2014} {playing}");
+    }
+    if CONTROLLING.load(Ordering::Relaxed) {
+        let w = super::receive::words();
+        let state = if CAPTURE.load(Ordering::Relaxed) {
+            w.title_control
+        } else {
+            w.title_paused
+        };
+        title = format!("{title} \u{2014} {state}");
+    }
+    // SAFETY: the window is ours; SetWindowText sends to its thread, which pumps its messages.
+    let _ = unsafe { SetWindowTextW(HWND(h as *mut _), &HSTRING::from(title)) };
+}
+
+fn push(c: Change) {
+    INPUT.lock().unwrap().push(c);
+}
+
+/// A point of the client area on the picture, 0..65535 each way.
+fn pointer_at(hwnd: HWND, lp: LPARAM) -> Change {
+    let (x, y) = (
+        (lp.0 & 0xFFFF) as i16 as i32,
+        ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
+    );
+    let p = PIC.load(Ordering::Relaxed);
+    let (_, d) = fit(
+        (((p >> 32) as u32).max(1), (p as u32).max(1)),
+        client_size(hwnd),
+    );
+    let (x, y) = on_picture(x, y, (d.left, d.top, d.right - d.left, d.bottom - d.top));
+    Change::PointerAt { x, y }
+}
+
+/// A mouse button in the window: its bit in the pointer record, down or up; the mouse captured while any is held,
+/// so a drag out of the window still ends here.
+fn button(hwnd: HWND, lp: LPARAM, bit: u8, down: bool) {
+    push(pointer_at(hwnd, lp));
+    push(Change::Button { bit, down });
+    let held = if down {
+        BUTTONS.fetch_or(1 << bit, Ordering::Relaxed) | 1 << bit
+    } else {
+        BUTTONS.fetch_and(!(1 << bit), Ordering::Relaxed) & !(1 << bit)
+    };
+    // SAFETY: our own window, on its thread.
+    unsafe {
+        if held != 0 {
+            SetCapture(hwnd);
+        } else {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+/// Everything let go: the focus went elsewhere, or the person took control back here.
+fn let_go() {
+    BUTTONS.store(0, Ordering::Relaxed);
+    push(Change::ReleaseAll);
+}
+
+/// The mouse and keys go to the sender (and not to this window's own uses) now.
+fn driving() -> bool {
+    CAPTURE.load(Ordering::Relaxed) && CONTROLLING.load(Ordering::Relaxed)
+}
 
 /// What plays on the sender (PROTOCOL.md 4d), in the window's title.
 pub fn now_playing(v: &serde_json::Value) {
@@ -52,12 +144,8 @@ pub fn now_playing(v: &serde_json::Value) {
         .iter()
         .filter_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
         .collect();
-    let mut title = format!("Luch: {}", FROM.lock().unwrap());
-    if !what.is_empty() {
-        title = format!("{title} \u{2014} {}", what.join(" \u{00b7} "));
-    }
-    // SAFETY: the window is ours; SetWindowText sends to its thread, which pumps its messages.
-    let _ = unsafe { SetWindowTextW(HWND(h as *mut _), &HSTRING::from(title)) };
+    *PLAYING.lock().unwrap() = what.join(" \u{00b7} ");
+    retitle();
 }
 
 /// The protocol's name for a WM_APPCOMMAND.
@@ -143,11 +231,89 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             SIZE.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
             LRESULT(0)
         }
+        // The window's double click is the sender's while it is driven (a double click there).
+        WM_LBUTTONDBLCLK if driving() => {
+            button(hwnd, lp, 0, true);
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
             set_full(hwnd, !FULL.load(Ordering::Relaxed));
             LRESULT(0)
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        WM_MOUSEMOVE => {
+            if CAPTURE.load(Ordering::Relaxed) {
+                push(pointer_at(hwnd, lp));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+            if CAPTURE.load(Ordering::Relaxed) =>
+        {
+            let (bit, down) = match msg {
+                WM_LBUTTONDOWN => (0, true),
+                WM_LBUTTONUP => (0, false),
+                WM_RBUTTONDOWN => (1, true),
+                WM_RBUTTONUP => (1, false),
+                WM_MBUTTONDOWN => (2, true),
+                WM_MBUTTONUP => (2, false),
+                // XBUTTON1 is back, XBUTTON2 forward.
+                _ => (
+                    if (wp.0 >> 16) & 0xFFFF == 1 { 3 } else { 4 },
+                    msg == WM_XBUTTONDOWN,
+                ),
+            };
+            button(hwnd, lp, bit, down);
+            if msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP {
+                LRESULT(1)
+            } else {
+                LRESULT(0)
+            }
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if CAPTURE.load(Ordering::Relaxed) => {
+            // 120 a notch; Windows' up (away from the person) is the protocol's negative.
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            push(if msg == WM_MOUSEWHEEL {
+                Change::Wheel { dy: -delta, dx: 0 }
+            } else {
+                Change::Wheel { dy: 0, dx: delta }
+            });
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            let_go();
+            // SAFETY: the default handling.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let scan = ((lp.0 >> 16) & 0xFF) as u16;
+            let extended = (lp.0 >> 24) & 1 != 0;
+            let repeat = (lp.0 >> 30) & 1 != 0;
+            // Right Ctrl is this PC's own: control taken back here, or given again.
+            if scan == 0x1d && extended {
+                if down && !repeat {
+                    let on = !CAPTURE.load(Ordering::Relaxed);
+                    CAPTURE.store(on, Ordering::Relaxed);
+                    if !on {
+                        let_go();
+                    }
+                    retitle();
+                }
+                return LRESULT(0);
+            }
+            if CAPTURE.load(Ordering::Relaxed) && !(down && repeat) {
+                if let Some(code) = crate::input::map::evdev(wp.0 as u16, scan, extended) {
+                    push(Change::Key { code, down });
+                }
+            }
+            if driving() {
+                return LRESULT(0);
+            }
+            if !down {
+                // SAFETY: the default handling.
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            }
             let k = wp.0 as u16;
             if k == VK_F11.0 {
                 set_full(hwnd, !FULL.load(Ordering::Relaxed));
@@ -292,12 +458,75 @@ pub struct View {
     blit: Option<Blit>,
     dec: Decoder,
     last: Option<Picture>,
+    pads: Pads,
+}
+
+/// The XInput gamepads as last seen: each slot's packet number and state; empty slots are looked at again only
+/// every 2 s (asking an empty slot is slow).
+#[derive(Default)]
+struct Pads {
+    seen: [Option<u32>; 4],
+    next_look: Option<std::time::Instant>,
+}
+
+impl Pads {
+    fn poll(&mut self, out: &mut Vec<Change>) {
+        use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+        let now = std::time::Instant::now();
+        let look_empty = self.next_look.is_none_or(|t| now >= t);
+        if look_empty {
+            self.next_look = Some(now + std::time::Duration::from_secs(2));
+        }
+        for i in 0..4u8 {
+            if self.seen[i as usize].is_none() && !look_empty {
+                continue;
+            }
+            let mut st = XINPUT_STATE::default();
+            // SAFETY: a state of ours for one slot.
+            let r = unsafe { XInputGetState(i as u32, &mut st) };
+            match (r, self.seen[i as usize]) {
+                (0, seen) if seen != Some(st.dwPacketNumber) => {
+                    self.seen[i as usize] = Some(st.dwPacketNumber);
+                    let g = st.Gamepad;
+                    out.push(Change::Pad(xinput_pad(
+                        i,
+                        g.wButtons.0,
+                        g.bLeftTrigger,
+                        g.bRightTrigger,
+                        g.sThumbLX,
+                        g.sThumbLY,
+                        g.sThumbRX,
+                        g.sThumbRY,
+                    )));
+                }
+                (0, _) => {}
+                (_, Some(_)) => {
+                    self.seen[i as usize] = None;
+                    out.push(Change::Pad(crate::input::wire::Pad {
+                        index: i,
+                        connected: false,
+                        ..Default::default()
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl View {
     pub fn open(s: &Start) -> Result<View, String> {
         *FROM.lock().unwrap() = s.from.clone();
+        PLAYING.lock().unwrap().clear();
         KEYS.lock().unwrap().clear();
+        INPUT.lock().unwrap().clear();
+        CAPTURE.store(true, Ordering::Relaxed);
+        CONTROLLING.store(false, Ordering::Relaxed);
+        BUTTONS.store(0, Ordering::Relaxed);
+        PIC.store(
+            ((s.width as u64) << 32) | s.height as u64,
+            Ordering::Relaxed,
+        );
         let (hwnd, thread) = open_window(format!("Luch: {}", s.from), (s.width, s.height))?;
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         let made = (|| -> Result<View, String> {
@@ -339,6 +568,7 @@ impl View {
                     blit: None,
                     dec,
                     last: None,
+                    pads: Pads::default(),
                 })
             }
         })();
@@ -596,6 +826,22 @@ impl VideoOut for View {
 
     fn keys(&mut self) -> Vec<&'static str> {
         std::mem::take(&mut *KEYS.lock().unwrap())
+    }
+
+    fn input(&mut self) -> Vec<Change> {
+        let mut out = std::mem::take(&mut *INPUT.lock().unwrap());
+        // Gamepads count only while the picture is in front and this PC's input goes to the sender.
+        // SAFETY: no arguments.
+        let front = unsafe { GetForegroundWindow() } == self.hwnd;
+        if front && CAPTURE.load(Ordering::Relaxed) {
+            self.pads.poll(&mut out);
+        }
+        out
+    }
+
+    fn controlling(&mut self, on: bool) {
+        CONTROLLING.store(on, Ordering::Relaxed);
+        retitle();
     }
 }
 

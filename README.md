@@ -131,7 +131,10 @@ Started, Luch goes into the notification area.
   the FFmpeg built into luch-win (D3D11VA, on the card's own video decoder; nothing to install, no Store extension);
   a codec the card does not decode is decoded by the processor (FFmpeg, dav1d for AV1). The PC tells senders what
   its card decodes, so they choose what it decodes fastest. The installer's firewall rule lets senders reach it; the portable `luch-win.exe` asks the
-  firewall first.
+  firewall first. A sender that can be driven (the Mac, luchd, luch-win with *Allow TV to Control*) is driven from
+  the window once its person allows it: this PC's keyboard, mouse and gamepads (XInput) go to it, sealed over a
+  paired connection; the title says so, **Right Ctrl** takes the control back here and gives it again, and leaving
+  the window lets every key and button go.
 
 From a console:
 

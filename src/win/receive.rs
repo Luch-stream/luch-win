@@ -22,6 +22,10 @@ pub struct Words {
     pub showing: &'static str,
     pub playing: &'static str,
     pub ended: &'static str,
+    pub control_on: &'static str,
+    pub control_off: &'static str,
+    pub title_control: &'static str,
+    pub title_paused: &'static str,
 }
 
 const EN: Words = Words {
@@ -35,6 +39,10 @@ const EN: Words = Words {
     showing: "shows its screen here",
     playing: "plays its sound here",
     ended: "stopped showing",
+    control_on: "takes this PC's keyboard, mouse and gamepads in its window now. Right Ctrl stops (and starts) it",
+    control_off: "no longer takes this PC's keyboard and mouse",
+    title_control: "controlled from here (Right Ctrl: let go)",
+    title_paused: "Right Ctrl: control it from here",
 };
 
 const RU: Words = Words {
@@ -48,6 +56,10 @@ const RU: Words = Words {
     showing: "показывает здесь свой экран",
     playing: "играет здесь свой звук",
     ended: "перестал показывать",
+    control_on: "теперь управляется клавиатурой, мышью и геймпадами этого ПК в своём окне. Правый Ctrl выключает (и включает) это",
+    control_off: "больше не управляется с этого ПК",
+    title_control: "управляется отсюда (правый Ctrl: отпустить)",
+    title_paused: "правый Ctrl: управлять отсюда",
 };
 
 pub fn words() -> &'static Words {
@@ -115,6 +127,9 @@ pub fn caps() -> Value {
                 "type": "desktop", "hdr": false, "game_mode": false},
         },
         "limits": {"audio_latency_ms": 30, "limits": []},
+        // The picture's window drives a sender that takes input (PROTOCOL.md 4i, view.rs).
+        "input": crate::receiver::input::offer()["input"],
+        "input_sealed": true,
     })
 }
 
@@ -195,6 +210,7 @@ impl Host for WinHost {
                 (from, if *audio_only { w.playing } else { w.showing })
             }
             Event::Ended(n) => (n, w.ended),
+            Event::Control { from, on } => (from, if *on { w.control_on } else { w.control_off }),
         };
         (self.say)(who, what);
     }

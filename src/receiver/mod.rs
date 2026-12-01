@@ -6,6 +6,7 @@
 //! against this crate's own sender (control.rs, tx.rs) off Windows too.
 
 pub mod gate;
+pub mod input;
 pub mod media;
 
 use std::io;
@@ -75,8 +76,16 @@ pub enum Event {
     Allowed(String),
     Paired(String),
     Refused(String),
-    Showing { from: String, audio_only: bool },
+    Showing {
+        from: String,
+        audio_only: bool,
+    },
     Ended(String),
+    /// The sender takes this PC's keyboard, mouse and gamepads now (`on`), or no longer.
+    Control {
+        from: String,
+        on: bool,
+    },
 }
 
 /// What a `start` asks for (PROTOCOL.md 4).
@@ -180,6 +189,8 @@ struct Running {
     sender: String,
     ctl: Stream,
     stop: Arc<AtomicBool>,
+    /// This PC's input to the sender, when the sender takes input (PROTOCOL.md 4i).
+    input: Option<Arc<Mutex<input::Outgoing>>>,
     threads: Vec<JoinHandle<()>>,
     /// The media port the session does not use, held so that nothing else takes it meanwhile.
     _spare: Vec<UdpSocket>,
@@ -338,6 +349,8 @@ struct Conn {
     allowed: Arc<AtomicBool>,
     /// The connection is going: the question's thread takes its question down.
     gone: Arc<AtomicBool>,
+    /// The sender's hello said `"input"` in its `want`: it can be driven from here (PROTOCOL.md 4i).
+    wants_input: bool,
 }
 
 fn serve(srv: &Arc<Server>, sock: TcpStream, secure: bool) -> io::Result<()> {
@@ -375,6 +388,7 @@ fn serve(srv: &Arc<Server>, sock: TcpStream, secure: bool) -> io::Result<()> {
         name: String::new(),
         allowed: Arc::new(AtomicBool::new(false)),
         gone: Arc::new(AtomicBool::new(false)),
+        wants_input: false,
     };
     let mut rd = Reader::new(c.stream.clone());
     let r = lines(srv, &mut c, &mut rd);
@@ -459,6 +473,9 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
                     continue;
                 }
                 said_hello = true;
+                c.wants_input = v["want"]
+                    .as_array()
+                    .is_some_and(|w| w.iter().any(|x| x == "input"));
                 c.sender_id = v["id"].as_str().unwrap_or("").to_string();
                 c.name = v["name"]
                     .as_str()
@@ -513,6 +530,27 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
             "sleep" => c.stream.write_line(
                 &json!({"t": "error", "code": "sleep_unavailable", "for": "sleep", "sleep": "no"}),
             )?,
+            // The sender's answer about this PC's input (PROTOCOL.md 4i): for its own session only.
+            "input" => {
+                let input = srv
+                    .session
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|r| r.conn == c.id)
+                    .and_then(|r| r.input.clone());
+                if let Some(input) = input {
+                    let was = input.lock().unwrap().granted();
+                    input.lock().unwrap().answer(&v);
+                    let now = input.lock().unwrap().granted();
+                    if was != now {
+                        srv.host.event(Event::Control {
+                            from: c.name.clone(),
+                            on: now,
+                        });
+                    }
+                }
+            }
             "now_playing" => {
                 if srv
                     .session
@@ -817,12 +855,21 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     });
     let stop = Arc::new(AtomicBool::new(false));
     let counts = Arc::new(Counts::default());
+    // This PC drives the sender when the sender can be driven and the platform captures input (its welcome says
+    // `input`); the picture's window feeds it, sealed with the session's key when the sender asks.
+    let input = (c.wants_input && !s.audio_only && caps["input"].is_array()).then(|| {
+        Arc::new(Mutex::new(input::Outgoing::new(
+            key.as_ref().map(|k| &k[..]),
+            Instant::now(),
+        )))
+    });
     let media = |seal: Option<Seal>| media::Media {
         stop: stop.clone(),
         peer: c.peer,
         seal,
         ctl: c.stream.clone(),
         counts: counts.clone(),
+        input: input.clone(),
     };
     let mut threads = Vec::new();
     let mut go_video = None;
@@ -911,6 +958,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
         sender: c.sender_id.clone(),
         ctl: c.stream.clone(),
         stop,
+        input,
         threads,
         _spare: spare,
     });
