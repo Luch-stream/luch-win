@@ -453,6 +453,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     // The TV's input on this PC (PROTOCOL.md 4i): its token, and whether it is granted now, shared by the reader of
     // the channel (which answers `input_request`) and the reader of the datagrams.
     let tv_input = geo.filter(|_| crate::input::offered(&ch.welcome));
+    // Its input sealed under the session's key when the TV can (PROTOCOL.md 4i, version 1): keys typed there never
+    // cross the network readable.
+    let sealed_input = crate::input::wants_sealed(&ch.welcome, ready.key.as_deref());
     let (token, granted) = (
         input::token(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -481,7 +484,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             }
             Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
             Some("input_request") if tv_input.is_some() => {
-                input::answer(&w, &sig, token, area, &granted)
+                input::answer(&w, &sig, token, area, sealed_input, &granted)
             }
             Some("input_request") => {
                 let _ = w.write_line(&crate::input::refuse());
@@ -509,11 +512,17 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         }
     );
     let _input = match (tv_input, sock.try_clone()) {
-        (Some(g), Ok(rx)) => {
-            input::Link::start(rx, g, signals.clone(), ctl.clone(), token, granted.clone())
-                .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
-                .ok()
-        }
+        (Some(g), Ok(rx)) => input::Link::start(
+            rx,
+            g,
+            signals.clone(),
+            ctl.clone(),
+            token,
+            granted.clone(),
+            ready.key.clone().filter(|_| sealed_input),
+        )
+        .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
+        .ok(),
         _ => None,
     };
     let mut video_tx = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());

@@ -1,7 +1,9 @@
 //! The receiver's input injected here (PROTOCOL.md 4i): datagrams read off the session's video socket on a thread of
-//! their own, turned into events (`crate::input::state`) and SendInput calls (`crate::input`). Nothing is injected
-//! before the grant, nor from anything but the TV's video port (the socket is connected to it), nor with another
-//! token; the watchdog lets everything go when the TV falls silent with something held.
+//! their own, turned into events (`crate::input::state`) and SendInput calls (`crate::input`), a stylus into a
+//! synthetic pen where Windows has one (1809 and later). Nothing is injected before the grant, nor from anything but
+//! the TV's video port (the socket is connected to it), nor with another token, nor in the clear once sealed input
+//! was granted (version 1, the session's media key); the watchdog lets everything go when the TV falls silent with
+//! something held.
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +19,109 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::control::Stream;
 use crate::input::map::WinKey;
-use crate::input::{self, state::Tracker, wire, Geometry, Injector, Out};
+use crate::input::{self, state::Tracker, wire, Geometry, Injector, Out, PenOut};
+
+type CreateDevice =
+    unsafe extern "system" fn(
+        windows::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE,
+        u32,
+        windows::Win32::UI::Controls::POINTER_FEEDBACK_MODE,
+    ) -> windows::Win32::UI::Controls::HSYNTHETICPOINTERDEVICE;
+type InjectInput = unsafe extern "system" fn(
+    windows::Win32::UI::Controls::HSYNTHETICPOINTERDEVICE,
+    *const windows::Win32::UI::Controls::POINTER_TYPE_INFO,
+    u32,
+) -> windows::core::BOOL;
+type DestroyDevice =
+    unsafe extern "system" fn(windows::Win32::UI::Controls::HSYNTHETICPOINTERDEVICE);
+
+/// user32's synthetic pointer calls, looked up at run time: Windows 10 before 1809 has none, and a program that
+/// imported them would not start there.
+fn pen_calls() -> Option<(CreateDevice, InjectInput, DestroyDevice)> {
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    // SAFETY: user32 is loaded in every GUI process; the functions found have these signatures (winuser.h).
+    unsafe {
+        let user32 = GetModuleHandleW(windows::core::w!("user32.dll")).ok()?;
+        let create = GetProcAddress(user32, s!("CreateSyntheticPointerDevice"))?;
+        let inject = GetProcAddress(user32, s!("InjectSyntheticPointerInput"))?;
+        let destroy = GetProcAddress(user32, s!("DestroySyntheticPointerDevice"))?;
+        Some((
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateDevice>(create),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, InjectInput>(inject),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, DestroyDevice>(destroy),
+        ))
+    }
+}
+
+/// Whether a real pen can be injected here (the grant then accepts "pen").
+pub fn pen_available() -> bool {
+    pen_calls().is_some()
+}
+
+/// One synthetic pen for a session, as a tablet's: drawing programs see its pressure, tilt, rotation, barrel button
+/// and eraser, and Windows Ink its hovering.
+struct PenDevice {
+    dev: windows::Win32::UI::Controls::HSYNTHETICPOINTERDEVICE,
+    inject: InjectInput,
+    destroy: DestroyDevice,
+}
+
+impl PenDevice {
+    fn new() -> Option<PenDevice> {
+        use windows::Win32::UI::Controls::POINTER_FEEDBACK_DEFAULT;
+        use windows::Win32::UI::WindowsAndMessaging::PT_PEN;
+        let (create, inject, destroy) = pen_calls()?;
+        // SAFETY: a call found in user32 with its own signature; one pen.
+        let dev = unsafe { create(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) };
+        (!dev.is_invalid()).then_some(PenDevice {
+            dev,
+            inject,
+            destroy,
+        })
+    }
+
+    fn send(&self, p: &PenOut) {
+        use windows::Win32::UI::Controls::{POINTER_TYPE_INFO, POINTER_TYPE_INFO_0};
+        use windows::Win32::UI::Input::Pointer::{POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO};
+        use windows::Win32::UI::WindowsAndMessaging::PT_PEN;
+        let info = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 {
+                penInfo: POINTER_PEN_INFO {
+                    pointerInfo: POINTER_INFO {
+                        pointerType: PT_PEN,
+                        pointerId: 0,
+                        pointerFlags: POINTER_FLAGS(p.flags),
+                        ptPixelLocation: POINT { x: p.x, y: p.y },
+                        ..Default::default()
+                    },
+                    penFlags: p.pen_flags,
+                    penMask: p.mask,
+                    pressure: p.pressure,
+                    rotation: p.rotation,
+                    tiltX: p.tilt.0,
+                    tiltY: p.tilt.1,
+                },
+            },
+        };
+        // SAFETY: our device and one complete POINTER_TYPE_INFO.
+        let ok = unsafe { (self.inject)(self.dev, &info, 1) };
+        if !ok.as_bool() {
+            eprintln!(
+                "[luch-win] the pen: {}",
+                windows::core::Error::from_thread()
+            );
+        }
+    }
+}
+
+impl Drop for PenDevice {
+    fn drop(&mut self) {
+        // SAFETY: our device, not used after this.
+        unsafe { (self.destroy)(self.dev) }
+    }
+}
 
 /// A random token for the grant: it keeps out a blind injection from elsewhere on the LAN.
 pub fn token() -> u64 {
@@ -58,8 +162,9 @@ fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-/// One action as SendInput's INPUT; `geo` clamps relative motion to the monitor shown.
-fn to_input(o: Out, geo: &Geometry) -> INPUT {
+/// One action as SendInput's INPUT (None for the pen, which goes its own way); `geo` clamps relative motion to the
+/// monitor shown.
+fn to_input(o: Out, geo: &Geometry) -> Option<INPUT> {
     // SAFETY: GetSystemMetrics and GetCursorPos take no pointers but the POINT here.
     let (vx, vy, vw, vh) = unsafe {
         (
@@ -80,7 +185,8 @@ fn to_input(o: Out, geo: &Geometry) -> INPUT {
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )
     };
-    match o {
+    Some(match o {
+        Out::Pen(_) => return None,
         Out::MoveTo(x, y) => absolute((x, y)),
         Out::MoveBy(dx, dy) => {
             let mut p = POINT::default();
@@ -130,16 +236,29 @@ fn to_input(o: Out, geo: &Geometry) -> INPUT {
                 KEYEVENTF_KEYUP
             },
         ),
-    }
+    })
 }
 
-fn send(outs: &[Out], geo: &Geometry) {
-    if outs.is_empty() {
-        return;
+/// The actions in order: SendInput for runs of mouse and keyboard ones, the pen device for the pen's.
+fn send(outs: &[Out], geo: &Geometry, pen: Option<&PenDevice>) {
+    let mut batch: Vec<INPUT> = Vec::new();
+    let flush = |batch: &mut Vec<INPUT>| {
+        if !batch.is_empty() {
+            // SAFETY: a slice of complete INPUTs and their size.
+            unsafe { SendInput(batch, std::mem::size_of::<INPUT>() as i32) };
+            batch.clear();
+        }
+    };
+    for o in outs {
+        match (o, pen) {
+            (Out::Pen(p), Some(dev)) => {
+                flush(&mut batch);
+                dev.send(p);
+            }
+            _ => batch.extend(to_input(*o, geo)),
+        }
     }
-    let inputs: Vec<INPUT> = outs.iter().map(|o| to_input(*o, geo)).collect();
-    // SAFETY: a slice of complete INPUTs and their size.
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    flush(&mut batch);
 }
 
 /// One session's input: the thread reading the video socket, and whether control is granted now.
@@ -154,6 +273,8 @@ impl Link {
     /// Reads input off (a clone of) the video socket. Every 100 ms it follows `signals.allow_input` (the person's
     /// switch in the menu): granted when it is on, taken back (`grant: off`) when it goes off, told to the TV over
     /// `ctl`. `granted` is shared with the control channel's thread, which answers `input_request` (`answer`).
+    /// `sealed`: the session's media key when the TV seals its input (`input::wants_sealed`): then only sealed
+    /// datagrams count.
     pub fn start(
         sock: UdpSocket,
         geo: Geometry,
@@ -161,6 +282,7 @@ impl Link {
         ctl: Stream,
         token: u64,
         granted: Arc<AtomicBool>,
+        sealed: Option<Vec<u8>>,
     ) -> std::io::Result<Link> {
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -171,8 +293,14 @@ impl Link {
             .spawn(move || {
                 // Injected into the desktop the person sees (a UAC prompt or the lock screen otherwise refuse it).
                 super::sys::follow_input_desktop();
+                let key = sealed.as_deref().and_then(wire::key);
+                let pen = PenDevice::new();
                 let mut tracker = Tracker::new(token);
                 let mut inj = Injector::new(geo);
+                if pen.is_some() {
+                    inj = inj.with_pen();
+                }
+                let pen_ok = pen.is_some();
                 let mut buf = [0u8; 2048];
                 let mut tick = Instant::now();
                 let (mut said, mut said_err) = (false, false);
@@ -181,7 +309,7 @@ impl Link {
                         Ok(n) => {
                             let pkt = &buf[..n];
                             if pkt.first() == Some(&wire::KIND_INPUT) && g.load(Ordering::Relaxed) {
-                                if let Ok(p) = wire::parse(pkt) {
+                                if let Ok(p) = wire::open(pkt, key.as_ref()) {
                                     let outs: Vec<Out> = tracker
                                         .apply(&p, Instant::now())
                                         .iter()
@@ -191,7 +319,7 @@ impl Link {
                                         said = true;
                                         eprintln!("[luch-win] the TV's input arrives");
                                     }
-                                    send(&outs, &geo);
+                                    send(&outs, &geo, pen.as_ref());
                                 }
                             }
                         }
@@ -215,7 +343,8 @@ impl Link {
                         );
                         if want && !have {
                             g.store(true, Ordering::Relaxed);
-                            let r = ctl.write_line(&input::grant(token, area));
+                            let r =
+                                ctl.write_line(&input::grant(token, area, pen_ok, key.is_some()));
                             eprintln!("[luch-win] the TV may control this PC ({area:?}): {r:?}");
                         } else if !want && have {
                             g.store(false, Ordering::Relaxed);
@@ -230,7 +359,7 @@ impl Link {
                         .iter()
                         .flat_map(|e| inj.apply(e))
                         .collect();
-                        send(&outs, &geo);
+                        send(&outs, &geo, pen.as_ref());
                     }
                 }
                 let outs: Vec<Out> = tracker
@@ -238,7 +367,7 @@ impl Link {
                     .iter()
                     .flat_map(|e| inj.apply(e))
                     .collect();
-                send(&outs, &geo);
+                send(&outs, &geo, pen.as_ref());
             })?;
         Ok(Link {
             token,
@@ -249,17 +378,19 @@ impl Link {
     }
 }
 
-/// The receiver's `input_request`: granted when the person allows it, else refused for the session.
+/// The receiver's `input_request`: granted when the person allows it, else refused for the session. `sealed` as
+/// for `Link::start`.
 pub fn answer(
     ctl: &Stream,
     signals: &crate::pipeline::Signals,
     token: u64,
     area: (u32, u32),
+    sealed: bool,
     granted: &AtomicBool,
 ) {
     if signals.allow_input.load(Ordering::Relaxed) {
         granted.store(true, Ordering::Relaxed);
-        let _ = ctl.write_line(&input::grant(token, area));
+        let _ = ctl.write_line(&input::grant(token, area, pen_available(), sealed));
     } else {
         let _ = ctl.write_line(&input::refuse());
     }

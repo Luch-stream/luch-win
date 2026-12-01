@@ -2,7 +2,9 @@
 //! (`state`, from luchd), and here the events turned into what Windows' SendInput takes, as the Mac app's
 //! InputInjector does it: a PC has no touch screen of its own, so the first finger (or a stylus on the glass) is the
 //! pointer with its left button; a keyboard is a keyboard; the wheel and a touchpad's smooth scrolling are the wheel.
-//! No gamepad: Windows makes one only with a driver (ViGEm), so none is accepted. `win::input` sends the result.
+//! No gamepad: Windows makes one only with a driver (ViGEm), so none is accepted. A stylus is a real pen where
+//! Windows can make one (InjectSyntheticPointerInput, 1809 and later): its pressure, tilt, rotation, barrel button,
+//! eraser and hovering reach drawing programs as from a tablet. `win::input` sends the result.
 
 pub mod map;
 pub mod state;
@@ -11,16 +13,30 @@ pub mod wire;
 use serde_json::{json, Value};
 
 use map::WinKey;
-use state::{Event, PX_PER_NOTCH};
+use state::{Event, Pen, PX_PER_NOTCH};
 
 /// The grant's `accept`: what can be injected here.
 pub const ACCEPT: [&str; 3] = ["touch", "pointer", "keyboard"];
 
 /// The grant (PROTOCOL.md 4i): "always", as the person allowed it in the menu, with the token every datagram must
-/// carry and the size of the shown area in its pixels.
-pub fn grant(token: u64, area: (u32, u32)) -> Value {
-    json!({"t": "input", "grant": "always", "token": format!("{token:016x}"),
-        "accept": ACCEPT, "area": [area.0, area.1]})
+/// carry and the size of the shown area in its pixels. `pen`: a real pen can be injected; `sealed`: input is taken
+/// sealed only (version 1), asked for when the receiver can seal it and the session has a media key.
+pub fn grant(token: u64, area: (u32, u32), pen: bool, sealed: bool) -> Value {
+    let mut accept: Vec<&str> = ACCEPT.to_vec();
+    if pen {
+        accept.push("pen");
+    }
+    let mut g = json!({"t": "input", "grant": "always", "token": format!("{token:016x}"),
+        "accept": accept, "area": [area.0, area.1]});
+    if sealed {
+        g["sealed"] = json!(true);
+    }
+    g
+}
+
+/// Whether to ask for sealed input: the receiver's welcome says it can seal it, and the session has a media key.
+pub fn wants_sealed(welcome: &Value, media_key: Option<&[u8]>) -> bool {
+    welcome["input_sealed"] == true && media_key.is_some_and(|k| k.len() == 16)
 }
 
 pub fn refuse() -> Value {
@@ -77,6 +93,108 @@ pub enum Out {
         horizontal: bool,
     },
     Key(WinKey, bool),
+    /// The pen, as InjectSyntheticPointerInput takes it.
+    Pen(PenOut),
+}
+
+/// POINTER_FLAG_* and PEN_FLAG_* / PEN_MASK_* values (winuser.h), so that the pen's states are worked out and tested
+/// here and the Windows side only copies them.
+pub mod pointer {
+    pub const INRANGE: u32 = 0x2;
+    pub const INCONTACT: u32 = 0x4;
+    pub const DOWN: u32 = 0x1_0000;
+    pub const UPDATE: u32 = 0x2_0000;
+    pub const UP: u32 = 0x4_0000;
+    pub const PEN_BARREL: u32 = 0x1;
+    pub const PEN_INVERTED: u32 = 0x2;
+    pub const PEN_ERASER: u32 = 0x4;
+    pub const MASK_PRESSURE: u32 = 0x1;
+    pub const MASK_ROTATION: u32 = 0x2;
+    pub const MASK_TILT_X: u32 = 0x4;
+    pub const MASK_TILT_Y: u32 = 0x8;
+}
+
+/// One state of the synthetic pen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PenOut {
+    /// A pixel of the virtual desktop.
+    pub x: i32,
+    pub y: i32,
+    /// POINTER_FLAG_*: in range (hovering or touching), in contact, and what changed (down, up, update).
+    pub flags: u32,
+    /// PEN_FLAG_*: barrel button, eraser end, erasing.
+    pub pen_flags: u32,
+    /// PEN_MASK_*: which of the values below the receiver knew.
+    pub mask: u32,
+    /// 0..1024.
+    pub pressure: u32,
+    /// 0..359 degrees.
+    pub rotation: u32,
+    /// -90..90 degrees.
+    pub tilt: (i32, i32),
+}
+
+impl PenOut {
+    /// The pen at `p`, coming from `before` (None: out of range).
+    fn from(p: &Pen, at: (i32, i32), before: Option<&PenOut>) -> PenOut {
+        use pointer::*;
+        let was_touching = before.is_some_and(|b| b.flags & INCONTACT != 0);
+        let change = match (was_touching, p.touching) {
+            (false, true) => DOWN,
+            (true, false) => UP,
+            _ => UPDATE,
+        };
+        let mut pen_flags = 0;
+        if p.button {
+            pen_flags |= PEN_BARREL;
+        }
+        if p.eraser {
+            pen_flags |= PEN_INVERTED;
+            if p.touching {
+                pen_flags |= PEN_ERASER;
+            }
+        }
+        let mut mask = MASK_PRESSURE;
+        if p.rotation.is_some() {
+            mask |= MASK_ROTATION;
+        }
+        if p.tilt.is_some() {
+            mask |= MASK_TILT_X | MASK_TILT_Y;
+        }
+        let (tx, ty) = p.tilt.unwrap_or_default();
+        PenOut {
+            x: at.0,
+            y: at.1,
+            flags: INRANGE | if p.touching { INCONTACT } else { 0 } | change,
+            pen_flags,
+            mask,
+            pressure: if p.touching {
+                (p.pressure.clamp(0.0, 1.0) * 1024.0).round() as u32
+            } else {
+                0
+            },
+            rotation: p.rotation.map_or(0, |r| r.round() as u32 % 360),
+            tilt: (
+                tx.round().clamp(-90.0, 90.0) as i32,
+                ty.round().clamp(-90.0, 90.0) as i32,
+            ),
+        }
+    }
+
+    /// The pen leaving: lifted if it touched, then out of range.
+    fn gone(before: &PenOut) -> PenOut {
+        use pointer::*;
+        PenOut {
+            flags: if before.flags & INCONTACT != 0 {
+                UP
+            } else {
+                UPDATE
+            },
+            pen_flags: before.pen_flags & PEN_INVERTED,
+            pressure: 0,
+            ..*before
+        }
+    }
 }
 
 /// The stylus's touch slot, where it can only be the pointer.
@@ -87,6 +205,10 @@ pub struct Injector {
     pub geometry: Option<Geometry>,
     pointer_finger: Option<u32>,
     pen_as_touch: bool,
+    /// A real pen is injected (else the stylus is the pointer).
+    real_pen: bool,
+    /// Where the real pen is, while it is in range.
+    pen: Option<PenOut>,
     rel_rest: (f64, f64),
     scroll_rest: (f64, f64),
 }
@@ -99,6 +221,12 @@ impl Injector {
         }
     }
 
+    /// The stylus as a real pen (Windows can make one).
+    pub fn with_pen(mut self) -> Self {
+        self.real_pen = true;
+        self
+    }
+
     fn point(&self, x: f64, y: f64) -> Option<(i32, i32)> {
         self.geometry.map(|g| g.point(x, y))
     }
@@ -109,6 +237,18 @@ impl Injector {
             Event::TouchDown { slot, x, y } => self.touch(*slot, Some((*x, *y)), true, &mut out),
             Event::TouchMotion { slot, x, y } => self.touch(*slot, Some((*x, *y)), false, &mut out),
             Event::TouchUp { slot } => self.touch(*slot, None, false, &mut out),
+            Event::Pen(p) if self.real_pen => {
+                if let Some(at) = self.point(p.x, p.y) {
+                    let o = PenOut::from(p, at, self.pen.as_ref());
+                    self.pen = Some(o);
+                    out.push(Out::Pen(o));
+                }
+            }
+            Event::PenOut if self.real_pen => {
+                if let Some(b) = self.pen.take() {
+                    out.push(Out::Pen(PenOut::gone(&b)));
+                }
+            }
             Event::Pen(p) if p.touching => {
                 let down = !self.pen_as_touch;
                 self.pen_as_touch = true;
@@ -235,7 +375,6 @@ fn button(code: u16) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use state::Pen;
 
     const SCREEN: Geometry = Geometry {
         left: -1920,
@@ -299,6 +438,7 @@ mod tests {
                 touching,
                 eraser: false,
                 button: false,
+                ..Default::default()
             })
         };
         assert_eq!(i.apply(&pen(false)), [Out::MoveTo(-1, 0)]);
@@ -308,6 +448,68 @@ mod tests {
         );
         assert_eq!(i.apply(&pen(true)), [Out::MoveTo(-1, 0)]);
         assert_eq!(i.apply(&Event::PenOut), [Out::Button(0, false)]);
+    }
+
+    /// A real pen: hovering is in range without contact, the tip down and up, the eraser end, tilt, rotation and
+    /// the barrel button as Windows takes them, then out of range.
+    #[test]
+    fn a_stylus_is_a_real_pen_where_windows_makes_one() {
+        use pointer::*;
+        let mut i = Injector::new(SCREEN).with_pen();
+        let at = |touching, pressure| {
+            Event::Pen(Pen {
+                x: 0.5,
+                y: 0.5,
+                pressure,
+                touching,
+                tilt: Some((-30.4, 45.0)),
+                rotation: Some(359.6),
+                button: true,
+                ..Default::default()
+            })
+        };
+        let pen = |e: &[Out]| match e {
+            [Out::Pen(p)] => *p,
+            other => panic!("{other:?}"),
+        };
+        let hover = pen(&i.apply(&at(false, 0.0)));
+        assert_eq!((hover.x, hover.y), (-960, 540));
+        assert_eq!(hover.flags, INRANGE | UPDATE);
+        assert_eq!(hover.pressure, 0);
+        let down = pen(&i.apply(&at(true, 0.5)));
+        assert_eq!(down.flags, INRANGE | INCONTACT | DOWN);
+        assert_eq!(down.pressure, 512);
+        assert_eq!(down.tilt, (-30, 45));
+        assert_eq!(down.rotation, 0, "359.6 rounds to a whole turn");
+        assert_eq!(down.pen_flags, PEN_BARREL);
+        assert_eq!(
+            down.mask,
+            MASK_PRESSURE | MASK_ROTATION | MASK_TILT_X | MASK_TILT_Y
+        );
+        assert_eq!(
+            pen(&i.apply(&at(true, 1.0))).flags,
+            INRANGE | INCONTACT | UPDATE
+        );
+        assert_eq!(pen(&i.apply(&at(false, 0.0))).flags, INRANGE | UP);
+        assert_eq!(pen(&i.apply(&Event::PenOut)).flags, UPDATE, "out of range");
+        assert!(i.apply(&Event::PenOut).is_empty());
+        // The eraser end: inverted near the screen, erasing on it; lifted when it leaves while touching.
+        let eraser = |touching| {
+            Event::Pen(Pen {
+                x: 0.0,
+                y: 0.0,
+                pressure: 0.25,
+                touching,
+                eraser: true,
+                ..Default::default()
+            })
+        };
+        assert_eq!(pen(&i.apply(&eraser(false))).pen_flags, PEN_INVERTED);
+        let e = pen(&i.apply(&eraser(true)));
+        assert_eq!(e.pen_flags, PEN_INVERTED | PEN_ERASER);
+        assert_eq!(e.mask, MASK_PRESSURE);
+        let gone = pen(&i.apply(&Event::PenOut));
+        assert_eq!((gone.flags, gone.pressure), (UP, 0));
     }
 
     #[test]
@@ -392,11 +594,25 @@ mod tests {
 
     #[test]
     fn the_messages() {
-        let g = grant(0x0123_4567_89ab_cdef, (2560, 1440));
+        let g = grant(0x0123_4567_89ab_cdef, (2560, 1440), false, false);
         assert_eq!(g["token"], "0123456789abcdef");
         assert_eq!(g["grant"], "always");
         assert_eq!(g["area"], json!([2560, 1440]));
         assert_eq!(g["accept"], json!(["touch", "pointer", "keyboard"]));
+        assert!(g.get("sealed").is_none(), "an older receiver never sees it");
+        let g = grant(1, (1, 1), true, true);
+        assert_eq!(g["accept"], json!(["touch", "pointer", "keyboard", "pen"]));
+        assert_eq!(g["sealed"], true);
+        let key = [0u8; 16];
+        assert!(wants_sealed(&json!({"input_sealed": true}), Some(&key)));
+        assert!(
+            !wants_sealed(&json!({"input_sealed": true}), None),
+            "plain session: no key"
+        );
+        assert!(
+            !wants_sealed(&json!({}), Some(&key)),
+            "an older receiver sends v0 only"
+        );
         assert_eq!(refuse()["grant"], "no");
         assert_eq!(off()["grant"], "off");
         assert!(offered(&json!({"input": ["touch"]})));

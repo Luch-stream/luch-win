@@ -92,8 +92,10 @@ Started, Luch goes into the notification area.
   is on), or its remote's Bluetooth signal, sent by another Luch device that is on, for a TV that leaves the network
   in standby (XGIMI). What is known is kept in `%APPDATA%\Luch\known.json`, the same fields as the Mac app's.
 - **With *Allow TV to Control This PC*, the TV's touch screen, keyboard and mouse work this PC** while it shows the
-  screen (a TV or tablet that offers it): a touch is the pointer, a keyboard types as one plugged in here. Turned
-  off during a session, the control is taken back at once.
+  screen (a TV or tablet that offers it): a touch is the pointer, a keyboard types as one plugged in here, a stylus
+  is a real pen (pressure, tilt, rotation, its button and eraser, hovering; Windows 10 1809 or later). From a paired
+  TV that can seal it, what is typed there comes sealed with the session's key. Turned off during a session, the
+  control is taken back at once.
 - *Problem Reports from the TVs*: the crash and error reports a paired TV keeps come over with each session, or when
   asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
   *Save the TVs' Logs* there asks each paired TV for its own Luch log and opens it as a text file, addresses and

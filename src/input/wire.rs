@@ -1,14 +1,23 @@
 //! Input datagrams from the receiver (PROTOCOL.md 4i): a 20-byte header, then type-length records. Taken from luchd.
-//! The records carry state, not events, so one lost datagram costs only an in-between position.
+//! The records carry state, not events, so one lost datagram costs only an in-between position. Version 1 seals the
+//! records with the session's media key; this PC reads them as a sender and writes them as a receiver.
+
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 
 pub const KIND_INPUT: u8 = 3;
+/// In the clear.
 pub const VERSION: u8 = 0;
+/// The records sealed with AES-128-GCM under the session's media key.
+pub const VERSION_SEALED: u8 = 1;
 pub const HEADER: usize = 20;
+/// The GCM tag after the sealed records.
+pub const TAG: usize = 16;
 
 pub const REC_TOUCH: u8 = 1;
 pub const REC_POINTER: u8 = 2;
 pub const REC_KEYS: u8 = 3;
 pub const REC_GAMEPAD: u8 = 4;
+pub const REC_PEN: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -64,12 +73,28 @@ pub struct Pad {
     pub triggers: (u16, u16),
 }
 
+/// What a stylus contact of the touch record has besides its position and pressure (record 5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PenDetail {
+    /// The touch record's contact it adds to.
+    pub id: u8,
+    /// Tilt from the screen's normal towards +x / +y, hundredths of a degree, -9000..9000.
+    pub tilt: Option<(i16, i16)>,
+    /// The barrel's rotation, hundredths of a degree, 0..35999.
+    pub rotation: Option<u16>,
+    /// Height above the screen while hovering: 0 touching .. 65535 at the edge of detection.
+    pub distance: Option<u16>,
+    /// bit 0 barrel button, 1 second barrel button, 2 squeeze, 3 double-tap.
+    pub buttons: Option<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
     Touch(Vec<Contact>),
     Pointer(Pointer),
     Keys(Keys),
     Gamepad(Pad),
+    Pen(Vec<PenDetail>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,22 +212,79 @@ fn gamepad(r: &mut Rd) -> Option<Record> {
     }))
 }
 
-/// Parses one datagram. A record cut short or malformed spoils the whole datagram (it is garbage, not input);
-/// an unknown record type is skipped.
-pub fn parse(buf: &[u8]) -> Result<Packet, &'static str> {
+fn pen(r: &mut Rd) -> Option<Record> {
+    let n = r.u8()?;
+    let mut v = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        let (id, valid) = (r.u8()?, r.u8()?);
+        let tilt = (r.i16()?, r.i16()?);
+        let (rotation, distance, buttons) = (r.u16()?, r.u16()?, r.u8()?);
+        v.push(PenDetail {
+            id,
+            tilt: (valid & 1 != 0).then_some(tilt),
+            rotation: (valid & 2 != 0).then_some(rotation),
+            distance: (valid & 4 != 0).then_some(distance),
+            buttons: (valid & 8 != 0).then_some(buttons),
+        });
+    }
+    Some(Record::Pen(v))
+}
+
+/// The session's media key as the input's sealing key (PROTOCOL.md 4i, version 1); None for a key of another length.
+pub fn key(media_key: &[u8]) -> Option<LessSafeKey> {
+    UnboundKey::new(&AES_128_GCM, media_key)
+        .ok()
+        .map(LessSafeKey::new)
+}
+
+/// `0x83 | 0 0 0 | sequence | 0 0 0 0`: never a media nonce (those begin with the media kind) under the same key.
+fn nonce(seq: u32) -> Nonce {
+    let mut n = [0u8; 12];
+    n[0] = 0x83;
+    n[4..8].copy_from_slice(&seq.to_be_bytes());
+    Nonce::assume_unique_for_key(n)
+}
+
+/// Parses one datagram in the clear (`key` None: version 0 only) or sealed (`key` Some: version 1 only, opened
+/// first; a sealed session takes nothing in the clear). A record cut short or malformed spoils the whole datagram (it
+/// is garbage, not input); an unknown record type is skipped.
+pub fn open(buf: &[u8], key: Option<&LessSafeKey>) -> Result<Packet, &'static str> {
     if buf.len() < HEADER {
         return Err("short");
     }
     if buf[0] != KIND_INPUT {
         return Err("not input");
     }
-    if buf[1] != VERSION {
-        return Err("unknown version");
-    }
     let mut h = Rd(&buf[4..HEADER]);
     let (seq, time_us) = (h.u32().unwrap(), h.u32().unwrap());
     let token = u64::from_be_bytes(buf[12..20].try_into().unwrap());
-    let mut rest = Rd(&buf[HEADER..]);
+    let opened;
+    let records = match (buf[1], key) {
+        (VERSION, None) => &buf[HEADER..],
+        (VERSION_SEALED, Some(k)) => {
+            let mut body = buf[HEADER..].to_vec();
+            let n = k
+                .open_in_place(nonce(seq), Aad::from(&buf[..HEADER]), &mut body)
+                .map_err(|_| "does not open")?
+                .len();
+            body.truncate(n);
+            opened = body;
+            &opened[..]
+        }
+        (VERSION, Some(_)) => return Err("in the clear in a sealed session"),
+        (VERSION_SEALED, None) => return Err("sealed without a key"),
+        _ => return Err("unknown version"),
+    };
+    parse_records(seq, time_us, token, records)
+}
+
+/// `open` in the clear.
+pub fn parse(buf: &[u8]) -> Result<Packet, &'static str> {
+    open(buf, None)
+}
+
+fn parse_records(seq: u32, time_us: u32, token: u64, buf: &[u8]) -> Result<Packet, &'static str> {
+    let mut rest = Rd(buf);
     let mut records = Vec::new();
     while !rest.0.is_empty() {
         let (ty, len) = (
@@ -216,6 +298,7 @@ pub fn parse(buf: &[u8]) -> Result<Packet, &'static str> {
             REC_POINTER => pointer(&mut r),
             REC_KEYS => keys(&mut r),
             REC_GAMEPAD => gamepad(&mut r),
+            REC_PEN => pen(&mut r),
             _ => continue,
         };
         records.push(rec.ok_or("bad record")?);
@@ -228,14 +311,42 @@ pub fn parse(buf: &[u8]) -> Result<Packet, &'static str> {
     })
 }
 
-/// The receiver's side of the format, for the tests.
-#[cfg(test)]
-pub fn encode(p: &Packet) -> Vec<u8> {
-    let mut out = vec![KIND_INPUT, VERSION, 0, 0];
+/// The receiver's side of the format: version 1 sealed with `key`, else version 0.
+pub fn seal(p: &Packet, key: Option<&LessSafeKey>) -> Vec<u8> {
+    let mut out = vec![
+        KIND_INPUT,
+        if key.is_some() {
+            VERSION_SEALED
+        } else {
+            VERSION
+        },
+        0,
+        0,
+    ];
     out.extend_from_slice(&p.seq.to_be_bytes());
     out.extend_from_slice(&p.time_us.to_be_bytes());
     out.extend_from_slice(&p.token.to_be_bytes());
-    for rec in &p.records {
+    let records = records(&p.records);
+    match key {
+        Some(k) => {
+            let mut body = records;
+            // Sealing fails only for a body over GCM's limit, far beyond a datagram.
+            let _ = k.seal_in_place_append_tag(nonce(p.seq), Aad::from(out.clone()), &mut body);
+            out.extend_from_slice(&body);
+        }
+        None => out.extend_from_slice(&records),
+    }
+    out
+}
+
+/// `seal` in the clear (version 0).
+pub fn encode(p: &Packet) -> Vec<u8> {
+    seal(p, None)
+}
+
+fn records(recs: &[Record]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for rec in recs {
         let mut b = Vec::new();
         let ty = match rec {
             Record::Touch(cs) => {
@@ -287,6 +398,23 @@ pub fn encode(p: &Packet) -> Vec<u8> {
                 b.extend_from_slice(&g.triggers.0.to_be_bytes());
                 b.extend_from_slice(&g.triggers.1.to_be_bytes());
                 REC_GAMEPAD
+            }
+            Record::Pen(ps) => {
+                b.push(ps.len() as u8);
+                for p in ps {
+                    let valid = p.tilt.is_some() as u8
+                        | (p.rotation.is_some() as u8) << 1
+                        | (p.distance.is_some() as u8) << 2
+                        | (p.buttons.is_some() as u8) << 3;
+                    let (tx, ty) = p.tilt.unwrap_or_default();
+                    b.extend_from_slice(&[p.id, valid]);
+                    b.extend_from_slice(&tx.to_be_bytes());
+                    b.extend_from_slice(&ty.to_be_bytes());
+                    b.extend_from_slice(&p.rotation.unwrap_or(0).to_be_bytes());
+                    b.extend_from_slice(&p.distance.unwrap_or(0).to_be_bytes());
+                    b.push(p.buttons.unwrap_or(0));
+                }
+                REC_PEN
             }
         };
         out.push(ty);
@@ -416,6 +544,71 @@ mod tests {
         });
         w.extend_from_slice(&[REC_POINTER, 2, 0, 0]);
         assert_eq!(parse(&w), Err("bad record"));
+    }
+
+    #[test]
+    fn pen_record_bytes_are_as_documented() {
+        let p = Packet {
+            seq: 0,
+            time_us: 0,
+            token: 0,
+            records: vec![Record::Pen(vec![PenDetail {
+                id: 3,
+                tilt: Some((-4500, 9000)),
+                rotation: None,
+                distance: Some(0x1234),
+                buttons: Some(0b11),
+            }])],
+        };
+        let b = encode(&p);
+        assert_eq!(
+            &b[HEADER..],
+            [5, 12, 1, 3, 0b1101, 0xee, 0x6c, 0x23, 0x28, 0, 0, 0x12, 0x34, 3]
+        );
+        assert_eq!(parse(&b).unwrap(), p);
+    }
+
+    /// Version 1: the header as in the clear (version 1), the records sealed under the media key with the input
+    /// nonce, the header as associated data; nothing in the clear is taken in a sealed session, nor the other way.
+    #[test]
+    fn sealed_input_opens_only_with_its_key_and_header() {
+        let k = key(&[7; 16]).unwrap();
+        let p = sample();
+        let b = seal(&p, Some(&k));
+        assert_eq!(b[..2], [KIND_INPUT, VERSION_SEALED]);
+        assert_eq!(b[4..8], 7u32.to_be_bytes(), "the sequence stays readable");
+        assert_eq!(b.len(), encode(&p).len() + TAG);
+        assert_eq!(open(&b, Some(&k)).unwrap(), p);
+        assert_eq!(
+            open(&b, Some(&key(&[8; 16]).unwrap())),
+            Err("does not open")
+        );
+        let mut moved = b.clone();
+        moved[4..8].copy_from_slice(&8u32.to_be_bytes()); // another sequence: another nonce and header
+        assert_eq!(open(&moved, Some(&k)), Err("does not open"));
+        let mut flipped = b.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert_eq!(open(&flipped, Some(&k)), Err("does not open"));
+        assert_eq!(open(&b, None), Err("sealed without a key"));
+        assert_eq!(
+            open(&encode(&p), Some(&k)),
+            Err("in the clear in a sealed session")
+        );
+        // The nonce: 0x83, three zeros, the sequence, four zeros (what every implementation computes).
+        let mut by_hand = encode(&p);
+        by_hand[1] = VERSION_SEALED;
+        let mut body = by_hand.split_off(HEADER);
+        let mut n = [0u8; 12];
+        n[0] = 0x83;
+        n[4..8].copy_from_slice(&7u32.to_be_bytes());
+        k.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(n),
+            Aad::from(&by_hand[..]),
+            &mut body,
+        )
+        .unwrap();
+        by_hand.extend_from_slice(&body);
+        assert_eq!(by_hand, b);
     }
 
     #[test]
