@@ -1,9 +1,12 @@
-; Luch for Windows, installed for every user of this PC: Program Files, a Start menu shortcut for all, a firewall
+﻿; Luch for Windows, installed for every user of this PC: Program Files, a Start menu shortcut for all, a firewall
 ; rule so nobody is asked to let Luch hear the TVs' answers, the browser extension's link for every user and browser,
 ; optionally starting with Windows for everyone, and an entry in Apps & features to remove it. Each user's own
 ; settings and pairings stay in their %APPDATA%\Luch, through updates too.
 ;
-;   makensis -DVERSION=0.5.1 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
+;   makensis -INPUTCHARSET UTF8 -DVERSION=0.5.1 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
+;
+; UTF-8 with a BOM, and said so on the command line too: makensis reads a file without either in the build
+; machine's own codepage, and the Russian strings would come out garbled.
 ;
 ; Run with /S it asks nothing (the tray's update runs it so: /S /restart, and Luch starts again when it is done).
 ; Over an installed Luch it keeps its folder and whether it starts with Windows.

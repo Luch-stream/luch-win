@@ -41,7 +41,7 @@ jobs:
           cp target/x86_64-pc-windows-gnu/release/luch-win.exe README.md LICENSE "$name/"
           zip -qr "$name.zip" "$name"
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          makensis -V2 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
+          makensis -V2 -INPUTCHARSET UTF8 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
             -DOUT="$PWD/luch-win-$ref-setup.exe" installer/luch-win.nsi
           mkdir out && mv "$name.zip" "luch-win-$ref-setup.exe" out/
       - uses: actions/upload-artifact@v3

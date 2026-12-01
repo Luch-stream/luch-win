@@ -167,7 +167,7 @@ luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver
 ffmpeg/build.sh                        once: FFmpeg's decoders and dav1d for the receiver, into ffmpeg/out
 cargo build --release --target x86_64-pc-windows-gnu   with mingw-w64 (from Linux or macOS, or MSYS2 on Windows)
 cargo test                             the shared parts also build and test on Linux and macOS
-makensis -DVERSION=0.5.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
+makensis -INPUTCHARSET UTF8 -DVERSION=0.5.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
 ```
 
 `ffmpeg/build.sh` downloads FFmpeg and dav1d (checksums pinned), cross-builds them with mingw-w64, nasm, meson and

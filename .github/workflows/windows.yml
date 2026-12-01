@@ -57,7 +57,7 @@ jobs:
           zip -qr "$name.zip" "$name"
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           setup="luch-win-$ref-setup.exe"
-          makensis -V2 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
+          makensis -V2 -INPUTCHARSET UTF8 -DVERSION="$version" -DEXE="$PWD/target/x86_64-pc-windows-gnu/release/luch-win.exe" \
             -DOUT="$PWD/$setup" installer/luch-win.nsi
           # The same installer under a name that does not change, so that
           # releases/latest/download/luch-win-setup.exe is always the newest (the README's download link).
