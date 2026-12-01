@@ -34,6 +34,7 @@ pub fn open_udp(local: Option<Ipv4Addr>, to: SocketAddrV4) -> io::Result<UdpSock
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_send_buffer_size(1 << 20)?;
+    let local = crate::control::local_for(*to.ip(), local);
     s.bind(&SocketAddrV4::new(local.unwrap_or(Ipv4Addr::UNSPECIFIED), 0).into())?;
     s.connect(&to.into())?;
     Ok(s.into())

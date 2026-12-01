@@ -95,6 +95,23 @@ pub fn sweep(locals: &[Ipv4Addr], me: (&str, &str)) -> Vec<Found> {
     out
 }
 
+/// Of this computer's LAN addresses with their on-link prefix lengths, the one whose network holds `to` (the longest
+/// prefix if several do): where a connection to `to` is made from (PROTOCOL.md 2). None when `to` is on none of them
+/// (a routed address): the system picks then.
+pub fn local_for(lans: &[(Ipv4Addr, u8)], to: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mask = |p: u8| {
+        if p == 0 {
+            0
+        } else {
+            u32::MAX << (32 - p.min(32) as u32)
+        }
+    };
+    lans.iter()
+        .filter(|(ip, p)| *p > 0 && u32::from(*ip) & mask(*p) == u32::from(to) & mask(*p))
+        .max_by_key(|(_, p)| *p)
+        .map(|(ip, _)| *ip)
+}
+
 /// mDNS over every LAN interface; the sweep only if it found nobody.
 pub fn all(locals: &[Ipv4Addr], me: (&str, &str)) -> Vec<(Found, Via)> {
     let heard = mdns::browse(locals, Duration::from_millis(2500)).unwrap_or_default();
@@ -110,6 +127,34 @@ pub fn all(locals: &[Ipv4Addr], me: (&str, &str)) -> Vec<(Found, Via)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_goes_from_the_lan_the_receiver_is_on() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // Wi-Fi, a proxy's TUN adapter, a VPN's.
+        let lans = [
+            (ip("192.168.1.20"), 24),
+            (ip("198.18.0.1"), 15),
+            (ip("10.8.0.2"), 8),
+        ];
+        assert_eq!(
+            local_for(&lans, ip("192.168.1.148")),
+            Some(ip("192.168.1.20"))
+        );
+        assert_eq!(local_for(&lans, ip("10.8.3.4")), Some(ip("10.8.0.2")));
+        assert_eq!(
+            local_for(&lans, ip("192.168.2.5")),
+            None,
+            "routed: the system picks"
+        );
+        let nested = [(ip("10.0.0.2"), 8), (ip("10.1.2.3"), 16)];
+        assert_eq!(
+            local_for(&nested, ip("10.1.9.9")),
+            Some(ip("10.1.2.3")),
+            "the longest prefix"
+        );
+        assert_eq!(local_for(&[(ip("10.0.0.2"), 0)], ip("1.2.3.4")), None);
+    }
     use std::net::TcpListener;
 
     #[test]

@@ -189,6 +189,22 @@ fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "no answer from the receiver")
 }
 
+/// A connection taken at `to` but no welcome within ANSWER (a receiver answers within 2 s, PROTOCOL.md 3): what
+/// took it is not Luch, or not on the LAN (a VPN or a proxy that takes every connection, a device that has the TV's
+/// old address now).
+fn no_welcome(e: io::Error, to: SocketAddrV4) -> io::Error {
+    if e.kind() != io::ErrorKind::TimedOut {
+        return e;
+    }
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "{to} took the connection but did not answer as Luch does: is a VPN or proxy taking connections to the \
+             local network?"
+        ),
+    )
+}
+
 pub struct Channel {
     rd: Reader,
     wr: Stream,
@@ -218,10 +234,26 @@ pub struct Target {
     pub name: String,
 }
 
+/// The local address to connect from when the caller names none (PROTOCOL.md 2): set once by the platform, which
+/// knows its interfaces (Windows: the LAN address on the receiver's subnet). Without it the system picks, by its
+/// routes: a VPN or a proxy in TUN mode may then take the connection instead of the LAN.
+static LOCAL_FOR: std::sync::OnceLock<fn(Ipv4Addr) -> Option<Ipv4Addr>> =
+    std::sync::OnceLock::new();
+
+/// Sets how the local address to a receiver is found when a caller names none (once; later calls do nothing).
+pub fn set_local_for(f: fn(Ipv4Addr) -> Option<Ipv4Addr>) {
+    let _ = LOCAL_FOR.set(f);
+}
+
+/// `local`, or the address `set_local_for` picks for `to`.
+pub fn local_for(to: Ipv4Addr, local: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    local.or_else(|| LOCAL_FOR.get().and_then(|f| f(to)))
+}
+
 fn tcp(to: SocketAddrV4, local: Option<Ipv4Addr>) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    if let Some(ip) = local {
+    if let Some(ip) = local_for(*to.ip(), local) {
         s.bind(&SocketAddrV4::new(ip, 0).into())?;
     }
     s.connect_timeout(&to.into(), ANSWER)?;
@@ -259,7 +291,8 @@ impl Channel {
         let mut rd = Reader::new(wr.clone());
         wr.write_line(&control::hello(id, name, want))?;
         let welcome = rd
-            .next(Some(ANSWER))?
+            .next(Some(ANSWER))
+            .map_err(|e| no_welcome(e, to))?
             .ok_or_else(|| bad("closed before welcome".into()))?;
         if welcome["t"] != "welcome" {
             return Err(bad(format!("expected welcome, got {welcome}")));
@@ -296,7 +329,8 @@ impl Channel {
         }
         wr.write_line(&hello)?;
         let w = rd
-            .next(Some(ANSWER))?
+            .next(Some(ANSWER))
+            .map_err(|e| no_welcome(e, to))?
             .ok_or_else(|| bad("closed before welcome".into()))?;
         let _ = wr.write_line(&json!({"t": "bye"}));
         if w["t"] != "welcome" {
@@ -345,7 +379,8 @@ impl Channel {
         }
         let me = pair::Identity::load(&dir)?;
         let (config, pin) = me.config(expected)?;
-        let sock = tcp(SocketAddrV4::new(*t.to.ip(), t.tls_port), local)?;
+        let tls_to = SocketAddrV4::new(*t.to.ip(), t.tls_port);
+        let sock = tcp(tls_to, local)?;
         sock.set_read_timeout(Some(ANSWER))?;
         let server = rustls::pki_types::ServerName::try_from("luch-receiver")
             .map_err(io::Error::other)?
@@ -354,7 +389,12 @@ impl Channel {
         let mut tls = rustls::StreamOwned::new(conn, sock);
         while tls.conn.is_handshaking() {
             tls.conn.complete_io(&mut tls.sock).map_err(|e| {
-                if e.to_string().contains(pair::PIN_MISMATCH) {
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
+                    no_welcome(io::Error::new(io::ErrorKind::TimedOut, e), tls_to)
+                } else if e.to_string().contains(pair::PIN_MISMATCH) {
                     bad(format!(
                         "{}: {}; forget the pairing to pair again",
                         t.name,
@@ -378,10 +418,14 @@ impl Channel {
             hello["pair"] = json!(true);
         }
         wr.write_line(&hello)?;
+        // The first answer comes at once (PROTOCOL.md 3); once the TV asks its person, as long as a person takes.
+        let mut wait = ANSWER;
         loop {
             let v = rd
-                .next(Some(PERSON))?
+                .next(Some(wait))
+                .map_err(|e| no_welcome(e, tls_to))?
                 .ok_or_else(|| bad(format!("{} closed the connection", t.name)))?;
+            wait = PERSON;
             match v["t"].as_str().unwrap_or("") {
                 "welcome" => {
                     if expected.is_none() {

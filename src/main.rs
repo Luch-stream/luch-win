@@ -14,6 +14,9 @@ fn main() {
     // Panics, fatal exceptions and the failures below reach the developers by themselves (crash.rs; the tray's
     // Send Crash Reports Automatically turns it off).
     luch_win::crash::install("luch-win", env!("CARGO_PKG_VERSION"));
+    // Every connection to a TV from the LAN it is on, whatever a VPN does with the default route (PROTOCOL.md 2).
+    #[cfg(windows)]
+    luch_win::control::set_local_for(luch_win::win::sys::local_for);
     // A browser starting the extension's host gives it pipes: no console for it.
     #[cfg(windows)]
     if std::env::args().len() > 1
