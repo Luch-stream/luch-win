@@ -542,6 +542,33 @@ pub fn refused(v: &Value) -> Failed {
     )
 }
 
+/// Nobody pressed Allow on the TV within the minute a sender waits (PROTOCOL.md 3a, an older or a plain connection).
+pub const NOBODY_ALLOWED: &str = "nobody pressed Allow on the TV";
+/// The TV's person said no to a cast (Deny, Back) on a plain connection.
+pub const REFUSED_ON_TV: &str = "refused on the TV";
+/// Another computer's show is on the TV and its person did not let this one take its place (PROTOCOL.md 4).
+pub const TV_BUSY: &str = "the TV is showing something else and did not let this in";
+
+/// Whether a failure's text is what a person decided, here or at the TV, or a normal outcome of asking them: Deny,
+/// Back, Cancel in the code window, no answer in time, a TV busy with another question or another show, a ban after
+/// refusals. Those are told to the person and are not errors of the program: never sent as error reports.
+pub fn persons_answer(message: &str) -> bool {
+    const ANSWERS: [&str; 11] = [
+        " refused the connection",
+        " was refused too often from here",
+        " is already asking about another device",
+        "wrong code: try again",
+        "nobody answered on ",
+        "the request was closed on ",
+        "no code was typed",
+        "digits, as shown on the TV",
+        NOBODY_ALLOWED,
+        REFUSED_ON_TV,
+        TV_BUSY,
+    ];
+    ANSWERS.iter().any(|a| message.contains(a))
+}
+
 /// A refusal in words, for the person at this PC.
 pub fn explain(f: &Failed, tv: &str) -> String {
     let wait = |s: &u64| {
@@ -573,6 +600,39 @@ pub fn explain(f: &Failed, tv: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// What the person decided is never an error report; a pairing that broke or failed its check is.
+    #[test]
+    fn a_persons_answer_is_not_a_failure() {
+        for reason in [
+            "denied",
+            "banned",
+            "busy",
+            "wrong_code",
+            "timeout",
+            "dismissed",
+        ] {
+            let said = explain(&Failed::Refused(reason.into(), 30), "Living Room");
+            assert!(
+                persons_answer(&format!("control channel: {said}")),
+                "{said}"
+            );
+        }
+        assert!(persons_answer(&explain(&Failed::NoCode, "TV")));
+        assert!(persons_answer(&clean_code("12345").unwrap_err()));
+        for s in [NOBODY_ALLOWED, REFUSED_ON_TV, TV_BUSY] {
+            assert!(persons_answer(&format!("cast: {s}")));
+        }
+        for broken in [
+            explain(&Failed::BadReceiver, "TV"),
+            explain(&Failed::Io("reset".into()), "TV"),
+            explain(&Failed::Refused("strange".into(), 0), "TV"),
+            "no answer from the receiver".into(),
+            "encoder: no hardware encoder".into(),
+        ] {
+            assert!(!persons_answer(&broken), "{broken}");
+        }
+    }
 
     /// The same bytes as the receiver's PairingTest.commitmentIsTheSameOnEveryImplementation (luch-android) and
     /// luchd's pair.rs.

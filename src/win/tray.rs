@@ -541,10 +541,12 @@ fn hwnd() -> HWND {
 }
 
 /// A session or a feature failed: the person is told in a notification, the developers by a crash report of
-/// `component` (crash.rs) without the TV's name.
+/// `component` (crash.rs) without the TV's name, unless it was what a person decided (pair.rs, `persons_answer`).
 fn failed(component: &str, title: &str, who: &str, e: &str) {
     crate::crash::private(who);
-    crate::crash::error(component, e);
+    if !crate::pair::persons_answer(e) {
+        crate::crash::error(component, e);
+    }
     let text = if who.is_empty() {
         e.to_string()
     } else {

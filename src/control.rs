@@ -541,7 +541,7 @@ impl Channel {
                 return Err(bad(format!("receiver: {answer}")));
             }
             if std::time::Instant::now() > until {
-                return Err(bad("nobody pressed Allow on the TV".into()));
+                return Err(bad(pair::NOBODY_ALLOWED.into()));
             }
             if !told {
                 told = true;

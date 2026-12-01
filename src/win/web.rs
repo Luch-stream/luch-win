@@ -188,7 +188,14 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
         enc.name()
     );
     let start = control::start(Some(&video), o.sound.then(sound::start_block).as_ref());
-    b.start(&start, signals.clone())?;
+    if let Err(e) = b.start(&start, signals.clone()) {
+        // The browser left (its tab closed, the TV turned off) as the showing began: nothing went wrong.
+        if b.is_gone() {
+            eprintln!("[luch-win] web {}: {e}", b.label());
+            return Ok(());
+        }
+        return Err(e);
+    }
     let mut video_tx = Tx::new(b.media(wire::KIND_VIDEO, signals.clone()), wire::KIND_VIDEO);
     let clock = sys::Qpc::new();
     let base = crate::pipeline::Clock::now_us(&clock);

@@ -328,7 +328,7 @@ pub fn shown_as(
             match ch.recv(Duration::from_secs(5)) {
                 Ok(Some(v)) if v["t"] == ready || v["t"] == "error" => break v,
                 Ok(Some(_)) => {}
-                Ok(None) => return Err("refused on the TV".into()),
+                Ok(None) => return Err(crate::pair::REFUSED_ON_TV.into()),
                 Err(e) if timed_out(&e) => return Err("the receiver did not answer".into()),
                 Err(e) => return Err(e.to_string()),
             }
@@ -344,7 +344,7 @@ pub fn shown_as(
             .to_string();
         if answer["code"] != "not_allowed" || detail.contains("refused") {
             return Err(match answer["code"].as_str() {
-                Some("busy") => "the TV is showing something else and did not let this in".into(),
+                Some("busy") => crate::pair::TV_BUSY.into(),
                 _ => detail,
             });
         }

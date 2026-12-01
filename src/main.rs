@@ -139,7 +139,7 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("luch-win: {e}");
-        if let Some(c) = component {
+        if let Some(c) = component.filter(|_| !luch_win::pair::persons_answer(&e.to_string())) {
             luch_win::crash::error(c, &e.to_string());
             luch_win::crash::wait(std::time::Duration::from_secs(3));
         }
