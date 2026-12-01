@@ -7,6 +7,7 @@ pub mod announce;
 pub mod audio;
 pub mod browser;
 pub mod calibrate;
+pub mod code;
 pub mod convert;
 pub mod dda;
 pub mod decode;
@@ -39,7 +40,7 @@ use luch_proto::{control, session, wire};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use crate::cli::Options;
-use crate::control::PairUi;
+use crate::control::{ConsoleUi, PairUi};
 use crate::pipeline::{pump, Encoder, Signals};
 use crate::settings::LowLatency;
 use crate::tx::{open_udp, Tx};
@@ -185,10 +186,7 @@ pub fn open_path(path: &std::path::Path) {
 
 /// The problem reports of every TV in `tvs` this PC is paired with (only those hand them over without asking anything
 /// on their screens): how many were new, and what went wrong on the way.
-pub fn fetch_reports(
-    tvs: &[crate::control::Target],
-    ui: &mut dyn PairUi,
-) -> Result<(usize, Vec<String>), String> {
+pub fn fetch_reports(tvs: &[crate::control::Target]) -> Result<(usize, Vec<String>), String> {
     let dir = reports_dir().ok_or("no %APPDATA%")?;
     let pins = crate::pair::config_dir().map_err(|e| e.to_string())?;
     let paired: Vec<_> = tvs
@@ -201,7 +199,7 @@ pub fn fetch_reports(
     let (id, name) = (sender_id(), host_name());
     let (mut new, mut errors) = (0, Vec::new());
     for t in paired {
-        match crate::reports::fetch(&dir, t, (&id, &name), ui) {
+        match crate::reports::fetch(&dir, t, (&id, &name)) {
             Ok(n) => new += n,
             Err(e) => errors.push(format!("{}: {e}", t.name)),
         }
@@ -224,7 +222,6 @@ pub fn stamp() -> String {
 pub fn fetch_logs(
     tvs: &[crate::control::Target],
     hide: bool,
-    ui: &mut dyn PairUi,
 ) -> Result<(Vec<std::path::PathBuf>, Vec<String>), String> {
     let dir = reports_dir().ok_or("no %APPDATA%")?;
     let pins = crate::pair::config_dir().map_err(|e| e.to_string())?;
@@ -248,7 +245,7 @@ pub fn fetch_logs(
     let stamp = stamp();
     let (mut files, mut errors) = (Vec::new(), Vec::new());
     for t in paired {
-        match crate::logs::fetch(&dir, t, &me, &stamp, ui) {
+        match crate::logs::fetch(&dir, t, &me, &stamp) {
             Ok(p) => files.push(p),
             Err(e) => errors.push(format!("{}: {e}", t.name)),
         }
@@ -268,7 +265,7 @@ pub fn reports_command(log: bool, hide: bool) -> Result<(), String> {
             name: f.name,
         })
         .collect();
-    match fetch_reports(&tvs, &mut ConsoleUi) {
+    match fetch_reports(&tvs) {
         Ok((new, errors)) => {
             eprintln!("{new} new report(s) from the TVs");
             for e in errors {
@@ -278,7 +275,7 @@ pub fn reports_command(log: bool, hide: bool) -> Result<(), String> {
         Err(e) => eprintln!("{e}"),
     }
     if log {
-        match fetch_logs(&tvs, hide, &mut ConsoleUi) {
+        match fetch_logs(&tvs, hide) {
             Ok((files, errors)) => {
                 for f in files {
                     println!("log\t{}", f.display());
@@ -346,7 +343,7 @@ pub fn wake_command(who: Option<&str>, set: Option<(&str, &str)>) -> Result<(), 
             name: f.name,
         })
         .collect();
-    let how = wake::wake(&id, &relays, &mut ConsoleUi)?;
+    let how = wake::wake(&id, &relays)?;
     println!("turning {who} on: {}", how.join(", "));
     Ok(())
 }
@@ -360,27 +357,6 @@ pub fn add_tv(text: &str) -> Result<(String, Option<String>), String> {
         to: t.to,
     }))?;
     Ok((t.name, remark))
-}
-
-/// The console's side of pairing: what the TV asks, and the code typed here.
-struct ConsoleUi;
-
-impl PairUi for ConsoleUi {
-    fn asking_on_tv(&mut self, tv: &str) {
-        eprintln!("[luch-win] {tv} asks its person: allow this PC on the TV");
-    }
-    fn code(&mut self, tv: &str) -> Option<String> {
-        eprint!("[luch-win] {tv} shows a code: type it here and press Enter: ");
-        let mut line = String::new();
-        std::io::stdin()
-            .read_line(&mut line)
-            .ok()
-            .filter(|n| *n > 0)?;
-        Some(line)
-    }
-    fn paired(&mut self, tv: &str) {
-        eprintln!("[luch-win] paired with {tv}: from now on it lets this PC in by itself");
-    }
 }
 
 /// Mirrors until `signals.stop` (set by the receiver's stop, or by the tray's Stop); `ui` is told when the TV asks
@@ -421,7 +397,15 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let mut ch = if o.guest {
         crate::control::Channel::open(o.to, o.from, &id, &host_name(), want)
     } else {
-        crate::control::Channel::connect(&target, o.from, &id, &host_name(), want, true, ui)
+        crate::control::Channel::connect(
+            &target,
+            o.from,
+            &id,
+            &host_name(),
+            want,
+            crate::control::Unpaired::Pair,
+            ui,
+        )
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
@@ -744,7 +728,15 @@ pub fn run_sound_only(
     let mut ch = if o.guest {
         crate::control::Channel::open(o.to, o.from, &id, &host_name(), &["audio"])
     } else {
-        crate::control::Channel::connect(&target, o.from, &id, &host_name(), &["audio"], true, ui)
+        crate::control::Channel::connect(
+            &target,
+            o.from,
+            &id,
+            &host_name(),
+            &["audio"],
+            crate::control::Unpaired::Pair,
+            ui,
+        )
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();

@@ -225,6 +225,40 @@ pub trait PairUi {
     fn paired(&mut self, _tv: &str) {}
 }
 
+/// Nobody to ask: for `Unpaired::Leave`, which never pairs.
+pub struct Nobody;
+
+impl PairUi for Nobody {
+    fn asking_on_tv(&mut self, _: &str) {}
+    fn code(&mut self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+/// Pairing from a console: what the TV asks, and the code typed there.
+pub struct ConsoleUi;
+
+impl PairUi for ConsoleUi {
+    fn asking_on_tv(&mut self, tv: &str) {
+        eprintln!("[luch-win] {tv} asks its person: allow this PC on the TV");
+    }
+    fn code(&mut self, tv: &str) -> Option<String> {
+        eprint!(
+            "[luch-win] {tv} shows a code of {} digits: type it here and press Enter: ",
+            pair::DIGITS
+        );
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .ok()
+            .filter(|n| *n > 0)?;
+        Some(line)
+    }
+    fn paired(&mut self, tv: &str) {
+        eprintln!("[luch-win] paired with {tv}: from now on it lets this PC in by itself");
+    }
+}
+
 /// A receiver to reach: its plain control address, and its TLS port and id when discovery said them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -232,6 +266,46 @@ pub struct Target {
     pub tls_port: u16,
     pub id: String,
     pub name: String,
+}
+
+/// What `Channel::connect` does with a receiver that offers TLS and has not been paired
+/// with this PC yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpaired {
+    /// Pairs with it: the code the TV shows is asked for through the `PairUi`. Whatever the person starts here:
+    /// mirroring, a cast, a presentation, a command.
+    Pair,
+    /// Sends it nothing and fails at once (`not_paired`): an errand nobody started at the TV (its problem reports or
+    /// log, waking another TV through it) must not put a code on its screen. An older receiver without TLS has
+    /// nothing to pair: it gets the plain connection as with `Pair` (the callers keep to paired ones anyway).
+    Leave,
+}
+
+/// The error of `Unpaired::Leave` for a receiver not paired with.
+pub fn not_paired(tv: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{tv} is not paired with this PC: show the screen on it once to pair"),
+    )
+}
+
+/// How many times a code that is not six digits is asked for again before pairing gives up.
+const CODE_TRIES: usize = 3;
+
+/// The code the TV shows, as the person typed it: asked again when it is not six digits (a window that checks it
+/// lets only six through; a console may not).
+fn typed_code(ui: &mut dyn PairUi, tv: &str) -> io::Result<Vec<u8>> {
+    let mut why = String::new();
+    for _ in 0..CODE_TRIES {
+        let typed = ui
+            .code(tv)
+            .ok_or_else(|| bad(pair::explain(&Failed::NoCode, tv)))?;
+        match pair::clean_code(&typed) {
+            Ok(code) => return Ok(code),
+            Err(e) => why = e,
+        }
+    }
+    Err(bad(why))
 }
 
 /// The local address to connect from when the caller names none (PROTOCOL.md 2): set once by the platform, which
@@ -345,17 +419,17 @@ impl Channel {
         Ok((t, w))
     }
 
-    /// The way to a receiver this PC means to use at home: TLS, pairing with the code on the TV the first time
-    /// (`ui`), nothing asked afterwards. A receiver without TLS gets the plain connection (Allow each time), unless it
-    /// had TLS when paired: then it is refused, as another device under its name would be. `pair_now` false (a cast
-    /// from Explorer, with nobody to type a code): a receiver not paired yet gets the plain connection too.
+    /// The way to a receiver: TLS whenever it offers it, pairing with the code on the TV the first time (`ui`),
+    /// nothing asked afterwards. Only a receiver without TLS (an older Luch) gets the plain connection (Allow each
+    /// time), and not one that had TLS when paired: that is refused, as another device under its name would be.
+    /// `unpaired` says what to do with a receiver that offers TLS and is not paired yet.
     pub fn connect(
         target: &Target,
         local: Option<Ipv4Addr>,
         id: &str,
         name: &str,
         want: &[&str],
-        pair_now: bool,
+        unpaired: Unpaired,
         ui: &mut dyn PairUi,
     ) -> io::Result<Channel> {
         // Not known from discovery (an address typed, Explorer's list): asked on the plain port first.
@@ -374,8 +448,9 @@ impl Channel {
             }
             return Channel::open(t.to, local, id, name, want);
         }
-        if expected.is_none() && !pair_now {
-            return Channel::open(t.to, local, id, name, want);
+        if expected.is_none() && unpaired == Unpaired::Leave {
+            // It would show a code: a question on its screen nobody there asked for.
+            return Err(not_paired(&t.name));
         }
         let me = pair::Identity::load(&dir)?;
         let (config, pin) = me.config(expected)?;
@@ -418,6 +493,7 @@ impl Channel {
             hello["pair"] = json!(true);
         }
         wr.write_line(&hello)?;
+        let mut paired_now = false;
         // The first answer comes at once (PROTOCOL.md 3); once the TV asks its person, as long as a person takes.
         let mut wait = ANSWER;
         loop {
@@ -427,18 +503,33 @@ impl Channel {
                 .ok_or_else(|| bad(format!("{} closed the connection", t.name)))?;
             wait = PERSON;
             match v["t"].as_str().unwrap_or("") {
-                "welcome" => {
-                    if expected.is_none() {
-                        pair::pin(&dir, &t.id, &theirs, &t.name)?;
-                    }
-                    return Ok(Channel { rd, wr, welcome: v });
+                "welcome" if expected.is_none() && !paired_now => {
+                    // Nothing checked the certificate it showed: pinning it would trust whoever answered.
+                    let _ = wr.write_line(&json!({"t": "bye"}));
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} let this PC in without pairing: not trusted, nothing sent (update Luch on it, or \
+                             forget this PC there, and try again)",
+                            t.name
+                        ),
+                    ));
+                }
+                "welcome" => return Ok(Channel { rd, wr, welcome: v }),
+                "pair" if unpaired == Unpaired::Leave => {
+                    // Paired here, forgotten there: it asks again, and an errand does not answer that.
+                    let _ = wr.write_line(&json!({"t": "bye"}));
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} no longer knows this PC: show the screen on it to pair again",
+                            t.name
+                        ),
+                    ));
                 }
                 "pair" if v["step"] == "allow" => ui.asking_on_tv(&t.name),
                 "pair" if v["step"] == "code" => {
-                    let typed = ui
-                        .code(&t.name)
-                        .ok_or_else(|| bad(pair::explain(&Failed::NoCode, &t.name)))?;
-                    let code = pair::clean_code(&typed).map_err(bad)?;
+                    let code = typed_code(ui, &t.name)?;
                     pair::code_check(
                         &mut Pairing {
                             rd: &mut rd,
@@ -450,6 +541,7 @@ impl Channel {
                     )
                     .map_err(|f| bad(pair::explain(&f, &t.name)))?;
                     pair::pin(&dir, &t.id, &theirs, &t.name)?;
+                    paired_now = true;
                     ui.paired(&t.name);
                 }
                 "pair_refused" => return Err(bad(pair::explain(&pair::refused(&v), &t.name))),
@@ -589,7 +681,7 @@ pub fn command(
     answers: &[&str],
     ui: &mut dyn PairUi,
 ) -> io::Result<Value> {
-    let mut ch = Channel::connect(target, local, id, name, &[], true, ui)?;
+    let mut ch = Channel::connect(target, local, id, name, &[], Unpaired::Pair, ui)?;
     ch.send(msg)?;
     let until = Instant::now() + ANSWER;
     loop {
@@ -792,6 +884,25 @@ mod tests {
         fn code(&mut self, _: &str) -> Option<String> {
             None
         }
+    }
+
+    /// Typed one after another.
+    struct Types(Vec<&'static str>);
+    impl PairUi for Types {
+        fn asking_on_tv(&mut self, _: &str) {}
+        fn code(&mut self, _: &str) -> Option<String> {
+            (!self.0.is_empty()).then(|| self.0.remove(0).to_string())
+        }
+    }
+
+    #[test]
+    fn a_code_of_the_wrong_length_is_asked_for_again() {
+        let mut ui = Types(vec!["12345", "123 456"]);
+        assert_eq!(typed_code(&mut ui, "TV").unwrap(), b"123456");
+        let e = typed_code(&mut Types(vec!["1", "12", "123", "123456"]), "TV").unwrap_err();
+        assert!(e.to_string().contains("6 digits"), "{e}");
+        let e = typed_code(&mut Types(vec!["12"]), "TV").unwrap_err();
+        assert!(e.to_string().contains("no code was typed"), "{e}");
     }
 
     /// A TV that answers one command: volume with its new level, sleep with sleeping or an error.

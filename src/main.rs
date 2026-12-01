@@ -192,7 +192,15 @@ fn show(c: cli::Cast) -> Result<(), String> {
     let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
     let (id, host) = identity();
     let shell = c.shell;
-    let r = cast::run(c.to, c.from, &files, &id, &host, &mut |s| {
+    // Explorer's Show on TV has no console: a TV not paired yet asks for its code in a window.
+    #[cfg(windows)]
+    let mut window = luch_win::win::code::WindowUi;
+    let mut console = luch_win::control::ConsoleUi;
+    #[cfg(windows)]
+    let ui: &mut dyn luch_win::control::PairUi = if shell { &mut window } else { &mut console };
+    #[cfg(not(windows))]
+    let ui: &mut dyn luch_win::control::PairUi = &mut console;
+    let r = cast::run(c.to, c.from, &files, &id, &host, ui, &mut |s| {
         if !shell {
             eprintln!(
                 "{}",

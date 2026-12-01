@@ -149,7 +149,10 @@ pub fn host() -> Result<(), String> {
             .collect()
     };
     let fetch = Arc::new(super::http::WinHttp::new()?);
-    let h = Arc::new(browser::Host::new(std::io::stdout(), me, find, fetch));
+    let h = Arc::new(
+        browser::Host::new(std::io::stdout(), me, find, fetch)
+            .with_pairing(|| Box::new(super::code::WindowUi)),
+    );
     h.run(&mut std::io::stdin().lock());
     Ok(())
 }

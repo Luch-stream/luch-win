@@ -62,8 +62,16 @@ fn main() -> Result<(), String> {
         name: String::new(),
     };
     let id = "00000000-0000-4000-8000-0000000e0e0e";
-    let mut ch = Channel::connect(&target, None, id, "Replay", &["mirror"], true, &mut Console)
-        .map_err(|e| format!("connect: {e}"))?;
+    let mut ch = Channel::connect(
+        &target,
+        None,
+        id,
+        "Replay",
+        &["mirror"],
+        luch_win::control::Unpaired::Pair,
+        &mut Console,
+    )
+    .map_err(|e| format!("connect: {e}"))?;
     let video = luch_proto::control::Video {
         codec: codec.mime(),
         width: w,

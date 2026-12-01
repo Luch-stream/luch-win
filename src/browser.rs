@@ -261,16 +261,6 @@ pub fn media_message(url: &str, o: &Value) -> Result<Value, String> {
     Ok(msg)
 }
 
-/// Nobody to type a pairing code: a paired TV is reached over TLS, another asks its person to Allow.
-struct NoCode;
-
-impl PairUi for NoCode {
-    fn asking_on_tv(&mut self, _: &str) {}
-    fn code(&mut self, _: &str) -> Option<String> {
-        None
-    }
-}
-
 struct Session {
     wr: Stream,
     state: Value,
@@ -291,6 +281,8 @@ pub struct Host<W: Write + Send + 'static> {
     browser: crate::browser_way::BrowserWay,
     known: Mutex<HashMap<String, Target>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    /// Who types the code of a TV not paired yet (Windows: a window); nobody by default, and such a TV is not cast to.
+    pairing: Box<dyn Fn() -> Box<dyn PairUi> + Send + Sync>,
 }
 
 impl<W: Write + Send + 'static> Host<W> {
@@ -309,7 +301,17 @@ impl<W: Write + Send + 'static> Host<W> {
             fetch,
             known: Mutex::new(HashMap::new()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            pairing: Box::new(|| Box::new(crate::control::Nobody)),
         }
+    }
+
+    /// A TV not paired yet is paired with the code typed through what `ui` makes, once per cast.
+    pub fn with_pairing(
+        mut self,
+        ui: impl Fn() -> Box<dyn PairUi> + Send + Sync + 'static,
+    ) -> Self {
+        self.pairing = Box::new(ui);
+        self
     }
 
     fn say(out: &Mutex<W>, v: &Value) -> io::Result<()> {
@@ -444,7 +446,7 @@ impl<W: Write + Send + 'static> Host<W> {
         }
     }
 
-    /// Plays `msg` on `target`: a connection of its own (paired: TLS; else the TV asks its person to Allow), the
+    /// Plays `msg` on `target`: a connection of its own (TLS, paired first if need be; plain only to an older TV), the
     /// message until the TV takes it, then a thread passing its media_state on to the browser. `relay`: its links are
     /// fetched that way (this PC's or the browser's) and passed on from the address the TV sees this PC at.
     fn cast(
@@ -464,8 +466,8 @@ impl<W: Write + Send + 'static> Host<W> {
             &self.me.0,
             &self.me.1,
             &["media"],
-            false,
-            &mut NoCode,
+            crate::control::Unpaired::Pair,
+            &mut *(self.pairing)(),
         )
         .map_err(|e| format!("{}: {e}", target.name))?;
         if msg["t"] == "open_app" {

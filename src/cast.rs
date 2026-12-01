@@ -354,28 +354,19 @@ pub fn shown_as(
         }
         std::thread::sleep(Duration::from_millis(1500));
     }
-    Err("nobody pressed Allow on the TV".into())
+    Err(crate::pair::NOBODY_ALLOWED.into())
 }
 
 /// Shows `files` on the receiver at `to` and serves them until it is done with them: Back on the remote, the end
-/// of a video, another show taking the screen, or the receiver gone (30 s of silence, PROTOCOL.md 3).
-/// Nobody at this PC to type a pairing code (Explorer's menu): a receiver paired from the tray is reached over TLS,
-/// any other asks its person to Allow.
-struct NoCode;
-
-impl crate::control::PairUi for NoCode {
-    fn asking_on_tv(&mut self, _tv: &str) {}
-    fn code(&mut self, _tv: &str) -> Option<String> {
-        None
-    }
-}
-
+/// of a video, another show taking the screen, or the receiver gone (30 s of silence, PROTOCOL.md 3). Over TLS as
+/// mirroring is: a receiver not paired yet shows a code, asked for through `ui`.
 pub fn run(
     to: SocketAddrV4,
     from: Option<Ipv4Addr>,
     files: &[PathBuf],
     id: &str,
     host: &str,
+    ui: &mut dyn crate::control::PairUi,
     step: &mut dyn FnMut(Step),
 ) -> Result<(), String> {
     for f in files {
@@ -394,6 +385,7 @@ pub fn run(
         files,
         id,
         host,
+        ui,
         step,
     )
 }
@@ -405,6 +397,7 @@ pub fn run_to(
     files: &[PathBuf],
     id: &str,
     host: &str,
+    ui: &mut dyn crate::control::PairUi,
     step: &mut dyn FnMut(Step),
 ) -> Result<(), String> {
     let to = target.to;
@@ -419,8 +412,8 @@ pub fn run_to(
         id,
         host,
         &["media", "photo"],
-        false,
-        &mut NoCode,
+        crate::control::Unpaired::Pair,
+        ui,
     )
     .map_err(|e| {
         if timed_out(&e) || e.kind() == io::ErrorKind::ConnectionRefused {
@@ -447,6 +440,7 @@ pub fn run_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Nobody;
     use luch_proto::control;
 
     /// A receiver known from discovery without TLS: one plain connection, as the fake receivers here take.
@@ -652,9 +646,15 @@ mod tests {
         let f = temp("IMG_1.jpg", b"jpeg bytes");
         let (addr, rx) = receiver(1);
         let mut steps = Vec::new();
-        run_to(&known(addr), None, &[f], "id-1", "Windows PC", &mut |s| {
-            steps.push(s)
-        })
+        run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "Windows PC",
+            &mut Nobody,
+            &mut |s| steps.push(s),
+        )
         .unwrap();
         assert_eq!(
             steps,
@@ -691,7 +691,16 @@ mod tests {
             }
         });
         let f = temp("song.mp3", b"id3");
-        let e = run_to(&known(addr), None, &[f], "id-1", "PC", &mut |_| {}).unwrap_err();
+        let e = run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "PC",
+            &mut Nobody,
+            &mut |_| {},
+        )
+        .unwrap_err();
         assert!(e.contains("showing something else"), "{e}");
         let e = run(
             addr,
@@ -699,6 +708,7 @@ mod tests {
             &[PathBuf::from("/no/such.jpg")],
             "id-1",
             "PC",
+            &mut Nobody,
             &mut |_| {},
         )
         .unwrap_err();

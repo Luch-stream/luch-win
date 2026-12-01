@@ -149,9 +149,6 @@ struct Words {
     muted: &'static str,
     forget: &'static str,
     forgotten: &'static str,
-    code_title: &'static str,
-    code_text: &'static str,
-    cancel: &'static str,
     receive: &'static str,
     receive_failed: &'static str,
     off: &'static str,
@@ -242,9 +239,6 @@ const EN: Words = Words {
     muted: ", muted",
     forget: "Forget Pairing",
     forgotten: "Forgotten: the next time it shows a code again",
-    code_title: "Pair with",
-    code_text: "Type the code the TV shows:",
-    cancel: "Cancel",
     receive: "Receive on This PC",
     receive_failed: "Could not receive on this PC",
     off: "off",
@@ -357,9 +351,6 @@ const RU: Words = Words {
     muted: ", без звука",
     forget: "Забыть сопряжение",
     forgotten: "Забыто: в следующий раз ТВ снова покажет код",
-    code_title: "Сопряжение с",
-    code_text: "Введите код с экрана ТВ:",
-    cancel: "Отмена",
     receive: "Принимать на этом ПК",
     receive_failed: "Не удалось принимать на этом ПК",
     off: "выключен",
@@ -918,7 +909,7 @@ fn wake_tv(id: String, name: String) {
                 name: t.name,
             })
             .collect();
-        match super::wake::wake(&id, &relays, &mut TrayUi) {
+        match super::wake::wake(&id, &relays) {
             Ok(how) => {
                 note(
                     &name,
@@ -945,7 +936,7 @@ impl crate::control::PairUi for TrayUi {
         note(tv, words().allow, false);
     }
     fn code(&mut self, tv: &str) -> Option<String> {
-        ask_code(tv)
+        super::code::ask_code(tv)
     }
     fn paired(&mut self, tv: &str) {
         note(tv, words().paired, false);
@@ -1574,7 +1565,7 @@ fn add_tv() {
         .map(|t| t.trim().to_string())
         .filter(|t| t.starts_with(crate::link::PREFIX))
         .unwrap_or_default();
-    let Some(typed) = ask_text(w.add_title, w.add_text, false, 512, &clip) else {
+    let Some(typed) = super::code::ask_line(w.add_title, w.add_text, 512, &clip) else {
         return;
     };
     if typed.trim().is_empty() {
@@ -1714,6 +1705,7 @@ fn show_files(tv: Tv) {
             &files,
             &id,
             &super::host_name(),
+            &mut TrayUi,
             &mut |step| {
                 if let crate::cast::Step::WaitingForAllow = step {
                     note(&tv.name, words().allow, false);
@@ -1812,7 +1804,7 @@ fn run_command(
                 .collect();
             std::thread::spawn(move || {
                 let w = words();
-                match super::fetch_reports(&tvs, &mut TrayUi) {
+                match super::fetch_reports(&tvs) {
                     Ok((new, errors)) => {
                         if let Some(e) = errors.first() {
                             note(w.failed, e, true);
@@ -1847,7 +1839,7 @@ fn run_command(
                 .collect();
             std::thread::spawn(move || {
                 let w = words();
-                match super::fetch_logs(&tvs, true, &mut TrayUi) {
+                match super::fetch_logs(&tvs, true) {
                     Ok((files, errors)) => {
                         if let Some(e) = errors.first() {
                             note(w.failed, e, true);
@@ -2255,214 +2247,6 @@ fn web_menu(menu: HMENU) -> Vec<Arc<crate::web::Browser>> {
         let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(ww.title));
     }
     browsers
-}
-
-// ---- the code window ------------------------------------------------------------------------------------------
-
-const ID_CODE_EDIT: i32 = 100;
-
-thread_local! {
-    static CODE: std::cell::RefCell<(Option<String>, HWND)> = const { std::cell::RefCell::new((None, HWND(std::ptr::null_mut()))) };
-}
-
-extern "system" fn code_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // SAFETY: Win32 calls on our own window and its controls, on its thread.
-    unsafe {
-        match msg {
-            WM_COMMAND => {
-                let id = (wp.0 & 0xFFFF) as i32;
-                if id == IDOK.0 {
-                    let edit = CODE.with(|c| c.borrow().1);
-                    let mut buf = [0u16; 1024];
-                    let n = GetWindowTextW(edit, &mut buf);
-                    let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-                    CODE.with(|c| c.borrow_mut().0 = Some(text));
-                    let _ = DestroyWindow(hwnd);
-                } else if id == IDCANCEL.0 {
-                    let _ = DestroyWindow(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
-        }
-    }
-}
-
-/// A small window that asks for the TV's code, on the calling thread (the session's), until OK or Cancel.
-fn ask_code(tv: &str) -> Option<String> {
-    let w = words();
-    ask_text(&format!("{} {tv}", w.code_title), w.code_text, true, 7, "")
-}
-
-/// A small window asking for one line (a code: digits only, large), on the calling thread, until OK or Cancel.
-fn ask_text(
-    title: &str,
-    prompt: &str,
-    numeric: bool,
-    limit: usize,
-    initial: &str,
-) -> Option<String> {
-    let w = words();
-    // SAFETY: a window and its controls made, run and destroyed on this thread.
-    unsafe {
-        let instance = GetModuleHandleW(None).ok()?;
-        let class = w!("LuchCode");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(code_proc),
-            hInstance: instance.into(),
-            lpszClassName: class,
-            hbrBackground: windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                windows::Win32::Graphics::Gdi::COLOR_WINDOW,
-            ),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-        let k = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
-        let px = |v: i32| v * k / 96;
-        let (cw, ch) = (px(360), px(170));
-        let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
-        let title = HSTRING::from(title);
-        let win = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
-            class,
-            &title,
-            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            x,
-            y,
-            cw,
-            ch,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )
-        .ok()?;
-        let font = windows::Win32::Graphics::Gdi::CreateFontW(
-            -px(15),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        let big = windows::Win32::Graphics::Gdi::CreateFontW(
-            -px(26),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        let child = |cls: PCWSTR,
-                     text: &str,
-                     style: WINDOW_STYLE,
-                     ex: WINDOW_EX_STYLE,
-                     r: (i32, i32, i32, i32),
-                     id: i32| {
-            CreateWindowExW(
-                ex,
-                cls,
-                &HSTRING::from(text),
-                WS_CHILD | WS_VISIBLE | style,
-                px(r.0),
-                px(r.1),
-                px(r.2),
-                px(r.3),
-                Some(win),
-                Some(HMENU(id as usize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .unwrap_or_default()
-        };
-        let label = child(
-            w!("STATIC"),
-            prompt,
-            WINDOW_STYLE(0),
-            WINDOW_EX_STYLE(0),
-            (16, 12, 320, 22),
-            -1,
-        );
-        let edit = child(
-            w!("EDIT"),
-            initial,
-            WS_TABSTOP
-                | WS_BORDER
-                | WINDOW_STYLE(if numeric {
-                    0x2000 /* ES_NUMBER */ | 0x1 /* ES_CENTER */
-                } else {
-                    0x80 /* ES_AUTOHSCROLL */
-                }),
-            WINDOW_EX_STYLE(0),
-            (16, 40, 200, 38),
-            ID_CODE_EDIT,
-        );
-        let ok = child(
-            w!("BUTTON"),
-            "OK",
-            WS_TABSTOP | WINDOW_STYLE(0x1 /* BS_DEFPUSHBUTTON */),
-            WINDOW_EX_STYLE(0),
-            (228, 40, 112, 38),
-            IDOK.0,
-        );
-        let cancel = child(
-            w!("BUTTON"),
-            w.cancel,
-            WS_TABSTOP,
-            WINDOW_EX_STYLE(0),
-            (228, 86, 112, 30),
-            IDCANCEL.0,
-        );
-        let edit_font = if numeric { big } else { font };
-        for (c, f) in [(label, font), (edit, edit_font), (ok, font), (cancel, font)] {
-            SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
-        }
-        SendMessageW(
-            edit,
-            0x00C5, /* EM_SETLIMITTEXT */
-            Some(WPARAM(limit)),
-            None,
-        );
-        CODE.with(|c| *c.borrow_mut() = (None, edit));
-        let _ = SetForegroundWindow(win);
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if !IsDialogMessageW(win, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        let _ = windows::Win32::Graphics::Gdi::DeleteObject(font.into());
-        let _ = windows::Win32::Graphics::Gdi::DeleteObject(big.into());
-        CODE.with(|c| c.borrow_mut().0.take())
-    }
 }
 
 // ---- updating itself -----------------------------------------------------------------------------------------

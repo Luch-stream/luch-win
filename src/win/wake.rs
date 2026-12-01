@@ -77,11 +77,7 @@ pub fn remember(found: &[Found]) {
 
 /// Turns on the known receiver `id`: the magic packet when its MAC is known, and the remote's signal through one of
 /// `relays` (receivers on now, paired with: nothing is asked on their screens) when it was learned. The ways tried.
-pub fn wake(
-    id: &str,
-    relays: &[crate::control::Target],
-    ui: &mut dyn crate::control::PairUi,
-) -> Result<Vec<String>, String> {
+pub fn wake(id: &str, relays: &[crate::control::Target]) -> Result<Vec<String>, String> {
     let all = known();
     let r = all.get(id).ok_or(format!("unknown TV {id}"))?;
     let (mut tried, mut errors) = (Vec::new(), Vec::new());
@@ -107,12 +103,7 @@ pub fn wake(
             })
             .cloned()
             .collect();
-        match wake::relay(
-            &paired,
-            &data,
-            (&super::sender_id(), &super::host_name()),
-            ui,
-        ) {
+        match wake::relay(&paired, &data, (&super::sender_id(), &super::host_name())) {
             Ok(by) => tried.push(format!("the remote's signal, sent by {by}")),
             Err(e) => errors.push(format!("Bluetooth: {e}")),
         }

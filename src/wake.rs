@@ -296,11 +296,18 @@ pub fn relay(
     relays: &[crate::control::Target],
     data: &[u8],
     me: (&str, &str),
-    ui: &mut dyn crate::control::PairUi,
 ) -> Result<String, String> {
     let mut notes = Vec::new();
     for r in relays {
-        let mut ch = match crate::control::Channel::connect(r, None, me.0, me.1, &[], false, ui) {
+        let mut ch = match crate::control::Channel::connect(
+            r,
+            None,
+            me.0,
+            me.1,
+            &[],
+            crate::control::Unpaired::Leave,
+            &mut crate::control::Nobody,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 notes.push(format!("{}: {e}", r.name));
@@ -456,14 +463,6 @@ mod tests {
         assert!(send_wol(&mac, &[]).is_err());
     }
 
-    struct Nobody;
-    impl crate::control::PairUi for Nobody {
-        fn asking_on_tv(&mut self, _: &str) {}
-        fn code(&mut self, _: &str) -> Option<String> {
-            None
-        }
-    }
-
     /// A receiver that is on: says `modes`, answers ble_wake with `answer`; returns what it got.
     fn relay_tv(
         modes: Value,
@@ -517,10 +516,7 @@ mod tests {
             json!(["mirror", "ble_wake"]),
             json!({"t": "ble_wake", "ok": true}),
         );
-        assert_eq!(
-            relay(&[t], &[1, 2, 3], ("pc", "PC"), &mut Nobody).unwrap(),
-            "Phone"
-        );
+        assert_eq!(relay(&[t], &[1, 2, 3], ("pc", "PC")).unwrap(), "Phone");
         let got = rx.join().unwrap();
         let kinds: Vec<&str> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["hello", "ble_wake", "bye"]);
@@ -530,17 +526,17 @@ mod tests {
     #[test]
     fn a_receiver_that_cannot_says_why() {
         let (t, rx) = relay_tv(json!(["mirror"]), json!({}));
-        let e = relay(&[t], &[1, 2], ("pc", "PC"), &mut Nobody).unwrap_err();
+        let e = relay(&[t], &[1, 2], ("pc", "PC")).unwrap_err();
         assert!(e.contains("cannot send"), "{e}");
         rx.join().unwrap();
         let (t, rx) = relay_tv(
             json!(["ble_wake"]),
             json!({"t": "error", "code": "no_ble", "for": "ble_wake"}),
         );
-        let e = relay(&[t], &[1, 2], ("pc", "PC"), &mut Nobody).unwrap_err();
+        let e = relay(&[t], &[1, 2], ("pc", "PC")).unwrap_err();
         assert!(e.contains("Bluetooth"), "{e}");
         rx.join().unwrap();
-        assert!(relay(&[], &[1, 2], ("pc", "PC"), &mut Nobody)
+        assert!(relay(&[], &[1, 2], ("pc", "PC"))
             .unwrap_err()
             .contains("no other"));
     }

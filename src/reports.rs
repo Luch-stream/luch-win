@@ -217,11 +217,17 @@ pub fn fetch(
     dir: &Path,
     target: &crate::control::Target,
     me: (&str, &str),
-    ui: &mut dyn crate::control::PairUi,
 ) -> Result<usize, String> {
-    let mut ch =
-        crate::control::Channel::connect(target, None, me.0, me.1, &["reports"], false, ui)
-            .map_err(|e| e.to_string())?;
+    let mut ch = crate::control::Channel::connect(
+        target,
+        None,
+        me.0,
+        me.1,
+        &["reports"],
+        crate::control::Unpaired::Leave,
+        &mut crate::control::Nobody,
+    )
+    .map_err(|e| e.to_string())?;
     let model = ch.welcome["model"]
         .as_str()
         .or(ch.welcome["name"].as_str())
@@ -316,14 +322,6 @@ mod tests {
         assert_eq!(utc(951_782_400), "2000-02-29 00:00");
     }
 
-    struct Nobody;
-    impl crate::control::PairUi for Nobody {
-        fn asking_on_tv(&mut self, _: &str) {}
-        fn code(&mut self, _: &str) -> Option<String> {
-            None
-        }
-    }
-
     #[test]
     fn fetched_kept_and_taken() {
         use std::io::{BufRead, BufReader, Write};
@@ -364,7 +362,7 @@ mod tests {
             id: "tv".into(),
             name: "Den".into(),
         };
-        assert_eq!(fetch(&d, &t, ("pc", "PC"), &mut Nobody).unwrap(), 1);
+        assert_eq!(fetch(&d, &t, ("pc", "PC")).unwrap(), 1);
         let got = tv.join().unwrap();
         assert_eq!(got[0]["want"], json!(["reports"]));
         assert_eq!(got[1], json!({"t": "reports_taken", "ids": [ID]}));

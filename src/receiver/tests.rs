@@ -2,7 +2,7 @@
 //! TLS port with the code check and the pin, sealed media.
 
 use super::*;
-use crate::control::{Channel, PairUi, Target};
+use crate::control::{Channel, PairUi, Target, Unpaired};
 use crate::tx::{open_udp, Tx};
 use luch_proto::wire::{F_IDR, KIND_VIDEO};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -278,8 +278,16 @@ fn a_sender_pairs_over_tls_and_its_media_is_sealed() {
         name: "Windows PC".into(),
     };
     let mut typist = Typist(host.code.clone(), false);
-    let mut ch =
-        Channel::connect(&target, None, "pc-3", "Mac", &["mirror"], true, &mut typist).unwrap();
+    let mut ch = Channel::connect(
+        &target,
+        None,
+        "pc-3",
+        "Mac",
+        &["mirror"],
+        Unpaired::Pair,
+        &mut typist,
+    )
+    .unwrap();
     assert!(ch.is_tls());
     assert_eq!(ch.welcome["v"], 1);
     assert!(
@@ -307,13 +315,141 @@ fn a_sender_pairs_over_tls_and_its_media_is_sealed() {
     drop(ch);
     // Paired now: no code the second time.
     let mut nobody = Typist(Arc::new(Mutex::new(None)), false);
-    let ch =
-        Channel::connect(&target, None, "pc-3", "Mac", &["mirror"], true, &mut nobody).unwrap();
+    let ch = Channel::connect(
+        &target,
+        None,
+        "pc-3",
+        "Mac",
+        &["mirror"],
+        Unpaired::Pair,
+        &mut nobody,
+    )
+    .unwrap();
     assert_eq!(ch.welcome["v"], 1);
     drop(ch);
     rx.stop();
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(sender_dir).unwrap();
+}
+
+/// An errand (reports, logs, waking another TV) to a TV not paired with puts nothing on its screen; once paired it
+/// goes over TLS without a question.
+#[test]
+fn an_errand_asks_nothing_of_a_tv_not_paired() {
+    let host = Arc::new(Fake::default());
+    let (rx, dir) = receiver("errand", host.clone());
+    let _turn = SENDER_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    let sender_dir = temp("errand-sender");
+    std::env::set_var("APPDATA", &sender_dir);
+    let target = Target {
+        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        tls_port: rx.tls_port(),
+        id: "00000000-0000-4000-8000-000000000003".into(),
+        name: "Windows PC".into(),
+    };
+    let mut nobody = crate::control::Nobody;
+    let e = Channel::connect(
+        &target,
+        None,
+        "pc-5",
+        "Mac",
+        &["reports"],
+        Unpaired::Leave,
+        &mut nobody,
+    )
+    .err()
+    .expect("not paired");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    assert!(e.to_string().contains("not paired"), "{e}");
+    assert!(host.code.lock().unwrap().is_none());
+    assert!(
+        host.events.lock().unwrap().is_empty(),
+        "nothing reached the TV"
+    );
+    let mut typist = Typist(host.code.clone(), false);
+    drop(
+        Channel::connect(
+            &target,
+            None,
+            "pc-5",
+            "Mac",
+            &["mirror"],
+            Unpaired::Pair,
+            &mut typist,
+        )
+        .unwrap(),
+    );
+    let ch = Channel::connect(
+        &target,
+        None,
+        "pc-5",
+        "Mac",
+        &["reports"],
+        Unpaired::Leave,
+        &mut nobody,
+    )
+    .unwrap();
+    assert!(ch.is_tls());
+    drop(ch);
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(sender_dir);
+}
+
+/// A sender that lost its pin of this PC says "pair": it is shown a code again rather than let in unchecked (which
+/// it would refuse), and pairs again.
+#[test]
+fn a_sender_that_lost_its_pin_pairs_again() {
+    let host = Arc::new(Fake::default());
+    let (rx, dir) = receiver("again", host.clone());
+    let _turn = SENDER_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    let sender_dir = temp("again-sender");
+    std::env::set_var("APPDATA", &sender_dir);
+    let target = Target {
+        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        tls_port: rx.tls_port(),
+        id: "00000000-0000-4000-8000-000000000004".into(),
+        name: "Windows PC".into(),
+    };
+    let mut typist = Typist(host.code.clone(), false);
+    drop(
+        Channel::connect(
+            &target,
+            None,
+            "pc-6",
+            "Mac",
+            &["mirror"],
+            Unpaired::Pair,
+            &mut typist,
+        )
+        .unwrap(),
+    );
+    let pins = pair::config_dir().unwrap();
+    assert!(pair::forget(&pins, &target.id).unwrap());
+    let ch = Channel::connect(
+        &target,
+        None,
+        "pc-6",
+        "Mac",
+        &["mirror"],
+        Unpaired::Pair,
+        &mut typist,
+    )
+    .unwrap();
+    assert!(ch.is_tls());
+    assert!(pair::pinned_fp(&pins, &target.id).is_some(), "pinned again");
+    let paired = host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| **e == Event::Paired("Mac".into()))
+        .count();
+    assert_eq!(paired, 2);
+    drop(ch);
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+    let _ = std::fs::remove_dir_all(sender_dir);
 }
 
 #[test]
@@ -330,9 +466,17 @@ fn a_wrong_code_pairs_nothing() {
         name: "Windows PC".into(),
     };
     let mut typist = Typist(host.code.clone(), true);
-    let e = Channel::connect(&target, None, "pc-4", "Mac", &["mirror"], true, &mut typist)
-        .err()
-        .expect("refused");
+    let e = Channel::connect(
+        &target,
+        None,
+        "pc-4",
+        "Mac",
+        &["mirror"],
+        Unpaired::Pair,
+        &mut typist,
+    )
+    .err()
+    .expect("refused");
     assert!(e.to_string().contains("code"), "{e}");
     assert!(pair::senders(&dir).is_empty());
     rx.stop();

@@ -92,7 +92,15 @@ pub fn run(
         let ch = if o.guest {
             Channel::open(m.target.to, o.from, &id, &host, want)
         } else {
-            Channel::connect(&m.target, o.from, &id, &host, want, true, ui)
+            Channel::connect(
+                &m.target,
+                o.from,
+                &id,
+                &host,
+                want,
+                crate::control::Unpaired::Pair,
+                ui,
+            )
         };
         match ch {
             Ok(ch) if !role.video() && !modes(&ch.welcome).contains(&"audio".to_string()) => {

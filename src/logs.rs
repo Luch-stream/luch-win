@@ -410,7 +410,6 @@ pub fn fetch(
     target: &crate::control::Target,
     me: &Me,
     stamp: &str,
-    ui: &mut dyn crate::control::PairUi,
 ) -> Result<PathBuf, String> {
     let mut ch = crate::control::Channel::connect(
         target,
@@ -418,8 +417,8 @@ pub fn fetch(
         me.id,
         me.name,
         &["logs", "reports"],
-        false,
-        ui,
+        crate::control::Unpaired::Leave,
+        &mut crate::control::Nobody,
     )
     .map_err(|e| e.to_string())?;
     if !ch.is_tls() {
@@ -679,13 +678,6 @@ mod tests {
             }
             got
         });
-        struct Nobody;
-        impl crate::control::PairUi for Nobody {
-            fn asking_on_tv(&mut self, _: &str) {}
-            fn code(&mut self, _: &str) -> Option<String> {
-                None
-            }
-        }
         let me = Me {
             id: "pc",
             name: "PC",
@@ -699,7 +691,7 @@ mod tests {
             id: "tv".into(),
             name: "TV".into(),
         };
-        let e = fetch(&std::env::temp_dir(), &t, &me, "x", &mut Nobody).unwrap_err();
+        let e = fetch(&std::env::temp_dir(), &t, &me, "x").unwrap_err();
         assert!(e.contains("pair"), "{e}");
         assert_eq!(tv.join().unwrap(), ["hello", "bye"], "no logs asked of it");
     }

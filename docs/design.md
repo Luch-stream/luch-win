@@ -442,9 +442,10 @@ luch-win install-shell                              :: the menus written again, 
 luch-win uninstall-shell
 ```
 
-`cast` connects to the receiver's plain control port (there is no pairing from Windows yet), so the TV asks its
-person to Allow this PC each time; luch-win sends the cast again every 1.5 s for a minute until they do, as the Mac
-does. The files are served from this PC on a free port to the receiver's address only, under a random token, until
+`cast` connects as mirroring does: over TLS to a receiver that offers it, paired the first time with the code the TV
+shows (typed in the console, or in a small window from Explorer's Show on TV and the browser extension), nothing asked
+afterwards. Only an older receiver without TLS gets the plain control port, where the TV asks its person to Allow
+this PC each time; luch-win sends the cast again every 1.5 s for a minute until they do, as the Mac does. The files are served from this PC on a free port to the receiver's address only, under a random token, until
 the receiver is done: Back on the remote, the end of the video, another show taking the screen, or 35 s without a
 line from it. Office files are refused with a hint to save them as PDF (there is no LibreOffice to count on).
 Windows Defender Firewall asks once to let luch-win.exe accept connections: allow it on private networks, or the TV

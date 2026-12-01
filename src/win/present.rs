@@ -47,8 +47,16 @@ pub fn run(
         .transpose()?
         .map(Arc::new);
     let (id, host) = (sender_id(), host_name());
-    let mut ch = Channel::connect(target, from, &id, &host, &["doc", "photo", "ink"], true, ui)
-        .map_err(|e| format!("{}: {e}", target.to))?;
+    let mut ch = Channel::connect(
+        target,
+        from,
+        &id,
+        &host,
+        &["doc", "photo", "ink"],
+        crate::control::Unpaired::Pair,
+        ui,
+    )
+    .map_err(|e| format!("{}: {e}", target.to))?;
     let tv = ch.welcome["name"]
         .as_str()
         .unwrap_or(&target.name)
