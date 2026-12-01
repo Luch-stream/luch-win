@@ -20,6 +20,9 @@ pub enum CaptureError {
     /// The capture must be opened again: a mode change, a switch to the secure desktop (UAC, lock screen), a
     /// full-screen game taking the output (DXGI_ERROR_ACCESS_LOST and friends).
     Reinit(String),
+    /// What was shown is gone by the person's doing (the window shown alone was closed): the session ends as if
+    /// stopped, no failure.
+    Ended(String),
     Fatal(String),
 }
 
@@ -43,6 +46,10 @@ pub trait Encoder {
     /// Encodes one picture and returns its access unit. `idr` forces a keyframe. Hardware encoders set up with one
     /// frame in flight (async depth 1) return the picture's own packet, never an older one.
     fn encode(&mut self, frame: &Self::Frame, idr: bool) -> Result<Packet, String>;
+    /// The pictures come from a capture opened again, at `size` from now on (the screen's mode may have changed):
+    /// they are scaled into the session's unchanged frame, as the first ones were. The receiver sees the same stream
+    /// and size.
+    fn new_input(&mut self, size: (u32, u32)) -> Result<(), String>;
 }
 
 /// Microseconds on one monotonic clock: QueryPerformanceCounter on Windows, the same clock DXGI stamps flips with.
@@ -74,7 +81,8 @@ pub struct Counts {
 /// How long to wait before opening the capture again after a reinit, so a mode change can settle.
 const REOPEN_PAUSE: Duration = Duration::from_millis(200);
 
-/// Runs until `signals.stop`, a fatal error, or the capture changing size (the encoder would need a new session).
+/// Runs until `signals.stop`, a fatal error, or what is shown going away (`CaptureError::Ended`). A capture that
+/// comes back at another size (the resolution changed) goes on in the same stream, from an IDR.
 /// `send` gets each access unit with its capture time and its host latency (capture to encoded) in 0.1 ms.
 pub fn pump<C, E>(
     mut open: impl FnMut() -> Result<C, String>,
@@ -89,7 +97,7 @@ where
     E: Encoder<Frame = C::Frame>,
 {
     let mut cap = open()?;
-    let size = cap.size();
+    let mut size = cap.size();
     let mut pacer = Pacer::new(fps);
     let repeat = repeat_after(fps);
     let mut last: Option<C::Frame> = None;
@@ -124,18 +132,25 @@ where
                 std::thread::sleep(REOPEN_PAUSE);
                 cap = open()?;
                 if cap.size() != size {
-                    return Err(format!(
-                        "the screen is now {}x{}, was {}x{}",
+                    eprintln!(
+                        "[luch-win] the screen is now {}x{}, was {}x{}: fitted into the same stream",
                         cap.size().0,
                         cap.size().1,
                         size.0,
                         size.1
-                    ));
+                    );
+                    size = cap.size();
                 }
+                // A new capture has new textures: the encoder lets go of what it kept of the old ones.
+                enc.new_input(size)?;
                 counts.reopened += 1;
                 last = None;
                 idr = true;
                 continue;
+            }
+            Err(CaptureError::Ended(why)) => {
+                eprintln!("[luch-win] the session ends: {why}");
+                break;
             }
             Err(CaptureError::Fatal(e)) => return Err(e),
         };
@@ -170,6 +185,7 @@ mod tests {
         Timeout,
         Reinit,
         Resize,
+        Closed,
         Fatal,
     }
 
@@ -208,6 +224,7 @@ mod tests {
                     self.mode.set((1280, 720));
                     Err(CaptureError::Reinit("mode change".into()))
                 }
+                Some(Step::Closed) => Err(CaptureError::Ended("the window was closed".into())),
                 Some(Step::Fatal) => Err(CaptureError::Fatal("device removed".into())),
                 None => {
                     self.signals.stop.store(true, Ordering::Relaxed);
@@ -217,7 +234,9 @@ mod tests {
         }
     }
 
-    struct FakeEncoder;
+    /// The sizes its pictures were said to come at, in order.
+    #[derive(Default)]
+    struct FakeEncoder(Vec<(u32, u32)>);
     impl Encoder for FakeEncoder {
         type Frame = u32;
         fn name(&self) -> &str {
@@ -229,8 +248,14 @@ mod tests {
                 idr,
             })
         }
+        fn new_input(&mut self, size: (u32, u32)) -> Result<(), String> {
+            self.0.push(size);
+            Ok(())
+        }
     }
 
+    /// The capture sizes the encoder was told of, in order.
+    type Sizes = Vec<(u32, u32)>;
     /// Frame id, idr, capture time, host latency.
     type Sent = (u32, bool, u64, u16);
     /// After how many packets to do what to the signals.
@@ -238,6 +263,15 @@ mod tests {
 
     /// What was sent, and how often the capture was opened.
     fn run(steps: Vec<Step>, mid: Midway) -> (Result<Counts, String>, Vec<Sent>, usize) {
+        let (r, sent, opened, _) = run_sized(steps, mid);
+        (r, sent, opened)
+    }
+
+    /// `run`, with the sizes the encoder was told of.
+    fn run_sized(
+        steps: Vec<Step>,
+        mid: Midway,
+    ) -> (Result<Counts, String>, Vec<Sent>, usize, Sizes) {
         let clock = FakeClock::default();
         let signals = Rc::new(Signals::default());
         let steps = Rc::new(std::cell::RefCell::new(VecDeque::from(steps)));
@@ -260,27 +294,21 @@ mod tests {
             })
         };
         let mut sent = Vec::new();
-        let r = pump(
-            open,
-            &mut FakeEncoder,
-            &clock,
-            60,
-            &signals,
-            |p, at, host| {
-                sent.push((
-                    u32::from_be_bytes(p.data[..4].try_into().unwrap()),
-                    p.idr,
-                    at,
-                    host,
-                ));
-                if let Some((n, f)) = mid {
-                    if sent.len() == n {
-                        f(&signals);
-                    }
+        let mut enc = FakeEncoder::default();
+        let r = pump(open, &mut enc, &clock, 60, &signals, |p, at, host| {
+            sent.push((
+                u32::from_be_bytes(p.data[..4].try_into().unwrap()),
+                p.idr,
+                at,
+                host,
+            ));
+            if let Some((n, f)) = mid {
+                if sent.len() == n {
+                    f(&signals);
                 }
-            },
-        );
-        (r, sent, opened.get())
+            }
+        });
+        (r, sent, opened.get(), enc.0)
     }
 
     #[test]
@@ -333,9 +361,14 @@ mod tests {
             Step::Timeout, // nothing to repeat: the old picture is from the old capture
             Step::Frame(3, 600_000),
         ];
-        let (r, sent, opened) = run(steps, None);
+        let (r, sent, opened, sizes) = run_sized(steps, None);
         assert_eq!(opened, 2);
         assert_eq!(r.unwrap().reopened, 1);
+        assert_eq!(
+            sizes,
+            [(1920, 1080)],
+            "the encoder starts again from the new capture"
+        );
         assert_eq!(
             sent.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
             vec![(1, true), (2, false), (3, true)]
@@ -343,10 +376,29 @@ mod tests {
     }
 
     #[test]
-    fn a_new_screen_size_ends_the_session() {
-        let (r, _, opened) = run(vec![Step::Frame(1, 0), Step::Resize], None);
-        assert_eq!(r.unwrap_err(), "the screen is now 1280x720, was 1920x1080");
+    fn a_new_screen_size_goes_on_in_the_same_stream_from_an_idr() {
+        let steps = vec![
+            Step::Frame(1, 0),
+            Step::Frame(2, 16_667),
+            Step::Resize,
+            Step::Frame(3, 600_000),
+            Step::Frame(4, 616_667),
+        ];
+        let (r, sent, opened, sizes) = run_sized(steps, None);
+        assert_eq!(r.unwrap().reopened, 1);
         assert_eq!(opened, 2);
+        assert_eq!(sizes, [(1280, 720)], "the encoder takes the new size");
+        assert_eq!(
+            sent.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
+            vec![(1, true), (2, false), (3, true), (4, false)]
+        );
+    }
+
+    #[test]
+    fn a_closed_window_ends_the_session_as_a_stop() {
+        let (r, sent, _) = run(vec![Step::Frame(1, 0), Step::Closed], None);
+        assert_eq!(r.unwrap().encoded, 1);
+        assert_eq!(sent.len(), 1);
     }
 
     #[test]

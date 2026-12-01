@@ -394,7 +394,7 @@ impl Capture for Wgc {
             // SAFETY: a plain check of a handle.
             let gone = !unsafe { IsWindow(Some(HWND(self.hwnd as *mut _))) }.as_bool();
             if gone || self.closed.load(Ordering::Relaxed) {
-                return Err(CaptureError::Fatal("the window was closed".into()));
+                return Err(CaptureError::Ended("the window was closed".into()));
             }
             if let Some(f) = self.newest() {
                 break f;

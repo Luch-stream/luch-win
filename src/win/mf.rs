@@ -24,6 +24,11 @@ pub struct MfEncoder {
     events: IMFMediaEventGenerator,
     codec: ICodecAPI,
     conv: Converter,
+    /// What a new converter is made with: the device, and the session's frame and rate.
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    size: (u32, u32),
+    fps: u32,
     /// METransformNeedInput events not answered yet.
     credits: u32,
     frame: i64,
@@ -233,6 +238,10 @@ impl MfEncoder {
                 events,
                 codec,
                 conv,
+                dev: dev.clone(),
+                ctx: ctx.clone(),
+                size: (s.width, s.height),
+                fps: s.fps,
                 credits: 0,
                 frame: 0,
                 frame_100ns: 10_000_000 / s.fps.max(1) as i64,
@@ -282,6 +291,13 @@ impl Encoder for MfEncoder {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn new_input(&mut self, size: (u32, u32)) -> Result<(), String> {
+        // Drawn over the whole frame, as at the start; the old capture's input views (and textures) let go.
+        self.conv = Converter::new(&self.dev, &self.ctx, size, self.size, self.fps)
+            .map_err(|e| format!("video processor for {}x{}: {e}", size.0, size.1))?;
+        Ok(())
     }
 
     fn encode(&mut self, frame: &ID3D11Texture2D, idr: bool) -> Result<Packet, String> {
