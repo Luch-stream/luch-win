@@ -125,7 +125,10 @@ Section "!$(SecApp)" SecMain
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   SetShellVarContext all
-  CreateShortcut "$SMPROGRAMS\Luch.lnk" "$INSTDIR\luch-win.exe"
+  ; The icon named, and Explorer told that icons changed: a shortcut made over one of a luch-win.exe without an icon
+  ; (0.5.0 and before) keeps the plain one Explorer cached for it otherwise.
+  CreateShortcut "$SMPROGRAMS\Luch.lnk" "$INSTDIR\luch-win.exe" "" "$INSTDIR\luch-win.exe" 0
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)' ; SHCNE_ASSOCCHANGED
 
   ; Finding TVs listens for their mDNS answers, receiving and showing files take connections from them: allowed
   ; here once, so Windows never asks. Every network type: a home network Windows calls Public (Windows 11 names a new
