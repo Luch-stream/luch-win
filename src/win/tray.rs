@@ -710,15 +710,98 @@ fn set_autostart(on: bool) {
 
 // ---- the icon -------------------------------------------------------------------------------------------------
 
-/// Luch's mark, drawn at `size` pixels: a dot with a wave on each side, light for the dark taskbar, amber while
-/// showing.
+/// How the taskbar looks, for the icon's colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taskbar {
+    Dark,
+    /// Windows' light mode for the taskbar (SystemUsesLightTheme).
+    Light,
+    /// A high-contrast theme: the icon in its text colour (0x00BBGGRR, as GetSysColor gives it).
+    Contrast(u32),
+}
+
+fn taskbar() -> Taskbar {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a HIGHCONTRASTW of ours, its size given.
+    let on = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+        && hc.dwFlags.0 & HCF_HIGHCONTRASTON.0 != 0;
+    if on {
+        // SAFETY: no pointers.
+        let c = unsafe {
+            windows::Win32::Graphics::Gdi::GetSysColor(
+                windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT,
+            )
+        };
+        return Taskbar::Contrast(c);
+    }
+    let mut v = 0u32;
+    let mut size = 4u32;
+    // SAFETY: a DWORD read into `v`, `size` its length in bytes.
+    let light = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            windows::Win32::System::Registry::RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+        && v != 0;
+    // Missing (Windows 10 before 1903): the taskbar is dark.
+    if light {
+        Taskbar::Light
+    } else {
+        Taskbar::Dark
+    }
+}
+
+/// The mark's colour: light on a dark taskbar, near black on a light one, amber while showing (a darker amber on a
+/// light taskbar, where the bright one fades), the theme's text colour in high contrast.
+fn mark_color(bar: Taskbar, active: bool) -> (u32, u32, u32) {
+    match (bar, active) {
+        (Taskbar::Contrast(c), _) => (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF),
+        (Taskbar::Dark, false) => (0xF2, 0xF2, 0xF2),
+        (Taskbar::Dark, true) => (0xFF, 0xB0, 0x20),
+        (Taskbar::Light, false) => (0x1C, 0x1C, 0x1C),
+        (Taskbar::Light, true) => (0xB8, 0x62, 0x00),
+    }
+}
+
+/// The notification area's icon size in pixels at the primary monitor's DPI now (the taskbar is there); the
+/// system DPI Windows started with can be stale after the scale was changed.
+fn tray_icon_size() -> i32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
+    let (mut x, mut y) = (0u32, 0u32);
+    // SAFETY: the primary monitor's handle and two out-values of ours.
+    unsafe {
+        let m = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() && x > 0 {
+            return GetSystemMetricsForDpi(SM_CXSMICON, x);
+        }
+        GetSystemMetrics(SM_CXSMICON)
+    }
+}
+
+/// Luch's mark, drawn at `size` pixels: a dot with a wave on each side, in the colour `mark_color` gives.
 fn icon(size: i32, active: bool) -> HICON {
     let n = size.max(16) as usize;
-    let (r, g, b) = if active {
-        (0xFF, 0xB0, 0x20)
-    } else {
-        (0xF2, 0xF2, 0xF2)
-    };
+    let (r, g, b) = mark_color(taskbar(), active);
     let mut px = vec![0u32; n * n];
     let c = (n as f32 - 1.0) / 2.0;
     let unit = n as f32 / 2.0;
@@ -806,8 +889,7 @@ fn show_icon(add: bool) {
         Some(m) => format!("Luch: {} {}", w.showing_on, m.name),
         None => "Luch".into(),
     };
-    // SAFETY: GetSystemMetrics has no pointers.
-    let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let size = tray_icon_size();
     let mut d = base_data();
     d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     d.uCallbackMessage = WM_TRAY;
@@ -2522,6 +2604,13 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 update_clicked();
             }
             LRESULT(0)
+        }
+        // Light or dark taskbar, high contrast, a new scale: the icon drawn again to suit (ImmersiveColorSet is the
+        // theme's; any change is cheap to follow).
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_THEMECHANGED => {
+            show_icon(false);
+            // SAFETY: the default handling.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_NOTE => {
             show_icon(false);
