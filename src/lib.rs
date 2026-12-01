@@ -6,6 +6,10 @@
 //! settings, casting files and what Explorer's menu is made of) build and are tested on Linux too; `win` holds the
 //! Windows API calls.
 
+// Every thread_local here has a const initializer already; clippy 1.96 checking x86_64-pc-windows-gnu still asks
+// for one on each of them (it does not on Linux or macOS).
+#![cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
+
 pub mod browser;
 pub mod browser_way;
 pub mod calibrate;
