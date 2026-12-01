@@ -470,7 +470,12 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
                 }
                 match c.fp {
                     Some(fp) => {
-                        if !pair::sender_paired(&srv.cfg.dir, &fp) && !admit(srv, c, rd, &fp)? {
+                        // "pair": the sender has lost its pin of this PC (PROTOCOL.md 3a): asked about and shown a
+                        // code as a new one, its pairing kept until the right code renews it.
+                        let wants_pair = v["pair"] == true;
+                        if (wants_pair || !pair::sender_paired(&srv.cfg.dir, &fp))
+                            && !admit(srv, c, rd, &fp)?
+                        {
                             return Ok(());
                         }
                         c.allowed.store(true, Ordering::Relaxed);
