@@ -186,6 +186,18 @@ pub fn run(
     let mut playing: Vec<Playing> = Vec::new();
     // The members' answers to a calibration's probes, from their channels' readers.
     let inbox = Arc::new(crate::calibrate::Inbox::default());
+    // One sound for all, as one picture: the format every member with sound plays (sound_format.rs), in the
+    // first one's order unless the person chose one; a member that plays none of it goes without sound.
+    let sound_codec = crate::sound_format::agree(
+        o.sound_format,
+        &chans
+            .iter()
+            .filter(|(m, _)| m.role.audio())
+            .map(|(_, ch)| crate::sound_format::plays(&ch.welcome))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or(crate::sound_format::OPUS);
+    let sound_block = crate::sound_format::start_block(sound_codec);
     for (m, mut ch) in chans {
         // The TV's own name, rather than the address a command line gave.
         let tv = ch.welcome["name"]
@@ -193,9 +205,18 @@ pub fn run(
             .unwrap_or(&m.target.name)
             .to_string();
         let capable = sync::capable(&ch.welcome);
+        let sounds =
+            m.role.audio() && crate::sound_format::plays(&ch.welcome).contains(&sound_codec);
+        if m.role.audio() && !sounds {
+            if !m.role.video() {
+                eprintln!("[luch-win] left out of the group: {tv}: plays no {sound_codec}");
+                continue;
+            }
+            eprintln!("[luch-win] group: {tv} plays no {sound_codec}: no sound for it");
+        }
         let mut start = control::start(
             video.as_ref().filter(|_| m.role.video()),
-            m.role.audio().then(sound::start_block).as_ref(),
+            sounds.then_some(&sound_block),
         );
         start["group"] =
             sync::group_block(&gid, timeline, m.role.wire(), mode, sync::TOLERANCE_MS, 0.0);
@@ -237,7 +258,7 @@ pub fn run(
                 .in_group(delay(&dv));
             video_sinks.lock().unwrap().push((member_id.clone(), tx));
         }
-        if m.role.audio() && ready.audio_port > 0 {
+        if sounds && ready.audio_port > 0 {
             let s = open(ready.audio_port)?;
             if let Some(q) = &qos {
                 q.add(&s, true);
@@ -311,6 +332,7 @@ pub fn run(
         None
     } else {
         match sound::send_many(
+            sound_codec,
             audio_sinks.clone(),
             None,
             base,

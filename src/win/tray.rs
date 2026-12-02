@@ -61,6 +61,8 @@ const ID_AUTO_REPORTS: usize = 21;
 const ID_UPDATE: usize = 22;
 const ID_UPDATE_CHECK: usize = 23;
 const ID_UPDATE_AUTO: usize = 24;
+/// Receive on This PC asks senders for the sound uncompressed (PCM before Opus in its welcome).
+const ID_RECEIVE_PCM: usize = 25;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -80,6 +82,8 @@ const ID_CODEC: usize = 200;
 /// The quality preset, ID_QUALITY + its index in PRESETS; the bitrate, ID_BITRATE + its index in BITRATES.
 const ID_QUALITY: usize = 300;
 const ID_BITRATE: usize = 400;
+/// The sound's format, ID_SOUND_FORMAT + its index in sound_format::Choice::ALL.
+const ID_SOUND_FORMAT: usize = 450;
 const CODECS: [&str; 4] = ["", "avc", "hevc", "av1"];
 const ID_TV: usize = 1000;
 /// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
@@ -144,6 +148,10 @@ struct Words {
     /// Auto, Low, Balanced, High, Max (as PRESETS).
     presets: [&'static str; 5],
     bitrate: &'static str,
+    sound_format: &'static str,
+    /// Automatic, Opus, PCM (as sound_format::Choice::ALL).
+    sound_formats: [&'static str; 3],
+    receive_pcm: &'static str,
     turned_off: &'static str,
     volume: &'static str,
     muted: &'static str,
@@ -234,6 +242,9 @@ const EN: Words = Words {
         "Max · 4K",
     ],
     bitrate: "Bitrate",
+    sound_format: "Sound Format",
+    sound_formats: ["Automatic", "Opus", "PCM (Uncompressed)"],
+    receive_pcm: "Receive Sound Uncompressed (PCM)",
     turned_off: "Turned off",
     volume: "Volume",
     muted: ", muted",
@@ -346,6 +357,9 @@ const RU: Words = Words {
         "Максимум · 4K",
     ],
     bitrate: "Битрейт",
+    sound_format: "Формат звука",
+    sound_formats: ["Автоматически", "Opus", "PCM (без сжатия)"],
+    receive_pcm: "Принимать звук без сжатия (PCM)",
     turned_off: "Выключен",
     volume: "Громкость",
     muted: ", без звука",
@@ -451,6 +465,10 @@ struct Shared {
     no_sound: bool,
     /// This PC as a receiver too (receive.rs), while the tray runs.
     receive: bool,
+    /// The receiver asks for PCM before Opus.
+    receive_pcm: bool,
+    /// The sound's format for the next session (sound_format.rs).
+    sound_format: crate::sound_format::Choice,
     /// The web receiver (web.rs) while the tray runs.
     web: bool,
     /// Which monitor (`--output`) and codec ("", "avc", "hevc", "av1") the next session takes.
@@ -499,6 +517,8 @@ impl Default for Shared {
             allow_input: false,
             last: None,
             receive: false,
+            receive_pcm: false,
+            sound_format: Default::default(),
             web: false,
             group_here: false,
             auto_update: true,
@@ -585,6 +605,11 @@ fn load_settings() {
     s.at_start = v["mirror_at_start"].as_bool().unwrap_or(false);
     s.allow_input = v["allow_input"].as_bool().unwrap_or(false);
     s.receive = v["receive"].as_bool().unwrap_or(false);
+    s.receive_pcm = v["receive_pcm"].as_bool().unwrap_or(false);
+    s.sound_format = v["sound_format"]
+        .as_str()
+        .and_then(crate::sound_format::Choice::parse)
+        .unwrap_or_default();
     s.web = v["web_receiver"].as_bool().unwrap_or(false);
     s.group_here = v["group_here"].as_bool().unwrap_or(false);
     s.auto_update = v["auto_update"].as_bool().unwrap_or(true);
@@ -614,6 +639,8 @@ fn save_settings() {
             "mirror_at_start": s.at_start,
             "allow_input": s.allow_input,
             "receive": s.receive,
+            "receive_pcm": s.receive_pcm,
+            "sound_format": s.sound_format.short(),
             "web_receiver": s.web,
             "group_here": s.group_here,
             "auto_update": s.auto_update,
@@ -1170,6 +1197,7 @@ fn session_options(tv: &Tv, window: Option<isize>) -> Options {
         tls_port: tv.tls_port,
         guest: false,
         sound: !s.no_sound,
+        sound_format: s.sound_format,
         // the session's signals carry it, and follow the menu during the session
         input: false,
         window: window.map(|h| h.to_string()),
@@ -1497,6 +1525,22 @@ fn show_menu() {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.bitrate));
         }
         add(menu, ID_SOUND, w.sound, sound, true);
+        let format = shared().lock().unwrap().sound_format;
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (c, label)) in crate::sound_format::Choice::ALL
+                .iter()
+                .zip(w.sound_formats)
+                .enumerate()
+            {
+                add(sub, ID_SOUND_FORMAT + i, label, *c == format, true);
+            }
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                sub.0 as usize,
+                &HSTRING::from(w.sound_format),
+            );
+        }
         let at_start = shared().lock().unwrap().at_start;
         add(menu, ID_AT_START, w.at_start, at_start, true);
         let allow_input = shared().lock().unwrap().allow_input;
@@ -1507,6 +1551,13 @@ fn show_menu() {
             ID_RECEIVE,
             w.receive,
             shared().lock().unwrap().receive,
+            true,
+        );
+        add(
+            menu,
+            ID_RECEIVE_PCM,
+            w.receive_pcm,
+            shared().lock().unwrap().receive_pcm,
             true,
         );
         let web_browsers = web_menu(menu);
@@ -1984,6 +2035,11 @@ fn run_command(
             shared().lock().unwrap().quality = PRESETS[id - ID_QUALITY];
             save_settings();
         }
+        id if (ID_SOUND_FORMAT..ID_SOUND_FORMAT + 3).contains(&id) => {
+            shared().lock().unwrap().sound_format =
+                crate::sound_format::Choice::ALL[id - ID_SOUND_FORMAT];
+            save_settings();
+        }
         id if (ID_BITRATE..ID_BITRATE + BITRATES.len()).contains(&id) => {
             shared().lock().unwrap().kbps = BITRATES[id - ID_BITRATE];
             save_settings();
@@ -2020,6 +2076,21 @@ fn run_command(
             };
             save_settings();
             std::thread::spawn(move || set_receiving(on));
+        }
+        ID_RECEIVE_PCM => {
+            let on = {
+                let mut s = shared().lock().unwrap();
+                s.receive_pcm = !s.receive_pcm;
+                s.receive
+            };
+            save_settings();
+            // A running receiver starts again: its welcome lists the formats in the new order.
+            if on {
+                std::thread::spawn(|| {
+                    set_receiving(false);
+                    set_receiving(true);
+                });
+            }
         }
         ID_WEB => {
             let on = {
@@ -2146,6 +2217,7 @@ fn set_receiving(on: bool) {
         (true, false) => {
             let o = super::receive::Options {
                 announce: true,
+                prefer_pcm: shared().lock().unwrap().receive_pcm,
                 ..Default::default()
             };
             match super::receive::start(&o, Box::new(|who, what| note(who, what, false))) {
