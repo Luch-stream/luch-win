@@ -261,6 +261,52 @@ fn send(outs: &[Out], geo: &Geometry, pen: Option<&PenDevice>) {
     flush(&mut batch);
 }
 
+/// What a session shows, for where the TV's input goes: it is looked at again while the session runs, so a new
+/// resolution, a monitor moved in the layout or a window moved or resized is followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// An HMONITOR.
+    Monitor(isize),
+    /// The window shown alone.
+    Window(isize),
+}
+
+impl Shown {
+    /// Where it is on the virtual desktop now.
+    pub fn geometry(self) -> Option<Geometry> {
+        let r = match self {
+            Shown::Monitor(m) => {
+                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: a monitor handle and a MONITORINFO of ours with its size set.
+                unsafe { GetMonitorInfoW(HMONITOR(m as *mut _), &mut mi) }
+                    .as_bool()
+                    .then_some(mi.rcMonitor)?
+            }
+            Shown::Window(h) => super::wgc::bounds(windows::Win32::Foundation::HWND(h as *mut _))?,
+        };
+        (r.right > r.left && r.bottom > r.top).then_some(Geometry {
+            left: r.left,
+            top: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        })
+    }
+}
+
+/// The shown area's size as the grant says it (`area`), width << 32 | height: shared by the control channel's
+/// thread (which answers `input_request`) and the input thread (which follows a new size).
+pub fn pack_area(g: &Geometry) -> u64 {
+    ((g.width.max(0) as u64) << 32) | g.height.max(0) as u64
+}
+
+pub fn unpack_area(a: u64) -> (u32, u32) {
+    ((a >> 32) as u32, a as u32)
+}
+
 /// One session's input: the thread reading the video socket, and whether control is granted now.
 pub struct Link {
     pub token: u64,
@@ -269,25 +315,40 @@ pub struct Link {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// What the session and its control channel share about the TV's input.
+pub struct Shared {
+    /// The token every datagram carries.
+    pub token: u64,
+    /// Control granted now; the control channel's thread sets it too when it answers `input_request`.
+    pub granted: Arc<AtomicBool>,
+    /// The session's media key when the TV seals its input (`input::wants_sealed`): then only sealed datagrams count.
+    pub sealed: Option<Vec<u8>>,
+    /// The shown area's size for the grant (`pack_area`), followed when it changes.
+    pub area: Arc<std::sync::atomic::AtomicU64>,
+}
+
 impl Link {
     /// Reads input off (a clone of) the video socket. Every 100 ms it follows `signals.allow_input` (the person's
     /// switch in the menu): granted when it is on, taken back (`grant: off`) when it goes off, told to the TV over
-    /// `ctl`. `granted` is shared with the control channel's thread, which answers `input_request` (`answer`).
-    /// `sealed`: the session's media key when the TV seals its input (`input::wants_sealed`): then only sealed
-    /// datagrams count.
+    /// `ctl`. `geo` is where `shown` was at the start; it is followed from there.
     pub fn start(
         sock: UdpSocket,
         geo: Geometry,
+        shown: Shown,
         signals: Arc<crate::pipeline::Signals>,
         ctl: Stream,
-        token: u64,
-        granted: Arc<AtomicBool>,
-        sealed: Option<Vec<u8>>,
+        shared: Shared,
     ) -> std::io::Result<Link> {
+        let Shared {
+            token,
+            granted,
+            sealed,
+            area,
+        } = shared;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let area = (geo.width.max(0) as u32, geo.height.max(0) as u32);
         let (g, s) = (granted.clone(), stop.clone());
+        let mut geo = geo;
         let thread = std::thread::Builder::new()
             .name("luch-input".into())
             .spawn(move || {
@@ -337,6 +398,19 @@ impl Link {
                     }
                     if tick.elapsed() >= Duration::from_millis(100) {
                         tick = Instant::now();
+                        // A new resolution or place: positions go there from now on, and the TV hears the size.
+                        if let Some(now) = shown.geometry().filter(|n| *n != geo) {
+                            eprintln!("[luch-win] the TV's input goes to {now:?} now");
+                            geo = now;
+                            inj.geometry = Some(now);
+                            area.store(pack_area(&now), Ordering::Relaxed);
+                            if g.load(Ordering::Relaxed) {
+                                let a = unpack_area(pack_area(&now));
+                                let _ =
+                                    ctl.write_line(&input::grant(token, a, pen_ok, key.is_some()));
+                            }
+                        }
+                        let area = unpack_area(area.load(Ordering::Relaxed));
                         let (want, have) = (
                             signals.allow_input.load(Ordering::Relaxed),
                             g.load(Ordering::Relaxed),

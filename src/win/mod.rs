@@ -456,6 +456,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     // Its input sealed under the session's key when the TV can (PROTOCOL.md 4i, version 1): keys typed there never
     // cross the network readable.
     let sealed_input = crate::input::wants_sealed(&ch.welcome, ready.key.as_deref());
+    // The shown area's size for the grant, followed by the input thread when it changes.
+    let area_now = Arc::new(std::sync::atomic::AtomicU64::new(
+        tv_input.as_ref().map_or(0, input::pack_area),
+    ));
     let (token, granted) = (
         input::token(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -464,7 +468,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let local = ch.local_ip().ok();
     let answer = {
         let (w, sig, granted) = (ch.writer(), signals.clone(), granted.clone());
-        let area = tv_input.map_or((0, 0), |g| (g.width.max(0) as u32, g.height.max(0) as u32));
+        let area = area_now.clone();
         let model = ch.welcome["model"].as_str().unwrap_or(&tv).to_string();
         move |v: &serde_json::Value| match v["t"].as_str() {
             Some("reports") => {
@@ -483,9 +487,14 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                 }
             }
             Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
-            Some("input_request") if tv_input.is_some() => {
-                input::answer(&w, &sig, token, area, sealed_input, &granted)
-            }
+            Some("input_request") if tv_input.is_some() => input::answer(
+                &w,
+                &sig,
+                token,
+                input::unpack_area(area.load(std::sync::atomic::Ordering::Relaxed)),
+                sealed_input,
+                &granted,
+            ),
             Some("input_request") => {
                 let _ = w.write_line(&crate::input::refuse());
             }
@@ -515,11 +524,15 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         (Some(g), Ok(rx)) => input::Link::start(
             rx,
             g,
+            pic.shown(),
             signals.clone(),
             ctl.clone(),
-            token,
-            granted.clone(),
-            ready.key.clone().filter(|_| sealed_input),
+            input::Shared {
+                token,
+                granted: granted.clone(),
+                sealed: ready.key.clone().filter(|_| sealed_input),
+                area: area_now.clone(),
+            },
         )
         .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
         .ok(),
@@ -680,6 +693,17 @@ impl Picture {
             window,
             geo,
         })
+    }
+
+    /// What is shown, for following where it is (win/input.rs).
+    pub fn shown(&self) -> input::Shown {
+        match self.window {
+            Some(h) => input::Shown::Window(h),
+            // SAFETY: a COM call on a valid output; the description is an owned value.
+            None => input::Shown::Monitor(
+                unsafe { self.output.GetDesc() }.map_or(0, |d| d.Monitor.0 as isize),
+            ),
+        }
     }
 
     pub fn open(&self) -> Result<Source, String> {
