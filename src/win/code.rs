@@ -20,6 +20,9 @@ const ID_EDIT: i32 = 100;
 const EN_CHANGE: usize = 0x0300;
 
 struct Words {
+    allow_first: &'static str,
+    allow_only: &'static str,
+    the_tv: &'static str,
     title: &'static str,
     prompt: &'static str,
     hint: &'static str,
@@ -27,6 +30,9 @@ struct Words {
 }
 
 const EN: Words = Words {
+    allow_first: "asks its person first: press Allow on the TV, then type here the code it shows.",
+    allow_only: "asks its person: press Allow on the TV.",
+    the_tv: "The TV",
     title: "Pair with",
     prompt: "Type the 6-digit code the TV shows:",
     hint: "The code is in a corner of the TV's screen (or in its notifications); the TV may ask Allow first. OK \
@@ -35,6 +41,9 @@ const EN: Words = Words {
 };
 
 const RU: Words = Words {
+    allow_first: "сначала спрашивает на своём экране: нажмите «Разрешить» на ТВ, затем введите здесь код, который он покажет.",
+    allow_only: "спрашивает на своём экране: нажмите «Разрешить» на ТВ.",
+    the_tv: "ТВ",
     title: "Сопряжение с",
     prompt: "Введите 6-значный код с экрана ТВ:",
     hint: "Код — в углу экрана ТВ (или в его уведомлениях); сначала ТВ может спросить «Разрешить». OK загорится, \
@@ -145,15 +154,43 @@ fn font(px: i32, weight: i32) -> HFONT {
     }
 }
 
-/// The code `tv` shows, as typed: six digits (spaces or a dash between them allowed); None when the person gave up.
-pub fn ask_code(tv: &str) -> Option<String> {
+/// The code `tv` shows, as typed: six digits (spaces or a dash between them allowed); None when the person gave up,
+/// or once `gone()` says the TV stopped waiting (the window closes by itself).
+pub fn ask_code(tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
     let w = words();
-    ask(&format!("{} {tv}", w.title), w.prompt, Some(w.hint), 9, "")
+    ask(
+        &format!("{} {tv}", w.title),
+        w.prompt,
+        Some(w.hint),
+        9,
+        "",
+        gone,
+    )
 }
 
 /// One line typed (an address, a link), `initial` in it to begin with; None on Cancel.
 pub fn ask_line(title: &str, prompt: &str, limit: usize, initial: &str) -> Option<String> {
-    ask(title, prompt, None, limit, initial)
+    ask(title, prompt, None, limit, initial, &|| false)
+}
+
+/// A notice on this PC that `tv` (empty: "the TV") asks its own person to Allow, and, `then_code`, that a code to
+/// type here comes after; taken down when dropped.
+pub fn allow_notice(tv: &str, then_code: bool) -> super::prompt::Asked {
+    let w = words();
+    let tv = if tv.is_empty() { w.the_tv } else { tv };
+    super::prompt::ask(
+        "Luch",
+        &format!(
+            "{tv} {}",
+            if then_code {
+                w.allow_first
+            } else {
+                w.allow_only
+            }
+        ),
+        None,
+        vec![("OK".into(), crate::receiver::Answer::Dismissed)],
+    )
 }
 
 /// The window: `prompt` over the edit box, OK and Cancel beside it; `hint` (a code's: digits only, large, OK only
@@ -164,6 +201,7 @@ fn ask(
     hint: Option<&str>,
     limit: usize,
     initial: &str,
+    gone: &dyn Fn() -> bool,
 ) -> Option<String> {
     let w = words();
     let code = hint.is_some();
@@ -277,8 +315,16 @@ fn ask(
         let _ = EnableWindow(ok, acceptable(initial, code));
         let _ = SetForegroundWindow(win);
         let _ = SetFocus(Some(edit));
+        // Four times a second: has the TV stopped waiting? Then the question goes.
+        let _ = SetTimer(Some(win), 1, 250, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_TIMER && msg.hwnd == win {
+                if gone() {
+                    let _ = DestroyWindow(win);
+                }
+                continue;
+            }
             if !IsDialogMessageW(win, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -290,13 +336,22 @@ fn ask(
     }
 }
 
-/// Pairing where there is no tray to tell things in (Explorer's Show on TV, the browser extension's host): the code
-/// in this window. What the TV asks its person first is on the TV itself.
-pub struct WindowUi;
+/// Pairing where there is no tray to tell things in (Explorer's Show on TV, the browser extension's host): a notice
+/// while the TV asks Allow first, then the code in this window.
+#[derive(Default)]
+pub struct WindowUi {
+    notice: Option<super::prompt::Asked>,
+}
 
 impl crate::control::PairUi for WindowUi {
-    fn asking_on_tv(&mut self, _tv: &str) {}
-    fn code(&mut self, tv: &str) -> Option<String> {
-        ask_code(tv)
+    fn asking_on_tv(&mut self, tv: &str) {
+        self.notice = Some(allow_notice(tv, true));
+    }
+    fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
+        self.notice = None;
+        ask_code(tv, gone)
+    }
+    fn paired(&mut self, _tv: &str) {
+        self.notice = None;
     }
 }

@@ -18,7 +18,7 @@ impl PairUi for Console {
     fn asking_on_tv(&mut self, tv: &str) {
         eprintln!("[replay] {tv} asks its person");
     }
-    fn code(&mut self, tv: &str) -> Option<String> {
+    fn code(&mut self, tv: &str, _: &dyn Fn() -> bool) -> Option<String> {
         eprintln!("[replay] {tv} shows a code: type it and Enter");
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).ok()?;

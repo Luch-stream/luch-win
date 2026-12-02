@@ -1017,8 +1017,8 @@ impl crate::control::PairUi for TrayUi {
     fn asking_on_tv(&mut self, tv: &str) {
         note(tv, words().allow, false);
     }
-    fn code(&mut self, tv: &str) -> Option<String> {
-        super::code::ask_code(tv)
+    fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
+        super::code::ask_code(tv, gone)
     }
     fn paired(&mut self, tv: &str) {
         note(tv, words().paired, false);

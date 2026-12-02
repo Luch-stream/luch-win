@@ -114,6 +114,24 @@ impl Stream {
         }
     }
 
+    /// Whether the other side sent something or closed within `slice`, nothing of it taken (another reader gets it).
+    pub(crate) fn heard(&self, slice: Duration) -> bool {
+        let s: &TcpStream = match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(_, peek) => peek,
+        };
+        if s.set_read_timeout(Some(slice)).is_err() {
+            return true;
+        }
+        match s.peek(&mut [0u8; 1]) {
+            Ok(_) => true,
+            Err(e) => !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        }
+    }
+
     /// Ends the connection for both directions: a reader blocked on it returns.
     pub fn shutdown(&self) {
         let _ = match self {
@@ -220,8 +238,9 @@ fn bad(what: String) -> io::Error {
 pub trait PairUi {
     /// The TV is asking its person: Allow (while it shows something), or for this PC's connection without pairing.
     fn asking_on_tv(&mut self, tv: &str);
-    /// The code the TV shows, as typed here; None when the person gave up.
-    fn code(&mut self, tv: &str) -> Option<String>;
+    /// The code the TV shows, as typed here; None when the person gave up, or once `gone()` says the TV stopped
+    /// waiting for it (it refused, timed out, or closed the connection): a window asking for it then closes.
+    fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String>;
     fn paired(&mut self, _tv: &str) {}
 }
 
@@ -230,7 +249,7 @@ pub struct Nobody;
 
 impl PairUi for Nobody {
     fn asking_on_tv(&mut self, _: &str) {}
-    fn code(&mut self, _: &str) -> Option<String> {
+    fn code(&mut self, _: &str, _: &dyn Fn() -> bool) -> Option<String> {
         None
     }
 }
@@ -242,7 +261,7 @@ impl PairUi for ConsoleUi {
     fn asking_on_tv(&mut self, tv: &str) {
         eprintln!("[luch-win] {tv} asks its person: allow this PC on the TV");
     }
-    fn code(&mut self, tv: &str) -> Option<String> {
+    fn code(&mut self, tv: &str, _: &dyn Fn() -> bool) -> Option<String> {
         eprint!(
             "[luch-win] {tv} shows a code of {} digits: type it here and press Enter: ",
             pair::DIGITS
@@ -293,19 +312,61 @@ pub fn not_paired(tv: &str) -> io::Error {
 const CODE_TRIES: usize = 3;
 
 /// The code the TV shows, as the person typed it: asked again when it is not six digits (a window that checks it
-/// lets only six through; a console may not).
-fn typed_code(ui: &mut dyn PairUi, tv: &str) -> io::Result<Vec<u8>> {
+/// lets only six through; a console may not). Meanwhile a thread watches the connection without reading it: once
+/// the TV says something (its refusal) or goes, the question is taken down, and what the TV said is the answer.
+fn typed_code(ui: &mut dyn PairUi, tv: &str, wr: &Stream, rd: &mut Reader) -> io::Result<Vec<u8>> {
+    use std::sync::atomic::AtomicBool;
+    let (gone, stop) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let watch = {
+        let (gone, stop, wr) = (gone.clone(), stop.clone(), wr.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if wr.heard(Duration::from_millis(200)) {
+                    gone.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        })
+    };
+    let is_gone = || gone.load(Ordering::Relaxed);
+    let mut typed = None;
     let mut why = String::new();
     for _ in 0..CODE_TRIES {
-        let typed = ui
-            .code(tv)
-            .ok_or_else(|| bad(pair::explain(&Failed::NoCode, tv)))?;
-        match pair::clean_code(&typed) {
-            Ok(code) => return Ok(code),
-            Err(e) => why = e,
+        match ui.code(tv, &is_gone) {
+            None => {
+                // Cancel: whatever was mistyped before does not matter any more.
+                why.clear();
+                break;
+            }
+            Some(t) => match pair::clean_code(&t) {
+                Ok(code) => {
+                    typed = Some(code);
+                    break;
+                }
+                Err(e) => why = e,
+            },
+        }
+        if is_gone() {
+            break;
         }
     }
-    Err(bad(why))
+    stop.store(true, Ordering::Relaxed);
+    let _ = watch.join();
+    if is_gone() {
+        // The TV's own word on it: a refusal (nobody answered in time, Deny) or the end of the connection.
+        return Err(match rd.next(Some(ANSWER)) {
+            Ok(Some(v)) if v["t"] == "pair_refused" => bad(pair::explain(&pair::refused(&v), tv)),
+            _ => bad(format!("{tv} stopped waiting for the code")),
+        });
+    }
+    match typed {
+        Some(code) => Ok(code),
+        None if why.is_empty() => Err(bad(pair::explain(&Failed::NoCode, tv))),
+        None => Err(bad(why)),
+    }
 }
 
 /// The local address to connect from when the caller names none (PROTOCOL.md 2): set once by the platform, which
@@ -529,7 +590,7 @@ impl Channel {
                 }
                 "pair" if v["step"] == "allow" => ui.asking_on_tv(&t.name),
                 "pair" if v["step"] == "code" => {
-                    let code = typed_code(ui, &t.name)?;
+                    let code = typed_code(ui, &t.name, &wr, &mut rd)?;
                     pair::code_check(
                         &mut Pairing {
                             rd: &mut rd,
@@ -881,7 +942,7 @@ mod tests {
     struct Nobody;
     impl PairUi for Nobody {
         fn asking_on_tv(&mut self, _: &str) {}
-        fn code(&mut self, _: &str) -> Option<String> {
+        fn code(&mut self, _: &str, _: &dyn Fn() -> bool) -> Option<String> {
             None
         }
     }
@@ -890,19 +951,67 @@ mod tests {
     struct Types(Vec<&'static str>);
     impl PairUi for Types {
         fn asking_on_tv(&mut self, _: &str) {}
-        fn code(&mut self, _: &str) -> Option<String> {
+        fn code(&mut self, _: &str, _: &dyn Fn() -> bool) -> Option<String> {
             (!self.0.is_empty()).then(|| self.0.remove(0).to_string())
         }
     }
 
+    /// A connection to a TV that says nothing (its end kept), as the code window sees it.
+    fn quiet_tv() -> (Stream, Reader, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (tv, _) = l.accept().unwrap();
+        let s = Stream::Plain(Arc::new(me));
+        (s.clone(), Reader::new(s), tv)
+    }
+
     #[test]
     fn a_code_of_the_wrong_length_is_asked_for_again() {
+        let (wr, mut rd, _tv) = quiet_tv();
         let mut ui = Types(vec!["12345", "123 456"]);
-        assert_eq!(typed_code(&mut ui, "TV").unwrap(), b"123456");
-        let e = typed_code(&mut Types(vec!["1", "12", "123", "123456"]), "TV").unwrap_err();
+        assert_eq!(typed_code(&mut ui, "TV", &wr, &mut rd).unwrap(), b"123456");
+        let mut ui = Types(vec!["1", "12", "123", "123456"]);
+        let e = typed_code(&mut ui, "TV", &wr, &mut rd).unwrap_err();
         assert!(e.to_string().contains("6 digits"), "{e}");
-        let e = typed_code(&mut Types(vec!["12"]), "TV").unwrap_err();
+        let e = typed_code(&mut Types(vec!["12"]), "TV", &wr, &mut rd).unwrap_err();
         assert!(e.to_string().contains("no code was typed"), "{e}");
+    }
+
+    /// Waits, as a window would, until the TV stops waiting.
+    struct Waits(bool);
+    impl PairUi for Waits {
+        fn asking_on_tv(&mut self, _: &str) {}
+        fn code(&mut self, _: &str, gone: &dyn Fn() -> bool) -> Option<String> {
+            for _ in 0..300 {
+                if gone() {
+                    self.0 = true;
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Some("000000".into())
+        }
+    }
+
+    /// The TV gives up while the code is asked for: the question goes by itself, and the TV's reason is the error.
+    #[test]
+    fn the_code_window_goes_when_the_tv_gives_up() {
+        let (wr, mut rd, mut tv) = quiet_tv();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let refused = json!({"t": "pair_refused", "reason": "timeout"});
+            tv.write_all(control::line(&refused).as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+        });
+        let mut ui = Waits(false);
+        let e = typed_code(&mut ui, "Living Room", &wr, &mut rd).unwrap_err();
+        assert!(ui.0, "the window was told");
+        assert_eq!(e.to_string(), "nobody answered on Living Room in time");
+        // A TV that just goes is said so too.
+        let (wr, mut rd, tv) = quiet_tv();
+        drop(tv);
+        let e = typed_code(&mut Waits(false), "TV", &wr, &mut rd).unwrap_err();
+        assert!(e.to_string().contains("stopped waiting"), "{e}");
     }
 
     /// A TV that answers one command: volume with its new level, sleep with sleeping or an error.

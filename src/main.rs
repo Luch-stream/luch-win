@@ -194,13 +194,23 @@ fn show(c: cli::Cast) -> Result<(), String> {
     let shell = c.shell;
     // Explorer's Show on TV has no console: a TV not paired yet asks for its code in a window.
     #[cfg(windows)]
-    let mut window = luch_win::win::code::WindowUi;
+    let mut window = luch_win::win::code::WindowUi::default();
     let mut console = luch_win::control::ConsoleUi;
     #[cfg(windows)]
     let ui: &mut dyn luch_win::control::PairUi = if shell { &mut window } else { &mut console };
     #[cfg(not(windows))]
     let ui: &mut dyn luch_win::control::PairUi = &mut console;
+    // From Explorer, a notice on this PC while the TV asks its person to Allow.
+    #[cfg(windows)]
+    let mut notice: Option<luch_win::win::prompt::Asked> = None;
     let r = cast::run(c.to, c.from, &files, &id, &host, ui, &mut |s| {
+        #[cfg(windows)]
+        if shell {
+            notice = match s {
+                Step::WaitingForAllow => Some(luch_win::win::code::allow_notice("", false)),
+                Step::Showing(_) => None,
+            };
+        }
         if !shell {
             eprintln!(
                 "{}",

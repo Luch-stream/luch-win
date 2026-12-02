@@ -265,7 +265,7 @@ struct Typist(Arc<Mutex<Option<String>>>, bool);
 
 impl PairUi for Typist {
     fn asking_on_tv(&mut self, _: &str) {}
-    fn code(&mut self, _: &str) -> Option<String> {
+    fn code(&mut self, _: &str, _: &dyn Fn() -> bool) -> Option<String> {
         let mut code = None;
         wait_for(|| {
             code = self.0.lock().unwrap().clone();
