@@ -16,6 +16,7 @@
 | Show on TV from the file manager | ✅ | ✅ | ✅ | Explorer's menu and Send To |
 | Command line | ✅ | ✅ | ✅ | `list`, `mirror`, `cast`, `diag` |
 | The PC's sound on the TV | ✅ | ✅ | ✅ | WASAPI loopback, Opus 5 ms, sealed; silence sent as zeros in 5 ms steps |
+| Sound as raw PCM (no Opus) | ✅ | ✅ | ✅ | tray: Sound Format (Automatic, Opus, PCM); `--sound-format`. 16-bit 48 kHz stereo in 5 ms frames of 960 bytes, no head; Automatic follows the receiver's `hw.audio` (PCM to a receiver without Opus); a group agrees on one. Receive on This PC plays both and lists Opus first, PCM first with Receive Sound Uncompressed (`receive --prefer-pcm`); a lost PCM frame is a 3 ms fade, not a click |
 | Sound only (TV as a speaker) | ✅ | ✅ | ✅ | tray: the TV's submenu; `sound --to IP` |
 | TV volume: louder, quieter, level | ✅ | ✅ | ✅ | tray; `volume up/down/mute/N --to IP` |
 | Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |

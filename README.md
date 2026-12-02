@@ -56,7 +56,9 @@ Started, Luch goes into the notification area.
   address of the LAN when mDNS finds nobody. The portable copy's first start asks the firewall to let Luch hear the
   TVs' answers (*Private networks* is enough); the installed one has its rule already.
 - **A click on a TV shows the screen there**, with the pointer and this PC's sound (*Send This PC's Sound*); the
-  same click, or *Stop Showing*, ends it.
+  same click, or *Stop Showing*, ends it. *Sound Format* sends the sound as Opus or as raw PCM (uncompressed: about
+  1.5 Mbit/s instead of 0.1, no codec in the way); *Automatic* takes what the TV lists first, PCM for a receiver
+  without Opus (the iPad app). A TV that does not play the chosen one gets the other; several TVs agree on one.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
 - **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
@@ -134,7 +136,9 @@ Started, Luch goes into the notification area.
   firewall first. A sender that can be driven (the Mac, luchd, luch-win with *Allow TV to Control*) is driven from
   the window once its person allows it: this PC's keyboard, mouse and gamepads (XInput) go to it, sealed over a
   paired connection; the title says so, **Right Ctrl** takes the control back here and gives it again, and leaving
-  the window lets every key and button go.
+  the window lets every key and button go. The sound comes as Opus or raw PCM, whichever the sender sends; *Receive
+  Sound Uncompressed (PCM)* asks senders that follow the receiver's order for PCM (a lost PCM frame fades out and
+  back in rather than clicks).
 
 From a console:
 
@@ -143,6 +147,7 @@ luch-win list [--scan]                 the TVs on this network
 luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://connect?...) or its address
 luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
         time; --input: the TV may control this PC)
+        [--sound-format auto|opus|pcm] the sound compressed or not (auto: the TV's own order)
         [--quality auto|720p|1080p|2k|4k] [--bitrate 20M] [--codec avc|hevc|av1] [--size WxH] [--output N]
         [--window TITLE|HWND]          one window alone (its title, a part of it, or its handle)
 luch-win windows                       the windows --window can show
@@ -161,7 +166,7 @@ luch-win browser install|uninstall [--all-users]   the Luch browser extension's 
 luch-win update [--check]              install the newest release (the installed copy), or only say if there is one
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
-luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1)
+luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--prefer-pcm]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1; --prefer-pcm: PCM sound asked for first)
 luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver: https://THIS-PC:47801/ in any
                                        browser on the LAN shows this screen (a new browser is allowed here first)
 ```
