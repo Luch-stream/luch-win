@@ -8,6 +8,7 @@
 pub mod gate;
 pub mod input;
 pub mod media;
+pub mod pcm;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -104,6 +105,8 @@ pub struct Start {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFormat {
+    /// Raw 16-bit PCM (`audio/pcm`, pcm.rs), else Opus.
+    pub pcm: bool,
     pub rate: u32,
     pub channels: u16,
     pub frame_ms: u32,
@@ -134,15 +137,22 @@ pub fn parse_start(v: &Value, decoders: &[String], from: &str) -> Result<Start, 
         .get("audio")
         .filter(|a| a.is_object())
         .map(|a| AudioFormat {
+            pcm: a["codec"] == crate::sound_format::PCM,
             rate: a["rate"].as_u64().unwrap_or(48_000) as u32,
             channels: a["channels"].as_u64().unwrap_or(2) as u16,
             frame_ms: a["frame_ms"].as_u64().unwrap_or(5) as u32,
         });
     if let Some(a) = audio {
-        let codec = v["audio"]["codec"].as_str().unwrap_or("audio/opus");
-        if codec != "audio/opus" || a.rate != 48_000 || !(1..=2).contains(&a.channels) {
+        let codec = v["audio"]["codec"]
+            .as_str()
+            .unwrap_or(crate::sound_format::OPUS);
+        if ![crate::sound_format::OPUS, crate::sound_format::PCM].contains(&codec) {
+            // The format alone: a sender that has another one tries again with it, or shows without sound.
+            return Err(codec.to_string());
+        }
+        if a.rate != 48_000 || !(1..=2).contains(&a.channels) {
             return Err(format!(
-                "sound {codec} at {} Hz, {} channels: only Opus at 48 kHz, mono or stereo",
+                "sound at {} Hz, {} channels: only 48 kHz, mono or stereo",
                 a.rate, a.channels
             ));
         }
@@ -797,6 +807,12 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     };
     let s = match parse_start(v, &decoders, &c.name) {
         Ok(s) => s,
+        // A sound format not played here: `codec`, as the iOS app says it, so the sender may go without sound.
+        Err(e) if e.starts_with("audio/") => {
+            return c
+                .stream
+                .write_line(&json!({"t": "error", "code": "codec", "for": "start", "detail": e}))
+        }
         Err(e) => return failed(e),
     };
     // Who may take the screen (PROTOCOL.md 4): the computer whose show it is replaces it; another one waits.

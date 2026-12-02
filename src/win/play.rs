@@ -1,7 +1,8 @@
-//! A session's sound on this PC's speakers: Opus decoded as each packet comes, played through WASAPI in shared mode,
-//! event driven, the engine converting from 48 kHz float stereo to the device's own format. Between the two a short
-//! queue: what is decoded waits there until the device takes it, at most `MAX_MS`; past that the oldest goes, so a
-//! burst after a Wi-Fi stall never turns into lasting delay. A packet that never came is concealed by Opus itself.
+//! A session's sound on this PC's speakers: Opus decoded as each packet comes, or raw PCM read as it is, played
+//! through WASAPI in shared mode, event driven, the engine converting from 48 kHz float stereo to the device's own
+//! format. Between the two a short queue: what is decoded waits there until the device takes it, at most `MAX_MS`;
+//! past that the oldest goes, so a burst after a Wi-Fi stall never turns into lasting delay. A packet that never came
+//! is concealed by Opus itself, or in PCM by a short fade to silence (receiver/pcm.rs), not a click.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -18,6 +19,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
+use crate::receiver::pcm::PcmIn;
 use crate::receiver::{AudioOut, Start};
 
 const RATE: u32 = 48_000;
@@ -45,6 +47,12 @@ impl Drop for Decoder {
     }
 }
 
+/// What turns a packet into samples.
+enum Dec {
+    Opus(Decoder),
+    Pcm(PcmIn),
+}
+
 /// What the audio thread and the device's thread share.
 #[derive(Default)]
 struct Queue {
@@ -56,7 +64,7 @@ struct Queue {
 }
 
 pub struct Player {
-    dec: Decoder,
+    dec: Dec,
     channels: usize,
     /// Samples per channel in one packet, for concealment.
     frame: usize,
@@ -71,12 +79,17 @@ impl Player {
     pub fn open(s: &Start) -> Result<Player, String> {
         let a = s.audio.ok_or("no audio block")?;
         let channels = a.channels.clamp(1, 2) as usize;
-        let mut err = 0;
-        // SAFETY: plain FFI; the decoder is destroyed in Drop.
-        let d = unsafe { opus::opus_decoder_create(RATE as i32, channels as i32, &mut err) };
-        if d.is_null() || err != 0 {
-            return Err(format!("opus_decoder_create: {err}"));
-        }
+        let dec = if a.pcm {
+            Dec::Pcm(PcmIn::new(a.channels, a.frame_ms))
+        } else {
+            let mut err = 0;
+            // SAFETY: plain FFI; the decoder is destroyed in Drop.
+            let d = unsafe { opus::opus_decoder_create(RATE as i32, channels as i32, &mut err) };
+            if d.is_null() || err != 0 {
+                return Err(format!("opus_decoder_create: {err}"));
+            }
+            Dec::Opus(Decoder(d))
+        };
         let q = Arc::new(Queue::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let qd = q.clone();
@@ -94,7 +107,7 @@ impl Player {
             Err(_) => return Err("the speakers' thread ended".into()),
         }
         Ok(Player {
-            dec: Decoder(d),
+            dec,
             channels,
             frame: (RATE * a.frame_ms.clamp(2, 60) / 1000) as usize,
             skip: 0,
@@ -134,12 +147,21 @@ impl AudioOut for Player {
     }
 
     fn packet(&mut self, p: Option<&[u8]>) {
+        let dec = match &mut self.dec {
+            Dec::Opus(d) => d.0,
+            Dec::Pcm(pcm) => {
+                pcm.frame(p, &mut self.pcm);
+                let n = self.pcm.len() / self.channels;
+                self.push(n);
+                return;
+            }
+        };
         let max = (self.pcm.len() / self.channels) as i32;
         // SAFETY: `pcm` holds `max` samples per channel; the packet is read for its length only.
         let n = unsafe {
             match p {
                 Some(p) => opus::opus_decode_float(
-                    self.dec.0,
+                    dec,
                     p.as_ptr(),
                     p.len() as i32,
                     self.pcm.as_mut_ptr(),
@@ -147,7 +169,7 @@ impl AudioOut for Player {
                     0,
                 ),
                 None => opus::opus_decode_float(
-                    self.dec.0,
+                    dec,
                     std::ptr::null(),
                     0,
                     self.pcm.as_mut_ptr(),
