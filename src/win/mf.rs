@@ -24,6 +24,10 @@ pub struct MfEncoder {
     events: IMFMediaEventGenerator,
     codec: ICodecAPI,
     conv: Converter,
+    /// H.264: each IDR's SPS is made to say that pictures come out as they are decoded (h264.rs).
+    avc: bool,
+    /// Said once in the log whether this encoder's SPS needed it.
+    told: bool,
     /// What a new converter is made with: the device, and the session's frame and rate.
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -238,6 +242,8 @@ impl MfEncoder {
                 events,
                 codec,
                 conv,
+                avc: s.codec == Codec::Avc,
+                told: false,
                 dev: dev.clone(),
                 ctx: ctx.clone(),
                 size: (s.width, s.height),
@@ -339,6 +345,26 @@ impl Encoder for MfEncoder {
                 t if t == METransformHaveOutput.0 => {
                     let mut p = self.take_output().map_err(e("ProcessOutput"))?;
                     p.idr |= idr;
+                    // Media Foundation's encoders need not write the VUI's bitstream restriction (no reordering):
+                    // a decoder not told so holds pictures back until its buffer is full.
+                    if self.avc && p.idr {
+                        let fixed = crate::h264::low_delay_access_unit(&p.data);
+                        if !self.told {
+                            self.told = true;
+                            eprintln!(
+                                "[luch-win] {}: its SPS {}",
+                                self.name,
+                                if fixed.is_some() {
+                                    "lacked the bitstream restriction: written in"
+                                } else {
+                                    "says pictures come out at once"
+                                }
+                            );
+                        }
+                        if let Some(au) = fixed {
+                            p.data = au;
+                        }
+                    }
                     return Ok(p);
                 }
                 _ => {}
@@ -354,5 +380,89 @@ impl Drop for MfEncoder {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = MFShutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    /// The NAL units of an Annex-B access unit (start codes taken out).
+    fn nals(au: &[u8]) -> Vec<&[u8]> {
+        let mut starts = Vec::new();
+        let mut i = 0;
+        while i + 3 <= au.len() {
+            if au[i..i + 3] == [0, 0, 1] {
+                starts.push(i + 3);
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        starts
+            .iter()
+            .enumerate()
+            .map(|(k, &s)| {
+                let mut e = starts.get(k + 1).map_or(au.len(), |n| n - 3);
+                while e > s && au[e - 1] == 0 {
+                    e -= 1;
+                }
+                &au[s..e]
+            })
+            .collect()
+    }
+
+    /// The graphics card's H.264 encoder, as a session uses it: its IDR's SPS says that pictures come out as they
+    /// are decoded (written by the encoder, or by h264.rs). Skipped where there is no hardware encoder.
+    #[test]
+    fn an_h264_idr_says_its_pictures_come_out_at_once() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        let (w, h) = (640u32, 368u32);
+        let s = LowLatency::new(w, h, 60, Codec::Avc);
+        let mut enc = match MfEncoder::new(&dev, &ctx, (w, h), &s, Vendor::Other) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("no hardware H.264 encoder ({e}): skipped");
+                return;
+            }
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        // SAFETY: a texture made on our device from a complete description.
+        unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+        let tex = tex.unwrap();
+        let idr = enc.encode(&tex, true).unwrap();
+        assert!(idr.idr);
+        let sps = nals(&idr.data)
+            .into_iter()
+            .find_map(crate::h264::read_sps)
+            .expect("an SPS in the IDR");
+        eprintln!("{} wrote {sps:?}", enc.name());
+        let (reorder, buffering) = sps.restriction.expect("a bitstream restriction");
+        assert_eq!(reorder, 0);
+        assert!(buffering > sps.max_num_ref_frames, "{sps:?}");
+        let p = enc.encode(&tex, false).unwrap();
+        assert!(!p.idr);
     }
 }
