@@ -611,6 +611,9 @@ mod cast_mirroring {
                     })
                     .collect();
                 a.send_frame(&pcm, false, 1_000_000 + i * 5000, Instant::now());
+                // As a capture hands them out: the fake codec takes no time, and 200 frames at once would leave
+                // all their AAC frames in one burst the fake TV's socket drops some of.
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         })
         .await
