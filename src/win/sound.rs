@@ -8,80 +8,19 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use audiopus_sys as opus;
 use luch_proto::session::{AUDIO_BPS, AUDIO_FRAME_MS};
-use luch_proto::wire::{self, F_CONFIG, KIND_AUDIO};
+use luch_proto::wire::{F_CONFIG, KIND_AUDIO};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use super::audio::{self, CHANNELS, RATE};
+use crate::opus::Encoder;
 use crate::sound_format::{to_s16le, PCM};
 use crate::tx::{open_udp, Datagram, Tx};
-
-const APPLICATION_RESTRICTED_LOWDELAY: i32 = 2051;
-const SET_BITRATE: i32 = 4002;
-const SET_VBR: i32 = 4006;
-const GET_LOOKAHEAD: i32 = 4027;
 
 /// Samples per channel in one frame.
 const FRAME: usize = (RATE as usize) * (AUDIO_FRAME_MS as usize) / 1000;
 /// A pause in what plays longer than this starts the frames' times afresh rather than run late.
 const GAP_US: u64 = 20_000;
-
-struct Encoder(*mut opus::OpusEncoder);
-
-// SAFETY: the encoder is used by one thread at a time (the sound thread owns it).
-unsafe impl Send for Encoder {}
-
-impl Encoder {
-    fn new() -> Result<(Self, u16), String> {
-        let mut err = 0;
-        // SAFETY: plain FFI; the encoder is destroyed in Drop.
-        unsafe {
-            let e = opus::opus_encoder_create(
-                RATE as i32,
-                CHANNELS as i32,
-                APPLICATION_RESTRICTED_LOWDELAY,
-                &mut err,
-            );
-            if e.is_null() || err != 0 {
-                return Err(format!("opus_encoder_create: {err}"));
-            }
-            opus::opus_encoder_ctl(e, SET_BITRATE, AUDIO_BPS as i32);
-            opus::opus_encoder_ctl(e, SET_VBR, 0i32);
-            let mut lookahead = 0i32;
-            opus::opus_encoder_ctl(e, GET_LOOKAHEAD, &mut lookahead as *mut i32);
-            Ok((Encoder(e), lookahead.max(0) as u16))
-        }
-    }
-
-    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Option<usize> {
-        // SAFETY: `pcm` holds FRAME interleaved stereo samples, `out` its length in bytes.
-        let n = unsafe {
-            opus::opus_encode_float(
-                self.0,
-                pcm.as_ptr(),
-                FRAME as i32,
-                out.as_mut_ptr(),
-                out.len() as i32,
-            )
-        };
-        (n > 0).then_some(n as usize)
-    }
-}
-
-impl Drop for Encoder {
-    fn drop(&mut self) {
-        // SAFETY: made by opus_encoder_create, used no more.
-        unsafe { opus::opus_encoder_destroy(self.0) }
-    }
-}
-
-/// The OpusHead (RFC 7845) with this encoder's own pre-skip: the codec-config packet the receiver starts from.
-fn head(pre_skip: u16) -> [u8; 19] {
-    let mut h = wire::opus_head();
-    h[10..12].copy_from_slice(&pre_skip.to_le_bytes());
-    h
-}
 
 /// Every receiver the sound goes to, each with its own socket, key and D: one, or the members of a group (who may
 /// leave while it plays), by receiver id.
@@ -128,15 +67,15 @@ pub fn send_many<D: Datagram + Send + 'static>(
     // PCM goes as it is: no encoder, and no codec-config packet (PROTOCOL.md 4).
     let mut enc = match codec {
         PCM => None,
-        _ => Some(Encoder::new()?),
+        _ => Some(Encoder::new(CHANNELS, AUDIO_BPS)?),
     };
     Ok(std::thread::spawn(move || {
         let _qos = qos;
         // SAFETY: once on this thread, before WASAPI.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if let Some((_, pre_skip)) = &enc {
+        if let Some(e) = &enc {
             for (_, tx) in sinks.lock().unwrap().iter_mut() {
-                tx.send_frame(&head(*pre_skip), F_CONFIG, 0, 0);
+                tx.send_frame(&e.head(), F_CONFIG, 0, 0);
             }
         }
         let mut raw = Vec::new();
@@ -155,7 +94,7 @@ pub fn send_many<D: Datagram + Send + 'static>(
             pending.extend_from_slice(pcm);
             while pending.len() >= step {
                 let frame = match &mut enc {
-                    Some((e, _)) => e.encode(&pending[..step], &mut out).map(|n| &out[..n]),
+                    Some(e) => e.encode(&pending[..step], &mut out).map(|n| &out[..n]),
                     None => {
                         to_s16le(&pending[..step], &mut raw);
                         Some(&raw[..])

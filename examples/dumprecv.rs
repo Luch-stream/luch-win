@@ -66,19 +66,17 @@ impl VideoOut for File {
 struct Count(Arc<AtomicU64>);
 
 impl AudioOut for Count {
-    fn config(&mut self, head: &[u8]) {
+    fn config(&mut self, _seq: u32, head: &[u8]) {
         eprintln!(
             "[dumprecv] audio config: {:?}",
             String::from_utf8_lossy(&head[..head.len().min(8)])
         );
     }
-    fn packet(&mut self, p: Option<&[u8]>) {
-        if p.is_some() {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
+    fn packet(&mut self, _seq: u32, _pts: u32, _p: &[u8]) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
-    fn latency_ms(&self) -> u32 {
-        0
+    fn stats(&mut self) -> luch_win::receiver::playout::Stats {
+        Default::default()
     }
 }
 
