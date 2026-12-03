@@ -20,10 +20,22 @@ base64 = "0.22"
 flate2 = "1"
 # The latency lab's QR code (latency/pattern.rs), drawn module for module as luch-latency and the receiver draw it.
 qrcode = { version = "0.14", default-features = false }
+# TVs without Luch (src/tvs/: Google Cast, AirPlay, Miracast), vendored from luchd: its sessions are async, as there.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# AirPlay's SRP pairing (tvs/airplay/srp.rs): 3072-bit arithmetic, pure Rust.
+num-bigint = "0.4"
+# Cast Streaming's AES-128-CTR (tvs/cast_stream/crypto.rs): ring has no bare block cipher.
+aes = "0.8"
+uuid = { version = "1", features = ["v4"] }
 
 # The sound's tests run libopus on the build machine too (opus.rs, receiver/playout tests): the same crate, built the same way.
 [target.'cfg(not(windows))'.dev-dependencies]
 audiopus_sys = { version = "0.2.2", features = ["static"] }
+
+[dev-dependencies]
+# The Miracast tests stop the clock to step past a sink's wait (tvs/wfd/tests.rs), as luchd's do.
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 # The receiver's decoder glue (src/win/ffdec.c), compiled against the FFmpeg headers of ffmpeg/build.sh.
@@ -32,7 +44,6 @@ cc = "1"
 [target.'cfg(windows)'.dependencies]
 # Opus for the sound (win/sound.rs): libopus built from its bundled source with CMake, linked in statically.
 audiopus_sys = { version = "0.2.2", features = ["static"] }
-uuid = { version = "1", features = ["v4"] }
 # `#[implement]` (win/speakers.rs: the completion handler of process loopback's activation) names this crate.
 windows-core = "0.62"
 
