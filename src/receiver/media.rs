@@ -308,7 +308,10 @@ pub fn stats(c: &Counts, before: &mut (u64, u64, u64, u64)) -> serde_json::Value
         "dropped": c.dropped.load(Ordering::Relaxed),
         "shown_seq": c.shown_seq.load(Ordering::Relaxed),
         "decoder": c.decoder.lock().unwrap().clone(),
+        // Arrival to ear, as on every receiver; how far the sound trails the picture is a key of its own, and the
+        // picture is shown as soon as it is decoded (PROTOCOL.md 3).
         "audio_latency_ms": audio.map_or(0, |a| a.audio_ms_p50.round() as u32),
+        "audio_after_video_ms": audio.map_or(0, |a| (f64::from(a.audio_ms_p50) - decode_ms).max(0.0).round() as u32),
         "video_hold_ms": 0,
     });
     // The playout's own counters (playout.rs), for a sender's log.
@@ -523,6 +526,10 @@ mod tests {
         );
         let s = stats(&m.counts, &mut (0, 0, 0, 0));
         assert_eq!(s["audio_latency_ms"], 20);
+        assert_eq!(
+            s["audio_after_video_ms"], 20,
+            "no picture decoded: the sound trails it by all of its path"
+        );
         assert_eq!(s["audio"]["plc"], 1);
     }
 
