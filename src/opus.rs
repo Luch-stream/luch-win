@@ -79,12 +79,10 @@ impl Drop for Encoder {
     }
 }
 
-/// The receiver's decoder, as the playout's codec: a packet that never came is concealed by Opus itself.
+/// The receiver's decoder, as the playout's codec: a packet that never came is concealed by the playout.
 pub struct Decoder {
     d: *mut ffi::OpusDecoder,
     channels: usize,
-    /// Samples per channel of a packet, the length of a concealed one.
-    frame: usize,
     /// Samples per channel still to drop: the pre-skip, at the start of the stream only.
     skip: usize,
     /// The pre-skip, and whether a packet was decoded yet: OpusHead comes again with every video IDR (PROTOCOL.md
@@ -94,13 +92,15 @@ pub struct Decoder {
     /// How many samples the last packet's output starts before its pts.
     lead: usize,
     pcm: Vec<f32>,
+    /// The last packet decoded, given again for one that never came (`decode(None)`).
+    last: Vec<u8>,
 }
 
 // SAFETY: used by one thread at a time (the playout's lock).
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    pub fn new(channels: u16, frame_ms: u32) -> Result<Self, String> {
+    pub fn new(channels: u16) -> Result<Self, String> {
         let channels = channels.clamp(1, 2) as usize;
         let mut err = 0;
         // SAFETY: plain FFI; the decoder is destroyed in Drop.
@@ -111,12 +111,12 @@ impl Decoder {
         Ok(Decoder {
             d,
             channels,
-            frame: (RATE * frame_ms.clamp(2, 60) / 1000) as usize,
             skip: 0,
             pre_skip: 0,
             started: false,
             lead: 0,
             pcm: vec![0.0; 5760 * 2],
+            last: Vec::new(),
         })
     }
 }
@@ -136,32 +136,49 @@ impl crate::receiver::playout::Codec for Decoder {
         }
     }
 
+    /// A packet that never came is concealed by the playout (from the sound before it); libopus's own concealment
+    /// fell to near silence on two losses close together, and the packets after came back 10 dB down. Instead the
+    /// decoder is given the last packet again, its output unused: its state (band energies predicted from frame to
+    /// frame, the overlap, the pitch filter) stays in step with the encoder's, and the packets after decode cleanly.
     fn decode(&mut self, p: Option<&[u8]>, out: &mut Vec<f32>) {
-        let max = (self.pcm.len() / self.channels) as i32;
-        // SAFETY: `pcm` holds `max` samples per channel; the packet is read for its length only; a null packet asks
-        // for concealment of `frame` samples.
-        let n = unsafe {
-            match p {
-                Some(p) => ffi::opus_decode_float(
-                    self.d,
-                    p.as_ptr(),
-                    p.len() as i32,
-                    self.pcm.as_mut_ptr(),
-                    max,
-                    0,
-                ),
-                None => ffi::opus_decode_float(
-                    self.d,
-                    std::ptr::null(),
-                    0,
-                    self.pcm.as_mut_ptr(),
-                    self.frame as i32,
-                    0,
-                ),
+        out.clear();
+        let p = match p {
+            Some(p) => {
+                self.last.clear();
+                self.last.extend_from_slice(p);
+                p
+            }
+            None if self.last.is_empty() => return,
+            None => {
+                let max = (self.pcm.len() / self.channels) as i32;
+                // SAFETY: `pcm` holds `max` samples per channel; the packet is read for its length only.
+                unsafe {
+                    ffi::opus_decode_float(
+                        self.d,
+                        self.last.as_ptr(),
+                        self.last.len() as i32,
+                        self.pcm.as_mut_ptr(),
+                        max,
+                        0,
+                    )
+                };
+                return;
             }
         };
+        let max = (self.pcm.len() / self.channels) as i32;
+        // SAFETY: `pcm` holds `max` samples per channel; the packet is read for its length only.
+        let n = unsafe {
+            ffi::opus_decode_float(
+                self.d,
+                p.as_ptr(),
+                p.len() as i32,
+                self.pcm.as_mut_ptr(),
+                max,
+                0,
+            )
+        };
         let n = n.max(0) as usize;
-        if p.is_some() && n > 0 {
+        if n > 0 {
             self.started = true;
         }
         let skip = self.skip.min(n);
@@ -230,7 +247,7 @@ mod tests {
         let head = e.head();
         assert_eq!(u16::from_le_bytes([head[10], head[11]]), e.lookahead);
         assert_eq!(e.lookahead, 120, "restricted low delay: 2.5 ms");
-        let mut d = Decoder::new(2, 5).unwrap();
+        let mut d = Decoder::new(2).unwrap();
         d.config(&head);
         let (mut input, mut output, mut buf, mut pcm) =
             (Vec::new(), Vec::new(), [0u8; 1500], Vec::new());

@@ -12,8 +12,12 @@
 //!   ±0.1 %: it takes up the sender's and the speakers' clocks drifting apart (±200 ppm is common) and lowers the
 //!   delay when the allowance falls. The rate is applied by a windowed-sinc resampler, not by dropping or repeating
 //!   single samples: one dropped sample is a phase step (0.13 rad at 1 kHz), a slow rate change none.
-//! - **Concealment.** A packet missing when its time comes, with later ones here, is concealed in its place by the
-//!   codec (Opus decodes "nothing" from what came before; PCM fades). Nothing here at all is a stall: concealed
+//! - **Concealment.** A packet missing when its time comes, with later ones here, is concealed in its place from the
+//!   sound before it, as luch-recv does: the stretch 10 to 15 ms back that best matches the last 5 ms (the newest
+//!   samples weighted most), the lag taken to a fraction of a sample, and its continuation faded into the next real
+//!   frame. The same for Opus and PCM. libopus's own concealment fell to near silence on two losses close together,
+//!   and the packets after came back quieter; so Opus is given its last packet again instead, its output unused, which
+//!   keeps the decoder in step with the encoder. Nothing here at all is a stall: concealed
 //!   frames are put in and the timeline waits, so the delay grows by the stall at once rather than cut out; after
 //!   `STALL_PLC` frames it fades to silence, and a long one starts afresh from what arrives next.
 //! - **Copies.** A frame lost on the way is played from its copy in a later packet (red.rs). While losses come (a
@@ -60,13 +64,19 @@ const MAX_PACKETS: usize = 400;
 /// After a gap in the sequence, the delay also covers the wait for the nearest copy (red.rs) this long: 30 s, as the
 /// other receivers do.
 const RED_WAIT_FOR_US: f64 = 30_000_000.0;
+/// The concealment's search, in samples: the last 20 ms kept, lags of 10 to 15 ms (so that the frame and its
+/// continuation are one stretch of the past, not a short period repeated), matched over the last 5 ms.
+const HISTORY: usize = 960;
+const MIN_LAG: usize = 480;
+const MAX_LAG: usize = 720;
+const MATCH: usize = 240;
 
 /// What turns packets into samples: Opus (opus.rs) or raw PCM (pcm.rs).
 pub trait Codec: Send {
     /// The codec-config packet (OpusHead), whenever it comes.
     fn config(&mut self, _head: &[u8]) {}
-    /// One packet as interleaved stereo in `out` (replacing what is there), or a concealment of one that never came
-    /// (`None`), as long as a packet.
+    /// One packet as interleaved stereo in `out` (replacing what is there). `None`: a packet that never came, which
+    /// the playout conceals; the codec only keeps its own state in step, and `out` may be left empty.
     fn decode(&mut self, p: Option<&[u8]>, out: &mut Vec<f32>);
     /// How many samples the last packet decoded starts before its pts: Opus's pre-skip, once the stream's start
     /// (where those samples are dropped) is past.
@@ -183,7 +193,7 @@ pub struct Playout {
     /// The pts just after what was decoded last.
     end_pts: f64,
     playing: bool,
-    /// Frames put in for a stall in a row, frames concealed in a row (lost or stalled), and frames still to put in
+    /// Frames put in for a stall in a row, frames concealed in a row (lost or stalled), and samples still to put in
     /// to make up delay.
     stall: u32,
     quiet: u32,
@@ -204,6 +214,10 @@ pub struct Playout {
     /// How far behind its packet the nearest copy comes (µs; 0 before any copy), and when the sequence last had a gap.
     red_wait: f64,
     last_gap: Option<f64>,
+    /// The sound put out lately (interleaved stereo, HISTORY samples), and a concealment's continuation to fade into
+    /// the next real frame.
+    hist: VecDeque<f32>,
+    tail: Vec<f32>,
     heard: Vec<f32>,
     scratch: Vec<f32>,
     table: Vec<f32>,
@@ -247,6 +261,8 @@ impl Playout {
             copied: [i64::MIN; RING],
             red_wait: 0.0,
             last_gap: None,
+            hist: VecDeque::new(),
+            tail: Vec::new(),
             heard: Vec::new(),
             scratch: Vec::new(),
             table: sinc_table(),
@@ -573,6 +589,9 @@ impl Playout {
             let n = self.scratch.len() / 2;
             let into = (((due - pts) * RATE as f64 / 1e6) as usize).min(n.saturating_sub(1));
             fade_in(&mut self.scratch[into * 2..]);
+            self.hist.clear();
+            self.tail.clear();
+            self.remember();
             // Silence before it, for the resampler's taps.
             self.fifo.clear();
             self.fifo.resize(HALF * 2, 0.0);
@@ -647,8 +666,9 @@ impl Playout {
             return;
         }
         if e < -dur {
-            // Too early by a frame or more (the allowance was raised): concealed frames make it up at once.
-            self.insert = (-e / dur) as u32;
+            // Too early by a frame or more (the allowance was raised): concealment makes it up at once, in whole
+            // matched stretches (next_chunk), the rest left to the rate.
+            self.insert = (-e * RATE as f64 / 1e6) as u32;
             self.integral = 0.0;
             self.e = None;
             return;
@@ -685,13 +705,15 @@ impl Playout {
     /// Decodes the next stretch onto the FIFO: the packet due, a concealment of a lost one, or of a stall.
     fn next_chunk(&mut self) {
         let mut inserted = false;
+        // Put in to make up delay, with the packets here: the sound goes on, it is not running dry.
+        let mut made_up = false;
         let mut pts = self.end_pts;
         let mut concealed = true;
         loop {
             let k = self.next.unwrap_or(0);
             if self.insert > 0 {
-                self.insert -= 1;
                 inserted = true;
+                made_up = true;
                 break;
             }
             if let Some(p) = self.packets.remove(&k) {
@@ -716,12 +738,30 @@ impl Playout {
             break;
         }
         if concealed {
-            self.quiet += 1;
+            // Only a loss or a stall leads to the fade out: frames made up for a raised delay are the stretch of the
+            // past repeated, the next packet already here (a late one raised the delay by 15 ms: a fade there was a
+            // click).
+            if !made_up {
+                self.quiet += 1;
+            }
             if self.quiet <= STALL_PLC {
-                self.codec.decode(None, &mut self.scratch);
+                if made_up {
+                    // Whole stretches of the past (a whole number of the sound's periods): the packet after them
+                    // goes on in step with them. One more only while more than half of one is wanted.
+                    let n = self.conceal(true);
+                    self.insert = self.insert.saturating_sub(n as u32);
+                    if (self.insert as usize) < n / 2 {
+                        self.insert = 0;
+                    }
+                } else {
+                    // The codec keeps in step for the packet that never came; the sound is the playout's.
+                    self.codec.decode(None, &mut self.scratch);
+                    self.conceal(false);
+                }
                 self.stats.plc += 1;
                 if self.quiet == STALL_PLC {
                     fade_out(&mut self.scratch);
+                    self.tail.clear();
                 }
             } else {
                 self.scratch.clear();
@@ -730,12 +770,14 @@ impl Playout {
             if self.quiet > STALL_PLC {
                 fade_in(&mut self.scratch); // back from silence
             }
+            self.mend();
             self.quiet = 0;
             self.stall = 0;
         }
         if self.scratch.is_empty() {
             self.scratch.resize(self.frame * 2, 0.0);
         }
+        self.remember();
         let n = self.scratch.len() / 2;
         self.marks.push_back(Mark {
             at: self.fifo_end(),
@@ -746,6 +788,105 @@ impl Playout {
         if !inserted {
             self.end_pts = pts + n as f64 * 1e6 / RATE as f64;
         }
+    }
+
+    /// What was just made (`scratch`) into the history the concealment searches.
+    fn remember(&mut self) {
+        self.hist.extend(&self.scratch);
+        let extra = self.hist.len().saturating_sub(HISTORY * 2);
+        self.hist.drain(..extra);
+    }
+
+    /// The first half of a real frame after a concealment holds the concealment's continuation, the second fades
+    /// from it into the frame: no step where the two meet.
+    fn mend(&mut self) {
+        let n = (self.tail.len() / 2).min(self.scratch.len() / 2);
+        let hold = n / 2;
+        for i in 0..n {
+            let g = (i + 1).saturating_sub(hold) as f32 / (n - hold + 1) as f32;
+            for c in 0..2 {
+                let at = i * 2 + c;
+                self.scratch[at] = self.tail[at] * (1.0 - g) + self.scratch[at] * g;
+            }
+        }
+        self.tail.clear();
+    }
+
+    /// A frame for a packet that never came, into `scratch`, from the sound before it: the stretch one lag back,
+    /// the lag whose past best matches the last 5 ms. Its continuation is kept in `tail`. `whole`: the stretch is
+    /// one lag long instead of a frame, to put in without moving the sound after it out of step. Its length.
+    fn conceal(&mut self, whole: bool) -> usize {
+        self.scratch.clear();
+        self.tail.clear();
+        let h: Vec<f64> = self.hist.iter().map(|&v| v as f64).collect();
+        let len = h.len() / 2;
+        if len < MAX_LAG + MATCH {
+            self.scratch.resize(self.frame * 2, 0.0);
+            return self.frame;
+        }
+        let mono = |i: usize| h[2 * i] + h[2 * i + 1];
+        let score = |l: usize| {
+            let (mut xy, mut yy) = (0.0, 0.0);
+            for i in len - MATCH..len {
+                // The latest samples count most: the continuation starts from them.
+                let w = ((i + MATCH + 1 - len) as f64 / MATCH as f64).powi(2);
+                let y = mono(i - l);
+                xy += w * mono(i) * y;
+                yy += w * y * y;
+            }
+            if yy > 0.0 {
+                xy / yy.sqrt()
+            } else {
+                0.0
+            }
+        };
+        let scores: Vec<f64> = (MIN_LAG..=MAX_LAG.min(len - MATCH)).map(score).collect();
+        let k = (0..scores.len())
+            .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            .unwrap_or(0);
+        // The lag to a fraction of a sample, from the peak's neighbours: a whole number of samples misses a tone's
+        // period by up to half a sample, a step at the splice.
+        let frac = if k > 0 && k + 1 < scores.len() {
+            let (a, b, c) = (scores[k - 1], scores[k], scores[k + 1]);
+            let d = a - 2.0 * b + c;
+            if d < 0.0 {
+                (0.5 * (a - c) / d).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let lag = (MIN_LAG + k) as f64 + frac;
+        let frame = if whole {
+            lag.round() as usize
+        } else {
+            self.frame
+        };
+        // The history and its continuation as one signal, each new sample the one `lag` before it (Catmull-Rom
+        // between the samples around that point).
+        let mut sig = h;
+        for i in 0..2 * frame {
+            let x = (len + i) as f64 - lag;
+            let j = x.floor() as usize;
+            let t = x - j as f64;
+            for c in 0..2 {
+                let at = |n: usize| sig[n.min(len + i - 1) * 2 + c];
+                let (p0, p1, p2, p3) = (at(j - 1), at(j), at(j + 1), at(j + 2));
+                let v = p1
+                    + 0.5
+                        * t
+                        * (p2 - p0
+                            + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                                + t * (3.0 * (p1 - p2) + p3 - p0)));
+                sig.push(v);
+            }
+        }
+        let ext = &sig[len * 2..];
+        self.scratch
+            .extend(ext[..frame * 2].iter().map(|&v| v as f32));
+        self.tail.extend(ext[frame * 2..].iter().map(|&v| v as f32));
+        frame
     }
 
     fn fifo_end(&self) -> u64 {

@@ -50,9 +50,9 @@ impl Player {
     pub fn open(s: &Start) -> Result<Player, String> {
         let a = s.audio.ok_or("no audio block")?;
         let codec: Box<dyn Codec> = if a.pcm {
-            Box::new(PcmIn::new(a.channels, a.frame_ms))
+            Box::new(PcmIn::new(a.channels))
         } else {
-            Box::new(crate::opus::Decoder::new(a.channels, a.frame_ms)?)
+            Box::new(crate::opus::Decoder::new(a.channels)?)
         };
         let sh = Arc::new(Shared {
             play: Mutex::new(Playout::new(codec, a.frame_ms)),

@@ -248,8 +248,8 @@ struct Codecs;
 impl Codecs {
     fn decoder(kind: Kind) -> Box<dyn Codec> {
         match kind {
-            Kind::Opus => Box::new(crate::opus::Decoder::new(2, 5).unwrap()),
-            Kind::Pcm => Box::new(PcmIn::new(2, 5)),
+            Kind::Opus => Box::new(crate::opus::Decoder::new(2).unwrap()),
+            Kind::Pcm => Box::new(PcmIn::new(2)),
             Kind::Clock => Box::new(Floats),
         }
     }
@@ -287,9 +287,10 @@ impl Old {
         let gap = self.last.map_or(0, |l| seq.wrapping_sub(l).wrapping_sub(1));
         self.last = Some(seq);
         if gap > 0 && gap <= 4 {
+            // The codecs no longer conceal (the playout does): a frame of silence stands in for the old way's.
             for _ in 0..gap {
                 self.codec.decode(None, &mut self.pcm);
-                self.q.extend(&self.pcm);
+                self.q.extend(std::iter::repeat_n(0.0, FRAME * 2));
             }
         }
         self.codec.decode(Some(data), &mut self.pcm);
@@ -408,6 +409,8 @@ fn simulate(r: Run) -> Outcome {
     let end = start_us + r.secs * 1e6;
     let mut delays = Vec::new();
     let mut prev_r = 0.0f32;
+    // The latest capture time heard: a concealment repeats the ramp from 10 to 15 ms back, which is no delay.
+    let mut newest = f64::MIN;
     let mut late_delays = Vec::new();
     let (mut stalled_at, mut slip_from, mut rate_end) = (Vec::new(), None, 0.0);
     let mut tick = start_us;
@@ -449,9 +452,13 @@ fn simulate(r: Run) -> Outcome {
             // The capture time, where the right channel runs on as a ramp (not faded, concealed or wrapping).
             let ramp = (s[1] - prev_r).abs() < 1e-4 && s[1] > 0.01 && s[1] < 0.99;
             prev_r = s[1];
-            if r.kind == Kind::Clock && tick > start_us + 2e6 && ramp {
+            let captured = (s[1] as f64 * 8.0) * 1e6 + start_us;
+            let repeated = captured < newest - 1_000.0 && captured > newest - 4e6;
+            if ramp && !repeated {
+                newest = captured;
+            }
+            if r.kind == Kind::Clock && tick > start_us + 2e6 && ramp && !repeated {
                 let heard = tick + i as f64 * 1e6 / card_rate;
-                let captured = (s[1] as f64 * 8.0) * 1e6 + start_us;
                 let mut d = (heard - captured).rem_euclid(8e6);
                 if d > 4e6 {
                     d -= 8e6;
@@ -695,6 +702,27 @@ fn the_tone_through_opus_and_the_resampler_stays_clean() {
     assert!(o.thd_n < -80.0, "{}", o.thd_n);
 }
 
+/// One packet in twenty lost, so that two often go within a few packets of each other: libopus's own concealment fell
+/// to near silence there and the packets after came back quieter. The playout's (the past repeated at the lag that
+/// matches it) and Opus given its last packet again leave no click, for Opus and PCM alike, past the start.
+#[test]
+fn losses_close_together_are_concealed_without_a_click() {
+    for kind in [Kind::Opus, Kind::Pcm] {
+        let mut r = run(kind, 60.0);
+        r.net = Net {
+            loss: 0.05,
+            ..NETEM
+        };
+        let o = simulate(r);
+        report(
+            &format!("close losses {}", ["opus", "pcm"][kind as usize]),
+            &o,
+        );
+        assert!(o.stats.plc > 500, "{:?}", o.stats);
+        assert!(o.clicks.iter().all(|&c| c < 1000), "{:?}", o.clicks);
+    }
+}
+
 /// netem's `delay 5ms 10ms distribution pareto loss 1%` with the sender 200 ppm fast: packets reordered, late and
 /// lost. A lost packet is concealed (a click on a pure tone, more often than not), a late one too, once; nothing
 /// else clicks, the card never runs dry, and the delay stays within the worst lag and the rest.
@@ -927,7 +955,7 @@ fn the_old_way_for_comparison() {
 #[test]
 fn opus_alone() {
     let mut e = crate::opus::Encoder::new(2, 128_000).unwrap();
-    let mut d = crate::opus::Decoder::new(2, 5).unwrap();
+    let mut d = crate::opus::Decoder::new(2).unwrap();
     d.config(&e.head());
     let (mut out, mut buf, mut tmp) = (Vec::new(), [0u8; 1500], Vec::new());
     for k in 0..400 {

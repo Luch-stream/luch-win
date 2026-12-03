@@ -562,15 +562,23 @@ no pacer, `Present(0)` with tearing in full screen, and FLIP_DISCARD windowed.
 It drops when more than 30 ms are pending (`:103-106`). Receive on This PC uses WASAPI shared event-driven output
 with the smallest period (`IAudioClient3::InitializeSharedAudioStream`) and the playout of `receiver/playout.rs`:
 packets decoded when due, a delay from their arrival (the p95 of their lags and any late one, held a minute, lowered
-by at most 0.1 % a second), drift and the delay's fall taken up by a ±0.1 % resampler, Opus's own concealment for a
-lost packet. Its welcome says `hw.audio_red`: the sender then puts copies of frames n−2 and n−4 into each Opus packet
+by at most 0.1 % a second), drift and the delay's fall taken up by a ±0.1 % resampler. A lost packet is concealed
+as luch-recv conceals it, for Opus and PCM alike: the stretch 10 to 15 ms back that best matches the last 5 ms (the
+newest samples weighted most, the lag to a fraction of a sample), faded into the next real frame; Opus is given its
+last packet again meanwhile, its output unused. libopus's own concealment fell to near silence on two losses close
+together. Delay made up at once (a late packet raised it) is put in as whole matched stretches, so the sound after
+them goes on in step. Its welcome says `hw.audio_red`: the sender then puts copies of frames n−2 and n−4 into each Opus packet
 (PROTOCOL.md 4, redundancy; `src/red.rs`, as the Android app's AudioRed), and a frame lost on the way is played from
 the packet after next, before its time comes, counted as `repaired` in the stats' `audio` block. A copy that comes
-after its frame was concealed holds the delay up to cover the copies' wait. luch-win sends copies to a receiver that
+after its frame was concealed holds the delay up, and for 30 s after a gap in the sequence the delay also covers the
+nearest copy's wait (10 ms with 5 ms frames), as the other receivers do. luch-win sends copies to a receiver that
 lists `hw.audio_red`, to a group only when every member with sound does, and never with raw PCM (a 960-byte frame
 leaves no room in the datagram). In its tests, ten minutes of netem's `delay 5ms 10ms distribution pareto loss 1%`
-with the sender 200 ppm fast give no click but at the lost and late packets: Opus at a 10 ms card period 71 clicks a
-minute without copies, 1.1 with them (128-frame period: 74 and 1.8); the old queue, cut at 40 ms without a fade, 650.
+with the sender 200 ppm fast give, at a 10 ms card period, 2 clicks without copies (both in the first 0.1 s, before
+the delay has settled; 1244 frames concealed) and none with them (16 concealed, 1210 repaired); at a 128-frame
+period none either way (1270, and 23 with 1212 repaired). With libopus's concealment it was 71 and 1.1 clicks a
+minute; the old queue, cut at 40 ms without a fade, 650 (its model in the tests now puts silence where libopus
+concealed, the codecs no longer conceal).
 
 **Building it.** Write the receiver in Rust next to `luch-recv`. It would reuse `luch_proto::wire::Assembler` (as
 `luch-recv` does now) and `control`. For decoding there were two choices:
