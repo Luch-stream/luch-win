@@ -142,6 +142,8 @@ pub type Say = Box<dyn Fn(&str, &str) + Send + Sync>;
 pub struct WinHost {
     caps: Value,
     say: Say,
+    /// Wi-Fi in media streaming mode from a session's start to its end, as for the PC that sends.
+    wlan: std::sync::Mutex<Option<super::sys::WlanStreaming>>,
 }
 
 impl WinHost {
@@ -149,6 +151,7 @@ impl WinHost {
         WinHost {
             caps: caps(prefer_pcm),
             say,
+            wlan: std::sync::Mutex::new(None),
         }
     }
 }
@@ -206,6 +209,16 @@ impl Host for WinHost {
     }
 
     fn event(&self, e: Event) {
+        match &e {
+            Event::Showing { .. } => {
+                let mut wlan = self.wlan.lock().unwrap();
+                if wlan.is_none() {
+                    *wlan = super::sys::WlanStreaming::start();
+                }
+            }
+            Event::Ended(_) => *self.wlan.lock().unwrap() = None,
+            _ => {}
+        }
         let w = words();
         let (who, what) = match &e {
             Event::Allowed(n) => (n, w.allowed),

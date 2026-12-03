@@ -10,6 +10,11 @@ use windows::Win32::NetworkManagement::QoS::{
     QOSAddSocketToFlow, QOSCloseHandle, QOSCreateHandle, QOSTrafficTypeAudioVideo,
     QOSTrafficTypeVoice, QOS_NON_ADAPTIVE_FLOW, QOS_VERSION,
 };
+use windows::Win32::NetworkManagement::WiFi::{
+    wlan_interface_state_connected, wlan_intf_opcode_media_streaming_mode, WlanCloseHandle,
+    WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanSetInterface, WLAN_INTERFACE_INFO,
+    WLAN_INTERFACE_INFO_LIST,
+};
 use windows::Win32::Networking::WinSock::SOCKET;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{
@@ -64,10 +69,13 @@ impl Clock for Qpc {
     }
 }
 
-/// For the session: 1 ms timer resolution, a high-priority process, the display and system kept awake. Sunshine
+/// For the session: 1 ms timer resolution, a high-priority process, the display and system kept awake, Wi-Fi in
+/// media streaming mode (`WlanStreaming`). Sunshine
 /// (src/platform/windows/misc.cpp:1216-1228, display_base.cpp:254-258) also asks NtSetTimerResolution for 0.5 ms
 /// and raises the GPU scheduling class; those are undocumented and come after measuring.
-pub struct SessionGuard;
+pub struct SessionGuard {
+    _wlan: Option<WlanStreaming>,
+}
 
 impl SessionGuard {
     pub fn start() -> Self {
@@ -77,7 +85,68 @@ impl SessionGuard {
             let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         }
-        SessionGuard
+        SessionGuard {
+            _wlan: WlanStreaming::start(),
+        }
+    }
+}
+
+/// Every connected Wi-Fi adapter in media streaming mode while this lives: the driver keeps the radio out of power
+/// save and puts off its background scans, each of which is tens of milliseconds off the channel (Moonlight asks the
+/// same of the PC it plays on). Documented WLAN API, no administrator needed; Windows undoes it when the handle is
+/// closed, the process's end included. None without Wi-Fi (the WLAN service not running) or with no adapter connected.
+pub struct WlanStreaming(HANDLE);
+
+// SAFETY: a WLAN client handle belongs to the process, not to the thread that opened it.
+unsafe impl Send for WlanStreaming {}
+
+impl WlanStreaming {
+    pub fn start() -> Option<Self> {
+        let mut version = 0u32;
+        let mut h = HANDLE::default();
+        // SAFETY: valid out-pointers; version 2 is the WLAN API of Vista and later.
+        if unsafe { WlanOpenHandle(2, None, &mut version, &mut h) } != 0 {
+            return None;
+        }
+        let guard = WlanStreaming(h);
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        // SAFETY: our handle and a valid out-pointer; the list is freed below.
+        if unsafe { WlanEnumInterfaces(h, None, &mut list) } != 0 || list.is_null() {
+            return None;
+        }
+        let on: i32 = 1; // BOOL TRUE
+        let mut set = 0;
+        // SAFETY: the list holds dwNumberOfItems entries from InterfaceInfo on (a C flexible array).
+        unsafe {
+            let n = (*list).dwNumberOfItems as usize;
+            let first = std::ptr::addr_of!((*list).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>();
+            for i in 0..n {
+                let info = &*first.add(i);
+                if info.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                let r = WlanSetInterface(
+                    h,
+                    &info.InterfaceGuid,
+                    wlan_intf_opcode_media_streaming_mode,
+                    std::mem::size_of::<i32>() as u32,
+                    (&on as *const i32).cast(),
+                    None,
+                );
+                if r == 0 {
+                    set += 1;
+                }
+            }
+            WlanFreeMemory(list as *const _);
+        }
+        (set > 0).then_some(guard)
+    }
+}
+
+impl Drop for WlanStreaming {
+    fn drop(&mut self) {
+        // SAFETY: our handle; closing it ends the media streaming mode it set.
+        let _ = unsafe { WlanCloseHandle(self.0, None) };
     }
 }
 
