@@ -729,7 +729,16 @@ impl Playout {
                 self.next = Some(k + 1);
                 break;
             }
-            // Nothing here: a stall. Concealed, then silence; the timeline waits for what comes.
+            // Nothing here. While the sound plays on time and has not been concealed for long, it is taken for lost
+            // and concealed in its place, the timeline going on: a sender hands out two frames each 10 ms, and the
+            // second one lost leaves nothing here until the next pair. Taken for a stall, each such loss grew the
+            // delay by its wait and the regulator ran at its limit to take it back.
+            let dur = self.frame as f64 * 1e6 / RATE as f64;
+            if self.stall == 0 && self.quiet < STALL_PLC && self.e.is_none_or(|e| e > -dur / 2.0) {
+                self.next = Some(k + 1);
+                break;
+            }
+            // Otherwise a stall: concealed, then silence; the timeline waits for what comes.
             if self.stall == 0 {
                 self.stats.underruns += 1;
             }

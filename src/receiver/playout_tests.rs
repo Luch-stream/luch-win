@@ -723,6 +723,50 @@ fn losses_close_together_are_concealed_without_a_click() {
     }
 }
 
+/// Heavy loss, with and without jitter: a lost packet with nothing after it here yet (the last of the sender's 10 ms
+/// pair) is a loss, not a stall. Never a stall; with copies, as senders send them while losses come, never a click
+/// past the start either. (Opus without copies clicks a few times a minute here: after two or three losses close
+/// together the decoder comes back off from the encoder; PCM does not.)
+#[test]
+fn heavy_loss_never_stalls() {
+    for kind in [Kind::Opus, Kind::Pcm] {
+        for loss in [0.05, 0.1] {
+            for (jitter, red) in [None, NETEM.pareto]
+                .into_iter()
+                .flat_map(|j| [(j, false), (j, true)])
+            {
+                if red && kind == Kind::Pcm {
+                    continue; // PCM never carries copies: they don't fit a datagram.
+                }
+                let mut r = run(kind, 60.0);
+                r.sender_ppm = 200.0;
+                r.red = red;
+                r.net = Net {
+                    loss,
+                    pareto: jitter,
+                    ..NETEM
+                };
+                let o = simulate(r);
+                let name = format!(
+                    "{} loss {loss} jitter {} copies {red}",
+                    ["opus", "pcm"][kind as usize],
+                    jitter.is_some()
+                );
+                report(&name, &o);
+                assert_eq!(
+                    (o.stats.underruns, o.card_underruns),
+                    (0, 0),
+                    "{name}: {:?}",
+                    o.stats
+                );
+                if red || kind == Kind::Pcm {
+                    assert!(o.clicks.iter().all(|&c| c < 1000), "{name}: {:?}", o.clicks);
+                }
+            }
+        }
+    }
+}
+
 /// netem's `delay 5ms 10ms distribution pareto loss 1%` with the sender 200 ppm fast: packets reordered, late and
 /// lost. A lost packet is concealed (a click on a pure tone, more often than not), a late one too, once; nothing
 /// else clicks, the card never runs dry, and the delay stays within the worst lag and the rest.
