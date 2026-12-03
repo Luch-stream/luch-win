@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS,
+    DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -98,6 +98,8 @@ const TV_FORGET: usize = 6;
 const TV_FILE: usize = 7;
 const TV_LATENCY: usize = 8;
 const TV_PRESENT: usize = 9;
+/// A way in "Other ways…": shown to be read; the one in use is checked.
+const TV_WAY: usize = 10;
 /// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
 const ID_OFF: usize = 6000;
 const PER_OFF: usize = 4;
@@ -432,10 +434,15 @@ const RU: Words = Words {
     tick_two: "Отметьте два ТВ или больше (или один, с колонками этого ПК)",
 };
 
-fn words() -> &'static Words {
+/// The menu in Russian (words(), crate::ways): Windows shown in Russian.
+fn ru() -> bool {
     // SAFETY: no arguments.
     let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    if lang & 0x3FF == 0x19 {
+    lang & 0x3FF == 0x19
+}
+
+fn words() -> &'static Words {
+    if ru() {
         &RU
     } else {
         &EN
@@ -1306,6 +1313,86 @@ fn add(menu: HMENU, id: usize, text: &str, checked: bool, enabled: bool) {
     let _ = unsafe { AppendMenuW(menu, flags, id, &HSTRING::from(text)) };
 }
 
+/// A way's icon as a menu bitmap at the size of small icons on this screen, made once and kept for the menu's life.
+fn way_bitmap(way: &str) -> Option<HBITMAP> {
+    static MADE: OnceLock<Mutex<Vec<(String, isize)>>> = OnceLock::new();
+    let made = MADE.get_or_init(Default::default);
+    if let Some((_, h)) = made.lock().unwrap().iter().find(|(w, _)| w == way) {
+        return Some(HBITMAP(*h as *mut _));
+    }
+    // SAFETY: no arguments.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+    let (w, h, px) = crate::ways::icon_bgra(way, size)?;
+    // SAFETY: a top-down 32-bit DIB section of w x h, filled from `px` (premultiplied BGRA, as menus draw it).
+    let bitmap = unsafe {
+        let mut bits = std::ptr::null_mut();
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let b = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+        b
+    };
+    made.lock()
+        .unwrap()
+        .push((way.to_string(), bitmap.0 as isize));
+    Some(bitmap)
+}
+
+/// Puts a way's icon on the item appended last to `menu`.
+fn way_icon(menu: HMENU, way: &str) {
+    let Some(bitmap) = way_bitmap(way) else {
+        return;
+    };
+    // SAFETY: a menu of ours; the bitmap lives as long as the program.
+    unsafe {
+        let last = GetMenuItemCount(Some(menu)) - 1;
+        if last < 0 {
+            return;
+        }
+        let info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            hbmpItem: bitmap,
+            ..Default::default()
+        };
+        let _ = SetMenuItemInfoW(menu, last as u32, true, &info);
+    }
+}
+
+/// "Other ways…" of a TV: every way this PC has to it, each with its icon and one line on what it is, the one in use
+/// checked and marked automatic. Today a TV found here is reached over Luch alone.
+fn other_ways(menu: HMENU, base: usize, ways: &[&str], used: &str) {
+    let ru = ru();
+    // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
+    unsafe {
+        let Ok(sub) = CreatePopupMenu() else { return };
+        add(sub, 0, &crate::ways::word("auto_hint", ru), false, false);
+        separator(sub);
+        for way in ways {
+            let can = crate::ways::can(way);
+            let text = crate::ways::choice(way, &can, *way == used, ru);
+            add(sub, base + TV_WAY, &text, *way == used, true);
+            way_icon(sub, way);
+        }
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            sub.0 as usize,
+            &HSTRING::from(crate::ways::word("other_ways", ru)),
+        );
+    }
+}
+
 fn separator(menu: HMENU) {
     // SAFETY: as above.
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
@@ -1418,12 +1505,18 @@ fn show_menu() {
             if paired_ids.contains(&tv.id) {
                 add(sub, base + TV_FORGET, w.forget, false, true);
             }
+            // How this TV is reached: its way's icon on the row, what it can do on the right, the ways in a submenu.
+            let way = crate::ways::way_of("luch", &tv.id).unwrap_or("luch");
+            separator(sub);
+            other_ways(sub, base, &[way], way);
+            let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
             let label = if on.is_some() {
-                format!("● {}", tv.name)
+                format!("● {}\t{note}", tv.name)
             } else {
-                tv.name.clone()
+                format!("{}\t{note}", tv.name)
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+            way_icon(menu, way);
         }
         for (i, (_, r)) in sleeping
             .iter()
@@ -2374,6 +2467,7 @@ fn web_menu(menu: HMENU) -> Vec<Arc<crate::web::Browser>> {
                         here,
                         true,
                     );
+                    way_icon(sub, "browser");
                 }
             }
         }
