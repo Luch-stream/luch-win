@@ -151,7 +151,9 @@ pub fn icon_png(way: &str, size: u32) -> Option<&'static [u8]> {
 pub fn icon_bgra(way: &str, size: u32) -> Option<(u32, u32, Vec<u32>)> {
     let (w, h, rgba) = decode_png(icon_png(way, size)?)?;
     let px = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             let a = p[3] as u32;
             let pm = |v: u8| v as u32 * a / 255;
