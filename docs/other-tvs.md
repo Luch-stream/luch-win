@@ -1,0 +1,83 @@
+# TVs without Luch: Google Cast, AirPlay, Miracast
+
+The tray lists TVs that do not run Luch next to the Luch ones, and shows this PC's screen and sound on them. The
+code is luchd's (luch-linux `luchd/src/tv/` and `luchd/src/airplay/`), vendored into `src/tvs/` from luch-linux
+commit `a8a7e3388582da635ff8802cd2d745faf4c37ef1` and kept as close to it as Windows allows, so a fix there can be
+carried here. luch-linux `docs/other-tvs.md`, `airplay.md`, `miracast.md` and `wifi-direct.md` describe the
+protocols; this page says what is different on Windows and why.
+
+## Which way is used
+
+Each TV gets one row. Its ways are ranked as luchd ranks them (`tvs::RANKING`); the first one that does what is
+asked is used, and *Other ways…* lets the person pick another:
+
+| Asked | Order |
+|---|---|
+| Show the screen | Luch, Google Cast, Miracast, AirPlay |
+| This PC's sound alone | Luch, Google Cast, AirPlay |
+
+Rows come in the same order: Luch receivers first, then TVs whose best way is Cast, then Miracast, then AirPlay,
+then speakers (AirPlay devices with no screen). A way found at a Luch receiver's address is one of that row's
+*Other ways…*. DLNA is not here: it plays files, and this program has its own way to show files on Luch.
+
+## Google Cast (Cast Streaming)
+
+- Found as `_googlecast._tcp`. Speakers and speaker groups (no video bit in `ca`) are left out.
+- The mirroring receiver `0F5096E8` is launched over CASTV2 (TLS on 8009), as Chrome does; `85CDB22F` for the
+  sound alone. The OFFER lists H.264 and the sound, Opus first, then AAC.
+- H.264 comes from the usual capture and Media Foundation encoder; each frame carries its capture time, and the TV
+  plays it the playout delay after that. The delay starts at 100 ms; `LUCH_CAST_DELAY_MS` sets another, as for
+  luchd.
+- Opus is the same encoder as the Luch sound (5 ms frames). A TV without Opus gets AAC-LC from Media Foundation's
+  AAC encoder (`win/aac.rs`), each frame with an ADTS header. luchd uses FFmpeg's; this program links no FFmpeg
+  encoder, and the system's is in every Windows since 7.
+- Every socket is bound to this PC's address on the TV's network, as every socket to a Luch receiver is: a
+  full-tunnel VPN must not carry the stream. luchd binds to the interface (SO_BINDTODEVICE), which Windows does not
+  have.
+
+## AirPlay
+
+- Found as `_airplay._tcp` and `_raop._tcp`, the two made one device.
+- AirPlay 2 with the HomeKit pairing only: transient pairing where the device takes it, else the 4-digit code it
+  shows (asked in the code window) or its AirPlay password, the pairing kept in `%APPDATA%\Luch\airplay.json`. A
+  pairing the device has forgotten is dropped and asked for again once.
+- A TV or an Apple TV gets the screen in H.264 and the sound (the session encodes it, AAC or ALAC as the device
+  takes). The sound is captured at 48 kHz and resampled to 44.1 kHz here (cubic interpolation: what it folds lies
+  above 20 kHz).
+- A speaker (a HomePod, an AirPlay speaker, an AirPort) gets the sound alone.
+- Devices that mirror only with FairPlay (an Apple TV 3, a Roku) are told so in words. FairPlay is Apple's.
+- Over Wi-Fi the session plays further ahead, as luchd's does. Whether this PC's address is on Wi-Fi comes from
+  the adapter's type (IF_TYPE_IEEE80211) instead of `/sys/class/net`.
+
+## Miracast
+
+### On the network: MS-MICE
+
+A TV or a PC that announces `_display._tcp` is told over TCP 7250 to connect to our RTSP port, as luchd does. A sink
+set to ask for a PIN refuses the plain invitation; the secure way follows (DTLS on the same connection), the sink
+shows an 8-digit PIN, and the person types it in the code window. The stream is MPEG-TS over RTP: H.264 (Constrained
+Baseline when that is what the sink took: `MF_MT_MPEG2_PROFILE` on the Media Foundation encoder) and 48 kHz LPCM.
+
+### Over Wi-Fi Direct: Windows' own Connect
+
+Most Miracast TVs are not on the network as sinks: they wait for a Wi-Fi Direct source. luchd makes the Wi-Fi Direct
+group itself (wpa_supplicant's P2P, with the WFD information element). On Windows that cannot be done from an app:
+
+- `Windows.Devices.WiFiDirect` makes a connection to a device, but it cannot put the WFD information element into
+  the probe and the negotiation, so a TV does not see a Miracast source, and it cannot be group owner with the TV's
+  wanted settings.
+- `Windows.Media.Miracast` is the sink's side (this PC as a receiver), not the source's.
+- `ProjectionManager` projects an app's own view onto a screen that Windows already projects to; it does not start
+  Miracast to a TV.
+- The source Windows has (Win+K, *Connect*, *Project to a wireless display*) is not exposed to apps, and its panel
+  cannot be opened with a TV chosen.
+
+So a Miracast TV's row has *Windows' Connect (Win+K)…*: it opens that panel
+(`ms-settings-connectabledevices:devicediscovery`) and says in a notification to pick the TV there. Windows then
+mirrors by itself, without Luch's encoder settings, and *Stop Showing* does not reach it.
+
+## What is still Windows-only and needs a real PC and TV
+
+The tests play a whole session from the tray's code path (`tvs/show.rs`) against luchd's fake Chromecast, fake
+Apple TV and fake Miracast sink, with a made-up H.264 stream and a tone. They do not run the Media Foundation
+encoders (H.264 baseline, AAC), WASAPI at the TV's rate, Windows' notifications and code window, or real TVs.

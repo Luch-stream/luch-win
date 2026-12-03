@@ -61,6 +61,12 @@ Started, Luch goes into the notification area.
   without Opus (the iPad app). A TV that does not play the chosen one gets the other; several TVs agree on one.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
+- **TVs without Luch are in the menu too**: Chromecasts and Google TVs (Google Cast), Apple TVs, AirPlay 2 TVs and
+  AirPlay speakers, and Miracast sinks on the network. Each row has its way's icon; *Show Screen* takes the best way
+  (Luch, Google Cast, Miracast, then AirPlay) and *Other ways…* another. An AirPlay device may show a 4-digit code
+  and a Miracast sink an 8-digit PIN: they are typed in the same small window. A Miracast TV reached only over Wi-Fi
+  Direct opens Windows' own *Connect* panel (Win+K), where the TV is picked: Windows lets no app do that part
+  ([docs/other-tvs.md](docs/other-tvs.md)).
 - **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
   wherever it is on the desktop and whatever covers it; made bigger or smaller, it stays fitted on the TV, and
   closing it ends the showing. Windows 10 draws a yellow frame around a window being shown; Windows 11 does not.
