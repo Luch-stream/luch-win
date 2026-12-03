@@ -832,8 +832,16 @@ fn netem_with_copies_repairs_the_lost_frames() {
         with.stats.plc,
         clean.stats.plc
     );
+    // The copies' wait is measured against the same network losing nothing: without copies a loss is concealed in
+    // its place and moves the delay a little too, so that run is no fixed floor.
     assert!(
-        with.stats.target_ms >= without.stats.target_ms + 7.0,
+        with.stats.target_ms >= clean.stats.target_ms + 7.0,
+        "{} vs {} ms with nothing lost",
+        with.stats.target_ms,
+        clean.stats.target_ms
+    );
+    assert!(
+        with.stats.target_ms > without.stats.target_ms,
         "{} vs {} ms without copies",
         with.stats.target_ms,
         without.stats.target_ms
