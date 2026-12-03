@@ -153,6 +153,8 @@ pub struct Playout {
     mins: VecDeque<(f64, f64)>,
     /// The window's p95 lags and the late packets' lags of the last `HOLD_US`, kept falling for the highest.
     held: VecDeque<(f64, f64)>,
+    /// After a pause: until when the spread from before it stands (infinite until the sound starts again), and it.
+    after_pause: Option<(f64, f64)>,
     /// When the first packet came, and how many have.
     first: Option<f64>,
     arrivals: u64,
@@ -201,6 +203,7 @@ impl Playout {
             window: VecDeque::new(),
             mins: VecDeque::new(),
             held: VecDeque::new(),
+            after_pause: None,
             first: None,
             arrivals: 0,
             lag: f64::MIN,
@@ -285,13 +288,21 @@ impl Playout {
             .map_or(0.0, |t| (now - t).clamp(0.0, 100_000.0));
         self.last_now = Some(now);
         // What the arrivals need rises at once and falls by at most 0.1 % of the time passed.
+        if self.after_pause.is_some_and(|(until, _)| now >= until) {
+            self.after_pause = None;
+        }
         if let Some(best) = self.mins.front().map(|m| m.1) {
-            let mut held = self.held.front().map_or(best, |h| h.1);
-            if self.first.is_some_and(|f| now - f < HOLD_US) {
-                held = held.max(best + FIRST_SPREAD_US);
+            if let Some((_, spread)) = self.after_pause {
+                // Starting again after a pause: the spread from before, over the best lag of what comes now.
+                self.lag = best + spread;
+            } else {
+                let mut held = self.held.front().map_or(best, |h| h.1);
+                if self.first.is_some_and(|f| now - f < HOLD_US) {
+                    held = held.max(best + FIRST_SPREAD_US);
+                }
+                let need = held.min(best + MAX_SPREAD_US);
+                self.lag = need.max(self.lag - MAX_RATE * dt);
             }
-            let need = held.min(best + MAX_SPREAD_US);
-            self.lag = need.max(self.lag - MAX_RATE * dt);
         }
         let chunk = n as f64 * 1e6 / RATE as f64;
         let target = self.target(chunk);
@@ -419,7 +430,9 @@ impl Playout {
         self.window.push_back((now, lag));
         self.mins.push_back((now, lag));
         self.arrivals += 1;
-        if self.arrivals.is_multiple_of(8) || self.window.len() < 8 {
+        // Until a window has passed after a pause, the lags are those of the burst that ended it.
+        let settled = self.after_pause.is_none();
+        if settled && (self.arrivals.is_multiple_of(8) || self.window.len() < 8) {
             let mut j: Vec<f64> = self.window.iter().map(|w| w.1).collect();
             j.sort_by(f64::total_cmp);
             let p95 = j[((j.len() - 1) as f64 * 0.95).round() as usize];
@@ -493,6 +506,9 @@ impl Playout {
             self.pos = (HALF + into) as f64;
             self.end_pts = pts + n as f64 * 1e6 / RATE as f64;
             self.playing = true;
+            if let Some(p) = &mut self.after_pause {
+                p.0 = now + WINDOW_US;
+            }
             self.stall = 0;
             self.quiet = 0;
             self.fade_in = 0;
@@ -505,6 +521,11 @@ impl Playout {
 
     /// After a long stall: silent until the next packet starts the sound again, its arrivals measured afresh.
     fn restart(&mut self) {
+        // What the network needed over the best lag before the pause, kept for the new start: the burst that may
+        // end the pause is no measure of it.
+        if let Some(best) = self.mins.front().map(|m| m.1) {
+            self.after_pause = Some((f64::INFINITY, (self.lag - best).max(0.0)));
+        }
         self.playing = false;
         self.next = None;
         self.stall = 0;
@@ -531,7 +552,9 @@ impl Playout {
             return; // a step under way: the rate waits for it
         }
         let dur = self.frame as f64 * 1e6 / RATE as f64;
-        if e > HARD_LATE_US && self.fade_out.is_none() {
+        // (Not while stalled: the delay grows then because nothing is here to skip to.)
+        let ahead = self.next.is_some_and(|k| self.packets.contains_key(&k));
+        if e > HARD_LATE_US && self.stall == 0 && ahead {
             // Far too late: skip what is in excess down to the wanted delay, faded out and in.
             self.fade_out = Some(FadeOut {
                 left: FADE,

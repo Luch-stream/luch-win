@@ -182,6 +182,9 @@ struct Net {
     loss: f64,
     /// Every `.0` µs until `.2`, nothing gets through for `.1` µs; what was sent meanwhile comes at once after.
     stalls: Option<(f64, f64, f64)>,
+    /// From `.0` µs for `.1` µs nothing gets through; with `.2` what was sent comes at once after, else it is lost
+    /// (a sender that stopped sending).
+    outage: Option<(f64, f64, bool)>,
 }
 
 const CLEAN: Net = Net {
@@ -189,6 +192,7 @@ const CLEAN: Net = Net {
     pareto: None,
     loss: 0.0,
     stalls: None,
+    outage: None,
 };
 
 #[derive(Clone, Copy)]
@@ -202,6 +206,8 @@ struct Run {
     period: usize,
     net: Net,
     old: bool,
+    /// From `.0` µs the card asks for nothing for `.1` µs (the speakers' thread held up).
+    card_pause: Option<(f64, f64)>,
 }
 
 struct Outcome {
@@ -337,6 +343,15 @@ fn simulate(r: Run) -> Outcome {
                 at += len - into;
             }
         }
+        if let Some((from, len, delivered)) = r.net.outage {
+            let t = at - start_us;
+            if t >= from && t < from + len {
+                if !delivered {
+                    continue;
+                }
+                at = start_us + from + len;
+            }
+        }
         packets.push((at, k as u32 + 1, pts as u64 as u32, data));
     }
     packets.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -369,7 +384,7 @@ fn simulate(r: Run) -> Outcome {
     let (mut stalled_at, mut slip_from, mut rate_end) = (Vec::new(), None, 0.0);
     let mut tick = start_us;
     let mut stats = Stats::default();
-    let mut w = vec![0f32; 4 * p];
+    let mut w = vec![0f32; 4 * p + 288];
     let mut last_stats = tick;
     while tick < end {
         while next < packets.len() && packets[next].0 <= tick {
@@ -380,6 +395,12 @@ fn simulate(r: Run) -> Outcome {
                 play.push(seq, pts, data, at as u64);
             }
             next += 1;
+        }
+        if r.card_pause
+            .is_some_and(|(at, len)| tick - start_us >= at && tick - start_us < at + len)
+        {
+            tick += p as f64 * 1e6 / card_rate;
+            continue;
         }
         // The card plays a period, then asks for more.
         let have = card.len() / 2;
@@ -415,7 +436,8 @@ fn simulate(r: Run) -> Outcome {
             let n = (960usize.max(2 * p) - queued).min(old.q.len() / 2);
             card.extend(old.q.drain(..n * 2));
         } else {
-            let n = (2 * p).saturating_sub(queued);
+            // As win/play.rs: a period ahead and half a period (at least 3 ms) more.
+            let n = (p + (p / 2).max(144)).saturating_sub(queued);
             play.render(
                 &mut w[..n * 2],
                 tick as u64,
@@ -494,6 +516,7 @@ const NETEM: Net = Net {
     pareto: Some((5_000.0, 10_000.0, 45_000.0)),
     loss: 0.01,
     stalls: None,
+    outage: None,
 };
 
 fn run(kind: Kind, secs: f64) -> Run {
@@ -505,6 +528,7 @@ fn run(kind: Kind, secs: f64) -> Run {
         period: 480,
         net: CLEAN,
         old: false,
+        card_pause: None,
     }
 }
 
@@ -542,10 +566,11 @@ fn the_detector_finds_a_dropped_sample_a_dip_and_nothing_in_a_clean_tone() {
 
 /// Nothing lost, nothing late: no click, and the sound close behind. Capture to ear is the sender's 5 ms frame and
 /// up to 10 ms waiting for its card's period, the network's 2 ms, the lags' spread (two frames a period: 5 ms, 10
-/// for the first minute), a card period decoded at once, the margin, and one to two periods in the card.
+/// for the first minute), a card period decoded at once, the margin, and a period and a half in the card: 38 ms on
+/// IAudioClient's 10 ms period, 22 on IAudioClient3's 128 frames (the old way: 30, clicking at any jitter).
 #[test]
 fn a_clean_network_plays_a_clean_tone_close_behind() {
-    for (period, most) in [(480, 50.0), (128, 33.0)] {
+    for (period, most) in [(480, 40.0), (128, 24.0)] {
         let mut r = run(Kind::Clock, 90.0);
         r.period = period;
         let o = simulate(r);
@@ -679,6 +704,50 @@ fn stalls_raise_the_delay_at_once_and_it_comes_back_down() {
     );
 }
 
+/// 300 ms with nothing through, then all of it at once; and a sender silent for a second. Each is concealed, then
+/// silent, and the sound starts again from what is due, with the delay it had before (the burst is no measure of the
+/// network), not 300 ms behind.
+#[test]
+fn after_an_outage_the_sound_starts_again_where_it_should() {
+    let clean = simulate(run(Kind::Clock, 40.0));
+    for (name, delivered, len) in [("burst", true, 300_000.0), ("silent sender", false, 1e6)] {
+        let mut r = run(Kind::Clock, 40.0);
+        r.net.outage = Some((10e6, len, delivered));
+        let o = simulate(r);
+        report(name, &o);
+        assert_eq!((o.stats.underruns, o.stats.resyncs), (1, 2));
+        assert!(!delivered || o.stats.overflow_dropped > 40, "{:?}", o.stats);
+        assert!(o.clicks.len() <= 2, "{:?}", o.clicks);
+        assert!(
+            (o.delay_end - clean.delay_end).abs() < 3.0,
+            "{} vs {}",
+            o.delay_end,
+            clean.delay_end
+        );
+    }
+}
+
+/// The speakers' thread held up for 100 ms: the sound behind by that much is skipped at once, with fades, rather
+/// than slowly.
+#[test]
+fn far_too_much_delay_is_skipped_with_fades() {
+    let clean = simulate(run(Kind::Clock, 40.0));
+    let mut r = run(Kind::Clock, 40.0);
+    r.card_pause = Some((10e6, 100_000.0));
+    let o = simulate(r);
+    report("card held up", &o);
+    assert_eq!((o.stats.resyncs, o.stats.underruns), (2, 0));
+    assert!(o.stats.overflow_dropped >= 10, "{:?}", o.stats);
+    // The card's own gap is a click or two; the skip after it is faded.
+    assert!(o.clicks.len() <= 3, "{:?}", o.clicks);
+    assert!(
+        (o.delay_end - clean.delay_end).abs() < 3.0,
+        "{} vs {}",
+        o.delay_end,
+        clean.delay_end
+    );
+}
+
 /// The old way, on the same streams: the numbers the playout is measured against.
 #[test]
 fn the_old_way_for_comparison() {
@@ -729,4 +798,37 @@ fn opus_alone() {
         thd_n(&l, &c)
     );
     assert!(c.is_empty());
+}
+
+/// The research's measure (research/audio-crackle-2026-12.md): ten minutes of netem's `delay 5ms 10ms distribution
+/// pareto loss 1%` with the sender 200 ppm fast, Opus, the playout against the old way, on IAudioClient's 10 ms and
+/// IAudioClient3's 128-frame periods. Numbers only: `cargo test --release ten_minutes -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn ten_minutes_of_netem() {
+    for (name, old, period, loss) in [
+        ("playout, 480", false, 480, 0.01),
+        ("playout, 128", false, 128, 0.01),
+        ("old, 480", true, 480, 0.01),
+        ("playout, 480, no loss", false, 480, 0.0),
+        ("old, 480, no loss", true, 480, 0.0),
+    ] {
+        for kind in [Kind::Opus, Kind::Clock] {
+            let mut r = run(kind, 600.0);
+            r.sender_ppm = 200.0;
+            r.net = Net { loss, ..NETEM };
+            r.period = period;
+            r.old = old;
+            report(
+                &format!("10 min {name} {}", ["opus", "pcm", "clock"][kind as usize]),
+                &simulate(r),
+            );
+        }
+    }
+    for (name, snd) in [("old drift +200", 200.0), ("old drift -200", -200.0)] {
+        let mut r = run(Kind::Clock, 600.0);
+        r.sender_ppm = snd;
+        r.old = true;
+        report(&format!("10 min {name}"), &simulate(r));
+    }
 }
