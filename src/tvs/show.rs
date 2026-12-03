@@ -426,14 +426,19 @@ async fn miracast(
 }
 
 /// Asks the person, off the async threads.
+/// Asks the person, off the async threads. A code comes back as its digits alone (spaces and dashes typed between
+/// them dropped); a password as typed.
 async fn ask(ui: &Arc<dyn Ui>, c: Code) -> Option<String> {
     let ui = ui.clone();
-    tokio::task::spawn_blocking(move || ui.code(c))
+    let typed = tokio::task::spawn_blocking(move || ui.code(c))
         .await
         .ok()
-        .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .flatten()?;
+    let typed = match c {
+        Code::Digits(_) => typed.chars().filter(|c| !matches!(c, ' ' | '-')).collect(),
+        Code::Password => typed,
+    };
+    (!typed.trim().is_empty()).then_some(typed)
 }
 
 // ---------- AirPlay ----------

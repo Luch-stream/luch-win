@@ -177,6 +177,38 @@ fn airplay_rows_say_what_they_do_and_speakers_have_no_screen() {
     }
 }
 
+/// The tray's rows: a Luch receiver's row gets the other ways at its address; the rest are rows of their own, in the
+/// menu's order, each with its ways best first.
+#[test]
+fn the_trays_rows_put_each_way_with_its_tv() {
+    let dev = |kind: Kind, id: &str, at: &str| Device {
+        id: id.into(),
+        kind,
+        name: format!("TV {id}"),
+        model: String::new(),
+        address: at.parse().unwrap(),
+        port: 1,
+        local: None,
+        control: match kind {
+            Kind::Miracast => Control::Mice,
+            _ => Control::Cast,
+        },
+    };
+    let devices = [
+        dev(Kind::Miracast, "miracast:a", "192.168.1.40"),
+        dev(Kind::Cast, "cast:a", "192.168.1.40"),
+        dev(Kind::Miracast, "miracast:b", "192.168.1.41"),
+        dev(Kind::Cast, "cast:b", "192.168.1.41"),
+        dev(Kind::Miracast, "miracast:c", "192.168.1.42"),
+    ];
+    let (luch, others) = rows(&["192.168.1.40".parse().unwrap()], &devices);
+    let ids = |r: &Vec<Device>| r.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&luch[0]), ["cast:a", "miracast:a"]);
+    assert_eq!(others.len(), 2);
+    assert_eq!(ids(&others[0]), ["cast:b", "miracast:b"]);
+    assert_eq!(ids(&others[1]), ["miracast:c"]);
+}
+
 /// assets/transports/ways.json is what every app shows of a way: each way's `can` there holds what a row of that way
 /// does here (Windows does less than luchd: no links over Cast or AirPlay).
 #[test]

@@ -21,6 +21,7 @@ pub mod castv2;
 pub mod mdns;
 pub mod show;
 pub mod wfd;
+pub mod words;
 
 #[cfg(test)]
 pub(crate) mod fake_cast;
@@ -343,6 +344,41 @@ pub fn can(g: &Group) -> Vec<&'static str> {
 /// None when a TV has a screen; `Some(false)` for a row that is only speakers.
 pub fn screen(g: &Group) -> Option<bool> {
     g.ways.iter().all(|w| !w.screen).then_some(false)
+}
+
+/// The tray's rows: for each Luch receiver (by its address) the other ways to the same TV, best first; then the TVs
+/// without Luch, one row each, its ways best first, the rows in the menu's order (`Group::order`).
+pub fn rows(luch: &[IpAddr], devices: &[Device]) -> (Vec<Vec<Device>>, Vec<Vec<Device>>) {
+    let ranked = |mut ds: Vec<Device>| {
+        ds.sort_by_key(|d| (rank(&Entry::from(d)), d.kind, d.id.clone()));
+        ds
+    };
+    let with_luch = luch
+        .iter()
+        .map(|a| {
+            ranked(
+                devices
+                    .iter()
+                    .filter(|d| d.address == *a)
+                    .cloned()
+                    .collect(),
+            )
+        })
+        .collect();
+    let rest: Vec<&Device> = devices
+        .iter()
+        .filter(|d| !luch.contains(&d.address))
+        .collect();
+    let others = group(rest.iter().map(|d| Entry::from(*d)))
+        .into_iter()
+        .map(|g| {
+            g.ways
+                .iter()
+                .filter_map(|w| rest.iter().find(|d| d.id == w.id).map(|d| (*d).clone()))
+                .collect()
+        })
+        .collect();
+    (with_luch, others)
 }
 
 // ---------- a session ----------
