@@ -624,8 +624,8 @@ fn the_detector_finds_a_dropped_sample_a_dip_and_nothing_in_a_clean_tone() {
 
 /// Nothing lost, nothing late: no click, and the sound close behind. Capture to ear is the sender's 5 ms frame and
 /// up to 10 ms waiting for its card's period, the network's 2 ms, the lags' spread (two frames a period: 5 ms, 10
-/// for the first minute), a card period decoded at once, the margin, and a period and a half in the card: 38 ms on
-/// IAudioClient's 10 ms period, 22 on IAudioClient3's 128 frames (the old way: 30, clicking at any jitter).
+/// for the first minute), a card period decoded at once, the margin, and a period and a half in the card: 39 ms on
+/// IAudioClient's 10 ms period, 23 on IAudioClient3's 128 frames (the old way: 30, clicking at any jitter).
 #[test]
 fn a_clean_network_plays_a_clean_tone_close_behind() {
     for (period, most) in [(480, 40.0), (128, 24.0)] {
@@ -1065,6 +1065,39 @@ fn copies_on_a_lossless_network_change_nothing() {
         assert_eq!(with.stats.repaired, 0);
         assert_eq!(with.stats, plain.stats);
         assert!(with.out == plain.out, "period {period}: the sound differs");
+    }
+}
+
+/// A capture source that cuts 20 ms buffers into 5 ms PCM frames and sends the four at once, each send up to 9 ms
+/// late: the first of each four comes 15 ms behind its pts more than the last. Nothing is concealed, nothing stalls,
+/// and the sound is no further behind than the four's spread needs. (With a margin of 1 ms, one packet 0.1 ms past
+/// the lag held was concealed on a 128-frame period: the delay had just risen, and the sound was 1 ms short of it.)
+#[test]
+fn four_frames_at_once_every_20_ms_are_never_concealed() {
+    for (period, most) in [(480, 50.0), (128, 36.0)] {
+        let mut r = run(Kind::Pcm, 30.0);
+        r.period = period;
+        r.sends = (20_000.0, 9_000.0);
+        r.net.base_us = 300.0;
+        let o = simulate(r);
+        report(&format!("pcm four at once, period {period}"), &o);
+        assert_eq!(
+            (
+                o.stats.plc,
+                o.stats.underruns,
+                o.stats.late,
+                o.card_underruns
+            ),
+            (0, 0, 0, 0),
+            "period {period}: {:?}",
+            o.stats
+        );
+        assert!(o.clicks.is_empty(), "{:?}", o.clicks);
+        assert!(
+            (o.stats.audio_ms_p99 as f64) < most,
+            "period {period}: {} >= {most} ms",
+            o.stats.audio_ms_p99
+        );
     }
 }
 

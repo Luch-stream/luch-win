@@ -47,8 +47,10 @@ const SMOOTH_US: f64 = 20_000.0;
 /// How far back arrivals count for the p95, and how long a lag to cover is held.
 const WINDOW_US: f64 = 2_000_000.0;
 const HOLD_US: f64 = 60_000_000.0;
-/// Kept on top of the allowance: the speakers' wake-ups and the resampler's look ahead.
-const MARGIN_US: f64 = 1_000.0;
+/// Kept on top of the allowance, for the speakers' wake-ups and the regulator: a rise of the delay under a frame is
+/// taken up by the rate, over seconds, and meanwhile the sound is up to a millisecond short of it. With 1 ms a packet
+/// 0.1 ms past the lag held was concealed then.
+const MARGIN_US: f64 = 2_000.0;
 /// Allowed over the best lag while the first `HOLD_US` have not shown the lags' whole cycle: a sender's card period.
 const FIRST_SPREAD_US: f64 = 10_000.0;
 /// The most allowed over the best lag: a network worse than this is not one to play in step with.
