@@ -313,12 +313,15 @@ impl Playout {
         }
         let e = now - self.pts_at(self.pos) - target;
         self.regulate(e, dt);
+        // How far behind its arrival the sound is heard (not while stalled: then nothing is).
         let heard = (now - self.pts_at(self.pos) - self.best() + queued_us as f64) / 1000.0;
         if self.heard.len() >= 4096 {
             self.heard.drain(..2048);
         }
-        self.heard
-            .push((heard + HALF as f64 * 1000.0 / RATE as f64) as f32);
+        if self.stall == 0 {
+            self.heard
+                .push((heard + HALF as f64 * 1000.0 / RATE as f64) as f32);
+        }
         let step = 1.0 + self.s;
         for o in out.chunks_exact_mut(2) {
             while self.fifo_end() < self.pos.floor() as u64 + HALF as u64 + 1 {

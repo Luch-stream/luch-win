@@ -251,8 +251,12 @@ Encoder MFT" (RTX 40 and later; section 13), with the same knobs and the IDR on 
 - **Device changes.** Only `OnDefaultDeviceChanged` for `eRender` is acted on, and it causes a reinit
   (`win/audio.cpp:496-501`, `:726-736`).
 
-`luch-win/src/win/audio.rs` captures this way. Opus is the open part: there is no Windows system encoder for it, so
-libopus has to come from the build (vcpkg or a vendored build).
+`luch-win/src/win/audio.rs` captures this way; libopus is built in from audiopus_sys's bundled source (`opus.rs`).
+Each 5 ms frame carries the QPC time of its first sample, anchored again on every buffer (`frames.rs`), so the pts
+stay on the picture's clock whatever the card's crystal does. A buffer after lost samples (`DATA_DISCONTINUITY`, or
+the device position skipping) or after a gap is mended with silence between 3 ms fades and the times go on; a buffer
+that starts before the last ended (the silence filler run into real sound) is not sent twice. The filler stays 15 ms
+behind the clock. OpusHead's pre-skip is the encoder's own lookahead (120 at restricted low delay).
 
 ## 6a. This PC's speakers in step with a group
 
@@ -410,7 +414,10 @@ behind `cfg(windows)`, so a Linux `cargo test` runs its platform-independent hal
 | `win::dda` | adapter/output pairing, device, `DuplicateOutput1`, acquire/copy, error mapping | `cargo check`/`clippy` for `x86_64-pc-windows-gnu`, links with mingw |
 | `win::convert` | D3D11 video processor BGRA to NV12 BT.709 limited, scaled | same |
 | `win::mf` | async hardware MFT, low-latency CODECAPI, IDR on request | same |
-| `win::audio` | WASAPI loopback, event-driven, MMCSS Pro Audio | same |
+| `win::audio` | WASAPI loopback, event-driven, MMCSS Pro Audio; lost samples (`DATA_DISCONTINUITY`, the device position skipping) reported | same |
+| `frames` | the captured sound in 5 ms frames, each with the QPC time of its first sample; gaps mended with silence between 3 ms fades, overlaps not sent twice | yes |
+| `receiver::playout` | the receiver's sound: delay from arrival, one PI regulator through a resampler, concealment, hard resync with fades, counters | yes, a 997 Hz tone through a simulated sender, network and card, checked for clicks and THD+N, against the old way |
+| `win::play` | the receiver's speakers: `IAudioClient3` at the engine's least period (else `IAudioClient`), a period and a half queued, event-driven, MMCSS Pro Audio | `cargo check`/`clippy` |
 | `win::sys` | QPC clock, timer resolution, priority, display awake, MMCSS, input desktop, high-res timer, qWAVE | same |
 | `win::wgc` | `IsSupported` and the plan | same |
 | `cast` | photos, a video, a sound or a PDF handed to the receiver (PROTOCOL.md 4a, 4b, 4g); the HTTP file server with `Range`, to the receiver's address only; sent again until Allow is pressed on the TV | yes, against a scripted receiver that fetches the file |
@@ -552,8 +559,12 @@ Moonlight's Windows client is the model.
 no pacer, `Present(0)` with tearing in full screen, and FLIP_DISCARD windowed.
 
 **Audio.** Moonlight goes through SDL with about 15 ms of buffer at 5 ms frames (`audio/renderers/sdlaud.cpp:24-33`).
-It drops when more than 30 ms are pending (`:103-106`). A Luch receiver would use WASAPI shared event-driven output
-with the smallest period (`IAudioClient3::InitializeSharedAudioStream`).
+It drops when more than 30 ms are pending (`:103-106`). Receive on This PC uses WASAPI shared event-driven output
+with the smallest period (`IAudioClient3::InitializeSharedAudioStream`) and the playout of `receiver/playout.rs`:
+packets decoded when due, a delay from their arrival (the p95 of their lags and any late one, held a minute, lowered
+by at most 0.1 % a second), drift and the delay's fall taken up by a ±0.1 % resampler, Opus's own concealment for a
+lost packet. In its tests, ten minutes of netem's `delay 5ms 10ms distribution pareto loss 1%` with the sender 200
+ppm fast give no click but at the lost and late packets (the old queue, cut at 40 ms without a fade: 6500 clicks).
 
 **Building it.** Write the receiver in Rust next to `luch-recv`. It would reuse `luch_proto::wire::Assembler` (as
 `luch-recv` does now) and `control`. For decoding there were two choices:
