@@ -226,6 +226,37 @@ pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'st
     None
 }
 
+/// What waited in the socket while the speakers were set up (the sender starts on `ready`, which does not wait for
+/// them): of it the playout is given only the codec's config and the newest packet. The rest is older than the sound
+/// should start from; read all at once, its lags looked like lateness of up to the setup's time, and the delay was
+/// kept that high for a minute. What comes while it is read is part of it: it ends once the socket has been quiet for
+/// 2 ms. Call once, on the audio thread, before `audio`.
+pub fn audio_backlog(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
+    let mut buf = vec![0u8; 2048];
+    let mut waited = Vec::new();
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(2)));
+    loop {
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) if from.ip() == m.peer => waited.push(buf[..n].to_vec()),
+            Ok(_) => {}
+            // Windows reports an ICMP "port unreachable" for an earlier send on the next receive.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(_) => break, // quiet
+        }
+    }
+    let config = |d: &[u8]| {
+        Header::parse(d)
+            .filter(|(h, _)| h.kind == KIND_AUDIO)
+            .map(|(h, _)| h.flags & F_CONFIG != 0)
+    };
+    let head = waited.iter().rposition(|d| config(d) == Some(true));
+    let newest = waited.iter().rposition(|d| config(d) == Some(false));
+    for i in [head, newest].into_iter().flatten() {
+        // The newest packet's copies are of frames older than the start: left out.
+        take(&waited[i], m, out, false);
+    }
+}
+
 /// The audio thread: until `stop`. The playout's counters go to `counts` once a second.
 pub fn audio(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(20)));
@@ -236,52 +267,56 @@ pub fn audio(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
             counted = Instant::now();
             *m.counts.audio.lock().unwrap() = Some(out.stats());
         }
-        let d = match recv(sock, m.peer, &mut buf) {
-            Ok(Some(d)) => d,
-            Ok(None) => continue,
+        match recv(sock, m.peer, &mut buf) {
+            Ok(Some(d)) => take(d, m, out, true),
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("[luch-win] audio socket: {e}");
                 break;
             }
-        };
-        let Some((h, rest)) = Header::parse(d) else {
-            continue;
-        };
-        // One packet a datagram (PROTOCOL.md 4, "Audio").
-        if h.kind != KIND_AUDIO || h.data_shards != 1 || h.index != 0 {
-            continue;
-        }
-        let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
-        let data = rest[..rest.len().min(h.len as usize)].to_vec();
-        let open = |header: &[u8; HEADER], data: Vec<u8>| match &m.seal {
-            Some(s) => s.open(header, data),
-            None => Some(data),
-        };
-        let Some(data) = open(&raw, data) else {
-            continue;
-        };
-        if h.flags & F_CONFIG != 0 {
-            out.config(h.seq, &data);
-            continue;
-        }
-        out.packet(h.seq, h.pts_us, &data);
-        if h.flags & red::FLAG != 0 {
-            // Copies of earlier frames, each opened under its own header: one not had yet takes its place.
-            for c in red::copies(d, HEADER + h.len as usize) {
-                let Some((ch, _)) = Header::parse(c.header) else {
-                    continue;
-                };
-                let back = h.seq.wrapping_sub(ch.seq);
-                if ch.flags & F_CONFIG != 0 || back == 0 || back > red::MAX_BACK {
-                    continue;
-                }
-                if let Some(p) = open(c.header, c.payload.to_vec()) {
-                    out.repair(ch.seq, ch.pts_us, &p);
-                }
-            }
         }
     }
     *m.counts.audio.lock().unwrap() = Some(out.stats());
+}
+
+/// One sound datagram to the playout: the codec's config, or a packet and (with `copies`) the copies it carries.
+fn take(d: &[u8], m: &Media, out: &mut dyn AudioOut, copies: bool) {
+    let Some((h, rest)) = Header::parse(d) else {
+        return;
+    };
+    // One packet a datagram (PROTOCOL.md 4, "Audio").
+    if h.kind != KIND_AUDIO || h.data_shards != 1 || h.index != 0 {
+        return;
+    }
+    let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
+    let data = rest[..rest.len().min(h.len as usize)].to_vec();
+    let open = |header: &[u8; HEADER], data: Vec<u8>| match &m.seal {
+        Some(s) => s.open(header, data),
+        None => Some(data),
+    };
+    let Some(data) = open(&raw, data) else {
+        return;
+    };
+    if h.flags & F_CONFIG != 0 {
+        out.config(h.seq, &data);
+        return;
+    }
+    out.packet(h.seq, h.pts_us, &data);
+    if copies && h.flags & red::FLAG != 0 {
+        // Copies of earlier frames, each opened under its own header: one not had yet takes its place.
+        for c in red::copies(d, HEADER + h.len as usize) {
+            let Some((ch, _)) = Header::parse(c.header) else {
+                continue;
+            };
+            let back = h.seq.wrapping_sub(ch.seq);
+            if ch.flags & F_CONFIG != 0 || back == 0 || back > red::MAX_BACK {
+                continue;
+            }
+            if let Some(p) = open(c.header, c.payload.to_vec()) {
+                out.repair(ch.seq, ch.pts_us, &p);
+            }
+        }
+    }
 }
 
 /// The `stats` line of the last second (PROTOCOL.md 4), from the counts now and a second ago.
@@ -531,6 +566,49 @@ mod tests {
             "no picture decoded: the sound trails it by all of its path"
         );
         assert_eq!(s["audio"]["plc"], 1);
+    }
+
+    /// What waited in the socket while the speakers were set up: only the config and the newest packet are handed on,
+    /// without the copies it carries; what comes after, as it comes.
+    #[test]
+    fn of_what_waited_at_the_start_only_the_config_and_the_newest_packet_are_played() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (ctl, _far) = ctl();
+        let stop = Arc::new(AtomicBool::new(false));
+        let m = Media {
+            stop: stop.clone(),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            seal: None,
+            ctl,
+            counts: Arc::default(),
+            input: None,
+        };
+        let sock = open_udp(Some(Ipv4Addr::LOCALHOST), port(&rx)).unwrap();
+        let mut tx = Tx::new(sock, KIND_AUDIO).redundant(true, 5);
+        tx.send_frame(&luch_proto::wire::opus_head(), F_CONFIG, 0, 0);
+        for k in 1..=20u32 {
+            tx.send_frame(&[k as u8; 60], 0, k as u64 * 5000, 50);
+        }
+        let mut sp = Speaker {
+            got: Vec::new(),
+            repaired: Vec::new(),
+            head: None,
+            stop,
+            want: 3,
+        };
+        // The speakers take a while to set up.
+        std::thread::sleep(Duration::from_millis(50));
+        audio_backlog(&rx, &m, &mut sp);
+        assert_eq!(sp.head.as_ref().map(|h| h.0), Some(0));
+        assert_eq!(sp.got, [(20, 100_000, vec![20; 60])]);
+        assert!(sp.repaired.is_empty(), "{:?}", sp.repaired);
+        for k in 21..=22u32 {
+            tx.send_frame(&[k as u8; 60], 0, k as u64 * 5000, 50);
+        }
+        audio(&rx, &m, &mut sp);
+        let seqs: Vec<u32> = sp.got.iter().map(|g| g.0).collect();
+        assert_eq!(seqs, [20, 21, 22]);
+        assert_eq!(sp.repaired.len(), 4, "n−2 and n−4 of 21 and 22");
     }
 
     /// A socket that loses the datagrams it is told to, by their order.

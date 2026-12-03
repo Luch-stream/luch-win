@@ -944,7 +944,10 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
             media(key.and_then(|k| Seal::new(&k))),
         );
         threads.push(std::thread::spawn(move || match host.audio(&start) {
-            Ok(mut out) => media::audio(&sock, &m, &mut *out),
+            Ok(mut out) => {
+                media::audio_backlog(&sock, &m, &mut *out);
+                media::audio(&sock, &m, &mut *out)
+            }
             Err(e) => eprintln!("[luch-win] no sound: {e}"),
         }));
     }
