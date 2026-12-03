@@ -933,8 +933,9 @@ fn a_copy_takes_the_place_of_a_lost_frame_and_only_then() {
     assert_eq!(p.take_stats().json()["repaired"], 1);
 }
 
-/// 60 ms with nothing through every 5 s for the first 30 s: the first stall is concealed, the delay rises at once
-/// to cover the next; a minute after the last it comes back down by 1 ms a second.
+/// 60 ms with nothing through every 5 s for the first 30 s: each stall is concealed, the delay rising at once by
+/// what the lag held may cover of it (up to 20 ms past the p95: a stall is the concealment's, not a delay kept for a
+/// minute); a minute after the last it comes back down by 1 ms a second.
 #[test]
 fn stalls_raise_the_delay_at_once_and_it_comes_back_down() {
     let mut r = run(Kind::Clock, 200.0);
@@ -942,7 +943,7 @@ fn stalls_raise_the_delay_at_once_and_it_comes_back_down() {
     let o = simulate(r);
     report("stalls", &o);
     let clean = simulate(run(Kind::Clock, 200.0));
-    assert_eq!(o.stats.underruns, 1);
+    assert_eq!(o.stats.underruns, 5);
     assert!(o.clicks.len() as u32 <= 2 * o.stats.underruns);
     assert!(o.delay_max < 120.0, "{}", o.delay_max);
     assert!(
@@ -968,6 +969,24 @@ fn after_a_single_stall_the_sound_comes_back() {
         assert!(o.delay_end > 0.0, "nothing heard in the last 10 s");
         assert!(o.clicks.len() <= 2, "{:?}", o.clicks);
     }
+}
+
+/// One stall of 150 ms, then all of it at once: the lag of the packet that ended it is held only so far past the
+/// p95, and 20 to 30 s later the sound is not 150 ms further behind (it was: held for a minute, then down by 1 ms a
+/// second).
+#[test]
+fn a_stall_is_not_held_whole() {
+    let clean = simulate(run(Kind::Clock, 40.0));
+    let mut r = run(Kind::Clock, 40.0);
+    r.net.outage = Some((10e6, 150_000.0, true));
+    let o = simulate(r);
+    report("one stall of 150 ms, held", &o);
+    assert!(
+        o.delay_end < clean.delay_end + 50.0,
+        "{} vs {}",
+        o.delay_end,
+        clean.delay_end
+    );
 }
 
 /// 300 ms with nothing through, then all of it at once; and a sender silent for a second. Each is concealed, then

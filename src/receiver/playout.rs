@@ -3,11 +3,12 @@
 //! a late or reordered one still plays. What it does, after AudioPlayout of the Android app and PROTOCOL.md 4k:
 //!
 //! - **Delay from arrival.** Each packet's lag behind its pts (arrival minus pts) is measured; the sound plays a
-//!   lag behind the pts that covers the p95 of the last ~2 s and the lag of any packet that came too late, raised
-//!   at once, held for `HOLD_US` and then lowered by at most 0.1 % a second. The hold is there because a sender's
-//!   sound comes in its card's periods (10 ms on Windows, two 5 ms frames at a time): as its card's clock slides
-//!   against the period, the lags slide and jump back by a period, every 25 s at 200 ppm; and a network's worst
-//!   moments come again, so the delay they needed is kept rather than let go in time for the next.
+//!   lag behind the pts that covers the p95 of the last ~2 s and the lag of any packet that came too late (up to
+//!   `HOLD_MAX_US` past the p95), raised at once, held for `HOLD_US` and then lowered by at most 0.1 % a second. The
+//!   hold is there because a sender's sound comes in its card's periods (10 ms on Windows, two 5 ms frames at a
+//!   time): as its card's clock slides against the period, the lags slide and jump back by a period, every 25 s at
+//!   200 ppm; and a network's worst moments come again, so the delay they needed is kept rather than let go in time
+//!   for the next.
 //! - **One regulator.** A PI controller on the error (played lag minus wanted lag) sets a playback rate within
 //!   ±0.1 %: it takes up the sender's and the speakers' clocks drifting apart (±200 ppm is common) and lowers the
 //!   delay when the allowance falls. The rate is applied by a windowed-sinc resampler, not by dropping or repeating
@@ -47,6 +48,10 @@ const SMOOTH_US: f64 = 20_000.0;
 /// How far back arrivals count for the p95, and how long a lag to cover is held.
 const WINDOW_US: f64 = 2_000_000.0;
 const HOLD_US: f64 = 60_000_000.0;
+/// A late packet's lag is held at most this far past the p95: a stall, or the far end of a long tail, is the
+/// concealment's, not a delay kept for a minute. 20 ms still holds what netem's `delay 5ms 10ms distribution pareto`
+/// needs (a handful of packets late in two minutes rather than 3; with 5 ms, as on the Mac, about 300).
+const HOLD_MAX_US: f64 = 20_000.0;
 /// Kept on top of the allowance, for the speakers' wake-ups and the regulator: a rise of the delay under a frame is
 /// taken up by the rate, over seconds, and meanwhile the sound is up to a millisecond short of it. With 1 ms a packet
 /// 0.1 ms past the lag held was concealed then.
@@ -183,6 +188,8 @@ pub struct Playout {
     mins: VecDeque<(f64, f64)>,
     /// The window's p95 lags and the late packets' lags of the last `HOLD_US`, kept falling for the highest.
     held: VecDeque<(f64, f64)>,
+    /// The p95 of the window, as last worked out.
+    p95: f64,
     /// After a pause: until when the spread from before it stands (infinite until the sound starts again), and it.
     after_pause: Option<(f64, f64)>,
     /// When the first packet came, and how many have.
@@ -243,6 +250,7 @@ impl Playout {
             window: VecDeque::new(),
             mins: VecDeque::new(),
             held: VecDeque::new(),
+            p95: 0.0,
             after_pause: None,
             first: None,
             arrivals: 0,
@@ -317,11 +325,11 @@ impl Playout {
         if self.next.is_some_and(|n| k < n) {
             // Its time went by as concealment: it is of no use now, but says the lag played is short.
             self.stats.late += 1;
-            self.hold(now, lag);
+            self.hold_late(now, lag);
             return;
         }
         if self.stall > 0 && self.next == Some(k) {
-            self.hold(now, lag);
+            self.hold_late(now, lag);
         }
         self.packets.insert(
             k,
@@ -362,7 +370,7 @@ impl Playout {
         if self.next.is_some_and(|n| k < n) {
             // Concealed already: the delay grows to wait for copies while losses come.
             self.stats.late += 1;
-            self.hold(now_us as f64, now_us as f64 - pts);
+            self.hold_late(now_us as f64, now_us as f64 - pts);
             return;
         }
         self.copied[slot] = k;
@@ -541,8 +549,16 @@ impl Playout {
             let mut j: Vec<f64> = self.window.iter().map(|w| w.1).collect();
             j.sort_by(f64::total_cmp);
             let p95 = j[((j.len() - 1) as f64 * 0.95).round() as usize];
+            self.p95 = p95;
             self.hold(now, p95);
         }
+    }
+
+    /// The lag of a packet that came too late (or ended a stall), to be covered from now on: no more than
+    /// `HOLD_MAX_US` past the p95. Whole, a 150 ms stall kept the sound 150 ms further behind for a minute, and
+    /// more than two more to come down.
+    fn hold_late(&mut self, now: f64, lag: f64) {
+        self.hold(now, lag.min(self.p95 + HOLD_MAX_US));
     }
 
     /// A lag to be covered from now on, for `HOLD_US`.
