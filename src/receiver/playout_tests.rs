@@ -244,6 +244,8 @@ struct Outcome {
     rate_end: f64,
     /// When the playout stalled, s.
     stalled_at: Vec<f64>,
+    /// What the card played, interleaved stereo.
+    out: Vec<f32>,
 }
 
 struct Codecs;
@@ -543,6 +545,7 @@ fn simulate(r: Run) -> Outcome {
         },
         rate_end,
         stalled_at,
+        out,
     }
 }
 
@@ -1024,6 +1027,27 @@ fn opus_is_due_its_pre_skip_sooner() {
                 o.stats
             );
         }
+    }
+}
+
+/// Copies on a network that loses nothing change nothing: the same arrivals (the sender's timer up to 9 ms late on
+/// each send) with and without copies play the same samples, with the same counters. No copy is played, the copies'
+/// wait is never added (no gap in the sequence), and a copy is neither measured nor taken for a frame.
+#[test]
+fn copies_on_a_lossless_network_change_nothing() {
+    for period in [480, 128] {
+        let mut r = run(Kind::Opus, 30.0);
+        r.period = period;
+        r.sends = (10_000.0, 9_000.0);
+        r.net.base_us = 300.0;
+        let plain = simulate(r);
+        r.red = true;
+        let with = simulate(r);
+        report(&format!("timer 0-9 ms, period {period}"), &plain);
+        report(&format!("timer 0-9 ms, period {period}, copies"), &with);
+        assert_eq!(with.stats.repaired, 0);
+        assert_eq!(with.stats, plain.stats);
+        assert!(with.out == plain.out, "period {period}: the sound differs");
     }
 }
 
