@@ -61,12 +61,13 @@ fn words() -> &'static Words {
     }
 }
 
-/// The window of this thread: what was typed (once OK), its edit box and OK button, and whether it asks for a code.
+/// The window of this thread: what was typed (once OK), its edit box and OK button, and the digits of the code it
+/// asks for (0: a line).
 struct State {
     typed: Option<String>,
     edit: HWND,
     ok: HWND,
-    code: bool,
+    code: usize,
 }
 
 thread_local! {
@@ -75,7 +76,7 @@ thread_local! {
             typed: None,
             edit: HWND(std::ptr::null_mut()),
             ok: HWND(std::ptr::null_mut()),
-            code: false,
+            code: 0,
         })
     };
 }
@@ -87,9 +88,17 @@ fn text_of(edit: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// Whether OK may take `text`: anything for a line, six digits (spaces and dashes aside) for a code.
-fn acceptable(text: &str, code: bool) -> bool {
-    !code || crate::pair::clean_code(text).is_ok()
+/// Whether OK may take `text`: anything for a line, six digits (spaces and dashes aside) for a Luch code, as many as
+/// asked for another TV's code or PIN.
+fn acceptable(text: &str, code: usize) -> bool {
+    match code {
+        0 => true,
+        6 => crate::pair::clean_code(text).is_ok(),
+        n => {
+            let digits: Vec<char> = text.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+            digits.len() == n && digits.iter().all(char::is_ascii_digit)
+        }
+    }
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -162,15 +171,43 @@ pub fn ask_code(tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
         &format!("{} {tv}", w.title),
         w.prompt,
         Some(w.hint),
+        6,
+        false,
         9,
         "",
         gone,
     )
 }
 
+/// The `digits`-digit code or PIN a TV without Luch shows (AirPlay's 4, a Miracast sink's 8), in the same window.
+pub fn ask_digits(
+    title: &str,
+    prompt: &str,
+    hint: &str,
+    digits: usize,
+    gone: &dyn Fn() -> bool,
+) -> Option<String> {
+    // Room for a dash or spaces between the digits.
+    ask(
+        title,
+        prompt,
+        Some(hint),
+        digits,
+        false,
+        digits + 3,
+        "",
+        gone,
+    )
+}
+
+/// A password (an AirPlay device's), not shown as typed.
+pub fn ask_secret(title: &str, prompt: &str, gone: &dyn Fn() -> bool) -> Option<String> {
+    ask(title, prompt, None, 0, true, 256, "", gone)
+}
+
 /// One line typed (an address, a link), `initial` in it to begin with; None on Cancel.
 pub fn ask_line(title: &str, prompt: &str, limit: usize, initial: &str) -> Option<String> {
-    ask(title, prompt, None, limit, initial, &|| false)
+    ask(title, prompt, None, 0, false, limit, initial, &|| false)
 }
 
 /// A notice on this PC that `tv` (empty: "the TV") asks its own person to Allow, and, `then_code`, that a code to
@@ -193,18 +230,21 @@ pub fn allow_notice(tv: &str, then_code: bool) -> super::prompt::Asked {
     )
 }
 
-/// The window: `prompt` over the edit box, OK and Cancel beside it; `hint` (a code's: digits only, large, OK only
-/// for six of them) under them.
+/// The window: `prompt` over the edit box, OK and Cancel beside it; `hint` under them. A code (`digits` > 0) is
+/// digits only, large, OK only once all are in; a `secret` is not shown as typed.
+#[allow(clippy::too_many_arguments)]
 fn ask(
     title: &str,
     prompt: &str,
     hint: Option<&str>,
+    digits: usize,
+    secret: bool,
     limit: usize,
     initial: &str,
     gone: &dyn Fn() -> bool,
 ) -> Option<String> {
     let w = words();
-    let code = hint.is_some();
+    let code = digits > 0;
     // SAFETY: a window and its controls made, run and destroyed on this thread.
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
@@ -220,7 +260,7 @@ fn ask(
         RegisterClassW(&wc);
         let k = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
         let px = |v: i32| v * k / 96;
-        let (cw, ch) = (px(380), px(if code { 236 } else { 170 }));
+        let (cw, ch) = (px(380), px(if hint.is_some() { 236 } else { 170 }));
         let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
         let win = CreateWindowExW(
@@ -265,6 +305,8 @@ fn ask(
                 | WS_BORDER
                 | WINDOW_STYLE(if code {
                     0x2000 /* ES_NUMBER */ | 0x1 /* ES_CENTER */
+                } else if secret {
+                    0x80 /* ES_AUTOHSCROLL */ | 0x20 /* ES_PASSWORD */
                 } else {
                     0x80 /* ES_AUTOHSCROLL */
                 }),
@@ -309,10 +351,10 @@ fn ask(
                 typed: None,
                 edit,
                 ok,
-                code,
+                code: digits,
             }
         });
-        let _ = EnableWindow(ok, acceptable(initial, code));
+        let _ = EnableWindow(ok, acceptable(initial, digits));
         let _ = SetForegroundWindow(win);
         let _ = SetFocus(Some(edit));
         // Four times a second: has the TV stopped waiting? Then the question goes.
