@@ -550,12 +550,15 @@ mod discovery_tests {
         assert!(matches!(auth(&dir, "airplay:aa"), session::Auth::Paired(q) if q == p));
         assert!(matches!(auth(&dir, "airplay:bb"), session::Auth::Password(s) if s == "pw"));
         assert!(matches!(auth(&dir, "airplay:cc"), session::Auth::None));
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join(FILE))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(paired(&dir).len(), 2);
         assert!(forget(&dir, "airplay:aa").unwrap());
         assert!(!forget(&dir, "airplay:aa").unwrap());

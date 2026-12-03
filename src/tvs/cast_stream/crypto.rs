@@ -33,7 +33,7 @@ impl FrameCipher {
         for i in 0..blocks {
             stream.extend_from_slice(&first.wrapping_add(i as u128).to_be_bytes());
         }
-        for block in stream.chunks_exact_mut(16) {
+        for block in stream.as_chunks_mut::<16>().0 {
             self.aes.encrypt_block(block.into());
         }
         for (d, k) in data.iter_mut().zip(stream) {

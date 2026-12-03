@@ -365,6 +365,8 @@ fn udp_to(d: &Device, port: u16) -> std::io::Result<UdpSocket> {
     if d.address.is_ipv4() {
         let _ = s.set_tos_v4(40 << 2);
     } else {
+        // Windows has no IPV6_TCLASS to set: the class goes with qWAVE there, not set here.
+        #[cfg(not(windows))]
         let _ = s.set_tclass_v6(40 << 2);
     }
     let _ = s.set_send_buffer_size(1 << 20);

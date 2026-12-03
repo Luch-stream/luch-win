@@ -3,6 +3,7 @@
 //! receiver (receive.rs) the other way: the card's decoder through the FFmpeg built in (decode.rs), the video
 //! processor into a window, WASAPI.
 
+pub mod aac;
 pub mod announce;
 pub mod audio;
 pub mod browser;
@@ -27,6 +28,7 @@ pub mod sound;
 pub mod speakers;
 pub mod sys;
 pub mod tray;
+pub mod tvs;
 pub mod update;
 pub mod view;
 pub mod wake;

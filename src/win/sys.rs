@@ -137,18 +137,25 @@ pub fn dpi_aware() {
 /// This PC's IPv4 addresses on interfaces that are up, but loopback, tunnels (a VPN) and link-local ones, each with
 /// whether it has a gateway (a real LAN, worth sweeping; a virtual machine's or a capture driver's network has none).
 pub fn lan_addresses() -> Vec<(std::net::Ipv4Addr, bool)> {
-    lans().into_iter().map(|(ip, _, gw)| (ip, gw)).collect()
+    lans().into_iter().map(|(ip, _, gw, _)| (ip, gw)).collect()
+}
+
+/// Whether `ip` is this PC's address on a Wi-Fi adapter: AirPlay plays further ahead over Wi-Fi (tvs::wireless).
+pub fn is_wifi(ip: std::net::IpAddr) -> bool {
+    lans()
+        .into_iter()
+        .any(|(a, _, _, wifi)| wifi && std::net::IpAddr::V4(a) == ip)
 }
 
 /// The LAN address to reach `to` from: the one on `to`'s network (PROTOCOL.md 2), so that neither a VPN's default
 /// route nor a proxy's TUN adapter takes the connection. Windows sends from the interface of the bound address.
 pub fn local_for(to: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
-    let lans: Vec<_> = lans().into_iter().map(|(ip, p, _)| (ip, p)).collect();
+    let lans: Vec<_> = lans().into_iter().map(|(ip, p, _, _)| (ip, p)).collect();
     crate::find::local_for(&lans, to)
 }
 
-/// `lan_addresses` with each address's on-link prefix length.
-fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool)> {
+/// `lan_addresses` with each address's on-link prefix length, and whether its adapter is Wi-Fi.
+fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool, bool)> {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
         GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
@@ -157,6 +164,7 @@ fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool)> {
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
     const LOOPBACK: u32 = 24;
     const TUNNEL: u32 = 131;
+    const WIFI: u32 = 71; // IF_TYPE_IEEE80211
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER
@@ -194,7 +202,7 @@ fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool)> {
                         let sin = &*(sa as *const SOCKADDR_IN);
                         let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
                         if !ip.is_loopback() && !ip.is_link_local() {
-                            out.push((ip, (*u).OnLinkPrefixLength, gateway));
+                            out.push((ip, (*u).OnLinkPrefixLength, gateway, ad.IfType == WIFI));
                         }
                     }
                     u = (*u).Next;

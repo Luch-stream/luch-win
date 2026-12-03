@@ -44,6 +44,9 @@ pub struct LowLatency {
     pub fps: u32,
     pub kbps: u32,
     pub codec: Codec,
+    /// H.264 Constrained Baseline: a Miracast sink that takes nothing else (tvs/show.rs). The encoder's own profile
+    /// (High) otherwise.
+    pub baseline: bool,
 }
 
 impl LowLatency {
@@ -54,6 +57,7 @@ impl LowLatency {
             fps,
             kbps: kbps_for(width, height),
             codec,
+            baseline: false,
         }
     }
 

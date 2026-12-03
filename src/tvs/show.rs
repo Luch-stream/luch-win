@@ -674,7 +674,7 @@ impl Resampler {
             ]);
             self.pos = 1.0;
         }
-        x.extend(pcm.chunks_exact(2).map(|f| [f[0], f[1]]));
+        x.extend_from_slice(pcm.as_chunks::<2>().0);
         let mut out = Vec::new();
         // Output at `pos` needs x[i-1..=i+2] with i = floor(pos).
         while self.pos + 2.0 < x.len() as f64 {
