@@ -1,9 +1,9 @@
 //! A session's sound on this PC's speakers: packets go into the playout (receiver/playout.rs) as they come, and the
 //! speakers' thread asks it for exactly what the device needs, when the device needs it. WASAPI in shared mode,
 //! event driven, 48 kHz float stereo (the engine converting to the device's own format), on the engine's least
-//! period where Windows has IAudioClient3 (often 128 to 480 frames), else on the device's 10 ms. Only two periods
-//! are kept queued: the playout holds what the network needs, the device no more than it must. The thread joins
-//! MMCSS "Pro Audio".
+//! period where Windows has IAudioClient3 (often 128 to 480 frames), else on the device's 10 ms. The device is kept
+//! a period ahead plus a margin for this thread's wake-up (`keep`): the playout holds what the network needs, the
+//! device no more than it must. The thread joins MMCSS "Pro Audio".
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -184,8 +184,14 @@ unsafe fn open(
     Ok((client, frames))
 }
 
-/// The speakers' thread: on each of the device's wake-ups, tops what it holds up to two periods with what the
-/// playout says is heard next, until `stop`. Says once whether it opened.
+/// What the device is topped up to on each wake-up, in frames: the period it plays next, and half a period more (at
+/// least 3 ms) for this thread to wake up late without the device running dry.
+pub fn keep(period: u32) -> u32 {
+    period + (period / 2).max(RATE * 3 / 1000)
+}
+
+/// The speakers' thread: on each of the device's wake-ups, tops what it holds up to `keep` with what the playout
+/// says is heard next, until `stop`. Says once whether it opened.
 fn render(
     sh: &Shared,
     opened: &std::sync::mpsc::Sender<Result<(), String>>,
@@ -201,7 +207,7 @@ fn render(
         let event = CreateEventW(None, false, false, None)?;
         client.SetEventHandle(event)?;
         let size = client.GetBufferSize()?;
-        let keep = (2 * period).min(size);
+        let keep = keep(period).min(size);
         let out: IAudioRenderClient = client.GetService()?;
         let fill = |padding: u32| -> windows::core::Result<()> {
             let n = keep.saturating_sub(padding);
