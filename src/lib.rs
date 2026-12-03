@@ -36,6 +36,7 @@ pub mod pipeline;
 pub mod present;
 pub mod quality;
 pub mod receiver;
+pub mod red;
 pub mod relay;
 pub mod reports;
 pub mod settings;

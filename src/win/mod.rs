@@ -443,6 +443,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     );
     // The sound in a format the TV plays (sound_format.rs): Opus, or raw PCM for one without Opus or by choice.
     let sound_codec = crate::sound_format::pick(o.sound_format, &ch.welcome).filter(|_| o.sound);
+    let sound_red = sound_codec.is_some_and(|c| crate::sound_format::redundant(c, [&ch.welcome]));
     if o.sound && sound_codec.is_none() {
         eprintln!("[luch-win] {tv} plays no sound format sent from here: no sound");
     }
@@ -552,6 +553,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         (Some(codec), port) if port > 0 => {
             match sound::send(
                 codec,
+                sound_red,
                 o.from,
                 SocketAddrV4::new(*o.to.ip(), port),
                 ready.key.clone(),
@@ -787,6 +789,7 @@ pub fn run_sound_only(
     }
     let codec = crate::sound_format::pick(o.sound_format, &ch.welcome)
         .ok_or(format!("{tv} plays no sound format sent from here"))?;
+    let red = crate::sound_format::redundant(codec, [&ch.welcome]);
     let ready = ch
         .start(
             None,
@@ -813,6 +816,7 @@ pub fn run_sound_only(
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let t = sound::send(
         codec,
+        red,
         o.from,
         SocketAddrV4::new(*o.to.ip(), ready.audio_port),
         ready.key.clone(),

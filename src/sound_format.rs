@@ -80,6 +80,18 @@ pub fn pick(choice: Choice, welcome: &Value) -> Option<&'static str> {
     agree(choice, &[plays(welcome)])
 }
 
+/// Whether the sound goes with copies of earlier frames (PROTOCOL.md 4, redundancy; red.rs): Opus to receivers that
+/// all read them, agreed by a group as its format is. Raw PCM leaves no room for a copy.
+pub fn redundant<'a>(codec: &str, welcomes: impl IntoIterator<Item = &'a Value>) -> bool {
+    let mut any = false;
+    codec == OPUS
+        && welcomes.into_iter().all(|w| {
+            any = true;
+            crate::red::reads(w)
+        })
+        && any
+}
+
 /// The `audio` block of `start` in `codec` (PROTOCOL.md 4).
 pub fn start_block(codec: &str) -> Value {
     json!({"codec": codec, "rate": 48_000, "channels": 2, "frame_ms": luch_proto::session::AUDIO_FRAME_MS,
@@ -173,6 +185,17 @@ mod tests {
         );
         assert_eq!(agree(Choice::Opus, &[pcm, both]), Some(PCM));
         assert_eq!(agree(Choice::Pcm, &[]), None);
+    }
+
+    #[test]
+    fn copies_go_with_opus_to_receivers_that_all_read_them() {
+        let red = json!({"hw": {"audio": [OPUS, PCM], "audio_red": true}});
+        let older = w(&[OPUS, PCM]);
+        assert!(redundant(OPUS, [&red]));
+        assert!(redundant(OPUS, [&red, &red]));
+        assert!(!redundant(OPUS, [&red, &older]), "the group agrees");
+        assert!(!redundant(PCM, [&red]), "no room in a PCM packet");
+        assert!(!redundant(OPUS, []));
     }
 
     #[test]

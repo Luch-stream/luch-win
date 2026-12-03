@@ -198,6 +198,16 @@ pub fn run(
     )
     .unwrap_or(crate::sound_format::OPUS);
     let sound_block = crate::sound_format::start_block(sound_codec);
+    // Copies of earlier frames only if every member with sound reads them: one stream for all.
+    let sound_red = crate::sound_format::redundant(
+        sound_codec,
+        chans
+            .iter()
+            .filter(|(m, ch)| {
+                m.role.audio() && crate::sound_format::plays(&ch.welcome).contains(&sound_codec)
+            })
+            .map(|(_, ch)| &ch.welcome),
+    );
     for (m, mut ch) in chans {
         // The TV's own name, rather than the address a command line gave.
         let tv = ch.welcome["name"]
@@ -266,7 +276,8 @@ pub fn run(
             clock_sock = s.try_clone().ok();
             let tx = Tx::new(s, wire::KIND_AUDIO)
                 .sealed(ready.key.as_deref())
-                .in_group(delay(&da));
+                .in_group(delay(&da))
+                .redundant(sound_red, luch_proto::session::AUDIO_FRAME_MS);
             audio_sinks.lock().unwrap().push((member_id.clone(), tx));
         }
         if let Some(s) = clock_sock.filter(|_| capable) {

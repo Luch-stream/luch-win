@@ -24,10 +24,11 @@ use crate::tx::{open_udp, Datagram, Tx};
 pub type Sinks<D = UdpSocket> = Arc<Mutex<Vec<(String, Tx<D>)>>>;
 
 /// Sends the sound to `to` in `codec` (sound_format::OPUS or PCM) until `stop`, on a thread of its own; frame times
-/// count from `base_us` on the QPC clock (the picture's). Fails at once if the encoder cannot be made; later failures
-/// end the sound only.
+/// count from `base_us` on the QPC clock (the picture's), with copies of earlier frames when `red` (the receiver reads
+/// them: sound_format::redundant). Fails at once if the encoder cannot be made; later failures end the sound only.
 pub fn send(
     codec: &'static str,
+    red: bool,
     local: Option<Ipv4Addr>,
     to: SocketAddrV4,
     key: Option<Vec<u8>>,
@@ -39,7 +40,9 @@ pub fn send(
     if let Some(q) = &qos {
         q.add(&sock, true);
     }
-    let tx = Tx::new(sock, KIND_AUDIO).sealed(key.as_deref());
+    let tx = Tx::new(sock, KIND_AUDIO)
+        .sealed(key.as_deref())
+        .redundant(red, AUDIO_FRAME_MS);
     send_many(
         codec,
         Arc::new(Mutex::new(vec![(String::new(), tx)])),
