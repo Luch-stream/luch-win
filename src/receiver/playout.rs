@@ -323,7 +323,7 @@ impl Playout {
                 .push((heard + HALF as f64 * 1000.0 / RATE as f64) as f32);
         }
         let step = 1.0 + self.s;
-        for o in out.chunks_exact_mut(2) {
+        for o in out.as_chunks_mut::<2>().0 {
             while self.fifo_end() < self.pos.floor() as u64 + HALF as u64 + 1 {
                 self.next_chunk();
             }
@@ -726,7 +726,7 @@ fn fade(i: usize, n: usize) -> f32 {
 }
 
 fn fade_in(pcm: &mut [f32]) {
-    for (i, s) in pcm.chunks_exact_mut(2).take(FADE).enumerate() {
+    for (i, s) in pcm.as_chunks_mut::<2>().0.iter_mut().take(FADE).enumerate() {
         let g = fade(i, FADE);
         s[0] *= g;
         s[1] *= g;
@@ -734,7 +734,7 @@ fn fade_in(pcm: &mut [f32]) {
 }
 
 fn fade_out(pcm: &mut [f32]) {
-    for (i, s) in pcm.chunks_exact_mut(2).enumerate() {
+    for (i, s) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let g = if i < FADE { fade(FADE - i, FADE) } else { 0.0 };
         s[0] *= g;
         s[1] *= g;

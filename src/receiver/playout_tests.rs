@@ -16,7 +16,9 @@ const BLOCK: usize = 48;
 /// Amplitude and phase of the tone in each 1 ms block of one channel, fitted by least squares at `f`.
 fn blocks(x: &[f32], f: f64) -> Vec<(f64, f64)> {
     let w = 2.0 * std::f64::consts::PI * f / RATE as f64;
-    x.chunks_exact(BLOCK)
+    x.as_chunks::<BLOCK>()
+        .0
+        .iter()
         .enumerate()
         .map(|(b, xs)| {
             let (mut cc, mut ss, mut cs, mut xc, mut xsn) = (0.0, 0.0, 0.0, 0.0, 0.0);
@@ -142,7 +144,7 @@ fn solve3(mut m: [[f64; 4]; 3]) -> [f64; 3] {
 }
 
 fn left(x: &[f32]) -> Vec<f32> {
-    x.chunks_exact(2).map(|s| s[0]).collect()
+    x.as_chunks::<2>().0.iter().map(|s| s[0]).collect()
 }
 
 fn pct(v: &mut [f64], q: f64) -> f64 {
@@ -247,10 +249,7 @@ impl Codec for Floats {
     fn decode(&mut self, p: Option<&[u8]>, out: &mut Vec<f32>) {
         out.clear();
         match p {
-            Some(p) => out.extend(
-                p.chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-            ),
+            Some(p) => out.extend(p.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b))),
             None => out.resize(FRAME * 2, 0.0),
         }
     }

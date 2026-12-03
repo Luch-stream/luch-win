@@ -35,8 +35,8 @@ impl PcmIn {
             Some(p) => {
                 out.extend(
                     p.chunks_exact(2 * ch)
-                        .flat_map(|s| s.chunks_exact(2))
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+                        .flat_map(|s| s.as_chunks::<2>().0)
+                        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0),
                 );
                 let n = out.len() / ch;
                 if self.quiet {
