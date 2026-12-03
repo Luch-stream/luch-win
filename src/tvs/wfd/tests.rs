@@ -67,7 +67,7 @@ pub(crate) const ROKU: &[(&str, &str)] = &[
 ];
 
 /// MS-WFDPE section 3's M3 answer for latency management: what Microsoft's sinks say.
-const MICROSOFT: &[(&str, &str)] = &[
+pub(crate) const MICROSOFT: &[(&str, &str)] = &[
     (
         "wfd_video_formats",
         "00 00 01 01 00000001 00000000 00000000 00 0000 0000 00 none none",

@@ -128,6 +128,7 @@ impl Decoder {
     }
 
     /// The next whole message, None until one is in; an error for bytes that are no RTSP.
+    #[allow(clippy::should_implement_trait)] // it fails, so it is no Iterator
     pub fn next(&mut self) -> Result<Option<Message>, String> {
         // Keep-alive blank lines between messages are skipped.
         let lead = self

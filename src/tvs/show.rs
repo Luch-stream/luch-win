@@ -1,1 +1,788 @@
-//! (written next)
+//! One mirroring session to a TV without Luch, from the tray: the way is set up as luchd sets it up (main.rs's
+//! `start_miracast`, `open_airplay`, mirror.rs with a Cast Streaming session), and this PC's picture and sound are fed
+//! into it. Everything that is Windows is behind `Source` (the screen through Media Foundation, the sound through
+//! WASAPI loopback) and `Ui` (the tray's steps and its code prompt), so a whole session runs in the tests against the
+//! fake TVs with a made-up picture and sound.
+//!
+//! What each way takes:
+//! - Cast Streaming: H.264 access units and Opus in 5 ms frames (or PCM, encoded to AAC in cast_stream), each with
+//!   the moment it was captured: the TV plays it `delay` after that.
+//! - Miracast: H.264 (Constrained Baseline when that is what the sink took) and 48 kHz PCM into the sink's MPEG-TS.
+//! - AirPlay: H.264 access units, and 44.1 kHz 16-bit big-endian PCM (resampled here) that the session encodes; a
+//!   speaker gets the sound alone.
+
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc, Mutex},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use super::{
+    airplay::{
+        self,
+        screen::{Frame, Screen},
+        session::{self as ap, Auth, Chunk, Fail},
+    },
+    cast_stream::{self, aac, Want},
+    mime::AVC,
+    wfd::{self, mice::Mice, proto::Ours},
+    Cmd, Control, Device, Kind,
+};
+use crate::pipeline::Signals;
+
+/// How the picture is to be encoded for the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Encode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: u32,
+    /// H.264 Constrained Baseline (a Miracast sink that takes nothing else); High otherwise.
+    pub baseline: bool,
+}
+
+/// One encoded picture: an Annex-B access unit, a keyframe with its parameter sets when `idr`, and when it was
+/// captured (µs on the source's clock).
+pub struct Au {
+    pub data: Vec<u8>,
+    pub idr: bool,
+    pub pts_us: u64,
+}
+
+pub type OnAu = Box<dyn FnMut(Au) + Send>;
+/// Interleaved float stereo at 48 kHz, and the capture time of its first sample (µs on the source's clock).
+pub type OnPcm = Box<dyn FnMut(&[f32], u64) + Send>;
+
+/// This PC's screen and sound. Both run on threads of their own until `signals.stop`; `signals.want_idr` asks the
+/// picture for a keyframe.
+pub trait Source: Send + Sync {
+    /// The clock the times are on, now (µs).
+    fn now_us(&self) -> u64;
+    /// The size of what is shown (the screen, or the window).
+    fn screen(&self) -> (u32, u32);
+    fn picture(&self, e: Encode, signals: Arc<Signals>, on: OnAu)
+        -> Result<JoinHandle<()>, String>;
+    fn sound(&self, signals: Arc<Signals>, on: OnPcm) -> Result<JoinHandle<()>, String>;
+}
+
+/// What the person is told while a session starts, and asked.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Reaching the TV.
+    Connecting,
+    /// The TV may ask its person to allow this PC (an LG's or a Samsung's AirPlay, a Chromecast's first time).
+    AllowOnTv,
+    /// The picture (or the sound alone) is on its way: the way's name ("Google Cast"...) and how.
+    Showing { way: Kind, sound_only: bool },
+}
+
+/// What a TV asks for before it lets us in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// The digits it shows now: AirPlay's 4, a Miracast sink's 8.
+    Digits(usize),
+    /// Its AirPlay password (set by its owner, not shown).
+    Password,
+}
+
+pub trait Ui: Send + Sync {
+    fn step(&self, s: Step);
+    /// Asks the person for what `c` says and waits for it; None when they gave up. Called off the async threads.
+    fn code(&self, c: Code) -> Option<String>;
+}
+
+/// What to show and to whom.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// This PC's sound with the picture (always, for sound only).
+    pub sound: bool,
+    /// The sound alone (a speaker, or "Sound only" in the menu).
+    pub sound_only: bool,
+    /// The bitrate asked for (kbit/s); 0 for quality::kbps's choice.
+    pub kbps: u32,
+    pub sender_id: String,
+    pub host: String,
+    /// Where AirPlay pairings are kept (airplay.json).
+    pub dir: PathBuf,
+}
+
+/// The largest picture any way is sent at: what every one of them takes.
+const MAX: (u32, u32) = (1920, 1080);
+const FPS: u32 = 60;
+/// How often a stop asked here (`signals.stop`) is looked for.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Runs a session to `d` until it ends: stopped here (`signals.stop`), on the TV, or failed. Ok is how it ended in
+/// words; Err why it could not start, or why it broke.
+pub fn run(
+    d: &Device,
+    o: &Options,
+    src: Arc<dyn Source>,
+    ui: Arc<dyn Ui>,
+    signals: Arc<Signals>,
+) -> Result<String, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("luch-tvs")
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(show(d, o, src, ui, signals))
+}
+
+pub async fn show(
+    d: &Device,
+    o: &Options,
+    src: Arc<dyn Source>,
+    ui: Arc<dyn Ui>,
+    signals: Arc<Signals>,
+) -> Result<String, String> {
+    ui.step(Step::Connecting);
+    let r = match &d.control {
+        Control::Cast => cast(d, o, &src, &ui, &signals).await,
+        Control::Mice => miracast(d, o, &src, &ui, &signals).await,
+        Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
+    };
+    signals.stop.store(true, Ordering::Relaxed);
+    r
+}
+
+/// The biggest even size with the shape of `screen` inside `max`.
+pub fn fit(screen: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let (w, h) = (screen.0.max(2), screen.1.max(2));
+    let s = (max.0 as f64 / w as f64)
+        .min(max.1 as f64 / h as f64)
+        .min(1.0);
+    let even = |x: f64| ((x.round() as u32) & !1).max(2);
+    (even(w as f64 * s), even(h as f64 * s))
+}
+
+/// The moment `pts_us` (on the source's clock) was, as an Instant.
+fn instant_of(src: &dyn Source, pts_us: u64) -> Instant {
+    let ago = src.now_us().saturating_sub(pts_us);
+    Instant::now()
+        .checked_sub(Duration::from_micros(ago))
+        .unwrap_or_else(Instant::now)
+}
+
+/// Waits for a stop asked here.
+async fn stopped_here(signals: &Signals) {
+    while !signals.stop.load(Ordering::Relaxed) {
+        tokio::time::sleep(LOOK).await;
+    }
+}
+
+/// Threads to wait for when the session ends (the picture's, the sound's).
+#[derive(Default)]
+struct Threads(Vec<JoinHandle<()>>);
+
+impl Threads {
+    fn add(&mut self, t: Result<JoinHandle<()>, String>, what: &str) -> Result<(), String> {
+        self.0.push(t.map_err(|e| format!("{what}: {e}"))?);
+        Ok(())
+    }
+
+    /// Stops them and waits, off the async threads.
+    async fn end(self, signals: &Arc<Signals>) {
+        signals.stop.store(true, Ordering::Relaxed);
+        let _ = tokio::task::spawn_blocking(move || {
+            for t in self.0 {
+                let _ = t.join();
+            }
+        })
+        .await;
+    }
+}
+
+/// Sends `start` and waits for `ready` (or a refusal), as mirror.rs does with a receiver.
+async fn started(
+    cmd: &mpsc::Sender<Cmd>,
+    events: &mut broadcast::Receiver<Value>,
+    sound: bool,
+) -> Result<(), String> {
+    let mut start = json!({"t": "start"});
+    if sound {
+        start["audio"] = json!({});
+    }
+    cmd.send(Cmd::Send(start))
+        .await
+        .map_err(|_| "the TV went away".to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(v) if v["t"] == "ready" || v["t"] == "error" => return Ok(()),
+                Ok(v) if v["t"] == "stop" => {
+                    return Err(format!("the TV stopped it ({})", v["reason"]))
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return Err("the TV went away".into()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the TV did not get ready".to_string())?
+}
+
+/// Follows a session's events until it stops (`stop`, or the end of the channel) or a stop is asked here: a
+/// `keyframe` asks the picture for one. Returns how it ended.
+async fn follow(events: &mut broadcast::Receiver<Value>, signals: &Signals) -> Option<String> {
+    loop {
+        tokio::select! {
+            e = events.recv() => match e {
+                Ok(v) if v["t"] == "keyframe" => signals.want_idr.store(true, Ordering::Relaxed),
+                Ok(v) if v["t"] == "stop" => {
+                    return Some(format!("stopped on the TV ({})", v["reason"].as_str().unwrap_or("")))
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => return Some("the TV went away".into()),
+            },
+            _ = stopped_here(signals) => return None,
+        }
+    }
+}
+
+// ---------- Google Cast ----------
+
+async fn cast(
+    d: &Device,
+    o: &Options,
+    src: &Arc<dyn Source>,
+    ui: &Arc<dyn Ui>,
+    signals: &Arc<Signals>,
+) -> Result<String, String> {
+    let (w, h) = fit(src.screen(), MAX);
+    let want = Want {
+        codecs: if o.sound_only { vec![] } else { vec![AVC] },
+        width: w,
+        height: h,
+        fps: FPS,
+        kbps: crate::quality::kbps(o.kbps, (w, h)),
+        audio: o.sound || o.sound_only,
+        delay_ms: cast_stream::start_delay(),
+    };
+    ui.step(Step::AllowOnTv);
+    let mut s = cast_stream::start(d, want)
+        .await
+        .map_err(|e| format!("{}: {e}", d.name))?;
+    started(&s.cmd, &mut s.events, s.media.audio.is_some()).await?;
+    ui.step(Step::Showing {
+        way: Kind::Cast,
+        sound_only: s.codec.is_none(),
+    });
+    let mut threads = Threads::default();
+    if let Some(v) = s.media.video.clone() {
+        let e = Encode {
+            width: s.width,
+            height: s.height,
+            fps: FPS,
+            kbps: s.kbps,
+            baseline: false,
+        };
+        let clock = src.clone();
+        let on: OnAu = Box::new(move |a: Au| {
+            v.send_frame(&a.data, a.idr, a.pts_us, instant_of(&*clock, a.pts_us))
+        });
+        threads.add(src.picture(e, signals.clone(), on), "the picture")?;
+    }
+    if let Some(a) = s.media.audio.clone() {
+        let on = cast_sound(a, s.media.sound, src.clone())?;
+        threads.add(src.sound(signals.clone(), on), "the sound")?;
+    }
+    let end = follow(&mut s.events, signals).await;
+    // Our end: the mirroring app is closed on the TV.
+    let _ = s.cmd.send(Cmd::Bye).await;
+    threads.end(signals).await;
+    for _ in 0..40 {
+        if s.session.ended() {
+            break;
+        }
+        tokio::time::sleep(LOOK).await;
+    }
+    Ok(end.unwrap_or_else(|| "stopped".into()))
+}
+
+/// The sound into a Cast stream: Opus in 5 ms frames, or PCM for the AAC stream to encode.
+fn cast_sound(
+    a: Arc<cast_stream::Stream>,
+    codec: Option<&'static str>,
+    clock: Arc<dyn Source>,
+) -> Result<OnPcm, String> {
+    let mut framer = crate::frames::Framer::new(2, luch_proto::session::AUDIO_FRAME_MS);
+    let mut raw = Vec::new();
+    if codec == Some(aac::MIME) {
+        return Ok(Box::new(move |pcm: &[f32], at: u64| {
+            framer.push(pcm, at, false, &mut |f, at| {
+                crate::sound_format::to_s16le(f, &mut raw);
+                a.send_frame(&raw, false, at, instant_of(&*clock, at));
+            })
+        }));
+    }
+    let mut enc = opus()?;
+    let mut out = [0u8; 1500];
+    Ok(Box::new(move |pcm: &[f32], at: u64| {
+        framer.push(pcm, at, false, &mut |f, at| {
+            if let Some(n) = enc(f, &mut out) {
+                a.send_frame(&out[..n], true, at, instant_of(&*clock, at));
+            }
+        })
+    }))
+}
+
+type OpusFn = Box<dyn FnMut(&[f32], &mut [u8]) -> Option<usize> + Send>;
+
+/// An Opus encoder as luch-win's sound uses (restricted low delay, 128 kbit/s); a build without libopus has none.
+fn opus() -> Result<OpusFn, String> {
+    #[cfg(any(windows, test))]
+    {
+        let mut e = crate::opus::Encoder::new(2, luch_proto::session::AUDIO_BPS)?;
+        Ok(Box::new(move |pcm, out| e.encode(pcm, out)))
+    }
+    #[cfg(not(any(windows, test)))]
+    Err("no Opus encoder in this build".into())
+}
+
+// ---------- Miracast (MS-MICE) ----------
+
+async fn miracast(
+    d: &Device,
+    o: &Options,
+    src: &Arc<dyn Source>,
+    ui: &Arc<dyn Ui>,
+    signals: &Arc<Signals>,
+) -> Result<String, String> {
+    if o.sound_only {
+        return Err(format!(
+            "{}: Miracast sends no sound without the picture",
+            d.name
+        ));
+    }
+    let sink = SocketAddr::new(d.address, d.port);
+    let ours = Ours {
+        codecs: vec![wfd::proto::Codec::H264],
+        max: MAX,
+        fps: FPS,
+        baseline_only: false,
+    };
+    let mice = |o: &Options| Mice::new(sink, &o.host).map_err(|e| format!("{}: {e}", d.name));
+    let opened = match wfd::open(Box::new(mice(o)?), &ours, &d.name).await {
+        Ok(x) => x,
+        // A sink set to ask for a PIN closes a plain invitation: the secure way, with the PIN it shows now.
+        Err(e) if e.contains(wfd::mice::REFUSED) => {
+            let mut m = mice(o)?;
+            m.secure()
+                .await
+                .map_err(|e| format!("{}: no secure connection ({e})", d.name))?;
+            let pin = ask(ui, Code::Digits(wfd::mice::PIN_DIGITS))
+                .await
+                .ok_or_else(|| format!("no PIN was entered for {}", d.name))?;
+            m.pin(&pin).await.map_err(|e| format!("{}: {e}", d.name))?;
+            wfd::open(Box::new(m), &ours, &d.name).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let mode = opened.neg.video.mode;
+    let e = Encode {
+        width: mode.width,
+        height: mode.height,
+        fps: mode.fps,
+        kbps: crate::quality::kbps(o.kbps, (mode.width, mode.height)),
+        baseline: opened.profile() == Some("constrained_baseline"),
+    };
+    let sound = opened.neg.audio && o.sound;
+    let sink = opened.sink();
+    let (cmd, cmd_rx) = mpsc::channel(8);
+    let (ev_tx, mut events) = broadcast::channel(64);
+    let session = tokio::spawn(wfd::serve(opened, cmd_rx, ev_tx));
+    started(&cmd, &mut events, false).await?;
+    ui.step(Step::Showing {
+        way: Kind::Miracast,
+        sound_only: false,
+    });
+    let mut threads = Threads::default();
+    let s = sink.clone();
+    let on: OnAu = Box::new(move |a: Au| s.video(&a.data, a.idr, a.pts_us));
+    threads.add(src.picture(e, signals.clone(), on), "the picture")?;
+    if sound {
+        let mut raw = Vec::new();
+        let on: OnPcm = Box::new(move |pcm: &[f32], at: u64| {
+            crate::sound_format::to_s16le(pcm, &mut raw);
+            sink.audio(&raw, at);
+        });
+        threads.add(src.sound(signals.clone(), on), "the sound")?;
+    }
+    let end = follow(&mut events, signals).await;
+    let _ = cmd.send(Cmd::Bye).await;
+    threads.end(signals).await;
+    let why = tokio::time::timeout(Duration::from_secs(3), session)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    Ok(end.or(why).unwrap_or_else(|| "stopped".into()))
+}
+
+/// Asks the person, off the async threads.
+async fn ask(ui: &Arc<dyn Ui>, c: Code) -> Option<String> {
+    let ui = ui.clone();
+    tokio::task::spawn_blocking(move || ui.code(c))
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// ---------- AirPlay ----------
+
+/// An AirPlay refusal as words for the person.
+fn refusal(name: &str, f: Fail) -> String {
+    match f {
+        Fail::Busy => format!("{name} is busy with another AirPlay sender"),
+        Fail::Refused(why) => format!("{name}: {why}"),
+        Fail::Unpaired(why) => format!("{name} no longer knows this PC ({why})"),
+        Fail::Code(_) | Fail::Password => format!("{name} wants to be paired"),
+        Fail::Other(why) => format!("{name}: {why}"),
+    }
+}
+
+/// Opens a session with `open`, pairing on the way as the device asks: the code it shows, or its password, typed
+/// here and kept (airplay.json); a kept pairing it forgot is dropped and asked again once.
+async fn paired<T, F, Fut>(
+    t: &ap::Target,
+    id: &str,
+    o: &Options,
+    ui: &Arc<dyn Ui>,
+    mut open: F,
+) -> Result<T, String>
+where
+    F: FnMut(Auth) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Fail>>,
+{
+    let mut auth = airplay::auth(&o.dir, id);
+    for _ in 0..3 {
+        let fail = match open(auth.clone()).await {
+            Ok(x) => return Ok(x),
+            Err(f) => f,
+        };
+        let pairing = match fail {
+            Fail::Unpaired(why) if matches!(auth, Auth::Paired(_)) => {
+                eprintln!(
+                    "[luch-win] {}: its AirPlay pairing no longer works ({why}): forgotten",
+                    t.name
+                );
+                let _ = airplay::forget(&o.dir, id);
+                auth = Auth::None;
+                continue;
+            }
+            Fail::Code(p) => {
+                let code = ask(ui, Code::Digits(4))
+                    .await
+                    .ok_or_else(|| format!("no code was entered for {}", t.name))?;
+                p.finish(&code).await
+            }
+            Fail::Password => {
+                let pw = ask(ui, Code::Password)
+                    .await
+                    .ok_or_else(|| format!("no password was entered for {}", t.name))?;
+                match t.proto {
+                    ap::Proto::AirPlay2 => ap::pair_with_password(t, &pw).await,
+                    ap::Proto::Raop => {
+                        airplay::save_password(&o.dir, id, &t.name, &pw)
+                            .map_err(|e| e.to_string())?;
+                        auth = airplay::auth(&o.dir, id);
+                        continue;
+                    }
+                }
+            }
+            f => return Err(refusal(&t.name, f)),
+        };
+        let pairing = pairing.map_err(|e| format!("{}: {e}", t.name))?;
+        airplay::save_pairing(&o.dir, id, &t.name, &pairing).map_err(|e| e.to_string())?;
+        auth = Auth::Paired(pairing);
+    }
+    Err(format!("{} would not pair", t.name))
+}
+
+async fn airplay(
+    d: &Device,
+    info: &airplay::Info,
+    o: &Options,
+    src: &Arc<dyn Source>,
+    ui: &Arc<dyn Ui>,
+    signals: &Arc<Signals>,
+) -> Result<String, String> {
+    let t = airplay::target(d, info, &o.sender_id, &o.host)
+        .ok_or_else(|| format!("{} cannot play from here", d.name))?;
+    // A speaker plays the sound alone; a TV whose screen is not ours to show (FairPlay only) says why.
+    let speaker = info.speaker(&d.model);
+    if !o.sound_only && !speaker {
+        if let Some(why) = info.no_screen() {
+            return Err(format!("{}: {why}", d.name));
+        }
+    }
+    let sound_only = o.sound_only || speaker;
+    ui.step(Step::AllowOnTv);
+    let (asks_tx, asks) = mpsc::channel(4);
+    let stats: ap::Stats = Arc::default();
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Chunk>(64);
+    let mut threads = Threads::default();
+    let run = if sound_only {
+        let s = paired(&t, &d.id, o, ui, |auth| {
+            let t = t.clone();
+            async move { ap::Session::start(&t, &auth, &ap::Options::default()).await }
+        })
+        .await?;
+        ui.step(Step::Showing {
+            way: Kind::AirPlay,
+            sound_only: true,
+        });
+        threads.add(
+            src.sound(signals.clone(), airplay_sound(pcm_tx, src.clone())),
+            "the sound",
+        )?;
+        tokio::spawn(s.run(pcm_rx, asks, stats))
+    } else {
+        let link = paired(&t, &d.id, o, ui, |auth| {
+            let t = t.clone();
+            async move { ap::link(&t, &auth).await }
+        })
+        .await?;
+        let opt = airplay::screen::Options {
+            audio: o.sound,
+            ..Default::default()
+        };
+        let mut s = Screen::start(&t, link, &opt)
+            .await
+            .map_err(|f| refusal(&d.name, f))?;
+        s.size = fit(src.screen(), s.size);
+        eprintln!(
+            "[luch-win] {}: AirPlay mirroring ({}, {}x{} on a {}x{} screen, {} ms ahead)",
+            d.name, s.how, s.size.0, s.size.1, s.canvas.width, s.canvas.height, s.latency.video_ms
+        );
+        ui.step(Step::Showing {
+            way: Kind::AirPlay,
+            sound_only: false,
+        });
+        let e = Encode {
+            width: s.size.0,
+            height: s.size.1,
+            fps: FPS,
+            kbps: crate::quality::kbps(o.kbps, s.size),
+            baseline: false,
+        };
+        let (frames_tx, frames) = mpsc::channel::<Frame>(8);
+        let (clock, idr) = (src.clone(), signals.clone());
+        let on: OnAu = Box::new(move |a: Au| {
+            let f = Frame {
+                at: instant_of(&*clock, a.pts_us),
+                data: a.data,
+            };
+            // A full queue (a slow network): the frame goes, and the next keyframe mends it.
+            if frames_tx.try_send(f).is_err() {
+                idr.want_idr.store(true, Ordering::Relaxed);
+            }
+        });
+        threads.add(src.picture(e, signals.clone(), on), "the picture")?;
+        if o.sound {
+            threads.add(
+                src.sound(signals.clone(), airplay_sound(pcm_tx, src.clone())),
+                "the sound",
+            )?;
+        }
+        let idr = signals.clone();
+        let keyframe = move || idr.want_idr.store(true, Ordering::Relaxed);
+        let pcm = o.sound.then_some(pcm_rx);
+        tokio::spawn(async move { s.run(frames, pcm, asks, keyframe, stats).await.to_string() })
+    };
+    tokio::pin!(run);
+    let end = tokio::select! {
+        why = &mut run => Some(why.unwrap_or_else(|e| e.to_string())),
+        _ = stopped_here(signals) => None,
+    };
+    let end = match end {
+        // Stopped here: the capture ended first and the session with it.
+        Some(_) if signals.stop.load(Ordering::Relaxed) => "stopped".into(),
+        Some(why) => why,
+        None => {
+            let (tx, rx) = oneshot::channel();
+            let _ = asks_tx.send((ap::Ask::Stop, tx)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), run).await;
+            "stopped".into()
+        }
+    };
+    threads.end(signals).await;
+    Ok(end)
+}
+
+/// The sound into an AirPlay session: 48 kHz float resampled to 44.1 kHz, 16-bit big-endian stereo, in chunks timed
+/// by their capture.
+fn airplay_sound(tx: mpsc::Sender<Chunk>, clock: Arc<dyn Source>) -> OnPcm {
+    let mut r = Resampler::default();
+    Box::new(move |pcm: &[f32], at: u64| {
+        let out = r.push(pcm);
+        if out.is_empty() {
+            return;
+        }
+        let mut be = Vec::with_capacity(out.len() * 2);
+        for s in out {
+            be.extend_from_slice(&s.to_be_bytes());
+        }
+        // A sound that cannot keep up is dropped, never waited for: the picture's thread is not held.
+        let _ = tx.try_send(Chunk {
+            pcm: be,
+            at: instant_of(&*clock, at),
+            delay: None,
+        });
+    })
+}
+
+/// 48 kHz to 44.1 kHz stereo, by cubic (Catmull-Rom) interpolation between the input's samples: the content above
+/// 20 kHz that it folds is inaudible, and the session encodes the sound anyway.
+#[derive(Default)]
+pub struct Resampler {
+    /// The last three input frames before the current block, and where the next output falls past the oldest kept.
+    hist: Vec<[f32; 2]>,
+    pos: f64,
+}
+
+const STEP: f64 = 48_000.0 / 44_100.0;
+
+/// Catmull-Rom between `p1` and `p2` at `t`, as a 16-bit sample.
+fn cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> i16 {
+    let v = p1
+        + 0.5
+            * t
+            * (p2 - p0
+                + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
+    (v.clamp(-1.0, 1.0) * 32767.0) as i16
+}
+
+impl Resampler {
+    /// Interleaved float stereo at 48 kHz in, interleaved 16-bit stereo at 44.1 kHz out.
+    pub fn push(&mut self, pcm: &[f32]) -> Vec<i16> {
+        let mut x = std::mem::take(&mut self.hist);
+        if x.is_empty() {
+            // The first block: one frame before it, a copy of its first.
+            x.push([
+                pcm.first().copied().unwrap_or(0.0),
+                pcm.get(1).copied().unwrap_or(0.0),
+            ]);
+            self.pos = 1.0;
+        }
+        x.extend(pcm.chunks_exact(2).map(|f| [f[0], f[1]]));
+        let mut out = Vec::new();
+        // Output at `pos` needs x[i-1..=i+2] with i = floor(pos).
+        while self.pos + 2.0 < x.len() as f64 {
+            let i = self.pos.floor() as usize;
+            let t = (self.pos - i as f64) as f32;
+            let w = &x[i - 1..i + 3];
+            for c in [0, 1] {
+                out.push(cubic(w[0][c], w[1][c], w[2][c], w[3][c], t));
+            }
+            self.pos += STEP;
+        }
+        // Keep what the next output needs: from i-1 on.
+        let keep = (self.pos.floor() as usize).saturating_sub(1).min(x.len());
+        self.pos -= keep as f64;
+        self.hist = x.split_off(keep);
+        out
+    }
+}
+
+/// A made-up screen and sound, for the tests and `luch-win tv --test`: numbered access units at the asked rate,
+/// each tenth a keyframe (or when one is asked), and a 440 Hz tone in 10 ms blocks.
+pub struct Synthetic {
+    start: Instant,
+    /// What the picture was asked to be.
+    pub asked: Mutex<Vec<Encode>>,
+}
+
+impl Default for Synthetic {
+    fn default() -> Self {
+        Synthetic {
+            start: Instant::now(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Synthetic {
+    /// An Annex-B access unit as an encoder gives it: SPS (High, level 4.0) and PPS before an IDR slice, else one
+    /// slice; the slice's bytes carry `n`.
+    pub fn au(n: u64, idr: bool) -> Vec<u8> {
+        let mut v = vec![0, 0, 0, 1, 0x09, 0xf0];
+        if idr {
+            v.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xb2]);
+            v.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xeb, 0xc3, 0xcb]);
+            v.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        } else {
+            v.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a]);
+        }
+        let len = if idr { 3000 } else { 600 };
+        v.extend((0..len).map(|i| ((n as usize * 7 + i) % 251) as u8 | 1));
+        v
+    }
+}
+
+impl Source for Synthetic {
+    fn now_us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    fn screen(&self) -> (u32, u32) {
+        (2560, 1440)
+    }
+
+    fn picture(
+        &self,
+        e: Encode,
+        signals: Arc<Signals>,
+        mut on: OnAu,
+    ) -> Result<JoinHandle<()>, String> {
+        self.asked.lock().unwrap().push(e);
+        let start = self.start;
+        Ok(std::thread::spawn(move || {
+            let every = Duration::from_micros(1_000_000 / e.fps.max(1) as u64);
+            let mut n = 0u64;
+            while !signals.stop.load(Ordering::Relaxed) {
+                let idr = n.is_multiple_of(10) || signals.want_idr.swap(false, Ordering::Relaxed);
+                on(Au {
+                    data: Self::au(n, idr),
+                    idr,
+                    pts_us: start.elapsed().as_micros() as u64,
+                });
+                n += 1;
+                std::thread::sleep(every);
+            }
+        }))
+    }
+
+    fn sound(&self, signals: Arc<Signals>, mut on: OnPcm) -> Result<JoinHandle<()>, String> {
+        let start = self.start;
+        Ok(std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !signals.stop.load(Ordering::Relaxed) {
+                let at = start.elapsed().as_micros() as u64;
+                let block: Vec<f32> = (0..480)
+                    .flat_map(|k| {
+                        let v = (0.03
+                            * (2.0 * std::f64::consts::PI * 440.0 * (i + k) as f64 / 48_000.0)
+                                .sin()) as f32;
+                        [v, v]
+                    })
+                    .collect();
+                i += 480;
+                on(&block, at);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;
