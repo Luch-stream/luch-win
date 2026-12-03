@@ -1,6 +1,6 @@
 # The ways to a TV: icons and words
 
-Copied from luch-linux `assets/transports/` (commit eb8e27e), where they are drawn and built (`build.py`) and where
+Copied from luch-linux `assets/transports/` (commit d6a4453), where they are drawn and built (`build.py`) and where
 their sources and the brand decisions are explained. Licence: GPL-3.0-or-later, drawn for Luch; no other company's
 logo or glyph.
 

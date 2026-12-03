@@ -13,7 +13,7 @@
       "line": {"en": "Chromecast, Google TV: screen ~150 ms, videos in full quality", "ru": "Chromecast, Google TV: экран ~150 мс, видео в полном качестве"},
       "line_no_mirror": {"en": "Chromecast, Google TV: videos and photos in full quality, ~2 s to start", "ru": "Chromecast, Google TV: видео и фото в полном качестве, старт ~2 с"},
       "screen_ms": [150, 250],
-      "can": ["media", "photo", "volume", "subs", "rate"],
+      "can": ["mirror", "media", "photo", "volume", "subs", "rate", "audio"],
       "color": "#2F6FDB"
     },
     "miracast": {
@@ -33,16 +33,16 @@
     "airplay": {
       "name": {"en": "AirPlay", "ru": "AirPlay"},
       "line": {"en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos", "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео"},
-      "line_no_mirror": {"en": "Apple TV, HomePod, many Samsung/LG/Roku TVs: this computer's sound", "ru": "Apple TV, HomePod, многие ТВ Samsung/LG/Roku: звук этого компьютера"},
+      "line_no_mirror": {"en": "HomePod, AirPlay speakers: this computer's sound", "ru": "HomePod, колонки AirPlay: звук этого компьютера"},
       "screen_ms": [250, 300],
-      "can": ["audio", "volume"],
+      "can": ["mirror", "media", "photo", "audio", "volume", "rate"],
       "color": "#5E6472"
     },
     "browser": {
       "name": {"en": "TV browser", "ru": "Браузер ТВ"},
       "line": {"en": "The TV's own browser opens Luch's page: screen ~150–400 ms, nothing to install", "ru": "Браузер самого ТВ открывает страницу Луча: экран ~150–400 мс, ничего не ставить"},
       "screen_ms": [150, 400],
-      "can": ["mirror", "media", "photo", "audio"],
+      "can": ["mirror", "audio"],
       "color": "#7A55CF"
     },
     "dlna": {

@@ -308,11 +308,8 @@ mod tests {
             badges("luch", &can("luch"), None),
             ["fast", "mirror", "media"]
         );
-        // A browser answers as fast, but its picture is not: no flash.
-        assert_eq!(
-            badges("browser", &can("browser"), None),
-            ["mirror", "media"]
-        );
+        // A browser answers as fast, but its picture is not: no flash. luchd's web receiver plays no files.
+        assert_eq!(badges("browser", &can("browser"), None), ["mirror"]);
         assert_eq!(badges("dlna", &can("dlna"), None), ["media"]);
         assert_eq!(
             badges("airplay", &v(&["audio", "volume"]), Some(false)),
@@ -331,8 +328,8 @@ mod tests {
 
     #[test]
     fn a_way_that_cannot_show_the_screen_says_so_in_its_line() {
-        // Cast before Cast Streaming: videos only, the line does not promise the screen.
-        let media_only = line("cast", &can("cast"), false);
+        // A Cast row without mirroring: videos only, the line does not promise the screen.
+        let media_only = line("cast", &v(&["media", "photo", "volume"]), false);
         assert!(!media_only.contains("screen"), "{media_only}");
         assert!(line("cast", &v(&["mirror", "media"]), false).contains("screen ~150 ms"));
         assert_eq!(
