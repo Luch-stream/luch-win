@@ -19,6 +19,7 @@ pub mod codec;
 pub mod control;
 pub mod crash;
 pub mod find;
+pub mod frames;
 pub mod gather;
 pub mod h264;
 pub mod input;

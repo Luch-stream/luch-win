@@ -12,15 +12,11 @@ use luch_proto::session::{AUDIO_BPS, AUDIO_FRAME_MS};
 use luch_proto::wire::{F_CONFIG, KIND_AUDIO};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
-use super::audio::{self, CHANNELS, RATE};
+use super::audio::{self, CHANNELS};
+use crate::frames::Framer;
 use crate::opus::Encoder;
 use crate::sound_format::{to_s16le, PCM};
 use crate::tx::{open_udp, Datagram, Tx};
-
-/// Samples per channel in one frame.
-const FRAME: usize = (RATE as usize) * (AUDIO_FRAME_MS as usize) / 1000;
-/// A pause in what plays longer than this starts the frames' times afresh rather than run late.
-const GAP_US: u64 = 20_000;
 
 /// Every receiver the sound goes to, each with its own socket, key and D: one, or the members of a group (who may
 /// leave while it plays), by receiver id.
@@ -79,43 +75,35 @@ pub fn send_many<D: Datagram + Send + 'static>(
             }
         }
         let mut raw = Vec::new();
-        let step = CHANNELS as usize * FRAME;
-        let mut pending: Vec<f32> = Vec::with_capacity(step * 4);
-        let mut start_us = 0u64;
         let mut out = [0u8; 1500];
-        let mut each = |pcm: &[f32], qpc_100ns: u64| {
-            let at = qpc_100ns / 10;
-            let expected =
-                start_us + (pending.len() / CHANNELS as usize) as u64 * 1_000_000 / RATE as u64;
-            if pending.is_empty() || at > expected + GAP_US {
-                pending.clear();
-                start_us = at;
-            }
-            pending.extend_from_slice(pcm);
-            while pending.len() >= step {
-                let frame = match &mut enc {
-                    Some(e) => e.encode(&pending[..step], &mut out).map(|n| &out[..n]),
-                    None => {
-                        to_s16le(&pending[..step], &mut raw);
-                        Some(&raw[..])
-                    }
-                };
-                if let Some(frame) = frame {
-                    let pts = start_us.saturating_sub(base_us);
-                    for (_, tx) in sinks.lock().unwrap().iter_mut() {
-                        tx.send_frame(frame, 0, pts, (AUDIO_FRAME_MS * 10) as u16);
-                    }
+        let mut framer = Framer::new(CHANNELS as usize, AUDIO_FRAME_MS);
+        let mut send = |frame: &[f32], at_us: u64| {
+            let frame = match &mut enc {
+                Some(e) => e.encode(frame, &mut out).map(|n| &out[..n]),
+                None => {
+                    to_s16le(frame, &mut raw);
+                    Some(&raw[..])
                 }
-                pending.drain(..step);
-                start_us += AUDIO_FRAME_MS as u64 * 1000;
+            };
+            if let Some(frame) = frame {
+                let pts = at_us.saturating_sub(base_us);
+                for (_, tx) in sinks.lock().unwrap().iter_mut() {
+                    tx.send_frame(frame, 0, pts, (AUDIO_FRAME_MS * 10) as u16);
+                }
             }
         };
+        let mut each = |pcm: &[f32], qpc_100ns: u64, lost: bool| {
+            framer.push(pcm, qpc_100ns / 10, lost, &mut send);
+        };
         let r = match &here {
-            Some(h) => super::speakers::capture(h, &stop, &mut each),
+            Some(h) => super::speakers::capture(h, &stop, |pcm, qpc| each(pcm, qpc, false)),
             None => audio::loopback(&stop, &mut each).map_err(|e| e.to_string()),
         };
         if let Err(e) = r {
             eprintln!("[luch-win] sound: {e}");
+        }
+        if framer.mended != Default::default() {
+            eprintln!("[luch-win] sound: mended {:?}", framer.mended);
         }
     }))
 }
