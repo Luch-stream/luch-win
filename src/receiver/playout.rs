@@ -241,11 +241,11 @@ pub struct Playout {
 }
 
 impl Playout {
-    /// `frame_ms`: the length of a packet, from `start`.
-    pub fn new(codec: Box<dyn Codec>, frame_ms: u32) -> Self {
+    /// `frame_us`: the length of a packet, from `start`'s `frame_ms` (2.5 ms is 120 samples, not 96 or 240).
+    pub fn new(codec: Box<dyn Codec>, frame_us: u32) -> Self {
         Playout {
             codec,
-            frame: (RATE * frame_ms.clamp(2, 60) / 1000) as usize,
+            frame: (RATE as u64 * frame_us.clamp(2_500, 60_000) as u64 / 1_000_000) as usize,
             packets: BTreeMap::new(),
             seq: None,
             pts: None,

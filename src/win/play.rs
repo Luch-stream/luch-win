@@ -59,7 +59,7 @@ impl Player {
             Box::new(crate::opus::Decoder::new(a.channels)?)
         };
         let sh = Arc::new(Shared {
-            play: Mutex::new(Playout::new(codec, a.frame_ms)),
+            play: Mutex::new(Playout::new(codec, a.frame_us)),
             stop: AtomicBool::new(false),
             epoch: Instant::now(),
         });
