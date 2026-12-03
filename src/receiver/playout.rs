@@ -4,11 +4,14 @@
 //!
 //! - **Delay from arrival.** Each packet's lag behind its pts (arrival minus pts) is measured; the sound plays a
 //!   lag behind the pts that covers the p95 of the arrivals of the last ~2 s (packets that come together are one, as
-//!   late as the furthest behind) and the lag of any packet that came too late (up to `HOLD_MAX_US` past the p95),
-//!   raised at once, held for `HOLD_US` and then lowered by at most 0.1 % a second. The hold is there because a
-//!   sender's sound comes in its card's periods (10 ms on Windows, two 5 ms frames at a time): as its card's clock
-//!   slides against the period, the lags slide and jump back by a period, every 25 s at 200 ppm; and a network's
-//!   worst moments come again, so the delay they needed is kept rather than let go in time for the next.
+//!   late as the furthest behind), the lag of any packet that came too late (up to `HOLD_MAX_US` past the p95) and
+//!   the length of a stall of the network (nothing for a while, then a burst; up to `STALL_MAX_US`), raised at once,
+//!   held for `HOLD_US` and then lowered by at most 0.1 % a second. The hold is there because a sender's sound comes
+//!   in its card's periods (10 ms on Windows, two 5 ms frames at a time): as its card's clock slides against the
+//!   period, the lags slide and jump back by a period, every 25 s at 200 ppm; and a network's worst moments come
+//!   again, so the delay they needed is kept rather than let go in time for the next. A Wi-Fi link that stalls does
+//!   so every few seconds: the first stall runs the sound dry, the ones after it no longer than it are played
+//!   through.
 //! - **One regulator.** A PI controller on the error (played lag minus wanted lag) sets a playback rate within
 //!   ±0.1 %: it takes up the sender's and the speakers' clocks drifting apart (±200 ppm is common) and lowers the
 //!   delay when the allowance falls. The rate is applied by a windowed-sinc resampler, not by dropping or repeating
@@ -18,14 +21,15 @@
 //!   samples weighted most), the lag taken to a fraction of a sample, and its continuation faded into the next real
 //!   frame. The same for Opus and PCM. libopus's own concealment fell to near silence on two losses close together,
 //!   and the packets after came back quieter; so Opus is given its last packet again instead, its output unused, which
-//!   keeps the decoder in step with the encoder. Nothing here at all is a stall: concealed
-//!   frames are put in and the timeline waits, so the delay grows by the stall at once rather than cut out; after
-//!   `STALL_PLC` frames it fades to silence, and a long one starts afresh from what arrives next.
+//!   keeps the decoder in step with the encoder. Nothing here at all is a stall: concealed frames are put in and the
+//!   timeline waits, so the delay grows by the stall at once rather than cut out, and the burst that ends it plays on
+//!   at the stall's length held; after `STALL_PLC` frames it fades to silence, and a long one starts afresh from what
+//!   arrives next, as far behind as the stall's hold.
 //! - **Copies.** A frame lost on the way is played from its copy in a later packet (red.rs). While losses come (a
 //!   gap in the sequence in the last 30 s), the delay also covers the nearest copy's wait (10 ms with 5 ms frames),
 //!   as the other receivers do, rather than only after a copy came too late.
-//! - **Hard resync.** Far too much delay (a burst after a stall) is skipped, with 3 ms fades out and in; far too
-//!   little (the allowance raised by a late packet) is made up with concealed frames.
+//! - **Hard resync.** Far too much delay (more than a stall's hold, the speakers' thread held up) is skipped, with
+//!   3 ms fades out and in; far too little (the allowance raised by a late packet) is made up with concealed frames.
 //!
 //! Counters (`Stats`) say how often each happened, and how far behind its arrival the sound is heard.
 
@@ -50,18 +54,23 @@ const WINDOW_US: f64 = 2_000_000.0;
 const HOLD_US: f64 = 60_000_000.0;
 /// Packets closer together than this came at once: one arrival.
 const TOGETHER_US: f64 = 500.0;
-/// A late packet's lag is held at most this far past the p95: a stall, or the far end of a long tail, is the
-/// concealment's, not a delay kept for a minute. 20 ms still holds what netem's `delay 5ms 10ms distribution pareto`
-/// needs (a handful of packets late in two minutes rather than 3; with 5 ms, as on the Mac, about 300).
+/// A late packet's lag is held at most this far past the p95: the far end of a long tail is the concealment's, not a
+/// delay kept for a minute. 20 ms still holds what netem's `delay 5ms 10ms distribution pareto` needs (a handful of
+/// packets late in two minutes rather than 3; with 5 ms, as on the Mac, about 300).
 const HOLD_MAX_US: f64 = 20_000.0;
+/// A stall of the network (nothing for a while, then all of it at once) is held whole, up to this. Over 15 minutes of
+/// a Mac's Wi-Fi, stalls were 40 to 80 ms most of the time, one in ten 150 ms or more, one in a hundred 250 ms or more
+/// (up to 420): those are rare enough to run dry for, rather than to wait that long for a minute.
+const STALL_MAX_US: f64 = 250_000.0;
 /// Kept on top of the allowance, for the speakers' wake-ups and the regulator: a rise of the delay under a frame is
 /// taken up by the rate, over seconds, and meanwhile the sound is up to a millisecond short of it. With 1 ms a packet
 /// 0.1 ms past the lag held was concealed then.
 const MARGIN_US: f64 = 2_000.0;
 /// Allowed over the best lag while the first `HOLD_US` have not shown the lags' whole cycle: a sender's card period.
 const FIRST_SPREAD_US: f64 = 10_000.0;
-/// The most allowed over the best lag: a network worse than this is not one to play in step with.
-const MAX_SPREAD_US: f64 = 150_000.0;
+/// The most allowed over the best lag: a network worse than this is not one to play in step with. Room for the
+/// longest stall held and a late packet's hold past it.
+const MAX_SPREAD_US: f64 = STALL_MAX_US + 50_000.0;
 /// More delay than wanted by this much is skipped at once, with fades.
 const HARD_LATE_US: f64 = 40_000.0;
 /// A stall is concealed for this many frames, then fades to silence.
@@ -167,6 +176,22 @@ struct Mark {
 /// them came only as a copy.
 const RING: usize = 64;
 
+/// Packets that came at once (copies aside).
+#[derive(Clone, Copy)]
+struct Arrival {
+    /// When the last of them came, how many, and how much sound they brought (µs).
+    at: f64,
+    packets: u32,
+    sound: f64,
+    /// How long nothing came before them, and how much of that the arrival before brought sound for (µs).
+    quiet: f64,
+    covered: f64,
+    /// The best lag as of the last of them, and as of the arrival before (a long stall clears the window: then the
+    /// best lag is the burst's own until a window has passed).
+    best: f64,
+    best_before: f64,
+}
+
 /// A fade out under way, then what to do.
 #[derive(Clone, Copy)]
 struct FadeOut {
@@ -189,8 +214,11 @@ pub struct Playout {
     /// rising for the best lag.
     window: VecDeque<(f64, f64)>,
     mins: VecDeque<(f64, f64)>,
-    /// The window's p95 lags and the late packets' lags of the last `HOLD_US`, kept falling for the highest.
+    /// The window's p95 lags, the late packets' lags and the stalls' of the last `HOLD_US`, kept falling for the
+    /// highest.
     held: VecDeque<(f64, f64)>,
+    /// The packets that came last, at once.
+    arrival: Option<Arrival>,
     /// The p95 of the window, as last worked out.
     p95: f64,
     /// After a pause: until when the spread from before it stands (infinite until the sound starts again), and it.
@@ -253,6 +281,7 @@ impl Playout {
             window: VecDeque::new(),
             mins: VecDeque::new(),
             held: VecDeque::new(),
+            arrival: None,
             p95: 0.0,
             after_pause: None,
             first: None,
@@ -317,6 +346,7 @@ impl Playout {
         let pts = self.unwrap_pts(pts);
         let lag = now - pts;
         self.arrived(now, lag);
+        self.stalled(now);
         let slot = k.rem_euclid(RING as i64) as usize;
         if self.copied[slot] == k {
             // Its copy came first and took its place: it was not lost after all, and is not played twice.
@@ -509,6 +539,7 @@ impl Playout {
                     self.pts = None;
                     self.restart();
                     self.held.clear();
+                    self.arrival = None;
                     self.first = None;
                     self.lag = f64::MIN;
                     self.seq = Some((seq, last + MAX_PACKETS as i64 * 2));
@@ -565,9 +596,58 @@ impl Playout {
         }
     }
 
+    /// A stall: a Wi-Fi link that stops sending for a while, then sends all it kept at once. The sound has run dry by
+    /// then, and of the burst only the first few are late (concealed as lost before the stall was one), held no more
+    /// than `HOLD_MAX_US` past the p95; but a stall comes again, as long or less, and each ran dry again and had its
+    /// burst skipped or started afresh. So its length is held as a late packet's lag is, and the stalls after it are
+    /// played through. It lasted no longer than the quiet before the burst, nor than the burst's lag over the best
+    /// and a packet (the first held up may have been sent up to a packet after it began); that much is held, up to
+    /// `STALL_MAX_US`. It is a stall when several packets come at once after nothing came for longer than the sound
+    /// the arrival before brought, a late packet's hold and a packet: a shorter one is a late packet's, whose hold
+    /// covers it (20 ms past the p95 is beyond netem's 45 ms tail over its p95, so its jitter is never one).
+    fn stalled(&mut self, now: f64) {
+        let len = self.frame as f64 * 1e6 / RATE as f64;
+        let best = self.best();
+        self.arrival = Some(match self.arrival {
+            Some(a) if now - a.at < TOGETHER_US => Arrival {
+                at: now,
+                packets: a.packets + 1,
+                sound: a.sound + len,
+                best,
+                ..a
+            },
+            a => Arrival {
+                at: now,
+                packets: 1,
+                sound: len,
+                quiet: a.map_or(0.0, |a| now - a.at),
+                covered: a.map_or(0.0, |a| a.sound),
+                best,
+                best_before: a.map_or(best, |a| a.best),
+            },
+        });
+        let Some(a) = self.arrival else { return };
+        let best = a.best.min(a.best_before);
+        let q = (self.p95 - best).max(0.0);
+        if a.packets > 1 && a.quiet - a.covered > q + HOLD_MAX_US + len {
+            let burst = self.window.back().map_or(best, |w| w.1) - best;
+            let held = (burst + len).min(a.quiet).min(STALL_MAX_US);
+            self.hold(now, best + held);
+            // A stall long enough to start afresh (`restart`): the sound starts again at the lag held for it, over
+            // the best lag from before it (the burst's own are late), rather than at the spread from before and a
+            // window later jumping to the hold.
+            if let Some(p) = self.after_pause.as_mut().filter(|p| p.1 < held) {
+                p.1 = held;
+                while self.mins.back().is_some_and(|m| m.1 >= best) {
+                    self.mins.pop_back();
+                }
+                self.mins.push_back((now, best));
+            }
+        }
+    }
+
     /// The lag of a packet that came too late (or ended a stall), to be covered from now on: no more than
-    /// `HOLD_MAX_US` past the p95. Whole, a 150 ms stall kept the sound 150 ms further behind for a minute, and
-    /// more than two more to come down.
+    /// `HOLD_MAX_US` past the p95, a long tail being the concealment's. A stall is held by its length (`stalled`).
     fn hold_late(&mut self, now: f64, lag: f64) {
         self.hold(now, lag.min(self.p95 + HOLD_MAX_US));
     }
