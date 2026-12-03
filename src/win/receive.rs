@@ -123,6 +123,8 @@ pub fn caps(prefer_pcm: bool) -> Value {
         "hw": {
             "video": video,
             "audio": crate::sound_format::receiver_list(prefer_pcm),
+            // Copies of earlier sound frames in each packet are read (PROTOCOL.md 4, redundancy; red.rs).
+            "audio_red": true,
             "display": {"modes": [current], "current": current, "rotation": 0, "refresh": hz,
                 "type": "desktop", "hdr": false, "game_mode": false},
         },

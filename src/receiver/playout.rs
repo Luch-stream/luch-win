@@ -95,6 +95,8 @@ pub struct Stats {
     pub repeated: u32,
     /// Hard resyncs (skips with fades) and fresh starts.
     pub resyncs: u32,
+    /// Frames played from a redundant copy (PROTOCOL.md 4, redundancy): lost on the way, in time from a later packet.
+    pub repaired: u32,
     /// The playout's rate now, in ppm (positive: faster, the delay falling).
     pub rate_ppm: f32,
     /// The delay wanted now, and how far behind its arrival the sound is heard (p50, p99 since the last `take`), ms.
@@ -109,6 +111,7 @@ impl Stats {
         serde_json::json!({
             "underruns": self.underruns, "overflow_dropped": self.overflow_dropped, "plc": self.plc,
             "late": self.late, "dropped": self.dropped, "repeated": self.repeated, "resyncs": self.resyncs,
+            "repaired": self.repaired,
             "rate_ppm": self.rate_ppm.round() as i64, "target_ms": r(self.target_ms),
             "audio_ms_p50": r(self.audio_ms_p50), "audio_ms_p99": r(self.audio_ms_p99),
         })
@@ -129,6 +132,10 @@ struct Mark {
     /// Put in while waiting (a stall, a delay made up): it plays no pts of its own, the timeline stands still.
     inserted: bool,
 }
+
+/// Recent sequence numbers, by their place in a ring: which frames came (as themselves or as a copy), and which of
+/// them came only as a copy.
+const RING: usize = 64;
 
 /// A fade out under way, then what to do.
 #[derive(Clone, Copy)]
@@ -185,6 +192,9 @@ pub struct Playout {
     /// Samples the rate took out (+) or put in (−), to count whole ones.
     slip: f64,
     stats: Stats,
+    /// The frames had lately (as themselves or a copy), and those played from a copy (red.rs).
+    had: [i64; RING],
+    copied: [i64; RING],
     heard: Vec<f32>,
     scratch: Vec<f32>,
     table: Vec<f32>,
@@ -224,6 +234,8 @@ impl Playout {
             e: None,
             slip: 0.0,
             stats: Stats::default(),
+            had: [i64::MIN; RING],
+            copied: [i64::MIN; RING],
             heard: Vec::new(),
             scratch: Vec::new(),
             table: sinc_table(),
@@ -256,6 +268,14 @@ impl Playout {
         let pts = self.unwrap_pts(pts);
         let lag = now - pts;
         self.arrived(now, lag);
+        let slot = k.rem_euclid(RING as i64) as usize;
+        if self.copied[slot] == k {
+            // Its copy came first and took its place: it was not lost after all, and is not played twice.
+            self.copied[slot] = i64::MIN;
+            self.stats.repaired -= 1;
+            return;
+        }
+        self.had[slot] = k;
         if self.next.is_some_and(|n| k < n) {
             // Its time went by as concealment: it is of no use now, but says the lag played is short.
             self.stats.late += 1;
@@ -276,6 +296,40 @@ impl Playout {
             self.packets.pop_first();
             self.stats.overflow_dropped += 1;
         }
+    }
+
+    /// A copy of an earlier frame from a later packet (red.rs), at `now_us`: it takes the place of a frame not had,
+    /// if its time has not gone by. One that comes too late says the delay should cover the copies' wait.
+    pub fn repair(&mut self, seq: u32, pts: u32, data: &[u8], now_us: u64) {
+        let Some((raw, last)) = self.seq else { return };
+        let k = last + seq.wrapping_sub(raw) as i32 as i64;
+        if k >= last || last - k > crate::red::MAX_BACK as i64 {
+            return;
+        }
+        let slot = k.rem_euclid(RING as i64) as usize;
+        if self.had[slot] == k || self.packets.contains_key(&k) {
+            return;
+        }
+        self.had[slot] = k;
+        let pts = match self.pts {
+            Some((raw, t)) => t + pts.wrapping_sub(raw) as i32 as f64,
+            None => return,
+        };
+        if self.next.is_some_and(|n| k < n) {
+            // Concealed already: the delay grows to wait for copies while losses come.
+            self.stats.late += 1;
+            self.hold(now_us as f64, now_us as f64 - pts);
+            return;
+        }
+        self.copied[slot] = k;
+        self.stats.repaired += 1;
+        self.packets.insert(
+            k,
+            Packet {
+                pts,
+                data: Some(data.to_vec()),
+            },
+        );
     }
 
     /// Fills `out` (interleaved stereo) with what is heard next, at `now_us`; `queued_us` is what the speakers hold

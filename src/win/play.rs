@@ -93,6 +93,11 @@ impl AudioOut for Player {
         self.sh.play.lock().unwrap().push(seq, pts, data, now);
     }
 
+    fn repair(&mut self, seq: u32, pts: u32, data: &[u8]) {
+        let now = self.sh.now_us();
+        self.sh.play.lock().unwrap().repair(seq, pts, data, now);
+    }
+
     fn stats(&mut self) -> Stats {
         self.sh.play.lock().unwrap().take_stats()
     }

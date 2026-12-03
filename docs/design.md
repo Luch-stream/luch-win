@@ -416,7 +416,7 @@ behind `cfg(windows)`, so a Linux `cargo test` runs its platform-independent hal
 | `win::mf` | async hardware MFT, low-latency CODECAPI, IDR on request | same |
 | `win::audio` | WASAPI loopback, event-driven, MMCSS Pro Audio; lost samples (`DATA_DISCONTINUITY`, the device position skipping) reported | same |
 | `frames` | the captured sound in 5 ms frames, each with the QPC time of its first sample; gaps mended with silence between 3 ms fades, overlaps not sent twice | yes |
-| `receiver::playout` | the receiver's sound: delay from arrival, one PI regulator through a resampler, concealment, hard resync with fades, counters | yes, a 997 Hz tone through a simulated sender, network and card, checked for clicks and THD+N, against the old way |
+| `receiver::playout` | the receiver's sound: delay from arrival, one PI regulator through a resampler, concealment, frames repaired from redundant copies (`red`), hard resync with fades, counters | yes, a 997 Hz tone through a simulated sender, network and card, checked for clicks and THD+N, against the old way |
 | `win::play` | the receiver's speakers: `IAudioClient3` at the engine's least period (else `IAudioClient`), a period and a half queued, event-driven, MMCSS Pro Audio | `cargo check`/`clippy` |
 | `win::sys` | QPC clock, timer resolution, priority, display awake, MMCSS, input desktop, high-res timer, qWAVE | same |
 | `win::wgc` | `IsSupported` and the plan | same |
@@ -563,8 +563,14 @@ It drops when more than 30 ms are pending (`:103-106`). Receive on This PC uses 
 with the smallest period (`IAudioClient3::InitializeSharedAudioStream`) and the playout of `receiver/playout.rs`:
 packets decoded when due, a delay from their arrival (the p95 of their lags and any late one, held a minute, lowered
 by at most 0.1 % a second), drift and the delay's fall taken up by a ±0.1 % resampler, Opus's own concealment for a
-lost packet. In its tests, ten minutes of netem's `delay 5ms 10ms distribution pareto loss 1%` with the sender 200
-ppm fast give no click but at the lost and late packets (the old queue, cut at 40 ms without a fade: 6500 clicks).
+lost packet. Its welcome says `hw.audio_red`: the sender then puts copies of frames n−2 and n−4 into each Opus packet
+(PROTOCOL.md 4, redundancy; `src/red.rs`, as the Android app's AudioRed), and a frame lost on the way is played from
+the packet after next, before its time comes, counted as `repaired` in the stats' `audio` block. A copy that comes
+after its frame was concealed holds the delay up to cover the copies' wait. luch-win sends copies to a receiver that
+lists `hw.audio_red`, to a group only when every member with sound does, and never with raw PCM (a 960-byte frame
+leaves no room in the datagram). In its tests, ten minutes of netem's `delay 5ms 10ms distribution pareto loss 1%`
+with the sender 200 ppm fast give no click but at the lost and late packets: Opus at a 10 ms card period 71 clicks a
+minute without copies, 1.1 with them (128-frame period: 74 and 1.8); the old queue, cut at 40 ms without a fade, 650.
 
 **Building it.** Write the receiver in Rust next to `luch-recv`. It would reuse `luch_proto::wire::Assembler` (as
 `luch-recv` does now) and `control`. For decoding there were two choices:

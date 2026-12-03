@@ -66,6 +66,15 @@ fn clicks(x: &[f32]) -> Vec<usize> {
     at
 }
 
+/// The largest phase step of the tone between neighbouring 1 ms blocks, against the step before (rad), past the
+/// first second: how far a regulated rate moves the phase at once.
+fn largest_step(x: &[f32]) -> f64 {
+    let b = blocks(x, TONE);
+    (1002..b.len())
+        .map(|k| wrap(wrap(b[k].1 - b[k - 1].1) - wrap(b[k - 1].1 - b[k - 2].1)).abs())
+        .fold(0.0, f64::max)
+}
+
 /// THD+N in dB of one channel: in 100 ms windows clear of clicks, the tone fitted at its own frequency (from the
 /// blocks' phase slope), the rest against it; the median window.
 fn thd_n(x: &[f32], clicks: &[usize]) -> f64 {
@@ -208,12 +217,16 @@ struct Run {
     period: usize,
     net: Net,
     old: bool,
+    /// Each packet carries copies of frames n−2 and n−4 (red.rs), played in place of lost ones.
+    red: bool,
     /// From `.0` µs the card asks for nothing for `.1` µs (the speakers' thread held up).
     card_pause: Option<(f64, f64)>,
 }
 
 struct Outcome {
     clicks: Vec<usize>,
+    /// The largest phase step between blocks (`largest_step`).
+    max_step: f64,
     thd_n: f64,
     stats: Stats,
     /// Times the card found nothing to play.
@@ -300,6 +313,9 @@ fn simulate(r: Run) -> Outcome {
     let mut enc = (r.kind == Kind::Opus).then(|| crate::opus::Encoder::new(2, 128_000).unwrap());
     let start_us = 1_000_000.0;
     let mut packets: Vec<(f64, u32, u32, Vec<u8>)> = Vec::new();
+    // Every frame sent, and which of them each packet carries a copy of.
+    let mut sent_frames: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut carries: Vec<Vec<usize>> = Vec::new();
     let mut pcm = vec![0f32; FRAME * 2];
     let mut buf = [0u8; 1500];
     let mut raw = Vec::new();
@@ -327,6 +343,7 @@ fn simulate(r: Run) -> Outcome {
         let pts = start_us + (k * FRAME) as f64 * 1e6 / snd_rate;
         let done = start_us + ((k + 1) * FRAME) as f64 * 1e6 / snd_rate;
         let sent = (done / 10_000.0).ceil() * 10_000.0 + 300.0;
+        sent_frames.push((k as u32 + 1, pts as u64 as u32, data.clone()));
         if rng.next() < r.net.loss {
             continue;
         }
@@ -352,8 +369,20 @@ fn simulate(r: Run) -> Outcome {
             }
         }
         packets.push((at, k as u32 + 1, pts as u64 as u32, data));
+        let back = if r.red { crate::red::distances(5) } else { &[] };
+        carries.push(
+            back.iter()
+                .filter_map(|&d| k.checked_sub(d as usize))
+                .collect(),
+        );
     }
-    packets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut order: Vec<usize> = (0..packets.len()).collect();
+    order.sort_by(|&a, &b| packets[a].0.total_cmp(&packets[b].0));
+    let packets: Vec<_> = order
+        .iter()
+        .map(|&i| (packets[i].clone(), std::mem::take(&mut carries[i])))
+        .map(|((at, seq, pts, data), c)| (at, seq, pts, data, c))
+        .collect();
     let head = enc.as_ref().map(|e| e.head());
 
     let mut play = Playout::new(Codecs::decoder(r.kind), 5);
@@ -387,11 +416,15 @@ fn simulate(r: Run) -> Outcome {
     let mut last_stats = tick;
     while tick < end {
         while next < packets.len() && packets[next].0 <= tick {
-            let (at, seq, pts, ref data) = packets[next];
+            let (at, seq, pts, ref data, ref copies) = packets[next];
             if r.old {
                 old.packet(seq, data);
             } else {
                 play.push(seq, pts, data, at as u64);
+                for &c in copies {
+                    let (cs, cp, ref cd) = sent_frames[c];
+                    play.repair(cs, cp, cd, at as u64);
+                }
             }
             next += 1;
         }
@@ -475,6 +508,7 @@ fn simulate(r: Run) -> Outcome {
         (pct(&mut delays, 0.5), pct(&mut delays, 0.99), max)
     };
     Outcome {
+        max_step: largest_step(&l),
         clicks,
         thd_n,
         stats,
@@ -527,6 +561,7 @@ fn run(kind: Kind, secs: f64) -> Run {
         period: 480,
         net: CLEAN,
         old: false,
+        red: false,
         card_pause: None,
     }
 }
@@ -623,6 +658,25 @@ fn clocks_200_ppm_apart_either_way_are_followed_without_a_click() {
     }
 }
 
+/// Following a drift moves the phase by a slow rate change, never a step: the Linux playout's single dropped or
+/// repeated sample was a 0.13 rad step (0.026 rad a ms once spread over 5 ms, 0.007 over 20 ms); the resampler at
+/// most 0.1 % fast or slow moves a 997 Hz tone 0.006 rad a ms, and that only as the rate changes.
+#[test]
+fn a_drift_is_followed_without_a_phase_step() {
+    for (snd, card) in [(200.0, 0.0), (-200.0, 0.0), (0.0, 200.0)] {
+        let mut r = run(Kind::Pcm, 60.0);
+        r.sender_ppm = snd;
+        r.card_ppm = card;
+        let o = simulate(r);
+        eprintln!(
+            "drift {snd}/{card} ppm: largest phase step {:.4} rad",
+            o.max_step
+        );
+        assert!(o.max_step < 0.007, "{snd}/{card} ppm: {} rad", o.max_step);
+        assert!(o.stats.dropped + o.stats.repeated > 400, "{:?}", o.stats);
+    }
+}
+
 /// Opus, the playout and its resampler: no click, and no more noise than Opus itself puts in (−44 dB on a pure
 /// tone at 128 kbit/s in 5 ms frames, `opus_alone`).
 #[test]
@@ -681,6 +735,88 @@ fn netem_jitter_loss_and_reordering() {
         o.stats.plc
     );
     assert!(o.stats.late + o.stats.underruns <= 48, "{:?}", o.stats);
+}
+
+/// The same network with copies of n−2 and n−4 in each packet: nearly every lost frame is played from a copy, so
+/// far fewer are concealed and far fewer click; the delay grows only by what the copies' wait needs.
+#[test]
+fn netem_with_copies_repairs_the_lost_frames() {
+    let mut r = run(Kind::Opus, 120.0);
+    r.sender_ppm = 200.0;
+    r.net = NETEM;
+    let without = simulate(r);
+    r.red = true;
+    let with = simulate(r);
+    report("netem opus", &without);
+    report("netem opus, copies", &with);
+    assert_eq!(with.card_underruns, 0);
+    // About 240 of 24 000 are lost on the way.
+    assert!(with.stats.repaired >= 200, "{:?}", with.stats);
+    assert!(
+        with.stats.plc * 4 <= without.stats.plc,
+        "{} vs {}",
+        with.stats.plc,
+        without.stats.plc
+    );
+    assert!(
+        with.clicks.len() * 4 <= without.clicks.len().max(4),
+        "{} vs {}",
+        with.clicks.len(),
+        without.clicks.len()
+    );
+}
+
+/// What a copy does to the playout, frame by frame: it fills a frame not had, counted once; the frame itself coming
+/// after it is neither played twice nor counted as repaired; a copy of a frame already here does nothing; one whose
+/// time has gone by is late.
+#[test]
+fn a_copy_takes_the_place_of_a_lost_frame_and_only_then() {
+    let mut p = Playout::new(Box::new(Floats), 5);
+    let frame = |v: f32| -> Vec<u8> { (0..FRAME * 2).flat_map(|_| v.to_le_bytes()).collect() };
+    let t0 = 1_000_000u64;
+    for k in 0..4u32 {
+        p.push(k, k * 5000, &frame(0.1), t0 + k as u64 * 5000);
+    }
+    // 4 lost, 5 came: 4 from a copy, then its own (reordered) packet: nothing more.
+    p.push(5, 25_000, &frame(0.1), t0 + 25_000);
+    p.repair(4, 20_000, &frame(0.4), t0 + 25_000);
+    p.repair(4, 20_000, &frame(0.9), t0 + 30_000);
+    assert_eq!(p.stats.repaired, 1);
+    assert_eq!(
+        p.packets[&4].data.as_deref(),
+        Some(&frame(0.4)[..]),
+        "the first copy"
+    );
+    p.repair(3, 15_000, &frame(0.9), t0 + 25_000);
+    assert_eq!(
+        p.packets[&3].data.as_deref(),
+        Some(&frame(0.1)[..]),
+        "had: untouched"
+    );
+    // 7 lost and its copy came, then 7 itself after all: not repaired.
+    p.push(8, 40_000, &frame(0.1), t0 + 40_000);
+    p.repair(7, 35_000, &frame(0.1), t0 + 40_000);
+    assert_eq!(p.stats.repaired, 2);
+    p.push(7, 35_000, &frame(0.1), t0 + 41_000);
+    assert_eq!(p.stats.repaired, 1);
+    // Too far back, or ahead of everything: no copy.
+    p.repair(u32::MAX, 0, &frame(0.1), t0 + 41_000); // nine back from 8
+    p.repair(9, 45_000, &frame(0.1), t0 + 41_000);
+    assert!(!p.packets.contains_key(&9));
+    // Play it all; then a copy of 6, which was concealed, is late.
+    let mut out = vec![0f32; 2 * FRAME];
+    for i in 0..40 {
+        p.render(&mut out, t0 + i * 5000, 0);
+    }
+    let plc = p.stats.plc;
+    assert!(p.next.is_some_and(|n| n > 6), "{:?}", p.next);
+    let late = p.stats.late;
+    p.repair(6, 30_000, &frame(0.1), t0 + 200_000);
+    assert_eq!(
+        (p.stats.late, p.stats.plc, p.stats.repaired),
+        (late + 1, plc, 1)
+    );
+    assert_eq!(p.take_stats().json()["repaired"], 1);
 }
 
 /// 60 ms with nothing through every 5 s for the first 30 s: the first stall is concealed, the delay rises at once
@@ -801,16 +937,18 @@ fn opus_alone() {
 
 /// The research's measure (research/audio-crackle-2026-12.md): ten minutes of netem's `delay 5ms 10ms distribution
 /// pareto loss 1%` with the sender 200 ppm fast, Opus, the playout against the old way, on IAudioClient's 10 ms and
-/// IAudioClient3's 128-frame periods. Numbers only: `cargo test --release ten_minutes -- --ignored --nocapture`.
+/// IAudioClient3's 128-frame periods, with and without copies (red.rs). Numbers only: `cargo test --release ten_minutes -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn ten_minutes_of_netem() {
-    for (name, old, period, loss) in [
-        ("playout, 480", false, 480, 0.01),
-        ("playout, 128", false, 128, 0.01),
-        ("old, 480", true, 480, 0.01),
-        ("playout, 480, no loss", false, 480, 0.0),
-        ("old, 480, no loss", true, 480, 0.0),
+    for (name, old, period, loss, red) in [
+        ("playout, 480", false, 480, 0.01, false),
+        ("playout, 480, copies", false, 480, 0.01, true),
+        ("playout, 128", false, 128, 0.01, false),
+        ("playout, 128, copies", false, 128, 0.01, true),
+        ("old, 480", true, 480, 0.01, false),
+        ("playout, 480, no loss", false, 480, 0.0, false),
+        ("old, 480, no loss", true, 480, 0.0, false),
     ] {
         for kind in [Kind::Opus, Kind::Clock] {
             let mut r = run(kind, 600.0);
@@ -818,6 +956,7 @@ fn ten_minutes_of_netem() {
             r.net = Net { loss, ..NETEM };
             r.period = period;
             r.old = old;
+            r.red = red;
             report(
                 &format!("10 min {name} {}", ["opus", "pcm", "clock"][kind as usize]),
                 &simulate(r),
