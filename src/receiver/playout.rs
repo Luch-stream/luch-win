@@ -779,7 +779,12 @@ impl Playout {
                     self.tail.clear();
                 }
             } else {
+                // Silent already (a stall faded out): delay made up is silence too. Left waiting, it stopped the
+                // sound for good: nothing played the packets here, and the rate never got to skip them.
                 self.scratch.clear();
+                if made_up {
+                    self.insert = self.insert.saturating_sub(self.frame as u32);
+                }
             }
         } else {
             if self.quiet > STALL_PLC {

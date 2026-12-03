@@ -953,6 +953,23 @@ fn stalls_raise_the_delay_at_once_and_it_comes_back_down() {
     );
 }
 
+/// One stall of 60 to 150 ms (shorter than a pause), then all of it at once: concealed, silent, and the sound comes
+/// back. The lag of the packet that ended it raised the delay past a frame, to be made up while the sound was already
+/// silent; that waited for good, and the sound never came back (the packets piled up and were thrown away).
+#[test]
+fn after_a_single_stall_the_sound_comes_back() {
+    for len in [60_000.0, 100_000.0, 150_000.0] {
+        let mut r = run(Kind::Clock, 40.0);
+        r.net.outage = Some((10e6, len, true));
+        let o = simulate(r);
+        report(&format!("one stall of {} ms", len / 1000.0), &o);
+        assert_eq!((o.stats.underruns, o.card_underruns), (1, 0));
+        assert!(o.stats.overflow_dropped < 40, "{:?}", o.stats);
+        assert!(o.delay_end > 0.0, "nothing heard in the last 10 s");
+        assert!(o.clicks.len() <= 2, "{:?}", o.clicks);
+    }
+}
+
 /// 300 ms with nothing through, then all of it at once; and a sender silent for a second. Each is concealed, then
 /// silent, and the sound starts again from what is due, with the delay it had before (the burst is no measure of the
 /// network), not 300 ms behind.
