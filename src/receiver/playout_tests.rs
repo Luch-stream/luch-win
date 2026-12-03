@@ -849,20 +849,8 @@ fn netem_with_copies_repairs_the_lost_frames() {
         with.stats.plc,
         clean.stats.plc
     );
-    // The copies' wait is measured against the same network losing nothing: without copies a loss is concealed in
-    // its place and moves the delay a little too, so that run is no fixed floor.
-    assert!(
-        with.stats.target_ms >= clean.stats.target_ms + 7.0,
-        "{} vs {} ms with nothing lost",
-        with.stats.target_ms,
-        clean.stats.target_ms
-    );
-    assert!(
-        with.stats.target_ms > without.stats.target_ms,
-        "{} vs {} ms without copies",
-        with.stats.target_ms,
-        without.stats.target_ms
-    );
+    // (The copies' wait itself: `a_gap_raises_the_delay_by_the_copies_wait`. Against other runs the delay at the end
+    // is no measure of it: each holds the lags of its own late packets for a minute.)
     assert_eq!(with.card_underruns, 0);
     // About 240 of 24 000 are lost on the way.
     assert!(with.stats.repaired >= 200, "{:?}", with.stats);
@@ -877,6 +865,36 @@ fn netem_with_copies_repairs_the_lost_frames() {
         "{} vs {}",
         with.clicks.len(),
         without.clicks.len()
+    );
+}
+
+/// While losses come the delay also covers the wait for a lost frame's nearest copy (10 ms with copies of n−2 and
+/// n−4 in 5 ms frames), and only then: on one steady stream, a frame lost raises the delay by that at once.
+#[test]
+fn a_gap_raises_the_delay_by_the_copies_wait() {
+    let mut p = Playout::new(Box::new(Floats), 5);
+    let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    let mut out = vec![0f32; 2 * FRAME];
+    let mut before = 0.0;
+    for k in 0..800u32 {
+        let now = 1_000_000 + k as u64 * 5000;
+        // Frame 600 is lost, and the copies it carried with it.
+        if k != 600 {
+            p.push(k, k * 5000, &frame, now);
+            for c in [2, 4].iter().filter_map(|&b| k.checked_sub(b)) {
+                p.repair(c, c * 5000, &frame, now);
+            }
+        }
+        p.render(&mut out, now, 0);
+        if k == 599 {
+            before = p.stats.target_ms;
+        }
+    }
+    assert_eq!((p.stats.repaired, p.stats.underruns), (1, 0));
+    assert!(
+        (p.stats.target_ms - before - 10.0).abs() < 0.1,
+        "{} after the gap, {before} before",
+        p.stats.target_ms
     );
 }
 
