@@ -194,6 +194,20 @@ mod tests {
             .collect()
     }
 
+    /// The tone under a slow swell (13 Hz): a pure tone repeats every 48 samples, so its cross-correlation has a peak
+    /// every period and a lag of a few periods (the 192 samples between two pre-skips) would not show.
+    fn swelling(from: usize, n: usize) -> Vec<f32> {
+        tone(from, n)
+            .chunks(2)
+            .enumerate()
+            .flat_map(|(i, v)| {
+                let t = (from + i) as f64 / RATE as f64;
+                let g = (0.6 + 0.4 * (2.0 * std::f64::consts::PI * 13.0 * t).sin()) as f32;
+                [v[0] * g, v[1] * g]
+            })
+            .collect()
+    }
+
     /// The lag of `b` behind `a` (samples), by cross-correlation within ±400.
     fn lag(a: &[f32], b: &[f32]) -> i64 {
         (-400i64..=400)
@@ -224,7 +238,7 @@ mod tests {
             if k == 20 {
                 d.config(&head);
             }
-            let x = tone(k * 240, 240);
+            let x = swelling(k * 240, 240);
             let n = e.encode(&x, &mut buf).unwrap();
             d.decode(Some(&buf[..n]), &mut pcm);
             input.extend(x.iter().step_by(2));
