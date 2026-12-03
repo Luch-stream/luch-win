@@ -3,7 +3,7 @@
 //! event driven, 48 kHz float stereo (the engine converting to the device's own format), on the engine's least
 //! period where Windows has IAudioClient3 (often 128 to 480 frames), else on the device's 10 ms. The device is kept
 //! a period ahead plus a margin for this thread's wake-up (`keep`): the playout holds what the network needs, the
-//! device no more than it must. The thread joins MMCSS "Pro Audio".
+//! device no more than it must. The thread joins MMCSS "Pro Audio", and so does the one that feeds the playout.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,10 @@ impl Shared {
 pub struct Player {
     sh: Arc<Shared>,
     device: Option<JoinHandle<()>>,
+    /// The thread that opens the player reads the sound's packets into it (receiver/mod.rs): it joins MMCSS too, for
+    /// as long as the player lives. At the default priority it may wake late for a packet, and the playout counts
+    /// that as the network's lateness.
+    _reader: Option<super::sys::Mmcss>,
 }
 
 impl Player {
@@ -77,6 +81,7 @@ impl Player {
         Ok(Player {
             sh,
             device: Some(device),
+            _reader: super::sys::Mmcss::pro_audio(),
         })
     }
 }
