@@ -108,13 +108,17 @@ impl Source for WinSource {
                         pts_us: at,
                     })
                 });
-                if let Err(e) = r {
-                    eprintln!("[luch-win] TV picture: {e}");
+                // The picture is gone: an error ends the session with its reason; the window closed, or a stop, with
+                // none.
+                match r {
+                    Err(e) => {
+                        eprintln!("[luch-win] TV picture: {e}");
+                        signals.fail(format!("Screen capture stopped: {e}"));
+                    }
+                    Ok(_) => signals
+                        .stop
+                        .store(true, std::sync::atomic::Ordering::Relaxed),
                 }
-                // The picture is gone (an error, the window closed): the session ends with it.
-                signals
-                    .stop
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
             })
             .map_err(|e| e.to_string())?;
         match ready.recv() {
@@ -138,6 +142,7 @@ impl Source for WinSource {
                 });
                 if let Err(e) = r {
                     eprintln!("[luch-win] TV sound: {e}");
+                    signals.fail(format!("Sound capture stopped: {e}"));
                 }
             })
             .map_err(|e| e.to_string())

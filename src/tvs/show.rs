@@ -59,7 +59,7 @@ pub type OnAu = Box<dyn FnMut(Au) + Send>;
 pub type OnPcm = Box<dyn FnMut(&[f32], u64) + Send>;
 
 /// This PC's screen and sound. Both run on threads of their own until `signals.stop`; `signals.want_idr` asks the
-/// picture for a keyframe.
+/// picture for a keyframe. One that breaks off says why with `signals.fail`, which ends the session.
 pub trait Source: Send + Sync {
     /// The clock the times are on, now (µs).
     fn now_us(&self) -> u64;
@@ -149,7 +149,11 @@ pub async fn show(
         Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
     };
     signals.stop.store(true, Ordering::Relaxed);
-    r
+    // A picture or sound that broke off ended it: that is the end to tell, not "stopped".
+    match signals.failed.lock().unwrap().take() {
+        Some(why) => Err(why),
+        None => r,
+    }
 }
 
 /// The biggest even size with the shape of `screen` inside `max`.
@@ -705,6 +709,8 @@ pub struct Synthetic {
     start: Instant,
     /// What the picture was asked to be.
     pub asked: Mutex<Vec<Encode>>,
+    /// The picture breaks off after this many frames, as a lost GPU or a failed encoder would.
+    pub fail_after: Option<u64>,
 }
 
 impl Default for Synthetic {
@@ -712,6 +718,7 @@ impl Default for Synthetic {
         Synthetic {
             start: Instant::now(),
             asked: Mutex::new(Vec::new()),
+            fail_after: None,
         }
     }
 }
@@ -750,11 +757,15 @@ impl Source for Synthetic {
         mut on: OnAu,
     ) -> Result<JoinHandle<()>, String> {
         self.asked.lock().unwrap().push(e);
-        let start = self.start;
+        let (start, fail_after) = (self.start, self.fail_after);
         Ok(std::thread::spawn(move || {
             let every = Duration::from_micros(1_000_000 / e.fps.max(1) as u64);
             let mut n = 0u64;
             while !signals.stop.load(Ordering::Relaxed) {
+                if fail_after == Some(n) {
+                    signals.fail("Screen capture stopped: the graphics card was reset".into());
+                    return;
+                }
                 let idr = n.is_multiple_of(10) || signals.want_idr.swap(false, Ordering::Relaxed);
                 on(Au {
                     data: Self::au(n, idr),

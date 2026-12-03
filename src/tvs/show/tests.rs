@@ -226,6 +226,38 @@ async fn a_chromecast_without_opus_gets_aac_and_ends_from_the_tv() {
     );
 }
 
+/// The picture breaking off mid-session (a lost GPU, a failed encoder) ends the session with the reason, not as a
+/// stop: the tray tells it as a failure. The TV's app is closed all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_that_breaks_off_ends_the_session_with_the_reason() {
+    let fake = FakeCast::start(600.0).await;
+    let txt = txt_map(&[b"id=3b".to_vec(), b"fn=Living room TV".to_vec()]);
+    let d = crate::tvs::mdns::device("127.0.0.1", fake.port, &txt).unwrap();
+    let signals = Arc::new(Signals::default());
+    let src = Arc::new(Synthetic {
+        fail_after: Some(12),
+        ..Default::default()
+    });
+    let (s, o) = (signals.clone(), options(&temp_dir("fail")));
+    let run = tokio::spawn(async move { show(&d, &o, src, Arc::new(TestUi::default()), s).await });
+    until("the mirroring app", || fake.mirrored().is_some()).await;
+    let m = fake.mirrored().unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    assert_eq!(
+        end,
+        Err("Screen capture stopped: the graphics card was reset".to_string())
+    );
+    let pictures = {
+        let m = m.lock().unwrap();
+        m.of(m.video).len()
+    };
+    assert!(pictures <= 12, "{pictures} pictures");
+    until("the app closed", || fake.tv.lock().unwrap().app.is_none()).await;
+}
+
 fn airplay_tv(f: &Fake, model: &str, features: u64) -> Device {
     let txt = txt_map(&[
         b"deviceid=AA:BB:CC:00:11:22".to_vec(),

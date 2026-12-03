@@ -68,6 +68,17 @@ pub struct Signals {
     pub latency: AtomicBool,
     /// A group's sound calibration with the microphone is wanted (PROTOCOL.md 4k); taken when it begins.
     pub calibrate: AtomicBool,
+    /// Why the picture or the sound broke off mid-session (a capture or encoder error): set with `stop`, so that the
+    /// session ends with the reason (tvs/show.rs), as luchd's MirrorFailed says it.
+    pub failed: std::sync::Mutex<Option<String>>,
+}
+
+impl Signals {
+    /// Ends the session because something broke: `why` is what the person is told.
+    pub fn fail(&self, why: String) {
+        self.failed.lock().unwrap().get_or_insert(why);
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
