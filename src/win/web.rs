@@ -187,7 +187,9 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
         settings.kbps,
         enc.name()
     );
-    let start = control::start(Some(&video), o.sound.then(sound::start_block).as_ref());
+    // Opus: the page decodes it with WebCodecs, and the browser lists no other.
+    let audio = crate::sound_format::start_block(crate::sound_format::OPUS);
+    let start = control::start(Some(&video), o.sound.then_some(&audio));
     if let Err(e) = b.start(&start, signals.clone()) {
         // The browser left (its tab closed, the TV turned off) as the showing began: nothing went wrong.
         if b.is_gone() {
@@ -203,6 +205,7 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     let sound = if o.sound {
         let tx = Tx::new(b.media(wire::KIND_AUDIO, signals.clone()), wire::KIND_AUDIO);
         sound::send_many(
+            crate::sound_format::OPUS,
             Arc::new(Mutex::new(vec![(String::new(), tx)])),
             None,
             base,

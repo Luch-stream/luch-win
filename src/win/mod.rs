@@ -441,10 +441,16 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         settings.kbps,
         enc.name()
     );
+    // The sound in a format the TV plays (sound_format.rs): Opus, or raw PCM for one without Opus or by choice.
+    let sound_codec = crate::sound_format::pick(o.sound_format, &ch.welcome).filter(|_| o.sound);
+    let sound_red = sound_codec.is_some_and(|c| crate::sound_format::redundant(c, [&ch.welcome]));
+    if o.sound && sound_codec.is_none() {
+        eprintln!("[luch-win] {tv} plays no sound format sent from here: no sound");
+    }
     let ready = ch
         .start(
             Some(&video),
-            o.sound.then(sound::start_block).as_ref(),
+            sound_codec.map(crate::sound_format::start_block).as_ref(),
             o.watch_device,
             &mut || ui.asking_on_tv(&tv),
         )
@@ -543,9 +549,11 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     // One start for the picture's and the sound's times (PROTOCOL.md 4: one clock for video and audio).
     let base = crate::pipeline::Clock::now_us(&clock);
     let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sound = match (o.sound, ready.audio_port) {
-        (true, port) if port > 0 => {
+    let sound = match (sound_codec, ready.audio_port) {
+        (Some(codec), port) if port > 0 => {
             match sound::send(
+                codec,
+                sound_red,
                 o.from,
                 SocketAddrV4::new(*o.to.ip(), port),
                 ready.key.clone(),
@@ -779,10 +787,16 @@ pub fn run_sound_only(
     {
         return Err(format!("{tv} cannot play sound only"));
     }
+    let codec = crate::sound_format::pick(o.sound_format, &ch.welcome)
+        .ok_or(format!("{tv} plays no sound format sent from here"))?;
+    let red = crate::sound_format::redundant(codec, [&ch.welcome]);
     let ready = ch
-        .start(None, Some(&sound::start_block()), false, &mut || {
-            ui.asking_on_tv(&tv)
-        })
+        .start(
+            None,
+            Some(&crate::sound_format::start_block(codec)),
+            false,
+            &mut || ui.asking_on_tv(&tv),
+        )
         .map_err(|e| format!("start: {e}"))?;
     if ready.audio_port == 0 {
         return Err(format!("{tv} gave no port for the sound"));
@@ -801,6 +815,8 @@ pub fn run_sound_only(
     let base = crate::pipeline::Clock::now_us(&clock);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let t = sound::send(
+        codec,
+        red,
         o.from,
         SocketAddrV4::new(*o.to.ip(), ready.audio_port),
         ready.key.clone(),

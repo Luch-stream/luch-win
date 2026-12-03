@@ -632,6 +632,26 @@ fn start_is_read_as_the_protocol_says() {
     )
     .unwrap();
     assert!(a.audio_only);
+    assert!(!a.audio.unwrap().pcm);
+    let pcm = parse_start(
+        &json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/pcm", "rate": 48000, "channels": 2,
+            "frame_ms": 5}}),
+        &dec,
+        "iPad",
+    )
+    .unwrap();
+    assert!(pcm.audio.unwrap().pcm);
+    // A format not played here is refused by its name alone (sent as code `codec`): the sender may drop the sound.
+    assert_eq!(
+        parse_start(
+            &json!({"mode": "audio", "audio": {"codec": "audio/aac", "rate": 48000, "channels": 2}}),
+            &dec,
+            "Mac"
+        )
+        .err()
+        .as_deref(),
+        Some("audio/aac")
+    );
     assert!(parse_start(&json!({"mode": "audio"}), &dec, "Mac").is_err());
     assert!(parse_start(
         &json!({"mode": "mirror", "video": {"codec": "video/av01"}}),
@@ -640,4 +660,45 @@ fn start_is_read_as_the_protocol_says() {
     )
     .is_err());
     assert!(parse_start(&json!({"mode": "photo"}), &dec, "Mac").is_err());
+}
+
+/// A sound format not played here is refused as `codec` with the format, as the iOS app does: this crate's sender
+/// then shows the picture without sound; a start of sound only stays refused.
+#[test]
+fn a_sound_format_not_played_here_is_refused_by_name() {
+    let host = Arc::new(Fake::default());
+    *host.answer.lock().unwrap() = Some(Answer::Allow);
+    let (rx, dir) = receiver("aac", host.clone());
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
+    let mut ch = Channel::open(
+        to,
+        Some(Ipv4Addr::LOCALHOST),
+        "pc-1",
+        "Linux Laptop",
+        &["mirror"],
+    )
+    .unwrap();
+    let aac = json!({"codec": "audio/aac", "rate": 48000, "channels": 2, "frame_ms": 5});
+    let ready = ch
+        .start(Some(&video()), Some(&aac), false, &mut || {})
+        .unwrap();
+    assert!(ready.video_port > 0 && ready.audio_port == 0, "{ready:?}");
+    drop(ch);
+    let mut ch = Channel::open(
+        to,
+        Some(Ipv4Addr::LOCALHOST),
+        "pc-1",
+        "Linux Laptop",
+        &["mirror"],
+    )
+    .unwrap();
+    let e = ch
+        .start(None, Some(&aac), false, &mut || {})
+        .expect_err("refused");
+    assert!(
+        e.to_string().contains("codec") && e.to_string().contains("audio/aac"),
+        "{e}"
+    );
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }

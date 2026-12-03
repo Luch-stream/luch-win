@@ -111,6 +111,8 @@ pub struct Tx<D> {
     delay: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
     /// A group's stream: its first frame says its pts start anew (flags bit3).
     timeline: bool,
+    /// Copies of earlier sound frames in each packet (red.rs), to a receiver that reads them.
+    red: Option<crate::red::Red>,
     pub bytes: u64,
     pub frames: u64,
 }
@@ -125,6 +127,7 @@ impl<D: Datagram> Tx<D> {
             warned: false,
             delay: None,
             timeline: false,
+            red: None,
             bytes: 0,
             frames: 0,
         }
@@ -144,14 +147,31 @@ impl<D: Datagram> Tx<D> {
         self
     }
 
+    /// Sound frames of `frame_ms` carry copies of earlier ones (PROTOCOL.md 4, redundancy) when `on`: a receiver
+    /// whose welcome has `hw.audio_red`, or a group whose every member's has.
+    pub fn redundant(mut self, on: bool, frame_ms: u32) -> Self {
+        self.red = on.then(|| crate::red::Red::new(frame_ms));
+        self
+    }
+
     pub fn send_frame(&mut self, data: &[u8], flags: u8, pts_us: u64, host: u16) {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
-        let flags = if seq == 0 && self.timeline {
+        let mut flags = if seq == 0 && self.timeline {
             flags | crate::sync::F_TIMELINE
         } else {
             flags
         };
+        // Copies go with sound in one datagram, never with the codec config; the flag is set before sealing (it is
+        // authenticated). A websocket loses nothing and needs none.
+        let tag = if self.seal.is_some() { TAG } else { 0 };
+        let red = self.red.is_some()
+            && flags & wire::F_CONFIG == 0
+            && !self.out.whole()
+            && HEADER + data.len() + tag <= crate::red::MAX_DATAGRAM;
+        if red {
+            flags |= crate::red::FLAG;
+        }
         // D is in the header the receiver authenticates: it is written before sealing, and into every shard.
         let delay = self
             .delay
@@ -198,6 +218,23 @@ impl<D: Datagram> Tx<D> {
             return;
         }
         let mut pkt = Vec::with_capacity(HEADER + SHARD);
+        if let Some(r) = self.red.as_mut().filter(|_| red) {
+            pkt.extend_from_slice(&wire::header(
+                self.kind,
+                flags,
+                0,
+                1,
+                seq,
+                pts_us as u32,
+                data.len() as u32,
+                host,
+            ));
+            pkt[22..24].copy_from_slice(&delay);
+            pkt.extend_from_slice(data);
+            r.append(&mut pkt, seq);
+            self.send_one(&pkt);
+            return;
+        }
         for (i, (h, chunk)) in
             wire::shards(self.kind, flags, seq, pts_us as u32, host, data).enumerate()
         {
@@ -208,11 +245,15 @@ impl<D: Datagram> Tx<D> {
             pkt.extend_from_slice(&h);
             pkt[22..24].copy_from_slice(&delay);
             pkt.extend_from_slice(chunk);
-            // A lost datagram is repaired by the receiver's keyframe request; report only the first failure.
-            if let Err(e) = self.out.send(&pkt) {
-                if !std::mem::replace(&mut self.warned, true) {
-                    eprintln!("[luch-win] udp send (kind {}): {e}", self.kind);
-                }
+            self.send_one(&pkt);
+        }
+    }
+
+    fn send_one(&mut self, pkt: &[u8]) {
+        // A lost datagram is repaired by the receiver's keyframe request; report only the first failure.
+        if let Err(e) = self.out.send(pkt) {
+            if !std::mem::replace(&mut self.warned, true) {
+                eprintln!("[luch-win] udp send (kind {}): {e}", self.kind);
             }
         }
     }
@@ -373,6 +414,66 @@ mod tests {
         assert_eq!(data, &frame[..]);
         assert_eq!(&got[1][HEADER..], b"delta");
         assert_eq!(Header::parse(&got[1]).unwrap().0.seq, 1);
+    }
+
+    struct List(std::cell::RefCell<Vec<Vec<u8>>>);
+    impl Datagram for List {
+        fn send(&self, b: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().push(b.to_vec());
+            Ok(b.len())
+        }
+    }
+
+    /// With copies, each sealed sound packet carries n−2 and n−4 as they went (header and sealed payload), flags
+    /// bit5 authenticated with the frame; the codec config carries none, and each copy opens under its own header.
+    #[test]
+    fn sound_packets_carry_sealed_copies_of_earlier_frames() {
+        use crate::red::{copies, FLAG};
+        let key = [4u8; 16];
+        let mut tx = Tx::new(List(Default::default()), wire::KIND_AUDIO)
+            .sealed(Some(&key))
+            .redundant(true, 5);
+        tx.send_frame(&wire::opus_head(), wire::F_CONFIG, 0, 0);
+        for k in 1..=6u8 {
+            tx.send_frame(&[k; 80], 0, k as u64 * 5000, 50);
+        }
+        let got = tx.out.0.borrow();
+        let seal = Seal::new(&key).unwrap();
+        assert_eq!(got[0][1], wire::F_CONFIG, "no copies with the OpusHead");
+        assert_eq!(got[0].len(), HEADER + 19 + TAG);
+        let last = &got[6];
+        let (h, _) = Header::parse(last).unwrap();
+        assert_eq!((h.flags, h.seq, h.len as usize), (FLAG, 6, 80 + TAG));
+        let hb: [u8; HEADER] = last[..HEADER].try_into().unwrap();
+        let end = HEADER + h.len as usize;
+        assert_eq!(seal.open(&hb, last[HEADER..end].to_vec()).unwrap(), [6; 80]);
+        let found: Vec<_> = copies(last, end).collect();
+        assert_eq!(found.len(), 2);
+        for (c, seq) in found.iter().zip([4u32, 2]) {
+            assert_eq!(
+                [&c.header[..], c.payload].concat(),
+                got[seq as usize][..HEADER + 80 + TAG],
+                "the bytes sent the first time"
+            );
+            assert_eq!(
+                seal.open(c.header, c.payload.to_vec()).unwrap(),
+                [seq as u8; 80]
+            );
+        }
+        assert_eq!(last.len(), end + 1 + 2 * (HEADER + 80 + TAG));
+    }
+
+    /// Raw PCM's 960 bytes leave no room for a copy (as in the Android app's vectors: the count is 0).
+    #[test]
+    fn frames_too_large_for_copies_carry_none() {
+        let mut tx = Tx::new(List(Default::default()), wire::KIND_AUDIO).redundant(true, 5);
+        for _ in 0..6 {
+            tx.send_frame(&[1; 960], 0, 0, 0);
+        }
+        let got = tx.out.0.borrow();
+        assert!(got
+            .iter()
+            .all(|p| p.len() == HEADER + 961 && p[1] == crate::red::FLAG && p[HEADER + 960] == 0));
     }
 
     struct Failing(std::cell::Cell<usize>);
