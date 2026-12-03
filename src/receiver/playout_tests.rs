@@ -224,6 +224,8 @@ struct Run {
     /// How the sender hands out its frames: every `.0` µs what its card captured meanwhile, each time up to `.1` µs
     /// late (uniform; its timer). WASAPI loopback: every 10 ms, on time.
     sends: (f64, f64),
+    /// A packet's samples: 240 (5 ms, luchd and this PC's sender), 960 for a Mac's 20 ms Opus.
+    frame: usize,
 }
 
 struct Outcome {
@@ -313,7 +315,7 @@ fn simulate(r: Run) -> Outcome {
     let mut rng = Rng(0x9E3779B97F4A7C15);
     let snd_rate = RATE as f64 * (1.0 + r.sender_ppm * 1e-6);
     let card_rate = RATE as f64 * (1.0 + r.card_ppm * 1e-6);
-    let frames = (r.secs * snd_rate) as usize / FRAME;
+    let frames = (r.secs * snd_rate) as usize / r.frame;
     // The sender: the tone captured at its card's rate, 5 ms frames handed out by WASAPI loopback every 10 ms,
     // stamped with the time of their first sample (as win/sound.rs does).
     let mut enc = (r.kind == Kind::Opus).then(|| crate::opus::Encoder::new(2, 128_000).unwrap());
@@ -322,12 +324,12 @@ fn simulate(r: Run) -> Outcome {
     // Every frame sent, and which of them each packet carries a copy of.
     let mut sent_frames: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     let mut carries: Vec<Vec<usize>> = Vec::new();
-    let mut pcm = vec![0f32; FRAME * 2];
+    let mut pcm = vec![0f32; r.frame * 2];
     let mut buf = [0u8; 1500];
     let mut raw = Vec::new();
     for k in 0..frames {
-        for i in 0..FRAME {
-            let t = (k * FRAME + i) as f64 / snd_rate;
+        for i in 0..r.frame {
+            let t = (k * r.frame + i) as f64 / snd_rate;
             let v = LEVEL * (2.0 * std::f64::consts::PI * TONE * t).sin() as f32;
             pcm[2 * i] = v;
             pcm[2 * i + 1] = match r.kind {
@@ -346,8 +348,8 @@ fn simulate(r: Run) -> Outcome {
             }
             _ => pcm.iter().flat_map(|v| v.to_le_bytes()).collect(),
         };
-        let pts = start_us + (k * FRAME) as f64 * 1e6 / snd_rate;
-        let done = start_us + ((k + 1) * FRAME) as f64 * 1e6 / snd_rate;
+        let pts = start_us + (k * r.frame) as f64 * 1e6 / snd_rate;
+        let done = start_us + ((k + 1) * r.frame) as f64 * 1e6 / snd_rate;
         let (every, late) = r.sends;
         let slot = (done / every).ceil();
         // Each send as late as its timer woke (the same draw for all of its frames, from a stream of its own).
@@ -385,7 +387,11 @@ fn simulate(r: Run) -> Outcome {
             }
         }
         packets.push((at, k as u32 + 1, pts as u64 as u32, data));
-        let back = if r.red { crate::red::distances(5) } else { &[] };
+        let back = if r.red {
+            crate::red::distances((r.frame * 1000 / RATE as usize) as u32)
+        } else {
+            &[]
+        };
         carries.push(
             back.iter()
                 .filter_map(|&d| k.checked_sub(d as usize))
@@ -401,7 +407,10 @@ fn simulate(r: Run) -> Outcome {
         .collect();
     let head = enc.as_ref().map(|e| e.head());
 
-    let mut play = Playout::new(Codecs::decoder(r.kind), 5);
+    let mut play = Playout::new(
+        Codecs::decoder(r.kind),
+        (r.frame as u64 * 1_000_000 / RATE as u64) as u32,
+    );
     let mut old = Old {
         codec: Codecs::decoder(r.kind),
         last: None,
@@ -587,6 +596,7 @@ fn run(kind: Kind, secs: f64) -> Run {
         red: false,
         card_pause: None,
         sends: (10_000.0, 0.0),
+        frame: FRAME,
     }
 }
 
@@ -868,11 +878,60 @@ fn netem_with_copies_repairs_the_lost_frames() {
     );
 }
 
+/// Opus of 5, 10, 20 and 40 ms (a Mac sends 20 ms; luch-recv and the web receiver once took every packet for 5 ms):
+/// each packet plays whole, at its own length. A clean network: not a click, nothing concealed. Netem's jitter
+/// without loss: a few late packets concealed (fewer than with 5 ms), the card never dry; a concealment of 20 ms or
+/// more of Opus is heard (libopus takes that long to come back after a gap). With 1 % lost, copies (n−1 and n−2 for
+/// 10 ms, n−1 for longer) take the place of most of what would be concealed.
+#[test]
+fn opus_of_longer_frames_plays_each_packet_whole() {
+    for ms in [5usize, 10, 20, 40] {
+        let mut r = run(Kind::Opus, 60.0);
+        r.frame = RATE as usize * ms / 1000;
+        r.sender_ppm = 100.0;
+        r.sends = ((ms * 1000) as f64, 0.0);
+        let clean = simulate(r);
+        report(&format!("{ms} ms opus, clean"), &clean);
+        assert!(clean.clicks.is_empty(), "{ms} ms: {:?}", clean.clicks);
+        assert_eq!(
+            (clean.stats.underruns, clean.stats.plc, clean.card_underruns),
+            (0, 0, 0),
+            "{ms} ms"
+        );
+        // The encoder itself: -43 dB at 5 ms (`the_tone_through_opus_and_the_resampler_stays_clean`).
+        assert!(clean.thd_n < -40.0, "{ms} ms: {}", clean.thd_n);
+
+        r.net = Net { loss: 0.0, ..NETEM };
+        let jitter = simulate(r);
+        report(&format!("{ms} ms opus, netem without loss"), &jitter);
+        assert_eq!(jitter.card_underruns, 0, "{ms} ms");
+        assert!(jitter.stats.plc <= 25, "{ms} ms: {:?}", jitter.stats);
+        assert!(jitter.clicks.len() as u32 <= jitter.stats.plc, "{ms} ms");
+
+        r.net = NETEM;
+        let without = simulate(r);
+        r.red = true;
+        let with = simulate(r);
+        report(&format!("{ms} ms opus, netem"), &without);
+        report(&format!("{ms} ms opus, netem, copies"), &with);
+        assert_eq!(with.card_underruns, 0, "{ms} ms");
+        assert!(with.clicks.len() <= 1, "{ms} ms: {:?}", with.clicks);
+        assert!(without.stats.plc > 0, "{ms} ms");
+        assert!(with.stats.repaired > 0, "{ms} ms");
+        assert!(
+            with.stats.plc * 3 <= without.stats.plc + jitter.stats.plc,
+            "{ms} ms: {} vs {}",
+            with.stats.plc,
+            without.stats.plc
+        );
+    }
+}
+
 /// While losses come the delay also covers the wait for a lost frame's nearest copy (10 ms with copies of n−2 and
 /// n−4 in 5 ms frames), and only then: on one steady stream, a frame lost raises the delay by that at once.
 #[test]
 fn a_gap_raises_the_delay_by_the_copies_wait() {
-    let mut p = Playout::new(Box::new(Floats), 5);
+    let mut p = Playout::new(Box::new(Floats), 5_000);
     let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
     let mut out = vec![0f32; 2 * FRAME];
     let mut before = 0.0;
@@ -903,7 +962,7 @@ fn a_gap_raises_the_delay_by_the_copies_wait() {
 /// time has gone by is late.
 #[test]
 fn a_copy_takes_the_place_of_a_lost_frame_and_only_then() {
-    let mut p = Playout::new(Box::new(Floats), 5);
+    let mut p = Playout::new(Box::new(Floats), 5_000);
     let frame = |v: f32| -> Vec<u8> { (0..FRAME * 2).flat_map(|_| v.to_le_bytes()).collect() };
     let t0 = 1_000_000u64;
     for k in 0..4u32 {
