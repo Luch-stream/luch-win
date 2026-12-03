@@ -83,6 +83,11 @@ pub trait Codec: Send {
     fn lead(&self) -> usize {
         0
     }
+    /// The lead once the stream's start is past, known before the first packet (Opus: OpusHead's pre-skip). A
+    /// packet's sound plays this much before its pts, so it is due this much sooner than its lag says.
+    fn delay(&self) -> usize {
+        0
+    }
 }
 
 /// Interleaved samples of `channels` (1 or 2) as stereo in `out`.
@@ -473,10 +478,11 @@ impl Playout {
         s
     }
 
-    /// How far behind its pts a sample is wanted at the speakers' door: the lag that covers the arrivals, then
-    /// a chunk's time (all of it is decoded at once), the margin and the resampler's look ahead.
+    /// How far behind its pts a sample is wanted at the speakers' door: the lag that covers the arrivals, the
+    /// codec's delay (Opus's sound of a packet starts 2.5 ms before its pts, so the packet is due that much sooner),
+    /// then a chunk's time (all of it is decoded at once), the margin and the resampler's look ahead.
     fn target(&self, chunk: f64) -> f64 {
-        self.lag + chunk + MARGIN_US + HALF as f64 * 1e6 / RATE as f64
+        self.lag + (self.codec.delay() + HALF) as f64 * 1e6 / RATE as f64 + chunk + MARGIN_US
     }
 
     fn unwrap_seq(&mut self, seq: u32) -> Option<i64> {

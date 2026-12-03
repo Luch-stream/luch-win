@@ -221,6 +221,9 @@ struct Run {
     red: bool,
     /// From `.0` µs the card asks for nothing for `.1` µs (the speakers' thread held up).
     card_pause: Option<(f64, f64)>,
+    /// How the sender hands out its frames: every `.0` µs what its card captured meanwhile, each time up to `.1` µs
+    /// late (uniform; its timer). WASAPI loopback: every 10 ms, on time.
+    sends: (f64, f64),
 }
 
 struct Outcome {
@@ -343,7 +346,17 @@ fn simulate(r: Run) -> Outcome {
         };
         let pts = start_us + (k * FRAME) as f64 * 1e6 / snd_rate;
         let done = start_us + ((k + 1) * FRAME) as f64 * 1e6 / snd_rate;
-        let sent = (done / 10_000.0).ceil() * 10_000.0 + 300.0;
+        let (every, late) = r.sends;
+        let slot = (done / every).ceil();
+        // Each send as late as its timer woke (the same draw for all of its frames, from a stream of its own).
+        let woke = if late > 0.0 {
+            let mut g = Rng(slot as u64 * 0x9E37_79B9 + 1);
+            g.next();
+            g.next() * late
+        } else {
+            0.0
+        };
+        let sent = slot * every + 300.0 + woke;
         sent_frames.push((k as u32 + 1, pts as u64 as u32, data.clone()));
         if rng.next() < r.net.loss {
             continue;
@@ -570,6 +583,7 @@ fn run(kind: Kind, secs: f64) -> Run {
         old: false,
         red: false,
         card_pause: None,
+        sends: (10_000.0, 0.0),
     }
 }
 
@@ -978,6 +992,39 @@ fn far_too_much_delay_is_skipped_with_fades() {
         o.delay_end,
         clean.delay_end
     );
+}
+
+/// Opus's sound of a packet starts its pre-skip (2.5 ms) before the packet's pts, so the packet is due that much
+/// sooner than its lag says. Over the same arrivals (the sender's timer up to 9 ms late on each send) Opus is concealed
+/// no more than PCM: never. (With the delay not covering the pre-skip: 143 times in 30 s on a 128-frame period, every
+/// packet a little later than the lag held.)
+#[test]
+fn opus_is_due_its_pre_skip_sooner() {
+    for period in [480, 128] {
+        for kind in [Kind::Opus, Kind::Pcm] {
+            let mut r = run(kind, 30.0);
+            r.period = period;
+            r.sends = (10_000.0, 9_000.0);
+            r.net.base_us = 300.0;
+            let o = simulate(r);
+            let name = format!(
+                "timer 0-9 ms, {}, period {period}",
+                ["opus", "pcm"][kind as usize]
+            );
+            report(&name, &o);
+            assert_eq!(
+                (
+                    o.stats.plc,
+                    o.stats.late,
+                    o.stats.underruns,
+                    o.card_underruns
+                ),
+                (0, 0, 0, 0),
+                "{name}: {:?}",
+                o.stats
+            );
+        }
+    }
 }
 
 /// The old way, on the same streams: the numbers the playout is measured against.
