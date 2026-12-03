@@ -3,12 +3,12 @@
 //! a late or reordered one still plays. What it does, after AudioPlayout of the Android app and PROTOCOL.md 4k:
 //!
 //! - **Delay from arrival.** Each packet's lag behind its pts (arrival minus pts) is measured; the sound plays a
-//!   lag behind the pts that covers the p95 of the last ~2 s and the lag of any packet that came too late (up to
-//!   `HOLD_MAX_US` past the p95), raised at once, held for `HOLD_US` and then lowered by at most 0.1 % a second. The
-//!   hold is there because a sender's sound comes in its card's periods (10 ms on Windows, two 5 ms frames at a
-//!   time): as its card's clock slides against the period, the lags slide and jump back by a period, every 25 s at
-//!   200 ppm; and a network's worst moments come again, so the delay they needed is kept rather than let go in time
-//!   for the next.
+//!   lag behind the pts that covers the p95 of the arrivals of the last ~2 s (packets that come together are one, as
+//!   late as the furthest behind) and the lag of any packet that came too late (up to `HOLD_MAX_US` past the p95),
+//!   raised at once, held for `HOLD_US` and then lowered by at most 0.1 % a second. The hold is there because a
+//!   sender's sound comes in its card's periods (10 ms on Windows, two 5 ms frames at a time): as its card's clock
+//!   slides against the period, the lags slide and jump back by a period, every 25 s at 200 ppm; and a network's
+//!   worst moments come again, so the delay they needed is kept rather than let go in time for the next.
 //! - **One regulator.** A PI controller on the error (played lag minus wanted lag) sets a playback rate within
 //!   ±0.1 %: it takes up the sender's and the speakers' clocks drifting apart (±200 ppm is common) and lowers the
 //!   delay when the allowance falls. The rate is applied by a windowed-sinc resampler, not by dropping or repeating
@@ -48,6 +48,8 @@ const SMOOTH_US: f64 = 20_000.0;
 /// How far back arrivals count for the p95, and how long a lag to cover is held.
 const WINDOW_US: f64 = 2_000_000.0;
 const HOLD_US: f64 = 60_000_000.0;
+/// Packets closer together than this came at once: one arrival.
+const TOGETHER_US: f64 = 500.0;
 /// A late packet's lag is held at most this far past the p95: a stall, or the far end of a long tail, is the
 /// concealment's, not a delay kept for a minute. 20 ms still holds what netem's `delay 5ms 10ms distribution pareto`
 /// needs (a handful of packets late in two minutes rather than 3; with 5 ms, as on the Mac, about 300).
@@ -183,7 +185,8 @@ pub struct Playout {
     pts: Option<(u32, f64)>,
     /// The packet to decode next; None before the start.
     next: Option<i64>,
-    /// Arrivals of the last `WINDOW_US`: (arrival, lag), and the same kept rising for the best lag.
+    /// Arrivals of the last `WINDOW_US`: (arrival, the largest lag of its packets), and each packet's lag kept
+    /// rising for the best lag.
     window: VecDeque<(f64, f64)>,
     mins: VecDeque<(f64, f64)>,
     /// The window's p95 lags and the late packets' lags of the last `HOLD_US`, kept falling for the highest.
@@ -540,8 +543,16 @@ impl Playout {
         while self.mins.back().is_some_and(|w| w.1 >= lag) {
             self.mins.pop_back();
         }
-        self.window.push_back((now, lag));
         self.mins.push_back((now, lag));
+        // Packets that come together (a burst after a stall, a sender that cuts a 20 ms buffer into four frames and
+        // sends them at once) are one arrival, with the largest lag of them: the first frame's, which the sound
+        // waits for. Counted one by one, a 150 ms stall's 30 took the p95 up with them, and the firsts of four were a
+        // quarter of the lags, the p95 covering only their 80th percentile.
+        if let Some(w) = self.window.back_mut().filter(|w| now - w.0 < TOGETHER_US) {
+            *w = (now, w.1.max(lag));
+            return;
+        }
+        self.window.push_back((now, lag));
         self.arrivals += 1;
         // Until a window has passed after a pause, the lags are those of the burst that ended it.
         let settled = self.after_pause.is_none();

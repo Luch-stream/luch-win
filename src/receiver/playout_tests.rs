@@ -989,9 +989,10 @@ fn after_a_single_stall_the_sound_comes_back() {
     }
 }
 
-/// One stall of 150 ms, then all of it at once: the lag of the packet that ended it is held only so far past the
-/// p95, and 20 to 30 s later the sound is not 150 ms further behind (it was: held for a minute, then down by 1 ms a
-/// second).
+/// One stall of 150 ms, then all of it at once: the lag of the packet that ended it is held only up to 20 ms past
+/// the p95, and the burst is one arrival, which leaves the p95 where it was. 20 to 30 s later the sound is no more
+/// than that further behind (it was 140 ms: held whole for a minute; and 43 ms with the burst's 30 packets counted
+/// one by one, its lags the window's p95).
 #[test]
 fn a_stall_is_not_held_whole() {
     let clean = simulate(run(Kind::Clock, 40.0));
@@ -1000,7 +1001,7 @@ fn a_stall_is_not_held_whole() {
     let o = simulate(r);
     report("one stall of 150 ms, held", &o);
     assert!(
-        o.delay_end < clean.delay_end + 50.0,
+        o.delay_end < clean.delay_end + 20.0,
         "{} vs {}",
         o.delay_end,
         clean.delay_end
