@@ -9,6 +9,7 @@ pub mod gate;
 pub mod input;
 pub mod media;
 pub mod pcm;
+pub mod playout;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};

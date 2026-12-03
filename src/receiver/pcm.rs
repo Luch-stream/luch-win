@@ -13,6 +13,7 @@ pub struct PcmIn {
     last: [f32; 2],
     /// Silent now (a frame lost, or nothing yet): the next frame fades in.
     quiet: bool,
+    buf: Vec<f32>,
 }
 
 impl PcmIn {
@@ -22,6 +23,7 @@ impl PcmIn {
             frame: (48 * frame_ms.clamp(1, 60)) as usize,
             last: [0.0; 2],
             quiet: true,
+            buf: Vec::new(),
         }
     }
 
@@ -63,6 +65,15 @@ impl PcmIn {
                 self.quiet = true;
             }
         }
+    }
+}
+
+impl super::playout::Codec for PcmIn {
+    fn decode(&mut self, p: Option<&[u8]>, out: &mut Vec<f32>) {
+        let mut buf = std::mem::take(&mut self.buf);
+        self.frame(p, &mut buf);
+        super::playout::stereo(&buf, self.channels, out);
+        self.buf = buf;
     }
 }
 

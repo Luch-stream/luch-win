@@ -27,6 +27,8 @@ pub mod link;
 pub mod logs;
 pub mod mdns;
 pub mod nowplaying;
+#[cfg(any(windows, test))]
+pub mod opus;
 pub mod pace;
 pub mod pair;
 pub mod pipeline;
