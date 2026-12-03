@@ -178,3 +178,60 @@ impl crate::receiver::playout::Codec for Decoder {
         self.lead
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receiver::playout::Codec;
+
+    fn tone(from: usize, n: usize) -> Vec<f32> {
+        (from..from + n)
+            .flat_map(|i| {
+                let v = 0.5
+                    * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / RATE as f64).sin() as f32;
+                [v, v]
+            })
+            .collect()
+    }
+
+    /// The lag of `b` behind `a` (samples), by cross-correlation within ±400.
+    fn lag(a: &[f32], b: &[f32]) -> i64 {
+        (-400i64..=400)
+            .max_by(|&x, &y| {
+                let c = |d: i64| -> f64 {
+                    (1000..a.len() - 1000)
+                        .map(|i| a[i] as f64 * b[(i as i64 + d) as usize] as f64)
+                        .sum()
+                };
+                c(x).total_cmp(&c(y))
+            })
+            .unwrap()
+    }
+
+    /// OpusHead's pre-skip is what the encoder really delays by, so the decoded sound lines up with what went in
+    /// (its pts are right); and an OpusHead sent again mid-stream (with every video IDR) cuts nothing out.
+    #[test]
+    fn the_pre_skip_is_the_real_lookahead_and_taken_once() {
+        let mut e = Encoder::new(2, 128_000).unwrap();
+        let head = e.head();
+        assert_eq!(u16::from_le_bytes([head[10], head[11]]), e.lookahead);
+        assert_eq!(e.lookahead, 120, "restricted low delay: 2.5 ms");
+        let mut d = Decoder::new(2, 5).unwrap();
+        d.config(&head);
+        let (mut input, mut output, mut buf, mut pcm) =
+            (Vec::new(), Vec::new(), [0u8; 1500], Vec::new());
+        for k in 0..40 {
+            if k == 20 {
+                d.config(&head);
+            }
+            let x = tone(k * 240, 240);
+            let n = e.encode(&x, &mut buf).unwrap();
+            d.decode(Some(&buf[..n]), &mut pcm);
+            input.extend(x.iter().step_by(2));
+            output.extend(pcm.iter().step_by(2));
+        }
+        assert_eq!(output.len(), 40 * 240 - 120, "the pre-skip dropped once");
+        assert_eq!(lag(&input, &output), 0);
+        assert_eq!(d.lead(), 120);
+    }
+}
