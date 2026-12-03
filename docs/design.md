@@ -416,7 +416,7 @@ behind `cfg(windows)`, so a Linux `cargo test` runs its platform-independent hal
 | `win::mf` | async hardware MFT, low-latency CODECAPI, IDR on request | same |
 | `win::audio` | WASAPI loopback, event-driven, MMCSS Pro Audio; lost samples (`DATA_DISCONTINUITY`, the device position skipping) reported | same |
 | `frames` | the captured sound in 5 ms frames, each with the QPC time of its first sample; gaps mended with silence between 3 ms fades, overlaps not sent twice | yes |
-| `receiver::playout` | the receiver's sound: delay from arrival, one PI regulator through a resampler, concealment, frames repaired from redundant copies (`red`), hard resync with fades, counters | yes, a 997 Hz tone through a simulated sender, network and card, checked for clicks and THD+N, against the old way |
+| `receiver::playout` | the receiver's sound: delay from arrival, one PI regulator through a resampler, concealment, frames repaired from redundant copies (`red`, the delay covering the nearest copy for 30 s after a gap), hard resync with fades, counters | yes, a 997 Hz tone through a simulated sender, network and card, checked for clicks and THD+N, against the old way |
 | `win::play` | the receiver's speakers: `IAudioClient3` at the engine's least period (else `IAudioClient`), a period and a half queued, event-driven, MMCSS Pro Audio | `cargo check`/`clippy` |
 | `win::sys` | QPC clock, timer resolution, priority, display awake, MMCSS, input desktop, high-res timer, qWAVE | same |
 | `win::wgc` | `IsSupported` and the plan | same |

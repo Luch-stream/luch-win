@@ -738,7 +738,8 @@ fn netem_jitter_loss_and_reordering() {
 }
 
 /// The same network with copies of n−2 and n−4 in each packet: nearly every lost frame is played from a copy, so
-/// far fewer are concealed and far fewer click; the delay grows only by what the copies' wait needs.
+/// far fewer are concealed and far fewer click. While losses come the delay also covers the nearest copy's 10 ms
+/// wait, so what is still concealed is what the same network without loss conceals: packets later than the delay.
 #[test]
 fn netem_with_copies_repairs_the_lost_frames() {
     let mut r = run(Kind::Opus, 120.0);
@@ -747,8 +748,24 @@ fn netem_with_copies_repairs_the_lost_frames() {
     let without = simulate(r);
     r.red = true;
     let with = simulate(r);
+    r.red = false;
+    r.net = Net { loss: 0.0, ..NETEM };
+    let clean = simulate(r);
     report("netem opus", &without);
     report("netem opus, copies", &with);
+    report("netem opus, no loss", &clean);
+    assert!(
+        with.stats.plc <= clean.stats.plc + 3,
+        "{} vs {} with nothing lost",
+        with.stats.plc,
+        clean.stats.plc
+    );
+    assert!(
+        with.stats.target_ms >= without.stats.target_ms + 7.0,
+        "{} vs {} ms without copies",
+        with.stats.target_ms,
+        without.stats.target_ms
+    );
     assert_eq!(with.card_underruns, 0);
     // About 240 of 24 000 are lost on the way.
     assert!(with.stats.repaired >= 200, "{:?}", with.stats);

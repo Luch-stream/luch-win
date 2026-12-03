@@ -16,6 +16,9 @@
 //!   codec (Opus decodes "nothing" from what came before; PCM fades). Nothing here at all is a stall: concealed
 //!   frames are put in and the timeline waits, so the delay grows by the stall at once rather than cut out; after
 //!   `STALL_PLC` frames it fades to silence, and a long one starts afresh from what arrives next.
+//! - **Copies.** A frame lost on the way is played from its copy in a later packet (red.rs). While losses come (a
+//!   gap in the sequence in the last 30 s), the delay also covers the nearest copy's wait (10 ms with 5 ms frames),
+//!   as the other receivers do, rather than only after a copy came too late.
 //! - **Hard resync.** Far too much delay (a burst after a stall) is skipped, with 3 ms fades out and in; far too
 //!   little (the allowance raised by a late packet) is made up with concealed frames.
 //!
@@ -54,6 +57,9 @@ const STALL_PLC: u32 = 4;
 const RESTART_US: f64 = 200_000.0;
 /// Packets held at most (two seconds of 5 ms frames): past that the oldest go.
 const MAX_PACKETS: usize = 400;
+/// After a gap in the sequence, the delay also covers the wait for the nearest copy (red.rs) this long: 30 s, as the
+/// other receivers do.
+const RED_WAIT_FOR_US: f64 = 30_000_000.0;
 
 /// What turns packets into samples: Opus (opus.rs) or raw PCM (pcm.rs).
 pub trait Codec: Send {
@@ -195,6 +201,9 @@ pub struct Playout {
     /// The frames had lately (as themselves or a copy), and those played from a copy (red.rs).
     had: [i64; RING],
     copied: [i64; RING],
+    /// How far behind its packet the nearest copy comes (µs; 0 before any copy), and when the sequence last had a gap.
+    red_wait: f64,
+    last_gap: Option<f64>,
     heard: Vec<f32>,
     scratch: Vec<f32>,
     table: Vec<f32>,
@@ -236,6 +245,8 @@ impl Playout {
             stats: Stats::default(),
             had: [i64::MIN; RING],
             copied: [i64::MIN; RING],
+            red_wait: 0.0,
+            last_gap: None,
             heard: Vec::new(),
             scratch: Vec::new(),
             table: sinc_table(),
@@ -262,9 +273,13 @@ impl Playout {
     /// A packet as it came, at `now_us` on this PC's clock.
     pub fn push(&mut self, seq: u32, pts: u32, data: &[u8], now_us: u64) {
         let now = now_us as f64;
+        let before = self.seq.map(|s| s.1);
         let Some(k) = self.unwrap_seq(seq) else {
             return;
         };
+        if before.is_some_and(|l| k > l + 1) {
+            self.last_gap = Some(now);
+        }
         let pts = self.unwrap_pts(pts);
         let lag = now - pts;
         self.arrived(now, lag);
@@ -306,6 +321,12 @@ impl Playout {
         if k >= last || last - k > crate::red::MAX_BACK as i64 {
             return;
         }
+        let back = (last - k) as f64 * self.frame as f64 * 1e6 / RATE as f64;
+        self.red_wait = if self.red_wait > 0.0 {
+            self.red_wait.min(back)
+        } else {
+            back
+        };
         let slot = k.rem_euclid(RING as i64) as usize;
         if self.had[slot] == k || self.packets.contains_key(&k) {
             return;
@@ -354,7 +375,10 @@ impl Playout {
                 if self.first.is_some_and(|f| now - f < HOLD_US) {
                     held = held.max(best + FIRST_SPREAD_US);
                 }
-                let need = held.min(best + MAX_SPREAD_US);
+                // While losses come, a lost frame's nearest copy is waited for too (10 ms with 5 ms frames).
+                let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
+                let red = if losing { self.red_wait } else { 0.0 };
+                let need = (held + red).min(best + MAX_SPREAD_US);
                 self.lag = need.max(self.lag - MAX_RATE * dt);
             }
         }
