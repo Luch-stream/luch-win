@@ -348,6 +348,9 @@ struct Run {
     sends: (f64, f64),
     /// A packet's samples: 240 (5 ms, luchd and this PC's sender), 960 for a Mac's 20 ms Opus.
     frame: usize,
+    /// Opus decoded by `Knowing`: for a packet that never came the decoder is given that very packet, so that what is
+    /// heard after a loss is the playout's alone, not libopus coming back from it.
+    knowing: bool,
 }
 
 struct Outcome {
@@ -377,6 +380,65 @@ struct Outcome {
 }
 
 struct Codecs;
+
+/// Opus whose decoder is never without a packet: for one that never came it is given that very packet (its output
+/// unused), as no real receiver can be. What is left after a loss is then the playout's own concealment and splices;
+/// a real decoder given the last packet again comes back off in phase for 5 to 30 ms on its own (`opus_alone`).
+struct Knowing {
+    dec: crate::opus::Decoder,
+    /// Every packet sent, in order, and where each one's bytes are in it.
+    sent: Vec<Vec<u8>>,
+    at: std::collections::HashMap<Vec<u8>, Vec<usize>>,
+    last: Option<usize>,
+    spare: Vec<f32>,
+}
+
+impl Knowing {
+    fn new(sent: Vec<Vec<u8>>) -> Self {
+        let mut at: std::collections::HashMap<Vec<u8>, Vec<usize>> = Default::default();
+        for (i, p) in sent.iter().enumerate() {
+            at.entry(p.clone()).or_default().push(i);
+        }
+        Knowing {
+            dec: crate::opus::Decoder::new(2).unwrap(),
+            sent,
+            at,
+            last: None,
+            spare: Vec::new(),
+        }
+    }
+}
+
+impl Codec for Knowing {
+    fn config(&mut self, head: &[u8]) {
+        self.dec.config(head);
+    }
+    fn decode(&mut self, p: Option<&[u8]>, out: &mut Vec<f32>) {
+        // The packets are decoded in order: the first sent with these bytes after the last decoded (a steady tone
+        // may encode alike now and then).
+        let after = |i: usize| self.last.is_none_or(|l| i > l);
+        match p {
+            Some(p) => {
+                self.last = self.at[p].iter().copied().find(|&i| after(i));
+                self.dec.decode(Some(p), out);
+            }
+            None => {
+                let next = self.last.map_or(0, |l| l + 1);
+                self.last = Some(next);
+                if let Some(q) = self.sent.get(next) {
+                    self.dec.decode(Some(q), &mut self.spare);
+                }
+                out.clear();
+            }
+        }
+    }
+    fn lead(&self) -> usize {
+        self.dec.lead()
+    }
+    fn delay(&self) -> usize {
+        self.dec.delay()
+    }
+}
 
 impl Codecs {
     fn decoder(kind: Kind) -> Box<dyn Codec> {
@@ -555,11 +617,15 @@ fn simulate(r: Run) -> Outcome {
     let head = enc.as_ref().map(|e| e.head());
 
     let tuning = TUNING.with(|c| c.get());
-    let mut play = Playout::new(
-        Codecs::decoder(r.kind),
-        (r.frame as u64 * 1_000_000 / RATE as u64) as u32,
-    )
-    .with_tuning(tuning.0, tuning.1, tuning.2);
+    let codec: Box<dyn Codec> = if r.knowing && r.kind == Kind::Opus {
+        Box::new(Knowing::new(
+            sent_frames.iter().map(|f| f.2.clone()).collect(),
+        ))
+    } else {
+        Codecs::decoder(r.kind)
+    };
+    let mut play = Playout::new(codec, (r.frame as u64 * 1_000_000 / RATE as u64) as u32)
+        .with_tuning(tuning.0, tuning.1, tuning.2);
     let mut old = Old {
         codec: Codecs::decoder(r.kind),
         last: None,
@@ -758,6 +824,7 @@ fn run(kind: Kind, secs: f64) -> Run {
         card_pause: None,
         sends: (10_000.0, 0.0),
         frame: FRAME,
+        knowing: false,
     }
 }
 
@@ -947,23 +1014,42 @@ fn the_tone_through_opus_and_the_resampler_stays_clean() {
 }
 
 /// One packet in twenty lost, so that two often go within a few packets of each other: libopus's own concealment fell
-/// to near silence there and the packets after came back quieter. The playout's (the past repeated at the lag that
-/// matches it) and Opus given its last packet again leave no click, for Opus and PCM alike, past the start.
+/// to near silence there and the packets after came back quieter. The playout's concealment (the past repeated at the
+/// lag that matches it) leaves no click, past the start: with PCM, and with Opus whose decoder misses nothing
+/// (`Knowing`), on the 1 ms blocks' 0.05 rad.
+///
+/// With the real decoder, given its last packet again for a lost one, libopus itself comes back off in phase for 5 to
+/// 30 ms after two losses close together (up to 0.15 rad a block with the gap concealed perfectly: `opus_alone`), and
+/// netem's tail past the 30 ms cap makes some of those pairs (a loss and a late packet). There, as luch-recv's own
+/// Opus losses are checked (luch-linux, `opus_of_any_frame_length_conceals_or_repairs_losses`): no click and no gap
+/// as luch-latency's tone detector tells them, and no block's phase step of 0.1 rad.
 #[test]
 fn losses_close_together_are_concealed_without_a_click() {
-    for kind in [Kind::Opus, Kind::Pcm] {
+    for (kind, knowing) in [(Kind::Opus, true), (Kind::Pcm, false), (Kind::Opus, false)] {
         let mut r = run(kind, 60.0);
         r.net = Net {
             loss: 0.05,
             ..NETEM
         };
+        r.knowing = knowing;
         let o = simulate(r);
-        report(
-            &format!("close losses {}", ["opus", "pcm"][kind as usize]),
-            &o,
-        );
-        assert!(o.stats.plc > 500, "{:?}", o.stats);
-        assert!(o.clicks.iter().all(|&c| c < 1000), "{:?}", o.clicks);
+        let name = match (kind, knowing) {
+            (Kind::Pcm, _) => "close losses pcm",
+            (_, true) => "close losses opus, its decoder missing nothing",
+            _ => "close losses opus",
+        };
+        report(name, &o);
+        assert!(o.stats.plc > 500, "{name}: {:?}", o.stats);
+        if kind == Kind::Pcm || knowing {
+            assert!(o.clicks.iter().all(|&c| c < 1000), "{name}: {:?}", o.clicks);
+        } else {
+            let (clicks, gaps) = steps_and_gaps(&left(&o.out));
+            assert!(
+                clicks.is_empty() && gaps.is_empty() && o.max_step < 0.1,
+                "{name}: clicks {clicks:?} gaps {gaps:?} phase step {} rad",
+                o.max_step
+            );
+        }
     }
 }
 
@@ -1126,8 +1212,14 @@ fn opus_of_longer_frames_plays_each_packet_whole() {
             (0, 0, 0),
             "{ms} ms"
         );
-        // The encoder itself: -43 dB at 5 ms (`the_tone_through_opus_and_the_resampler_stays_clean`).
-        assert!(clean.thd_n < -40.0, "{ms} ms: {}", clean.thd_n);
+        // No more noise than Opus itself puts in at this length (-43 dB at 5 ms, -39.9 at 10 ms, -44.9 at 20 and
+        // 40: `opus_alone`).
+        let alone = opus_alone_thd_n(r.frame, r.sender_ppm);
+        assert!(
+            clean.thd_n < alone + 0.5,
+            "{ms} ms: {} (Opus alone {alone})",
+            clean.thd_n
+        );
 
         r.net = Net { loss: 0.0, ..NETEM };
         let jitter = simulate(r);
@@ -1703,6 +1795,97 @@ fn the_old_way_for_comparison() {
     r.sender_ppm = 200.0;
     r.old = true;
     report("old netem opus", &simulate(r));
+}
+
+/// THD+N of the tone through Opus alone (encoded and decoded, 60 s), in packets of `frame` samples, the sender's
+/// clock `ppm` off.
+fn opus_alone_thd_n(frame: usize, ppm: f64) -> f64 {
+    let mut e = crate::opus::Encoder::new(2, 128_000).unwrap();
+    let mut d = crate::opus::Decoder::new(2).unwrap();
+    d.config(&e.head());
+    let rate = RATE as f64 * (1.0 + ppm * 1e-6);
+    let (mut out, mut buf, mut tmp) = (Vec::new(), [0u8; 4000], Vec::new());
+    for k in 0..60 * RATE as usize / frame {
+        let pcm: Vec<f32> = (0..frame)
+            .flat_map(|i| {
+                let t = (k * frame + i) as f64 / rate;
+                let v = LEVEL * (2.0 * std::f64::consts::PI * TONE * t).sin() as f32;
+                [v, v]
+            })
+            .collect();
+        let n = e.encode(&pcm, &mut buf).unwrap();
+        d.decode(Some(&buf[..n]), &mut tmp);
+        out.extend_from_slice(&tmp);
+    }
+    let l = left(&out);
+    let c = clicks(&l);
+    assert!(c.is_empty(), "{c:?}");
+    thd_n(&l, &c)
+}
+
+/// What libopus does after a loss on its own, the lost frames' sound put back exactly (a perfect concealment): given
+/// its last packet again for each, it comes back off in phase, for 5 ms or for 30 ms and more, more so after two
+/// losses than one. The playout cannot mend what is decoded tens of ms after the gap; this is why Opus without copies
+/// is checked as luch-recv checks it (`losses_close_together_are_concealed_without_a_click`).
+#[test]
+fn opus_alone_after_a_loss_comes_back_off_in_phase() {
+    let mut e = crate::opus::Encoder::new(2, 128_000).unwrap();
+    let head = e.head();
+    let n = 3000;
+    let mut buf = [0u8; 1500];
+    let packets: Vec<Vec<u8>> = (0..n)
+        .map(|k| {
+            let pcm: Vec<f32> = (0..FRAME)
+                .flat_map(|i| {
+                    let t = (k * FRAME + i) as f64 / RATE as f64;
+                    let v = LEVEL * (2.0 * std::f64::consts::PI * TONE * t).sin() as f32;
+                    [v, v]
+                })
+                .collect();
+            let m = e.encode(&pcm, &mut buf).unwrap();
+            buf[..m].to_vec()
+        })
+        .collect();
+    let decode = |lost: &dyn Fn(usize) -> bool| {
+        let mut d = crate::opus::Decoder::new(2).unwrap();
+        d.config(&head);
+        let mut tmp = Vec::new();
+        packets
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                d.decode((!lost(k)).then_some(&p[..]), &mut tmp);
+                tmp.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let clean = decode(&|_| false);
+    let mut worst = [0f64; 2];
+    for (run, w) in [1usize, 2].into_iter().zip(&mut worst) {
+        for l in (200..n - 100).step_by(37) {
+            let lossy = decode(&|k| k >= l && k < l + run);
+            let x: Vec<f32> = (0..n)
+                .flat_map(|k| {
+                    if lossy[k].is_empty() {
+                        &clean[k]
+                    } else {
+                        &lossy[k]
+                    }
+                    .clone()
+                })
+                .collect();
+            let b = blocks(&left(&x), TONE);
+            let at = l * FRAME / BLOCK;
+            for k in at..at + 40 {
+                *w = w.max(wrap(wrap(b[k].1 - b[k - 1].1) - wrap(b[k - 1].1 - b[k - 2].1)).abs());
+            }
+        }
+    }
+    eprintln!(
+        "opus alone after a loss: the largest block phase step {:.3} rad after one, {:.3} after two",
+        worst[0], worst[1]
+    );
+    assert!(worst[1] > 0.05, "{worst:?}");
 }
 
 #[test]
