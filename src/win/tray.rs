@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS,
+    DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -61,6 +61,8 @@ const ID_AUTO_REPORTS: usize = 21;
 const ID_UPDATE: usize = 22;
 const ID_UPDATE_CHECK: usize = 23;
 const ID_UPDATE_AUTO: usize = 24;
+/// Receive on This PC asks senders for the sound uncompressed (PCM before Opus in its welcome).
+const ID_RECEIVE_PCM: usize = 25;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -80,6 +82,8 @@ const ID_CODEC: usize = 200;
 /// The quality preset, ID_QUALITY + its index in PRESETS; the bitrate, ID_BITRATE + its index in BITRATES.
 const ID_QUALITY: usize = 300;
 const ID_BITRATE: usize = 400;
+/// The sound's format, ID_SOUND_FORMAT + its index in sound_format::Choice::ALL.
+const ID_SOUND_FORMAT: usize = 450;
 const CODECS: [&str; 4] = ["", "avc", "hevc", "av1"];
 const ID_TV: usize = 1000;
 /// Items per TV in its submenu, numbered from ID_TV + index * PER_TV.
@@ -94,6 +98,8 @@ const TV_FORGET: usize = 6;
 const TV_FILE: usize = 7;
 const TV_LATENCY: usize = 8;
 const TV_PRESENT: usize = 9;
+/// A way in "Other ways…": shown to be read; the one in use is checked.
+const TV_WAY: usize = 10;
 /// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
 const ID_OFF: usize = 6000;
 const PER_OFF: usize = 4;
@@ -144,6 +150,10 @@ struct Words {
     /// Auto, Low, Balanced, High, Max (as PRESETS).
     presets: [&'static str; 5],
     bitrate: &'static str,
+    sound_format: &'static str,
+    /// Automatic, Opus, PCM (as sound_format::Choice::ALL).
+    sound_formats: [&'static str; 3],
+    receive_pcm: &'static str,
     turned_off: &'static str,
     volume: &'static str,
     muted: &'static str,
@@ -234,6 +244,9 @@ const EN: Words = Words {
         "Max · 4K",
     ],
     bitrate: "Bitrate",
+    sound_format: "Sound Format",
+    sound_formats: ["Automatic", "Opus", "PCM (Uncompressed)"],
+    receive_pcm: "Receive Sound Uncompressed (PCM)",
     turned_off: "Turned off",
     volume: "Volume",
     muted: ", muted",
@@ -346,6 +359,9 @@ const RU: Words = Words {
         "Максимум · 4K",
     ],
     bitrate: "Битрейт",
+    sound_format: "Формат звука",
+    sound_formats: ["Автоматически", "Opus", "PCM (без сжатия)"],
+    receive_pcm: "Принимать звук без сжатия (PCM)",
     turned_off: "Выключен",
     volume: "Громкость",
     muted: ", без звука",
@@ -418,10 +434,15 @@ const RU: Words = Words {
     tick_two: "Отметьте два ТВ или больше (или один, с колонками этого ПК)",
 };
 
-fn words() -> &'static Words {
+/// The menu in Russian (words(), crate::ways): Windows shown in Russian.
+fn ru() -> bool {
     // SAFETY: no arguments.
     let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    if lang & 0x3FF == 0x19 {
+    lang & 0x3FF == 0x19
+}
+
+fn words() -> &'static Words {
+    if ru() {
         &RU
     } else {
         &EN
@@ -451,6 +472,10 @@ struct Shared {
     no_sound: bool,
     /// This PC as a receiver too (receive.rs), while the tray runs.
     receive: bool,
+    /// The receiver asks for PCM before Opus.
+    receive_pcm: bool,
+    /// The sound's format for the next session (sound_format.rs).
+    sound_format: crate::sound_format::Choice,
     /// The web receiver (web.rs) while the tray runs.
     web: bool,
     /// Which monitor (`--output`) and codec ("", "avc", "hevc", "av1") the next session takes.
@@ -499,6 +524,8 @@ impl Default for Shared {
             allow_input: false,
             last: None,
             receive: false,
+            receive_pcm: false,
+            sound_format: Default::default(),
             web: false,
             group_here: false,
             auto_update: true,
@@ -585,6 +612,11 @@ fn load_settings() {
     s.at_start = v["mirror_at_start"].as_bool().unwrap_or(false);
     s.allow_input = v["allow_input"].as_bool().unwrap_or(false);
     s.receive = v["receive"].as_bool().unwrap_or(false);
+    s.receive_pcm = v["receive_pcm"].as_bool().unwrap_or(false);
+    s.sound_format = v["sound_format"]
+        .as_str()
+        .and_then(crate::sound_format::Choice::parse)
+        .unwrap_or_default();
     s.web = v["web_receiver"].as_bool().unwrap_or(false);
     s.group_here = v["group_here"].as_bool().unwrap_or(false);
     s.auto_update = v["auto_update"].as_bool().unwrap_or(true);
@@ -614,6 +646,8 @@ fn save_settings() {
             "mirror_at_start": s.at_start,
             "allow_input": s.allow_input,
             "receive": s.receive,
+            "receive_pcm": s.receive_pcm,
+            "sound_format": s.sound_format.short(),
             "web_receiver": s.web,
             "group_here": s.group_here,
             "auto_update": s.auto_update,
@@ -1170,6 +1204,7 @@ fn session_options(tv: &Tv, window: Option<isize>) -> Options {
         tls_port: tv.tls_port,
         guest: false,
         sound: !s.no_sound,
+        sound_format: s.sound_format,
         // the session's signals carry it, and follow the menu during the session
         input: false,
         window: window.map(|h| h.to_string()),
@@ -1276,6 +1311,86 @@ fn add(menu: HMENU, id: usize, text: &str, checked: bool, enabled: bool) {
     }
     // SAFETY: a menu of ours; the text is copied.
     let _ = unsafe { AppendMenuW(menu, flags, id, &HSTRING::from(text)) };
+}
+
+/// A way's icon as a menu bitmap at the size of small icons on this screen, made once and kept for the menu's life.
+fn way_bitmap(way: &str) -> Option<HBITMAP> {
+    static MADE: OnceLock<Mutex<Vec<(String, isize)>>> = OnceLock::new();
+    let made = MADE.get_or_init(Default::default);
+    if let Some((_, h)) = made.lock().unwrap().iter().find(|(w, _)| w == way) {
+        return Some(HBITMAP(*h as *mut _));
+    }
+    // SAFETY: no arguments.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+    let (w, h, px) = crate::ways::icon_bgra(way, size)?;
+    // SAFETY: a top-down 32-bit DIB section of w x h, filled from `px` (premultiplied BGRA, as menus draw it).
+    let bitmap = unsafe {
+        let mut bits = std::ptr::null_mut();
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let b = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
+        b
+    };
+    made.lock()
+        .unwrap()
+        .push((way.to_string(), bitmap.0 as isize));
+    Some(bitmap)
+}
+
+/// Puts a way's icon on the item appended last to `menu`.
+fn way_icon(menu: HMENU, way: &str) {
+    let Some(bitmap) = way_bitmap(way) else {
+        return;
+    };
+    // SAFETY: a menu of ours; the bitmap lives as long as the program.
+    unsafe {
+        let last = GetMenuItemCount(Some(menu)) - 1;
+        if last < 0 {
+            return;
+        }
+        let info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            hbmpItem: bitmap,
+            ..Default::default()
+        };
+        let _ = SetMenuItemInfoW(menu, last as u32, true, &info);
+    }
+}
+
+/// "Other ways…" of a TV: every way this PC has to it, each with its icon and one line on what it is, the one in use
+/// checked and marked automatic. Today a TV found here is reached over Luch alone.
+fn other_ways(menu: HMENU, base: usize, ways: &[&str], used: &str) {
+    let ru = ru();
+    // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
+    unsafe {
+        let Ok(sub) = CreatePopupMenu() else { return };
+        add(sub, 0, &crate::ways::word("auto_hint", ru), false, false);
+        separator(sub);
+        for way in ways {
+            let can = crate::ways::can(way);
+            let text = crate::ways::choice(way, &can, *way == used, ru);
+            add(sub, base + TV_WAY, &text, *way == used, true);
+            way_icon(sub, way);
+        }
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            sub.0 as usize,
+            &HSTRING::from(crate::ways::word("other_ways", ru)),
+        );
+    }
 }
 
 fn separator(menu: HMENU) {
@@ -1390,12 +1505,18 @@ fn show_menu() {
             if paired_ids.contains(&tv.id) {
                 add(sub, base + TV_FORGET, w.forget, false, true);
             }
+            // How this TV is reached: its way's icon on the row, what it can do on the right, the ways in a submenu.
+            let way = crate::ways::way_of("luch", &tv.id).unwrap_or("luch");
+            separator(sub);
+            other_ways(sub, base, &[way], way);
+            let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
             let label = if on.is_some() {
-                format!("● {}", tv.name)
+                format!("● {}\t{note}", tv.name)
             } else {
-                tv.name.clone()
+                format!("{}\t{note}", tv.name)
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+            way_icon(menu, way);
         }
         for (i, (_, r)) in sleeping
             .iter()
@@ -1497,6 +1618,22 @@ fn show_menu() {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.bitrate));
         }
         add(menu, ID_SOUND, w.sound, sound, true);
+        let format = shared().lock().unwrap().sound_format;
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (c, label)) in crate::sound_format::Choice::ALL
+                .iter()
+                .zip(w.sound_formats)
+                .enumerate()
+            {
+                add(sub, ID_SOUND_FORMAT + i, label, *c == format, true);
+            }
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                sub.0 as usize,
+                &HSTRING::from(w.sound_format),
+            );
+        }
         let at_start = shared().lock().unwrap().at_start;
         add(menu, ID_AT_START, w.at_start, at_start, true);
         let allow_input = shared().lock().unwrap().allow_input;
@@ -1507,6 +1644,13 @@ fn show_menu() {
             ID_RECEIVE,
             w.receive,
             shared().lock().unwrap().receive,
+            true,
+        );
+        add(
+            menu,
+            ID_RECEIVE_PCM,
+            w.receive_pcm,
+            shared().lock().unwrap().receive_pcm,
             true,
         );
         let web_browsers = web_menu(menu);
@@ -1984,6 +2128,11 @@ fn run_command(
             shared().lock().unwrap().quality = PRESETS[id - ID_QUALITY];
             save_settings();
         }
+        id if (ID_SOUND_FORMAT..ID_SOUND_FORMAT + 3).contains(&id) => {
+            shared().lock().unwrap().sound_format =
+                crate::sound_format::Choice::ALL[id - ID_SOUND_FORMAT];
+            save_settings();
+        }
         id if (ID_BITRATE..ID_BITRATE + BITRATES.len()).contains(&id) => {
             shared().lock().unwrap().kbps = BITRATES[id - ID_BITRATE];
             save_settings();
@@ -2020,6 +2169,21 @@ fn run_command(
             };
             save_settings();
             std::thread::spawn(move || set_receiving(on));
+        }
+        ID_RECEIVE_PCM => {
+            let on = {
+                let mut s = shared().lock().unwrap();
+                s.receive_pcm = !s.receive_pcm;
+                s.receive
+            };
+            save_settings();
+            // A running receiver starts again: its welcome lists the formats in the new order.
+            if on {
+                std::thread::spawn(|| {
+                    set_receiving(false);
+                    set_receiving(true);
+                });
+            }
         }
         ID_WEB => {
             let on = {
@@ -2146,6 +2310,7 @@ fn set_receiving(on: bool) {
         (true, false) => {
             let o = super::receive::Options {
                 announce: true,
+                prefer_pcm: shared().lock().unwrap().receive_pcm,
                 ..Default::default()
             };
             match super::receive::start(&o, Box::new(|who, what| note(who, what, false))) {
@@ -2302,6 +2467,7 @@ fn web_menu(menu: HMENU) -> Vec<Arc<crate::web::Browser>> {
                         here,
                         true,
                     );
+                    way_icon(sub, "browser");
                 }
             }
         }

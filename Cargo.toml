@@ -21,6 +21,10 @@ flate2 = "1"
 # The latency lab's QR code (latency/pattern.rs), drawn module for module as luch-latency and the receiver draw it.
 qrcode = { version = "0.14", default-features = false }
 
+# The sound's tests run libopus on the build machine too (opus.rs, receiver/playout tests): the same crate, built the same way.
+[target.'cfg(not(windows))'.dev-dependencies]
+audiopus_sys = { version = "0.2.2", features = ["static"] }
+
 [build-dependencies]
 # The receiver's decoder glue (src/win/ffdec.c), compiled against the FFmpeg headers of ffmpeg/build.sh.
 cc = "1"

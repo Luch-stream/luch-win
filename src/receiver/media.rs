@@ -1,8 +1,9 @@
 //! A session's media as the receiver rules of PROTOCOL.md 4 say: video shards joined into access units the moment the
 //! last one is in (luch_proto's Assembler), a sealed frame opened before anything in it counts, everything dropped
-//! after a loss until an IDR, which is asked for at once and again if none comes; one Opus packet a datagram for the
-//! sound, a gap in its sequence played as concealment. Datagrams from anywhere but the control connection's address
-//! are ignored. The decoding and the playing are the platform's (`VideoOut`, `AudioOut`).
+//! after a loss until an IDR, which is asked for at once and again if none comes; one sound packet a datagram,
+//! handed on as it came with its sequence number and pts (the playout, playout.rs, orders, times and conceals).
+//! Datagrams from anywhere but the control connection's address are ignored. The decoding and the playing are the
+//! platform's (`VideoOut`, `AudioOut`).
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -14,6 +15,7 @@ use luch_proto::wire::{Assembler, Header, F_CONFIG, HEADER, KIND_AUDIO, KIND_VID
 use serde_json::json;
 
 use crate::control::Stream;
+use crate::red;
 use crate::tx::Seal;
 
 /// The picture of a session: decodes access units and shows them. Made and used on the session's video thread.
@@ -39,12 +41,15 @@ pub trait VideoOut {
 
 /// The sound of a session, on its audio thread.
 pub trait AudioOut {
-    /// The codec-config packet (OpusHead).
-    fn config(&mut self, head: &[u8]);
-    /// One Opus packet, or None for one that never came (packet loss concealment).
-    fn packet(&mut self, p: Option<&[u8]>);
-    /// How long the sound trails what was just handed over, in ms.
-    fn latency_ms(&self) -> u32;
+    /// The codec-config packet (OpusHead), with the sequence number it took.
+    fn config(&mut self, seq: u32, head: &[u8]);
+    /// One sound packet as it came: its sequence number, its pts (µs, low 32 bits) and what it holds.
+    fn packet(&mut self, seq: u32, pts: u32, p: &[u8]);
+    /// A copy of an earlier packet carried by a later one (PROTOCOL.md 4, redundancy): played in place of one lost.
+    /// Copies come only to a receiver whose welcome says it reads them (`hw.audio_red`).
+    fn repair(&mut self, _seq: u32, _pts: u32, _p: &[u8]) {}
+    /// What the playout counted, and how far behind its arrival the sound was heard, since the last call.
+    fn stats(&mut self) -> super::playout::Stats;
 }
 
 /// What a session counts, for the `stats` line once a second.
@@ -58,7 +63,8 @@ pub struct Counts {
     pub lost: AtomicU32,
     pub dropped: AtomicU32,
     pub shown_seq: AtomicU32,
-    pub audio_latency_ms: AtomicU32,
+    /// The sound's playout, as of the last second.
+    pub audio: Mutex<Option<super::playout::Stats>>,
     pub decoder: Mutex<String>,
 }
 
@@ -220,20 +226,16 @@ pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'st
     None
 }
 
-/// `a` is later than `b`, with the counter wrapping.
-fn later(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) > 0
-}
-
-/// At most this many lost packets in a row are concealed; a longer gap is a pause, played as nothing.
-const CONCEAL: u32 = 4;
-
-/// The audio thread: until `stop`.
+/// The audio thread: until `stop`. The playout's counters go to `counts` once a second.
 pub fn audio(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(20)));
-    let mut last: Option<u32> = None;
     let mut buf = vec![0u8; 2048];
+    let mut counted = Instant::now();
     while !m.stop.load(Ordering::Relaxed) {
+        if counted.elapsed() >= Duration::from_secs(1) {
+            counted = Instant::now();
+            *m.counts.audio.lock().unwrap() = Some(out.stats());
+        }
         let d = match recv(sock, m.peer, &mut buf) {
             Ok(Some(d)) => d,
             Ok(None) => continue,
@@ -249,35 +251,37 @@ pub fn audio(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
         if h.kind != KIND_AUDIO || h.data_shards != 1 || h.index != 0 {
             continue;
         }
-        if last.is_some_and(|l| !later(h.seq, l)) {
-            continue; // repeated or late
-        }
         let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
         let data = rest[..rest.len().min(h.len as usize)].to_vec();
-        let Some(data) = (match &m.seal {
-            Some(s) => s.open(&raw, data),
+        let open = |header: &[u8; HEADER], data: Vec<u8>| match &m.seal {
+            Some(s) => s.open(header, data),
             None => Some(data),
-        }) else {
+        };
+        let Some(data) = open(&raw, data) else {
             continue;
         };
-        let gap = last
-            .map(|l| h.seq.wrapping_sub(l).wrapping_sub(1))
-            .unwrap_or(0);
-        last = Some(h.seq);
         if h.flags & F_CONFIG != 0 {
-            out.config(&data);
+            out.config(h.seq, &data);
             continue;
         }
-        if gap > 0 && gap <= CONCEAL {
-            for _ in 0..gap {
-                out.packet(None);
+        out.packet(h.seq, h.pts_us, &data);
+        if h.flags & red::FLAG != 0 {
+            // Copies of earlier frames, each opened under its own header: one not had yet takes its place.
+            for c in red::copies(d, HEADER + h.len as usize) {
+                let Some((ch, _)) = Header::parse(c.header) else {
+                    continue;
+                };
+                let back = h.seq.wrapping_sub(ch.seq);
+                if ch.flags & F_CONFIG != 0 || back == 0 || back > red::MAX_BACK {
+                    continue;
+                }
+                if let Some(p) = open(c.header, c.payload.to_vec()) {
+                    out.repair(ch.seq, ch.pts_us, &p);
+                }
             }
         }
-        out.packet(Some(&data));
-        m.counts
-            .audio_latency_ms
-            .store(out.latency_ms(), Ordering::Relaxed);
     }
+    *m.counts.audio.lock().unwrap() = Some(out.stats());
 }
 
 /// The `stats` line of the last second (PROTOCOL.md 4), from the counts now and a second ago.
@@ -294,7 +298,8 @@ pub fn stats(c: &Counts, before: &mut (u64, u64, u64, u64)) -> serde_json::Value
     let host_ms = (now.3 - before.3) as f64 / shown.max(1) as f64 / 10.0;
     *before = now;
     let round = |x: f64| (x * 10.0).round() / 10.0;
-    json!({
+    let audio = *c.audio.lock().unwrap();
+    let mut v = json!({
         "t": "stats",
         "decode_ms": round(decode_ms),
         "host_ms": round(host_ms),
@@ -303,19 +308,31 @@ pub fn stats(c: &Counts, before: &mut (u64, u64, u64, u64)) -> serde_json::Value
         "dropped": c.dropped.load(Ordering::Relaxed),
         "shown_seq": c.shown_seq.load(Ordering::Relaxed),
         "decoder": c.decoder.lock().unwrap().clone(),
-        "audio_latency_ms": c.audio_latency_ms.load(Ordering::Relaxed),
+        // Arrival to ear, as on every receiver; how far the sound trails the picture is a key of its own, and the
+        // picture is shown as soon as it is decoded (PROTOCOL.md 3).
+        "audio_latency_ms": audio.map_or(0, |a| a.audio_ms_p50.round() as u32),
+        "audio_after_video_ms": audio.map_or(0, |a| (f64::from(a.audio_ms_p50) - decode_ms).max(0.0).round() as u32),
         "video_hold_ms": 0,
-    })
+    });
+    // The playout's own counters (playout.rs), for a sender's log.
+    if let Some(a) = audio {
+        v["audio"] = a.json();
+    }
+    v
 }
 
 /// One line for the log when a session ends.
 pub fn summary(c: &Counts, took: Duration) -> String {
     let shown = c.shown.load(Ordering::Relaxed);
     let decoded = c.decoded.load(Ordering::Relaxed);
-    let sound = format!(
-        "sound {} ms behind",
-        c.audio_latency_ms.load(Ordering::Relaxed)
-    );
+    let sound = match *c.audio.lock().unwrap() {
+        Some(a) => format!(
+            "sound {:.0} ms behind its arrival (p99 {:.0}), {} stalls, {} concealed, {} repaired from copies, {} late, \
+             {} skipped",
+            a.audio_ms_p50, a.audio_ms_p99, a.underruns, a.plc, a.repaired, a.late, a.overflow_dropped
+        ),
+        None => "no sound".to_string(),
+    };
     if decoded == 0 {
         return format!("session: {:.0} s, {sound}", took.as_secs_f64());
     }
@@ -432,30 +449,41 @@ mod tests {
         );
     }
 
+    /// What the audio thread hands on: (seq, pts, data); the config packet's seq and head.
     struct Speaker {
-        got: Vec<Option<Vec<u8>>>,
-        head: Vec<u8>,
+        got: Vec<(u32, u32, Vec<u8>)>,
+        repaired: Vec<(u32, u32, Vec<u8>)>,
+        head: Option<(u32, Vec<u8>)>,
         stop: Arc<AtomicBool>,
+        want: usize,
     }
 
     impl AudioOut for Speaker {
-        fn config(&mut self, head: &[u8]) {
-            self.head = head.to_vec();
+        fn config(&mut self, seq: u32, head: &[u8]) {
+            self.head = Some((seq, head.to_vec()));
         }
-        fn packet(&mut self, p: Option<&[u8]>) {
-            self.got.push(p.map(<[u8]>::to_vec));
-            if self.got.len() >= 4 {
+        fn packet(&mut self, seq: u32, pts: u32, p: &[u8]) {
+            self.got.push((seq, pts, p.to_vec()));
+            if self.got.len() >= self.want {
                 self.stop.store(true, Ordering::Relaxed);
             }
         }
-        fn latency_ms(&self) -> u32 {
-            20
+        fn repair(&mut self, seq: u32, pts: u32, p: &[u8]) {
+            self.repaired.push((seq, pts, p.to_vec()));
+        }
+        fn stats(&mut self) -> crate::receiver::playout::Stats {
+            crate::receiver::playout::Stats {
+                plc: 1,
+                audio_ms_p50: 20.4,
+                ..Default::default()
+            }
         }
     }
 
-    /// The config packet first, then packets; one that never came is concealed.
+    /// The config packet with its sequence number, then packets as they came, a reordered one too: the playout
+    /// puts them in order and conceals what never comes. Its counters reach the stats line.
     #[test]
-    fn audio_config_packets_and_a_gap() {
+    fn audio_packets_are_handed_on_as_they_came() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (ctl, _far) = ctl();
         let stop = Arc::new(AtomicBool::new(false));
@@ -470,7 +498,7 @@ mod tests {
         let to = port(&rx);
         let tx = open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap();
         let send = |seq: u32, flags: u8, data: &[u8]| {
-            for (h, d) in luch_proto::wire::shards(KIND_AUDIO, flags, seq, 0, 0, data) {
+            for (h, d) in luch_proto::wire::shards(KIND_AUDIO, flags, seq, seq * 5000, 0, data) {
                 let mut p = h.to_vec();
                 p.extend_from_slice(d);
                 tx.send(&p).unwrap();
@@ -478,19 +506,93 @@ mod tests {
         };
         send(0, F_CONFIG, &luch_proto::wire::opus_head());
         send(1, 0, &[1]);
-        send(3, 0, &[3]); // 2 is lost
-        send(4, 0, &[4]);
+        send(4, 0, &[4]); // 2 is lost, 3 comes after 4
+        send(3, 0, &[3]);
         let mut sp = Speaker {
             got: Vec::new(),
-            head: Vec::new(),
+            repaired: Vec::new(),
+            head: None,
             stop,
+            want: 3,
         };
         audio(&rx, &m, &mut sp);
-        assert_eq!(&sp.head[..8], b"OpusHead");
+        assert_eq!(
+            sp.head.as_ref().map(|h| (h.0, &h.1[..8])),
+            Some((0, &b"OpusHead"[..]))
+        );
         assert_eq!(
             sp.got,
-            vec![Some(vec![1]), None, Some(vec![3]), Some(vec![4])]
+            vec![(1, 5000, vec![1]), (4, 20000, vec![4]), (3, 15000, vec![3])]
         );
-        assert_eq!(m.counts.audio_latency_ms.load(Ordering::Relaxed), 20);
+        let s = stats(&m.counts, &mut (0, 0, 0, 0));
+        assert_eq!(s["audio_latency_ms"], 20);
+        assert_eq!(
+            s["audio_after_video_ms"], 20,
+            "no picture decoded: the sound trails it by all of its path"
+        );
+        assert_eq!(s["audio"]["plc"], 1);
+    }
+
+    /// A socket that loses the datagrams it is told to, by their order.
+    struct Lossy(UdpSocket, Vec<usize>, std::cell::Cell<usize>);
+    impl crate::tx::Datagram for Lossy {
+        fn send(&self, b: &[u8]) -> io::Result<usize> {
+            let n = self.2.get();
+            self.2.set(n + 1);
+            if self.1.contains(&n) {
+                return Ok(b.len());
+            }
+            self.0.send(b)
+        }
+    }
+
+    /// Sealed sound with copies from the sender's own Tx, two packets in a row lost: both come out of the packets
+    /// after them, opened under their own headers.
+    #[test]
+    fn lost_sound_frames_come_from_the_copies_in_later_packets() {
+        let key = [6u8; 16];
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (ctl, _far) = ctl();
+        let stop = Arc::new(AtomicBool::new(false));
+        let m = Media {
+            stop: stop.clone(),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            seal: Seal::new(&key),
+            ctl,
+            counts: Arc::default(),
+            input: None,
+        };
+        let sock = open_udp(Some(Ipv4Addr::LOCALHOST), port(&rx)).unwrap();
+        // The OpusHead is datagram 0; frames 3 and 4 are lost.
+        let mut tx = Tx::new(Lossy(sock, vec![3, 4], Default::default()), KIND_AUDIO)
+            .sealed(Some(&key))
+            .redundant(true, 5);
+        tx.send_frame(&luch_proto::wire::opus_head(), F_CONFIG, 0, 0);
+        for k in 1..=12u32 {
+            tx.send_frame(&[k as u8; 60], 0, k as u64 * 5000, 50);
+        }
+        let mut sp = Speaker {
+            got: Vec::new(),
+            repaired: Vec::new(),
+            head: None,
+            stop,
+            want: 10,
+        };
+        audio(&rx, &m, &mut sp);
+        let seqs: Vec<u32> = sp.got.iter().map(|g| g.0).collect();
+        assert_eq!(seqs, [1, 2, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let lost: Vec<(u32, u32, Vec<u8>)> = sp
+            .repaired
+            .iter()
+            .filter(|r| r.0 == 3 || r.0 == 4)
+            .cloned()
+            .collect();
+        let (three, four) = ((3, 15000, vec![3; 60]), (4, 20000, vec![4; 60]));
+        assert_eq!(
+            lost,
+            [three.clone(), four.clone(), three, four],
+            "n−2 in 5 and 6, n−4 in 7 and 8, opened (the playout takes the first)"
+        );
+        assert!(sp.repaired.iter().all(|r| r.2 == vec![r.0 as u8; 60]));
     }
 }

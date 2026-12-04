@@ -22,7 +22,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 listed; --log: each paired TV's own log too, saved as a text file (addresses and
                                 names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
-       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc|av1] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound]
+       luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc|av1] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound] [--sound-format auto|opus|pcm]
        luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [--here] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
                                 others are its speakers unless given a role; --music: this PC's sound on all;
@@ -35,14 +35,17 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win uninstall-shell
        luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver: https://THIS-PC:47801/
                                 in any browser on the LAN shows this screen (a new browser is allowed here)
-       luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce]   this PC as a receiver: another
-                                computer's screen and sound shown here (--media-port: fixed UDP ports N and N+1)
+       luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce] [--prefer-pcm]   this PC as a
+                                receiver: another computer's screen and sound shown here (--media-port: fixed UDP
+                                ports N and N+1; --prefer-pcm: senders asked for the sound uncompressed)
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
   --window: one window alone (its title, or a part of it only one window has; or its handle), at its own size.
   --latency: the latency lab: a page here that counts this screen's refreshes, the TV's own pattern over the picture.
   --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
   --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
+  --sound-format: the sound as Opus or as raw PCM (no compression: more bits, no codec delay); auto: what the TV
+  lists first (PCM for one without Opus). A TV that does not play the chosen one gets the other.
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
   pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
   each time it is run with --to; without, it writes the menus again (after luch-win.exe was moved).";
@@ -111,6 +114,8 @@ pub struct Receive {
     pub media_port: u16,
     /// Announced in mDNS (off with --no-announce: senders then find it by sweeping the subnet, or by address).
     pub announce: bool,
+    /// `--prefer-pcm`: the welcome lists raw PCM before Opus, so senders that follow it send the sound uncompressed.
+    pub prefer_pcm: bool,
 }
 
 fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
@@ -133,6 +138,7 @@ fn receive(args: impl IntoIterator<Item = String>) -> Result<Receive, String> {
             "--tls-port" => r.tls_port = Some(port(v()?)?),
             "--media-port" => r.media_port = port(v()?)?.min(65534),
             "--no-announce" => r.announce = false,
+            "--prefer-pcm" => r.prefer_pcm = true,
             _ => return Err(format!("unknown option {k}\n{USAGE}")),
         }
     }
@@ -497,6 +503,8 @@ pub struct Options {
     pub guest: bool,
     /// This PC's sound on the TV too (on by default; `--no-sound`).
     pub sound: bool,
+    /// `--sound-format`: Opus or raw PCM, or the receiver's own order (sound_format.rs).
+    pub sound_format: crate::sound_format::Choice,
     /// `--input`: the TV may control this PC (PROTOCOL.md 4i).
     pub input: bool,
     /// `--window`: one window alone instead of a monitor, by its title or handle (win/wgc.rs).
@@ -521,6 +529,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         tls_port: 0,
         guest: false,
         sound: true,
+        sound_format: Default::default(),
         input: false,
         window: None,
         latency: false,
@@ -564,6 +573,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--watch-device" => o.watch_device = true,
             "--guest" => o.guest = true,
             "--no-sound" => o.sound = false,
+            "--sound-format" => {
+                let t = v()?;
+                o.sound_format = crate::sound_format::Choice::parse(&t)
+                    .ok_or(format!("--sound-format is auto, opus or pcm, not {t}"))?
+            }
             "--input" => o.input = true,
             "--latency" => o.latency = true,
             "--window" => o.window = Some(v()?).filter(|w| !w.trim().is_empty()),
@@ -622,6 +636,18 @@ mod tests {
         assert_eq!(o.to, "192.168.1.20:47800".parse().unwrap());
         assert_eq!((o.output, o.codec.as_str(), o.from), (0, "", None));
         assert!(!o.watch_device, "off by default");
+    }
+
+    #[test]
+    fn the_sound_format_is_the_receivers_unless_chosen() {
+        use crate::sound_format::Choice;
+        assert_eq!(
+            parse(args("--to 192.168.1.20")).unwrap().sound_format,
+            Choice::Auto
+        );
+        let o = parse(args("--to 192.168.1.20 --sound-format pcm")).unwrap();
+        assert_eq!(o.sound_format, Choice::Pcm);
+        assert!(parse(args("--to 192.168.1.20 --sound-format flac")).is_err());
     }
 
     #[test]
@@ -819,6 +845,10 @@ mod tests {
             (r.port, r.media_port, r.announce),
             (Some(5000), 47810, false)
         );
+        let Command::Receive(r) = command(args("receive --prefer-pcm")).unwrap() else {
+            panic!()
+        };
+        assert!(r.prefer_pcm && r.announce);
         assert!(command(args("receive --port 0")).is_err());
         assert!(command(args("receive --loud")).is_err());
     }

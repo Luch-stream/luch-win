@@ -19,6 +19,7 @@ pub mod codec;
 pub mod control;
 pub mod crash;
 pub mod find;
+pub mod frames;
 pub mod gather;
 pub mod h264;
 pub mod input;
@@ -27,21 +28,26 @@ pub mod link;
 pub mod logs;
 pub mod mdns;
 pub mod nowplaying;
+#[cfg(any(windows, test))]
+pub mod opus;
 pub mod pace;
 pub mod pair;
 pub mod pipeline;
 pub mod present;
 pub mod quality;
 pub mod receiver;
+pub mod red;
 pub mod relay;
 pub mod reports;
 pub mod settings;
 pub mod shell;
+pub mod sound_format;
 pub mod speakers;
 pub mod sync;
 pub mod tx;
 pub mod update;
 pub mod wake;
+pub mod ways;
 pub mod web;
 
 #[cfg(windows)]

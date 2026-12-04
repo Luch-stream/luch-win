@@ -1,0 +1,99 @@
+{
+  "about": "The ways Luch reaches a TV, best first, with the words every front-end shows for them. One source: luch-linux/assets/transports/; the apps carry copies (README.md). {way} in a text is the way's name.",
+  "ways": {
+    "luch": {
+      "name": {"en": "Luch", "ru": "Луч"},
+      "line": {"en": "Luch on the TV: the lowest delay (~20–40 ms), everything works", "ru": "Луч на ТВ: самая малая задержка (~20–40 мс), работает всё"},
+      "screen_ms": [20, 40],
+      "can": ["mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate", "audio"],
+      "color": "#E8772E"
+    },
+    "cast": {
+      "name": {"en": "Google Cast", "ru": "Google Cast"},
+      "line": {"en": "Chromecast, Google TV: screen ~150 ms, videos in full quality", "ru": "Chromecast, Google TV: экран ~150 мс, видео в полном качестве"},
+      "line_no_mirror": {"en": "Chromecast, Google TV: videos and photos in full quality, ~2 s to start", "ru": "Chromecast, Google TV: видео и фото в полном качестве, старт ~2 с"},
+      "screen_ms": [150, 250],
+      "can": ["mirror", "media", "photo", "volume", "subs", "rate", "audio"],
+      "color": "#2F6FDB"
+    },
+    "miracast": {
+      "name": {"en": "Miracast", "ru": "Miracast"},
+      "line": {"en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; Wi-Fi pauses while it shows", "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; Wi-Fi на время показа занят"},
+      "screen_ms": [100, 250],
+      "can": ["mirror"],
+      "color": "#1F9468"
+    },
+    "mice": {
+      "name": {"en": "Miracast over the network", "ru": "Miracast по сети"},
+      "line": {"en": "Windows PCs, Surface Hub, Microsoft adapters: screen ~100–250 ms, Wi-Fi stays connected", "ru": "Компьютеры с Windows, Surface Hub, адаптеры Microsoft: экран ~100–250 мс, Wi-Fi не прерывается"},
+      "screen_ms": [100, 250],
+      "can": ["mirror"],
+      "color": "#178A94"
+    },
+    "airplay": {
+      "name": {"en": "AirPlay", "ru": "AirPlay"},
+      "line": {"en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos", "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео"},
+      "line_no_mirror": {"en": "HomePod, AirPlay speakers: this computer's sound", "ru": "HomePod, колонки AirPlay: звук этого компьютера"},
+      "screen_ms": [250, 300],
+      "can": ["mirror", "media", "photo", "audio", "volume", "rate"],
+      "color": "#5E6472"
+    },
+    "browser": {
+      "name": {"en": "TV browser", "ru": "Браузер ТВ"},
+      "line": {"en": "The TV's own browser opens Luch's page: screen ~150–400 ms, nothing to install", "ru": "Браузер самого ТВ открывает страницу Луча: экран ~150–400 мс, ничего не ставить"},
+      "screen_ms": [150, 400],
+      "can": ["mirror", "audio"],
+      "color": "#7A55CF"
+    },
+    "dlna": {
+      "name": {"en": "DLNA", "ru": "DLNA"},
+      "line": {"en": "Almost any smart TV: videos and photos only; the screen comes seconds late", "ru": "Почти любой умный ТВ: только видео и фото; экран — с опозданием в секунды"},
+      "screen_ms": [1000, 4000],
+      "can": ["media", "photo", "volume", "subs"],
+      "color": "#A0662B"
+    }
+  },
+  "badges": {
+    "fast": {
+      "name": {"en": "Low delay", "ru": "Малая задержка"},
+      "hint": {"en": "Fit for games, a mouse and a pen", "ru": "Годится для игр, мыши и пера"},
+      "color": "#E0A100"
+    },
+    "mirror": {
+      "name": {"en": "Shows the screen", "ru": "Показ экрана"},
+      "hint": {"en": "This computer's screen or a window on the TV", "ru": "Экран или окно этого компьютера на ТВ"},
+      "color": "#3A7BD5"
+    },
+    "media": {
+      "name": {"en": "Plays videos", "ru": "Видео и фото"},
+      "hint": {"en": "The TV plays a file or a link itself, in full quality", "ru": "ТВ сам играет файл или ссылку в полном качестве"},
+      "color": "#2E9E5B"
+    },
+    "audio": {
+      "name": {"en": "Sound only", "ru": "Только звук"},
+      "hint": {"en": "This computer's sound, the TV as a speaker", "ru": "Звук этого компьютера, ТВ как колонка"},
+      "color": "#B1457E"
+    },
+    "speaker": {
+      "name": {"en": "Speaker", "ru": "Колонка"},
+      "hint": {"en": "No screen: sound only", "ru": "Без экрана: только звук"},
+      "color": "#8A5AB5"
+    }
+  },
+  "words": {
+    "auto": {"en": "automatic", "ru": "автоматически"},
+    "auto_hint": {"en": "Luch picks the best way by itself", "ru": "Луч сам выбирает лучший способ"},
+    "other_ways": {"en": "Other ways…", "ru": "Другие способы…"},
+    "ways": {"en": "How to reach it", "ru": "Как подключаться"},
+    "via": {"en": "via {way}", "ru": "через {way}"}
+  },
+  "greyed": {
+    "mirror": {"en": "{way} cannot show this screen", "ru": "Через {way} экран не показать"},
+    "media": {"en": "{way} plays no files", "ru": "Через {way} файлы не играют"},
+    "doc": {"en": "Documents and presentations need Luch on the TV", "ru": "Документам и презентациям нужен Луч на ТВ"},
+    "apps": {"en": "The TV's apps need Luch on the TV", "ru": "Приложениям ТВ нужен Луч на ТВ"},
+    "audio": {"en": "{way} takes no sound alone", "ru": "Через {way} отдельно звук не передать"},
+    "sleep": {"en": "Only Luch can turn the TV off", "ru": "Выключить ТВ может только Луч"},
+    "rate": {"en": "{way} plays at one speed", "ru": "Через {way} скорость не меняется"}
+  }
+}

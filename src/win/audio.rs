@@ -3,7 +3,9 @@
 //! RESTRICTED_LOWDELAY, src/audio.cpp:121-138) and sending are the next step; this gives the PCM.
 //!
 //! Loopback hears the device only while something plays; silence comes as no packets at all. Those gaps are filled
-//! here with zeros by the clock, so the receiver gets an even stream and keeps its buffer short. The local speakers keep playing: Sunshine switches the default device to a virtual sink
+//! here with zeros by the clock, so the receiver gets an even stream and keeps its buffer short; the filler stays
+//! `FILL_LAG` behind the clock, so that it does not run into sound captured but not yet handed over (frames.rs mends
+//! what still does). The local speakers keep playing: Sunshine switches the default device to a virtual sink
 //! instead (audio.cpp:1131), which needs one installed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +21,9 @@ use super::sys::Mmcss;
 
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
+/// How far behind the clock the silence filler stays, in 100 ns: a period and a half of the engine (10 ms), the
+/// longest a captured buffer waits before it is handed over.
+const FILL_LAG: u64 = 150_000;
 
 pub(super) fn format() -> WAVEFORMATEXTENSIBLE {
     let block = CHANNELS * 4;
@@ -41,9 +46,10 @@ pub(super) fn format() -> WAVEFORMATEXTENSIBLE {
     }
 }
 
-/// Calls `f` with interleaved float stereo and the QPC time (100 ns units) of its first sample, until `stop`.
-/// Runs on the calling thread, which joins MMCSS "Pro Audio" for the time.
-pub fn loopback(stop: &AtomicBool, f: impl FnMut(&[f32], u64)) -> windows::core::Result<()> {
+/// Calls `f` with interleaved float stereo, the QPC time (100 ns units) of its first sample, and whether samples
+/// were lost before it (the device's DATA_DISCONTINUITY, or its position jumping), until `stop`. Runs on the calling
+/// thread, which joins MMCSS "Pro Audio" for the time.
+pub fn loopback(stop: &AtomicBool, f: impl FnMut(&[f32], u64, bool)) -> windows::core::Result<()> {
     stream(true, stop, f)
 }
 
@@ -51,14 +57,14 @@ pub fn loopback(stop: &AtomicBool, f: impl FnMut(&[f32], u64)) -> windows::core:
 /// a mono one), each buffer with the QPC time of its first sample, which is when that sample was captured. Windows
 /// asks the person the first time an app uses it, when "let desktop apps access your microphone" is off it records
 /// silence.
-pub fn microphone(stop: &AtomicBool, f: impl FnMut(&[f32], u64)) -> windows::core::Result<()> {
-    stream(false, stop, f)
+pub fn microphone(stop: &AtomicBool, mut f: impl FnMut(&[f32], u64)) -> windows::core::Result<()> {
+    stream(false, stop, |pcm, qpc, _| f(pcm, qpc))
 }
 
 fn stream(
     loopback: bool,
     stop: &AtomicBool,
-    mut f: impl FnMut(&[f32], u64),
+    mut f: impl FnMut(&[f32], u64, bool),
 ) -> windows::core::Result<()> {
     let _mmcss = Mmcss::pro_audio();
     // SAFETY: COM must be initialised on this thread (CoInitializeEx in `win::run`); every pointer passed is valid
@@ -90,21 +96,21 @@ fn stream(
         let mut pcm = Vec::new();
         let clock = super::sys::Qpc::new();
         let now_100ns = || crate::pipeline::Clock::now_us(&clock) * 10;
-        // Where the sound handed on so far ends, in QPC 100 ns units.
+        // Where the sound handed on so far ends, in QPC 100 ns units, and in the device's frames.
         let mut until = now_100ns();
-        // 5 ms of silence at a time, one Opus frame: handed on as soon as it has passed, so the stream stays even.
+        let mut position: Option<u64> = None;
+        // 5 ms of silence at a time, one Opus frame: handed on once it has passed by `FILL_LAG`, so the stream
+        // stays even.
         let silence = vec![0f32; RATE as usize / 200 * CHANNELS as usize];
         while !stop.load(Ordering::Relaxed) {
             // The engine's period is 10 ms: a stretch past the last sound with no event is silence, sent as zeros in
-            // 5 ms steps (the session has the timer at 1 ms).
+            // 5 ms steps (the session has the timer at 1 ms). A microphone never is silent.
             if WaitForSingleObject(event, 5) != WAIT_OBJECT_0 {
                 let now = now_100ns();
-                // Past the engine's own period with nothing: the device is silent (a microphone never is).
-                if loopback && now >= until + 150_000 {
-                    while now >= until + 50_000 {
-                        f(&silence, until);
-                        until += 50_000;
-                    }
+                while loopback && now >= until + 50_000 + FILL_LAG {
+                    f(&silence, until, false);
+                    until += 50_000;
+                    position = None;
                 }
                 continue;
             }
@@ -112,8 +118,15 @@ fn stream(
                 let mut data = std::ptr::null_mut();
                 let mut frames = 0u32;
                 let mut flags = 0u32;
+                let mut device_at = 0u64;
                 let mut qpc = 0u64;
-                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+                capture.GetBuffer(
+                    &mut data,
+                    &mut frames,
+                    &mut flags,
+                    Some(&mut device_at),
+                    Some(&mut qpc),
+                )?;
                 let n = frames as usize * CHANNELS as usize;
                 pcm.clear();
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
@@ -122,8 +135,16 @@ fn stream(
                     pcm.extend_from_slice(std::slice::from_raw_parts(data as *const f32, n));
                 }
                 capture.ReleaseBuffer(frames)?;
-                f(&pcm, qpc);
+                // Samples lost before this buffer: the device says so, or its position skipped some.
+                let lost = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0
+                    || position.is_some_and(|p| p != device_at);
+                // A time the device could not give is where the last buffer ended.
+                if flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0 {
+                    qpc = until;
+                }
+                f(&pcm, qpc, lost);
                 until = qpc + frames as u64 * 10_000_000 / RATE as u64;
+                position = Some(device_at + frames as u64);
             }
         }
         let _ = client.Stop();

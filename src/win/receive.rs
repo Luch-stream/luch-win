@@ -111,8 +111,8 @@ fn display_mode() -> (u32, u32, u32) {
 
 /// What the welcome says (PROTOCOL.md 5): the codecs decoded (decode.rs), under `hw.video` only those the graphics
 /// card decodes, read from the card; no bench (it stays null, as on a TV that has not measured yet); the monitor as
-/// the display.
-pub fn caps() -> Value {
+/// the display; the sound as Opus and raw PCM, PCM first when its person prefers it.
+pub fn caps(prefer_pcm: bool) -> Value {
     let (hw, sw) = super::decode::available();
     let (decoders, video) = crate::codec::receiver_caps(&hw, &sw);
     let (w, h, hz) = display_mode();
@@ -122,7 +122,9 @@ pub fn caps() -> Value {
         "max": format!("{}x{}", w.min(3840), h.min(2160)),
         "hw": {
             "video": video,
-            "audio": ["audio/opus"],
+            "audio": crate::sound_format::receiver_list(prefer_pcm),
+            // Copies of earlier sound frames in each packet are read (PROTOCOL.md 4, redundancy; red.rs).
+            "audio_red": true,
             "display": {"modes": [current], "current": current, "rotation": 0, "refresh": hz,
                 "type": "desktop", "hdr": false, "game_mode": false},
         },
@@ -143,8 +145,11 @@ pub struct WinHost {
 }
 
 impl WinHost {
-    pub fn new(say: Say) -> Self {
-        WinHost { caps: caps(), say }
+    pub fn new(say: Say, prefer_pcm: bool) -> Self {
+        WinHost {
+            caps: caps(prefer_pcm),
+            say,
+        }
     }
 }
 
@@ -235,7 +240,7 @@ pub use crate::cli::Receive as Options;
 pub fn start(o: &Options, say: Say) -> Result<Running, String> {
     let dir = crate::pair::config_dir().map_err(|e| e.to_string())?;
     let name = o.name.clone().unwrap_or_else(super::host_name);
-    let host = Arc::new(WinHost::new(say));
+    let host = Arc::new(WinHost::new(say, o.prefer_pcm));
     let decoders: Vec<String> = host.caps["decoders"]
         .as_array()
         .map(|a| {

@@ -664,11 +664,15 @@ impl Channel {
     }
 
     /// `start` with a message made by the caller (a group's member: its role's streams and its `group` block).
+    /// A receiver that refuses the sound's format (`{"t":"error","code":"codec","detail":"audio/…"}`) gets the same
+    /// start again without sound, as luchd does: the picture goes on, silent, and `audio_port` is 0.
     pub fn start_with(&mut self, start: &Value, waiting: &mut dyn FnMut()) -> io::Result<Ready> {
         let until = std::time::Instant::now() + ALLOW_WAIT;
         let mut told = false;
+        let mut start = std::borrow::Cow::Borrowed(start);
+        let mut silent = false;
         loop {
-            self.send(start)?;
+            self.send(&start)?;
             let answer = loop {
                 let v = self
                     .rd
@@ -685,9 +689,18 @@ impl Channel {
                     .ok_or_else(|| bad(format!("bad ready: {answer}")))?;
                 return Ok(Ready {
                     video_port,
-                    audio_port,
+                    audio_port: if silent { 0 } else { audio_port },
                     key: media_key(&answer).map_err(bad)?,
                 });
+            }
+            if sound_refused(&answer) && start.get("video").is_some() && !silent {
+                eprintln!(
+                    "[luch-win] the receiver does not play the sound format {}: showing without sound",
+                    answer["detail"].as_str().unwrap_or("?")
+                );
+                start.to_mut().as_object_mut().map(|o| o.remove("audio"));
+                silent = true;
+                continue;
             }
             let detail = answer["detail"].as_str().unwrap_or("");
             if answer["code"] != "not_allowed" || detail.contains("refused") {
@@ -766,6 +779,15 @@ pub fn command(
             return Ok(v);
         }
     }
+}
+
+/// `{"t":"error","code":"codec","detail":"audio/…"}`: the receiver refuses the sound, not the show.
+fn sound_refused(v: &Value) -> bool {
+    v["t"] == "error"
+        && v["code"] == "codec"
+        && v["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("audio/"))
 }
 
 /// What `start` got: the ports, and the session's media key over TLS (every frame is sealed with it).
@@ -937,6 +959,81 @@ mod tests {
         assert_eq!(told, 1);
         drop(ch);
         assert_eq!(tv.join().unwrap(), 2);
+    }
+
+    /// A receiver that does not play the sound's format: the start goes again without sound and the picture goes
+    /// on; a sound-only start has nothing left to show, so its refusal stands.
+    #[test]
+    fn a_refused_sound_format_starts_the_picture_without_sound() {
+        let refusal = json!({"t": "error", "code": "codec", "for": "start", "detail": "audio/pcm"});
+        let (addr, rx) = receiver(vec![refusal.clone()]);
+        let mut ch = Channel::open(addr, None, "id-1", "Windows PC", &["mirror"]).unwrap();
+        let sound = json!({"codec": "audio/pcm", "rate": 48000, "channels": 2, "frame_ms": 5});
+        // This receiver refuses every start: the one without sound too, and that refusal stands.
+        let r = ch.start(Some(&video()), Some(&sound), false, &mut || {});
+        assert!(r.is_err());
+        drop(ch);
+        let got = rx.join().unwrap();
+        let starts: Vec<_> = got.iter().filter(|v| v["t"] == "start").collect();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0]["audio"]["codec"], "audio/pcm");
+        assert!(starts[1].get("audio").is_none() && starts[1]["video"]["fps"] == 60);
+
+        let (addr, rx) = receiver(vec![refusal]);
+        let mut ch = Channel::open(addr, None, "id-1", "Windows PC", &["mirror"]).unwrap();
+        assert!(ch.start(None, Some(&sound), false, &mut || {}).is_err());
+        drop(ch);
+        let starts = rx
+            .join()
+            .unwrap()
+            .iter()
+            .filter(|v| v["t"] == "start")
+            .count();
+        assert_eq!(starts, 1, "sound only: nothing to show without it");
+    }
+
+    /// Refused with sound, ready without: the picture's port, and no sound port even if the receiver gave one.
+    #[test]
+    fn the_retry_without_sound_gets_ready() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let answer = match v["t"].as_str() {
+                    Some("hello") => json!({"t": "welcome", "v": 0, "decoders": ["video/avc"]}),
+                    Some("start") if v.get("audio").is_some() => {
+                        json!({"t": "error", "code": "codec", "for": "start", "detail": "audio/opus"})
+                    }
+                    Some("start") => {
+                        json!({"t": "ready", "video_port": 47802, "audio_port": 47803})
+                    }
+                    _ => continue,
+                };
+                wr.write_all(control::line(&answer).as_bytes()).unwrap();
+            }
+        });
+        let mut ch = Channel::open(addr, None, "id-1", "Windows PC", &["mirror"]).unwrap();
+        let sound = json!({"codec": "audio/opus", "rate": 48000, "channels": 2, "frame_ms": 5});
+        assert_eq!(
+            ch.start(Some(&video()), Some(&sound), false, &mut || {})
+                .unwrap(),
+            Ready {
+                video_port: 47802,
+                audio_port: 0,
+                key: None
+            }
+        );
+        drop(ch);
+        tv.join().unwrap();
     }
 
     struct Nobody;
