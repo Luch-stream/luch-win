@@ -560,23 +560,31 @@ no pacer, `Present(0)` with tearing in full screen, and FLIP_DISCARD windowed.
 
 **Audio.** Moonlight goes through SDL with about 15 ms of buffer at 5 ms frames (`audio/renderers/sdlaud.cpp:24-33`).
 It drops when more than 30 ms are pending (`:103-106`). Receive on This PC uses WASAPI shared event-driven output
-with the smallest period (`IAudioClient3::InitializeSharedAudioStream`) and the playout of `receiver/playout.rs`:
-packets decoded when due, a delay from their arrival (the p95 of their lags and any late one, held a minute, lowered
-by at most 0.1 % a second), drift and the delay's fall taken up by a ±0.1 % resampler. A lost packet is concealed
-as luch-recv conceals it, for Opus and PCM alike: the stretch 10 to 15 ms back that best matches the last 5 ms (the
-newest samples weighted most, the lag to a fraction of a sample), faded into the next real frame; Opus is given its
-last packet again meanwhile, its output unused. libopus's own concealment fell to near silence on two losses close
-together. Delay made up at once (a late packet raised it) is put in as whole matched stretches, so the sound after
-them goes on in step. Its welcome says `hw.audio_red`: the sender then puts copies of frames n−2 and n−4 into each Opus packet
+with the smallest period (`IAudioClient3::InitializeSharedAudioStream`) and the playout of `receiver/playout.rs`,
+luch-recv's design (luch-linux, docs/audio.md) on a resampler: packets decoded when due, a delay from their arrival
+over the floor (the lag of the fastest packets): the larger of the p95 of the last 2 s's jitter and, as WebRTC's
+NetEq keeps it, the p95 of each half second's latest arrival over 30 s, never more than 30 ms; it rises at once and
+falls by 1 % a second. Drift is taken up by a ±0.1 % resampler; later than wanted by a period of the sound or more,
+one period (10 to 15 ms) is left out, cross-faded (NetEq's accelerate), beyond 120 ms a skip, cross-faded. With
+nothing here (a Wi-Fi stall) the sound is stretched a period at a time and what comes is played, caught up after; a
+lost packet with later ones here is concealed as luch-recv conceals it, for Opus and PCM alike: the stretch 10 to
+15 ms back that best matches the last 5 ms (the newest samples weighted most, the lag to a twentieth of a sample),
+whole for 30 ms, silent by 90 ms (then the sound stops and starts again at the delay), faded into the next real
+frame; Opus is given its last packet again meanwhile, its output unused. libopus's own concealment fell to near
+silence on two losses close together. The gain moves by 1/240 a sample at most: no step anywhere. Until December
+2026 a late packet's lag and a stall's length were held for a minute instead: on a Mac's Wi-Fi that kept the sound
+250 to 300 ms behind; now its simulated stalls (40 to 80 ms every 0.3 to 1.2 s, 150 to 250 ms every 10 to 20 s)
+play at 55 to 68 ms from arrival to ear (p50, the card's 10 ms period and its buffer in it), the long stalls as soft
+gaps. Its welcome says `hw.audio_red`: the sender then puts copies of frames n−2 and n−4 into each Opus packet
 (PROTOCOL.md 4, redundancy; `src/red.rs`, as the Android app's AudioRed), and a frame lost on the way is played from
-the packet after next, before its time comes, counted as `repaired` in the stats' `audio` block. A copy that comes
-after its frame was concealed holds the delay up, and for 30 s after a gap in the sequence the delay also covers the
-nearest copy's wait (10 ms with 5 ms frames), as the other receivers do. luch-win sends copies to a receiver that
-lists `hw.audio_red`, to a group only when every member with sound does, and never with raw PCM (a 960-byte frame
-leaves no room in the datagram). In its tests, ten minutes of netem's `delay 5ms 10ms distribution pareto loss 1%`
-with the sender 200 ppm fast give, at a 10 ms card period, 2 clicks without copies (both in the first 0.1 s, before
-the delay has settled; 1244 frames concealed) and none with them (16 concealed, 1210 repaired); at a 128-frame
-period none either way (1270, and 23 with 1212 repaired). With libopus's concealment it was 71 and 1.1 clicks a
+the packet after next, before its time comes, counted as `repaired` in the stats' `audio` block. For 30 s after a
+gap in the sequence the delay also covers the nearest copy's wait (10 ms with 5 ms frames), as the other receivers
+do. luch-win sends copies to a receiver that lists `hw.audio_red`, to a group only when every member with sound
+does, and never with raw PCM (a 960-byte frame leaves no room in the datagram). In its tests, ten minutes of
+netem's `delay 5ms 10ms distribution pareto loss 1%` with the sender 200 ppm fast give, at a 10 ms card period,
+1 click without copies (3321 frames concealed: the 1 to 2.5 % of Pareto's tail past the 30 ms cap, and the losses)
+and none with them (9 concealed, 1211 repaired), at a p50 of 69 ms (79 with copies); at a 128-frame period the same
+(1 click, 3644; none, 10 with 1212 repaired; 53 and 63 ms). With libopus's concealment it was 71 and 1.1 clicks a
 minute; the old queue, cut at 40 ms without a fade, 650 (its model in the tests now puts silence where libopus
 concealed, the codecs no longer conceal).
 
