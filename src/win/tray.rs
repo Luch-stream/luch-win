@@ -101,6 +101,15 @@ const TV_PRESENT: usize = 9;
 /// A way in "Other ways…": shown to be read; the one in use is checked.
 const TV_WAY: usize = 10;
 /// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
+/// TVs without Luch (tvs/): a row each, its items from here.
+const ID_OTHER: usize = 12_000;
+const PER_OTHER: usize = 16;
+const OTHER_SHOW: usize = 0;
+const OTHER_SOUND: usize = 1;
+const OTHER_FORGET: usize = 2;
+const OTHER_NATIVE: usize = 3;
+/// "Other ways…" of a row, by the way's place in it (as TV_WAY on a Luch row).
+const OTHER_WAY: usize = 8;
 const ID_OFF: usize = 6000;
 const PER_OFF: usize = 4;
 const OFF_WAKE: usize = 0;
@@ -460,11 +469,15 @@ struct Session {
     web: Option<String>,
     /// Several TVs at once (it can be calibrated with the microphone).
     group: bool,
+    /// A TV without Luch (tvs/), by its device id.
+    tv: Option<String>,
     signals: Arc<Signals>,
 }
 
 struct Shared {
     found: Vec<(Found, Instant)>,
+    /// TVs without Luch heard lately: Chromecasts, AirPlay devices, Miracast sinks on the LAN (tvs/mdns.rs).
+    others: Vec<(crate::tvs::Device, Instant)>,
     session: Option<Session>,
     notes: Vec<(String, String, bool)>,
     watch_device: bool,
@@ -511,6 +524,7 @@ impl Default for Shared {
     fn default() -> Self {
         Shared {
             found: Vec::new(),
+            others: Vec::new(),
             session: None,
             notes: Vec::new(),
             watch_device: false,
@@ -1065,7 +1079,16 @@ fn search_loop() {
             return;
         }
         {
+            // The TVs without Luch are asked for at the same time, from every LAN address.
+            let lans: Vec<std::net::Ipv4Addr> = super::sys::lan_addresses()
+                .into_iter()
+                .map(|l| l.0)
+                .collect();
+            let others = std::thread::spawn(move || {
+                crate::tvs::mdns::browse(&lans, Duration::from_millis(2500)).unwrap_or_default()
+            });
             let list = super::sys::find_receivers(false);
+            let others = others.join().unwrap_or_default();
             super::wake::remember(&list.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
             let now = Instant::now();
             let mut s = shared().lock().unwrap();
@@ -1076,6 +1099,11 @@ fn search_loop() {
                 s.found.push((f, now));
             }
             s.found.sort_by_key(|f| f.0.name.to_lowercase());
+            for d in others {
+                crate::crash::private(&d.name);
+                s.others.retain(|(x, _)| x.id != d.id);
+                s.others.push((d, now));
+            }
         }
         let (lock, cv) = search_now();
         let mut asked = lock.lock().unwrap();
@@ -1154,6 +1182,7 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             window,
             web: None,
             group: false,
+            tv: None,
             signals: signals.clone(),
         });
         signals
@@ -1269,6 +1298,7 @@ fn start_group(list: Vec<Tv>) {
             window: None,
             web: None,
             group: true,
+            tv: None,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -1369,19 +1399,18 @@ fn way_icon(menu: HMENU, way: &str) {
     }
 }
 
-/// "Other ways…" of a TV: every way this PC has to it, each with its icon and one line on what it is, the one in use
-/// checked and marked automatic. Today a TV found here is reached over Luch alone.
-fn other_ways(menu: HMENU, base: usize, ways: &[&str], used: &str) {
+/// "Other ways…" of a TV: every way this PC has to it (`ways`: the way and what it does here), each with its icon and
+/// one line on what it is, the automatic one (`used`) checked; item `first + i` takes way `i`.
+fn other_ways(menu: HMENU, first: usize, ways: &[(&str, Vec<String>)], used: &str) {
     let ru = ru();
     // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
     unsafe {
         let Ok(sub) = CreatePopupMenu() else { return };
         add(sub, 0, &crate::ways::word("auto_hint", ru), false, false);
         separator(sub);
-        for way in ways {
-            let can = crate::ways::can(way);
-            let text = crate::ways::choice(way, &can, *way == used, ru);
-            add(sub, base + TV_WAY, &text, *way == used, true);
+        for (i, (way, can)) in ways.iter().enumerate() {
+            let text = crate::ways::choice(way, can, *way == used, ru);
+            add(sub, first + i, &text, *way == used, true);
             way_icon(sub, way);
         }
         let _ = AppendMenuW(
@@ -1391,6 +1420,251 @@ fn other_ways(menu: HMENU, base: usize, ways: &[&str], used: &str) {
             &HSTRING::from(crate::ways::word("other_ways", ru)),
         );
     }
+}
+
+/// The TVs without Luch heard lately.
+fn others_now() -> Vec<crate::tvs::Device> {
+    let now = Instant::now();
+    shared()
+        .lock()
+        .unwrap()
+        .others
+        .iter()
+        .filter(|(_, at)| now.duration_since(*at) < KEEP)
+        .map(|(d, _)| d.clone())
+        .collect()
+}
+
+/// What a way does here, for its line in "Other ways…" and the row's badges.
+fn way_can(d: &crate::tvs::Device) -> Vec<String> {
+    crate::tvs::Entry::from(d)
+        .can
+        .iter()
+        .map(|c| c.to_string())
+        .collect()
+}
+
+/// The ids of the AirPlay devices this PC keeps a pairing with (airplay.json).
+fn airplay_paired() -> Vec<String> {
+    crate::pair::config_dir()
+        .map(|dir| {
+            crate::tvs::airplay::paired(&dir)
+                .into_iter()
+                .filter_map(|v| v["id"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The rows of the TVs without Luch, after the Luch ones: Google Cast, then Miracast, then AirPlay, then speakers
+/// (tvs::RANKING), each with its best way's icon, its badges, and its items.
+fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Option<&str>) {
+    let (w, tw, ru) = (words(), crate::tvs::words::get(ru()), ru());
+    let paired = airplay_paired();
+    for (k, row) in rows
+        .iter()
+        .enumerate()
+        .take((ID_WINDOW - ID_OTHER) / PER_OTHER)
+    {
+        let Some(first) = row.first() else { continue };
+        let g = crate::tvs::Group {
+            ways: row.iter().map(crate::tvs::Entry::from).collect(),
+        };
+        let mirror = crate::tvs::best_for(&g, "mirror");
+        let audio = crate::tvs::best_for(&g, "audio");
+        let on = showing.is_some_and(|id| row.iter().any(|d| d.id == id));
+        let base = ID_OTHER + k * PER_OTHER;
+        // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
+        unsafe {
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            if mirror.is_some() {
+                add(sub, base + OTHER_SHOW, w.show_screen, false, true);
+            }
+            if audio.is_some() {
+                add(sub, base + OTHER_SOUND, w.sound_only, false, true);
+            }
+            // Wi-Fi Direct is Windows' own: its Connect panel, honestly named, for a Miracast TV.
+            if row.iter().any(|d| d.kind == crate::tvs::Kind::Miracast) {
+                add(sub, base + OTHER_NATIVE, tw.native, false, true);
+            }
+            if row.iter().any(|d| paired.contains(&d.id)) {
+                add(sub, base + OTHER_FORGET, tw.forget_pairing, false, true);
+            }
+            let auto = mirror.or(audio).map_or(first.kind.way(), |e| e.way());
+            let ways: Vec<(&str, Vec<String>)> = row
+                .iter()
+                .take(PER_OTHER - OTHER_WAY)
+                .map(|d| (d.kind.way(), way_can(d)))
+                .collect();
+            separator(sub);
+            other_ways(sub, base + OTHER_WAY, &ways, auto);
+            let can: Vec<String> = crate::tvs::can(&g).iter().map(|c| c.to_string()).collect();
+            let badges = crate::ways::row_note(auto, &can, crate::tvs::screen(&g), ru);
+            let label = format!("{}{}\t{badges}", if on { "● " } else { "" }, first.name);
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+            way_icon(menu, auto);
+        }
+    }
+}
+
+/// An item of a TV without Luch, by its place from ID_OTHER.
+fn other_command(at: usize, rows: &[Vec<crate::tvs::Device>]) {
+    let (k, item) = (at / PER_OTHER, at % PER_OTHER);
+    let Some(row) = rows.get(k) else { return };
+    let g = crate::tvs::Group {
+        ways: row.iter().map(crate::tvs::Entry::from).collect(),
+    };
+    let device =
+        |e: Option<&crate::tvs::Entry>| e.and_then(|e| row.iter().find(|d| d.id == e.id)).cloned();
+    match item {
+        OTHER_SHOW => {
+            if let Some(d) = device(crate::tvs::best_for(&g, "mirror")) {
+                start_other(d, false);
+            }
+        }
+        OTHER_SOUND => {
+            if let Some(d) = device(crate::tvs::best_for(&g, "audio")) {
+                start_other(d, true);
+            }
+        }
+        OTHER_NATIVE => open_connect(&row[0].name),
+        OTHER_FORGET => {
+            if let Ok(dir) = crate::pair::config_dir() {
+                for d in row {
+                    let _ = crate::tvs::airplay::forget(&dir, &d.id);
+                }
+            }
+            note(&row[0].name, words().forgotten, false);
+        }
+        i if i >= OTHER_WAY => {
+            if let Some(d) = row.get(i - OTHER_WAY) {
+                // A way that shows no screen (a speaker's AirPlay) plays the sound alone.
+                let screen = crate::tvs::Entry::from(d).can.contains(&"mirror");
+                start_other(d.clone(), !screen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Windows' own Connect panel (Win+K), for a Miracast TV over Wi-Fi Direct: Windows does not let an app drive Wi-Fi
+/// Direct as a Miracast source, nor pick the TV in that panel, so the person picks it there (docs/other-tvs.md).
+fn open_connect(tv: &str) {
+    let tw = crate::tvs::words::get(ru());
+    note(
+        tv,
+        &crate::tvs::words::fill(tw.native_note, tv, "", 0),
+        false,
+    );
+    // SAFETY: plain strings for the call.
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            &HSTRING::from("open"),
+            &HSTRING::from("ms-settings-connectabledevices:devicediscovery"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// The tray's side of a session to a TV without Luch: its steps in notifications, its code or PIN in the code
+/// window (which closes when the session is stopped meanwhile).
+struct TvUi {
+    name: String,
+    signals: Arc<Signals>,
+}
+
+impl crate::tvs::show::Ui for TvUi {
+    fn step(&self, s: crate::tvs::show::Step) {
+        use crate::tvs::{show::Step, words::fill};
+        let (t, ru) = (crate::tvs::words::get(ru()), ru());
+        let text = match s {
+            Step::Connecting => fill(t.connecting, &self.name, "", 0),
+            Step::AllowOnTv => fill(t.allow_on_tv, &self.name, "", 0),
+            Step::Showing { way, sound_only } => fill(
+                if sound_only { t.sound_over } else { t.showing },
+                &self.name,
+                &crate::ways::name(way.way(), ru),
+                0,
+            ),
+        };
+        note("Luch", &text, false);
+    }
+
+    fn code(&self, c: crate::tvs::show::Code) -> Option<String> {
+        use crate::tvs::{show::Code, words::fill};
+        let t = crate::tvs::words::get(ru());
+        let title = fill(t.pair_title, &self.name, "", 0);
+        let gone = || self.signals.stop.load(Ordering::Relaxed);
+        match c {
+            Code::Digits(n) => super::code::ask_digits(
+                &title,
+                &fill(t.code_prompt, &self.name, "", n),
+                &fill(t.code_hint, &self.name, "", n),
+                n,
+                &gone,
+            ),
+            Code::Password => {
+                super::code::ask_secret(&title, &fill(t.password_prompt, &self.name, "", 0), &gone)
+            }
+        }
+    }
+}
+
+/// Mirrors to (or, `sound_only`, plays this PC's sound on) a TV without Luch, in place of any session running.
+fn start_other(d: crate::tvs::Device, sound_only: bool) {
+    std::thread::spawn(move || {
+        stop_session();
+        let signals = Arc::new(Signals::default());
+        let to = match d.address {
+            std::net::IpAddr::V4(a) => SocketAddrV4::new(a, d.port),
+            std::net::IpAddr::V6(_) => SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+        };
+        shared().lock().unwrap().session = Some(Session {
+            name: d.name.clone(),
+            to,
+            sound_only,
+            window: None,
+            web: None,
+            group: false,
+            tv: Some(d.id.clone()),
+            signals: signals.clone(),
+        });
+        note("", "", false); // the icon turns amber
+        let w = words();
+        let run = || -> Result<String, String> {
+            let tv = Tv {
+                name: d.name.clone(),
+                to,
+                id: String::new(),
+                tls_port: 0,
+            };
+            let o = session_options(&tv, None);
+            let src = Arc::new(super::tvs::WinSource::new(&o)?);
+            let opts = crate::tvs::show::Options {
+                sound: o.sound,
+                sound_only,
+                kbps: o.kbps,
+                sender_id: super::sender_id(),
+                host: super::host_name(),
+                dir: crate::pair::config_dir().map_err(|e| e.to_string())?,
+            };
+            let ui = Arc::new(TvUi {
+                name: d.name.clone(),
+                signals: signals.clone(),
+            });
+            crate::tvs::show::run(&d, &opts, src, ui, signals.clone())
+        };
+        let r = run();
+        shared().lock().unwrap().session = None;
+        match r {
+            Ok(why) if why == "stopped" => note(&d.name, w.ended, false),
+            Ok(why) => note(&d.name, &format!("{}: {why}", w.ended), false),
+            Err(e) => failed("tv", w.failed, &d.name, &e),
+        }
+    });
 }
 
 fn separator(menu: HMENU) {
@@ -1423,6 +1697,14 @@ fn show_menu() {
     } else {
         Vec::new()
     };
+    let addresses: Vec<std::net::IpAddr> = list.iter().map(|t| (*t.to.ip()).into()).collect();
+    let (luch_ways, other_rows) = crate::tvs::rows(&addresses, &others_now());
+    let showing_tv = shared()
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .and_then(|m| m.tv.clone());
     // SAFETY: a popup menu made, shown and destroyed here, on the window's thread.
     unsafe {
         let sleeping = asleep();
@@ -1451,7 +1733,7 @@ fn show_menu() {
             add(menu, ID_UPDATE, &with_version(label, v), false, !updating);
             separator(menu);
         }
-        if list.is_empty() && sleeping.is_empty() {
+        if list.is_empty() && sleeping.is_empty() && other_rows.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
         let paired_ids: Vec<String> = paired_list().into_iter().map(|p| p.0).collect();
@@ -1505,10 +1787,20 @@ fn show_menu() {
             if paired_ids.contains(&tv.id) {
                 add(sub, base + TV_FORGET, w.forget, false, true);
             }
-            // How this TV is reached: its way's icon on the row, what it can do on the right, the ways in a submenu.
+            // How this TV is reached: its way's icon on the row, what it can do on the right, the ways in a submenu
+            // (Luch first, then the TV's other ways heard at its address).
             let way = crate::ways::way_of("luch", &tv.id).unwrap_or("luch");
+            let mut ways = vec![(way, crate::ways::can(way))];
+            for d in luch_ways
+                .get(i)
+                .into_iter()
+                .flatten()
+                .take(PER_TV - TV_WAY - 1)
+            {
+                ways.push((d.kind.way(), way_can(d)));
+            }
             separator(sub);
-            other_ways(sub, base, &[way], way);
+            other_ways(sub, base + TV_WAY, &ways, way);
             let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
             let label = if on.is_some() {
                 format!("● {}\t{note}", tv.name)
@@ -1518,6 +1810,7 @@ fn show_menu() {
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, way);
         }
+        other_rows_menu(menu, &other_rows, showing_tv.as_deref());
         for (i, (_, r)) in sleeping
             .iter()
             .enumerate()
@@ -1730,6 +2023,28 @@ fn show_menu() {
             .and_then(|i| web_browsers.get(i))
         {
             start_web_session(b.clone());
+            return;
+        }
+        let cmd_id = cmd.0 as usize;
+        if (ID_OTHER..ID_WINDOW).contains(&cmd_id) {
+            other_command(cmd_id - ID_OTHER, &other_rows);
+            return;
+        }
+        // "Other ways…" of a Luch row: Luch itself is its "Show Screen", another way mirrors over that way.
+        if (ID_TV..ID_OFF).contains(&cmd_id) && (cmd_id - ID_TV) % PER_TV >= TV_WAY {
+            let (i, j) = (
+                (cmd_id - ID_TV) / PER_TV,
+                (cmd_id - ID_TV) % PER_TV - TV_WAY,
+            );
+            match (j, list.get(i)) {
+                (0, Some(tv)) => start_session(tv.clone(), false, None),
+                (j, Some(_)) => {
+                    if let Some(d) = luch_ways.get(i).and_then(|w| w.get(j - 1)) {
+                        start_other(d.clone(), false);
+                    }
+                }
+                _ => {}
+            }
             return;
         }
         run_command(
@@ -2400,6 +2715,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
             window: None,
             web: Some(b.id.clone()),
             group: false,
+            tv: None,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -2830,6 +3146,8 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         load_settings();
+        // The TV ways' Windows parts: Media Foundation's AAC, the Wi-Fi check.
+        super::tvs::init();
         // What a crash left turned down for this PC's speakers is put back first.
         super::speakers::watch_left();
         if shared().lock().unwrap().receive {

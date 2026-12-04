@@ -1,0 +1,576 @@
+//! AirPlay (docs/other-tvs.md): this PC's screen and sound on an Apple TV or an AirPlay 2 TV (screen.rs), and its
+//! sound alone on an AirPlay speaker, HomePod or Mac (session.rs). Found over mDNS (`_airplay._tcp`, `_raop._tcp`)
+//! into the same list as the other TVs (tvs/).
+//!
+//! AirPlay 2 where the device pairs the HomeKit way (transient pairing, or a kept pairing after a code or a password),
+//! else AirPlay 1 (RAOP, sound only). Devices that mirror only with Apple's FairPlay (an Apple TV 3, Roku, AirServer)
+//! are told so in words: FairPlay is Apple's, and not ours to imitate.
+//!
+//! luchd's `airplay/` (luch-linux docs/airplay.md has the protocol and its sources), without its links (play.rs),
+//! stills, in-step groups and GStreamer capture: the sound comes from WASAPI here (tvs/show.rs).
+
+mod hap;
+mod md5;
+mod plist;
+mod rtp;
+mod rtsp;
+pub mod screen;
+pub mod session;
+mod srp;
+mod tlv;
+
+#[cfg(test)]
+pub(crate) mod fake;
+#[cfg(test)]
+mod tests;
+
+use std::{collections::HashMap, net::IpAddr};
+
+use serde_json::{json, Value};
+
+pub use hap::Pairing;
+use session::Proto;
+
+pub const AIRPLAY_TYPE: &str = "_airplay._tcp";
+pub const RAOP_TYPE: &str = "_raop._tcp";
+
+/// Feature bits (TXT `features`/`ft`, two 32-bit words), as OwnTone's `features_map`, pyatv's `AirPlayFlags` and
+/// tvpipe's mirroring spec (§2.3) name them.
+pub(crate) const F_VIDEO_V1: u32 = 0;
+pub(crate) const F_PHOTO: u32 = 1;
+pub(crate) const F_SCREEN: u32 = 7;
+pub(crate) const F_AUDIO: u32 = 9;
+pub(crate) const F_THIRD_PARTY: u32 = 26;
+pub(crate) const F_COREUTILS_PAIRING: u32 = 38;
+pub(crate) const F_SYSTEM_PAIRING: u32 = 43;
+pub(crate) const F_HK_PAIRING: u32 = 46;
+pub(crate) const F_TRANSIENT_PAIRING: u32 = 48;
+pub(crate) const F_VIDEO_V2: u32 = 49;
+pub(crate) const F_THIRD_PARTY_TV: u32 = 51;
+
+/// It pairs the HomeKit way (TLV8, a sealed RTSP connection), the only way luchd pairs.
+fn homekit(f: u64) -> bool {
+    [
+        F_COREUTILS_PAIRING,
+        F_SYSTEM_PAIRING,
+        F_HK_PAIRING,
+        F_TRANSIENT_PAIRING,
+    ]
+    .iter()
+    .any(|b| bit(f, *b))
+}
+
+/// A device of another maker than Apple (a TV's AirPlay SDK): it pairs with `X-Apple-HKP: 3` only.
+pub fn third_party(f: u64) -> bool {
+    bit(f, F_THIRD_PARTY) || bit(f, F_THIRD_PARTY_TV)
+}
+
+/// "0x4A7FCFD5,0x38174FDE": the low word, then the high one.
+pub fn features(s: &str) -> u64 {
+    let word = |w: &str| {
+        u32::from_str_radix(
+            w.trim().trim_start_matches("0x").trim_start_matches("0X"),
+            16,
+        )
+        .ok()
+    };
+    let mut parts = s.split(',');
+    let lo = parts.next().and_then(word).unwrap_or(0) as u64;
+    let hi = parts.next().and_then(word).unwrap_or(0) as u64;
+    hi << 32 | lo
+}
+
+fn hex_u64(s: &str) -> u64 {
+    u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap_or(0)
+}
+
+fn bit(f: u64, b: u32) -> bool {
+    f >> b & 1 == 1
+}
+
+/// One of a device's announcements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Announce {
+    pub port: u16,
+    pub features: u64,
+    pub flags: u64,
+    pub password: bool,
+    /// RAOP: the encryption types it takes (`et`: 0 none, 1 RSA, 3 FairPlay, 4 MFi-SAP, 5 FairPlay SAPv2.5).
+    pub et: Vec<u8>,
+    /// `acl` 1: "Allow Speaker & TV Access" is "Only People Sharing This Home" (pyatv, tvpipe §2.1).
+    pub home_only: bool,
+}
+
+/// What is known of an AirPlay device: its two announcements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Info {
+    pub ap2: Option<Announce>,
+    pub raop: Option<Announce>,
+}
+
+impl Info {
+    /// How to play to it, and on which port: AirPlay 2 when it pairs the HomeKit way, else RAOP; None when it
+    /// plays no sound we can send (only FairPlay-encrypted RAOP).
+    pub fn way(&self) -> Option<(Proto, u16, &Announce)> {
+        if let Some(a) = &self.ap2 {
+            let f = a.features;
+            if bit(f, F_AUDIO)
+                && (bit(f, F_COREUTILS_PAIRING)
+                    || bit(f, F_SYSTEM_PAIRING)
+                    || bit(f, F_TRANSIENT_PAIRING))
+            {
+                return Some((Proto::AirPlay2, a.port, a));
+            }
+        }
+        let r = self.raop.as_ref()?;
+        // Unencrypted, or the "no encryption" auth-setup of an AirPort; an empty list says nothing: try.
+        let plain = r.et.is_empty() || r.et.contains(&0) || r.et.contains(&4);
+        plain.then_some((Proto::Raop, r.port, r))
+    }
+
+    /// What it takes, as `Devices` lists it: the screen and links where it has them by the HomeKit way, sound where
+    /// it plays any we can send.
+    pub fn can(&self) -> Vec<&'static str> {
+        let mut can = Vec::new();
+        let f = self.ap2.as_ref().map_or(0, |a| a.features);
+        let ap2 = self.ap2.is_some() && homekit(f);
+        if ap2 && bit(f, F_SCREEN) {
+            can.push("mirror");
+        }
+        if ap2 && (bit(f, F_VIDEO_V2) || bit(f, F_VIDEO_V1)) {
+            can.extend(["media", "photo"]);
+        }
+        if self.way().is_some() {
+            can.extend(["audio", "volume"]);
+        }
+        can
+    }
+
+    /// Why its screen cannot be shown from here, in words; None when it can.
+    pub fn no_screen(&self) -> Option<String> {
+        let Some(a) = self.ap2.as_ref() else {
+            return Some("it is an AirPlay 1 speaker: it plays sound only".into());
+        };
+        let f = a.features;
+        if !bit(f, F_SCREEN) {
+            return Some("it takes no screen mirroring, only sound".into());
+        }
+        if !homekit(f) {
+            return Some(FAIRPLAY_WORDS.into());
+        }
+        None
+    }
+
+    /// A device without a screen (a HomePod, an AirPort, an AirPlay speaker): its model says so, or it announces
+    /// neither video (bits 0, 49), photos (1) nor screen mirroring (7). It plays sound only.
+    pub fn speaker(&self, model: &str) -> bool {
+        if model.starts_with("AudioAccessory") || model.starts_with("AirPort") {
+            return true;
+        }
+        let f = self.features();
+        self.ap2.is_none()
+            || ![F_VIDEO_V1, F_PHOTO, F_SCREEN, F_VIDEO_V2]
+                .iter()
+                .any(|b| bit(f, *b))
+    }
+
+    /// The feature bits of its AirPlay 2 announcement.
+    pub fn features(&self) -> u64 {
+        self.ap2.as_ref().map_or(0, |a| a.features)
+    }
+
+    pub fn merge(&mut self, other: &Info) {
+        if other.ap2.is_some() {
+            self.ap2 = other.ap2.clone();
+        }
+        if other.raop.is_some() {
+            self.raop = other.raop.clone();
+        }
+    }
+}
+
+/// What a device that mirrors only the old way is told: its pairing is the raw one, its picture and sound keyed by
+/// FairPlay.
+pub const FAIRPLAY_WORDS: &str = "it mirrors only with Apple's FairPlay encryption (an Apple TV 3, a Roku, an \
+AirPlay receiver app), which is Apple's own and which Luch does not do: its sound can still play here";
+
+/// Whether it has feature `b`.
+pub fn has(f: u64, b: u32) -> bool {
+    bit(f, b)
+}
+
+/// "airplay:<its MAC-like id, lowercase, no colons>".
+pub fn id_of(device_id: &str) -> Option<String> {
+    let hex: String = device_id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (hex.len() == 12).then(|| format!("airplay:{hex}"))
+}
+
+/// A device from its `_airplay._tcp` announcement: instance name, address, port and TXT.
+pub fn from_airplay(
+    name: &str,
+    address: &str,
+    port: u16,
+    txt: &HashMap<String, String>,
+) -> Option<crate::tvs::Device> {
+    let id = id_of(txt.get("deviceid")?)?;
+    let a = Announce {
+        port,
+        features: features(txt.get("features").map(String::as_str).unwrap_or("0")),
+        flags: hex_u64(txt.get("flags").map(String::as_str).unwrap_or("0")),
+        password: txt.get("pw").is_some_and(|p| p == "true" || p == "1"),
+        et: Vec::new(),
+        home_only: txt.get("acl").is_some_and(|a| a.trim() == "1"),
+    };
+    let info = Info {
+        ap2: Some(a),
+        raop: None,
+    };
+    device(
+        id,
+        name,
+        txt.get("model").cloned().unwrap_or_default(),
+        address,
+        info,
+    )
+}
+
+/// A device from its `_raop._tcp` announcement, named "<MAC>@<name>".
+pub fn from_raop(
+    instance: &str,
+    address: &str,
+    port: u16,
+    txt: &HashMap<String, String>,
+) -> Option<crate::tvs::Device> {
+    let (mac, name) = instance.split_once('@')?;
+    let id = id_of(mac)?;
+    let a = Announce {
+        port,
+        features: features(txt.get("ft").map(String::as_str).unwrap_or("0")),
+        flags: hex_u64(txt.get("sf").map(String::as_str).unwrap_or("0")),
+        password: txt.get("pw").is_some_and(|p| p == "true" || p == "1"),
+        et: txt
+            .get("et")
+            .map(|e| e.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default(),
+        home_only: false,
+    };
+    let info = Info {
+        ap2: None,
+        raop: Some(a),
+    };
+    device(
+        id,
+        name,
+        txt.get("am").cloned().unwrap_or_default(),
+        address,
+        info,
+    )
+}
+
+fn device(
+    id: String,
+    name: &str,
+    model: String,
+    address: &str,
+    info: Info,
+) -> Option<crate::tvs::Device> {
+    let address: IpAddr = address.parse().ok()?;
+    let port = info.ap2.as_ref().or(info.raop.as_ref())?.port;
+    Some(crate::tvs::Device {
+        id,
+        kind: crate::tvs::Kind::AirPlay,
+        name: name.to_string(),
+        model,
+        address,
+        port,
+        // Our address on its network: tvs::mdns fills it in.
+        local: None,
+        control: crate::tvs::Control::AirPlay(info),
+    })
+}
+
+/// The session's target for a device found: who we are to it comes from this computer's id and name.
+pub fn target(
+    d: &crate::tvs::Device,
+    info: &Info,
+    sender_id: &str,
+    host: &str,
+) -> Option<session::Target> {
+    let (proto, port, a) = info.way()?;
+    Some(session::Target {
+        name: d.name.clone(),
+        addr: std::net::SocketAddr::new(d.address, port),
+        local: crate::tvs::local_of(d),
+        proto,
+        flags: a.flags,
+        features: info.features(),
+        home_only: info.ap2.as_ref().is_some_and(|a| a.home_only),
+        password: a.password,
+        auth_setup: proto == Proto::Raop && a.et.contains(&4) && d.model.starts_with("AirPort"),
+        our_id: mac_like(sender_id),
+        our_name: host.to_string(),
+    })
+}
+
+/// A MAC-like id from this computer's sender id (the first six bytes of its SHA-256, a locally administered unicast
+/// address): stable, and nothing of the hardware.
+pub fn mac_like(sender_id: &str) -> String {
+    let h = ring::digest::digest(&ring::digest::SHA256, sender_id.as_bytes());
+    let mut b: [u8; 6] = h.as_ref()[..6].try_into().unwrap();
+    b[0] = (b[0] | 0x02) & 0xfe;
+    b.iter()
+        .map(|x| format!("{x:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+// ---------- what is kept: pairings and passwords ----------
+
+/// `%APPDATA%\\Luch\\airplay.json`: per device id, a kept pairing (AirPlay 2) or a password (AirPlay 1), with its name
+/// and when. Readable by its owner only.
+const FILE: &str = "airplay.json";
+
+fn load(dir: &std::path::Path) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(dir.join(FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn store(dir: &std::path::Path, all: &serde_json::Map<String, Value>) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{FILE}.tmp"));
+    {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        // %APPDATA% is the user's own; elsewhere (the tests) the file is made readable by its owner only.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        f.write_all(serde_json::to_string_pretty(all)?.as_bytes())?;
+    }
+    std::fs::rename(tmp, dir.join(FILE))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn save_pairing(
+    dir: &std::path::Path,
+    id: &str,
+    name: &str,
+    p: &Pairing,
+) -> std::io::Result<()> {
+    let mut all = load(dir);
+    all.insert(
+        id.to_string(),
+        json!({"name": name, "paired": now(), "our_id": p.our_id, "our_seed": hex(&p.our_seed),
+               "their_id": hex(&p.their_id), "their_key": hex(&p.their_key)}),
+    );
+    store(dir, &all)
+}
+
+pub fn save_password(
+    dir: &std::path::Path,
+    id: &str,
+    name: &str,
+    password: &str,
+) -> std::io::Result<()> {
+    let mut all = load(dir);
+    all.insert(
+        id.to_string(),
+        json!({"name": name, "paired": now(), "password": password}),
+    );
+    store(dir, &all)
+}
+
+/// What lets this computer into device `id`, as kept.
+pub fn auth(dir: &std::path::Path, id: &str) -> session::Auth {
+    let all = load(dir);
+    let Some(v) = all.get(id) else {
+        return session::Auth::None;
+    };
+    if let Some(pw) = v["password"].as_str() {
+        return session::Auth::Password(pw.to_string());
+    }
+    let b = |k: &str| v[k].as_str().and_then(unhex);
+    match (
+        v["our_id"].as_str(),
+        b("our_seed"),
+        b("their_id"),
+        b("their_key"),
+    ) {
+        (Some(our_id), Some(seed), Some(their_id), Some(key))
+            if seed.len() == 32 && key.len() == 32 =>
+        {
+            session::Auth::Paired(Pairing {
+                our_id: our_id.to_string(),
+                our_seed: seed.try_into().unwrap(),
+                their_id,
+                their_key: key.try_into().unwrap(),
+            })
+        }
+        _ => session::Auth::None,
+    }
+}
+
+pub fn forget(dir: &std::path::Path, id: &str) -> std::io::Result<bool> {
+    let mut all = load(dir);
+    let had = all.remove(id).is_some();
+    if had {
+        store(dir, &all)?;
+    }
+    Ok(had)
+}
+
+/// For `Paired`: each kept device as {id, name, fp, paired}; `fp` the SHA-256 of its key (a password: of nothing).
+pub fn paired(dir: &std::path::Path) -> Vec<Value> {
+    load(dir)
+        .into_iter()
+        .map(|(id, v)| {
+            let key = v["their_key"].as_str().and_then(unhex).unwrap_or_default();
+            let fp = hex(ring::digest::digest(&ring::digest::SHA256, &key).as_ref());
+            json!({"id": id, "name": v["name"], "fp": fp, "paired": v["paired"],
+                   "how": if v["password"].is_string() { "password" } else { "pairing" }})
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    fn txt(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// A Mac's announcements as `dns-sd -L` shows them (macOS 26, "AirPlay Receiver" on).
+    #[test]
+    fn a_mac_is_one_airplay_2_device_from_its_two_announcements() {
+        let ap = txt(&[
+            ("act", "2"),
+            ("acl", "0"),
+            ("deviceid", "A2:8C:C9:00:40:60"),
+            ("features", "0x4A7FCFD5,0x38174FDE"),
+            ("flags", "0x204"),
+            ("model", "Mac17,9"),
+            ("protovers", "1.1"),
+            ("srcvers", "980.77.5"),
+        ]);
+        let raop = txt(&[
+            ("cn", "0,1,2,3"),
+            ("et", "0,3,5"),
+            ("ft", "0x4A7FCFD5,0x38174FDE"),
+            ("sf", "0x204"),
+            ("am", "Mac17,9"),
+            ("tp", "UDP"),
+        ]);
+        let a = from_airplay("Office Mac", "192.0.2.7", 7000, &ap).unwrap();
+        let r = from_raop("A28CC9004060@Office Mac", "192.0.2.7", 7000, &raop).unwrap();
+        assert_eq!(a.id, "airplay:a28cc9004060");
+        assert_eq!(r.id, a.id);
+        assert_eq!(
+            (a.name.as_str(), a.model.as_str()),
+            ("Office Mac", "Mac17,9")
+        );
+        let (crate::tvs::Control::AirPlay(mut info), crate::tvs::Control::AirPlay(ri)) =
+            (a.control, r.control)
+        else {
+            panic!("not AirPlay");
+        };
+        info.merge(&ri);
+        assert!(info.ap2.is_some() && info.raop.is_some());
+        let (proto, port, ann) = info.way().unwrap();
+        assert_eq!((proto, port), (Proto::AirPlay2, 7000));
+        assert_eq!(ann.flags, 0x204);
+        assert_eq!(features("0x4A7FCFD5,0x38174FDE"), 0x38174FDE_4A7FCFD5);
+    }
+
+    #[test]
+    fn an_airplay_1_speaker_plays_by_raop_and_a_fairplay_only_one_not_at_all() {
+        let old = txt(&[
+            ("et", "0,1"),
+            ("am", "AirPort10,115"),
+            ("pw", "true"),
+            ("ft", "0x5A7FFFF7"),
+        ]);
+        let d = from_raop("0011223344AA@Kitchen", "192.0.2.9", 5000, &old).unwrap();
+        let crate::tvs::Control::AirPlay(info) = &d.control else {
+            panic!()
+        };
+        let (proto, port, a) = info.way().unwrap();
+        assert_eq!((proto, port, a.password), (Proto::Raop, 5000, true));
+        let fp = txt(&[("et", "3,5")]);
+        let d = from_raop("0011223344AB@Locked", "192.0.2.10", 5000, &fp).unwrap();
+        let crate::tvs::Control::AirPlay(info) = &d.control else {
+            panic!()
+        };
+        assert!(info.way().is_none());
+        assert!(from_raop("no-at-sign", "192.0.2.10", 5000, &fp).is_none());
+    }
+
+    #[test]
+    fn pairings_and_passwords_are_kept_for_the_owner_only() {
+        let dir = std::env::temp_dir().join(format!("luch-airplay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Pairing {
+            our_id: "ID".into(),
+            our_seed: [1; 32],
+            their_id: b"AA:BB".to_vec(),
+            their_key: [2; 32],
+        };
+        save_pairing(&dir, "airplay:aa", "TV", &p).unwrap();
+        save_password(&dir, "airplay:bb", "Old speaker", "pw").unwrap();
+        assert!(matches!(auth(&dir, "airplay:aa"), session::Auth::Paired(q) if q == p));
+        assert!(matches!(auth(&dir, "airplay:bb"), session::Auth::Password(s) if s == "pw"));
+        assert!(matches!(auth(&dir, "airplay:cc"), session::Auth::None));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(paired(&dir).len(), 2);
+        assert!(forget(&dir, "airplay:aa").unwrap());
+        assert!(!forget(&dir, "airplay:aa").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn our_id_is_a_local_mac_like_one() {
+        let m = mac_like("8c3f1a2b-0000-4000-8000-000000000000");
+        assert_eq!(m.len(), 17);
+        let first = u8::from_str_radix(&m[..2], 16).unwrap();
+        assert_eq!(first & 0x03, 0x02);
+        assert_eq!(m, mac_like("8c3f1a2b-0000-4000-8000-000000000000"));
+    }
+}

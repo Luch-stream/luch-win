@@ -624,7 +624,19 @@ fn start_is_read_as_the_protocol_says() {
         (s.codec.as_str(), s.width, s.height, s.audio_only),
         ("video/hevc", 3840, 2160, false)
     );
-    assert_eq!(s.audio.unwrap().frame_ms, 5);
+    assert_eq!(s.audio.unwrap().frame_us, 5_000);
+    let a = parse_start(
+        &json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2,
+            "frame_ms": 2.5}}),
+        &dec,
+        "Mac",
+    )
+    .unwrap();
+    assert_eq!(
+        a.audio.unwrap().frame_us,
+        2_500,
+        "a fraction of a millisecond is no default 5"
+    );
     let a = parse_start(
         &json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2}}),
         &dec,

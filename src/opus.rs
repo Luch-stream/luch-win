@@ -194,6 +194,9 @@ impl crate::receiver::playout::Codec for Decoder {
     fn lead(&self) -> usize {
         self.lead
     }
+    fn delay(&self) -> usize {
+        self.pre_skip
+    }
 }
 
 #[cfg(test)]

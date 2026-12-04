@@ -41,6 +41,10 @@ pub struct MfEncoder {
     _manager: IMFDXGIDeviceManager,
 }
 
+/// eAVEncH264VProfile values for MF_MT_MPEG2_PROFILE.
+const H264_CONSTRAINED_BASELINE: u32 = 256;
+const H264_BASELINE: u32 = 66;
+
 /// MF_MT_FRAME_SIZE and MF_MT_FRAME_RATE pack two u32 into one u64, high first.
 fn pack(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
@@ -224,6 +228,14 @@ impl MfEncoder {
             let out = video(&subtype).map_err(at("output type"))?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)
                 .map_err(at("MF_MT_AVG_BITRATE"))?;
+            if s.baseline && s.codec == Codec::Avc {
+                // Constrained Baseline (eAVEncH264VProfile_ConstrainedBase); an older driver knows only Baseline
+                // (66), which without B-frames, FMO or ASO is the same stream.
+                let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_CONSTRAINED_BASELINE);
+                if mft.SetOutputType(0, &out, 0).is_err() {
+                    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_BASELINE);
+                }
+            }
             mft.SetOutputType(0, &out, 0).map_err(at("SetOutputType"))?;
             mft.SetInputType(0, &video(&MFVideoFormat_NV12).map_err(at("input type"))?, 0)
                 .map_err(at("SetInputType"))?;

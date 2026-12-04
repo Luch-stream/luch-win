@@ -1,0 +1,766 @@
+//! The list of TVs (one row per TV, its ways ranked) and Cast Streaming against the fake Chromecast: luchd's
+//! tv/tests.rs, without what Windows does not do (DLNA, links, D-Bus).
+
+use std::net::IpAddr;
+
+use serde_json::{json, Value};
+use tokio::time::{timeout, Duration};
+
+use super::{fake_cast::FakeCast, *};
+
+const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+fn cast_txt(port: u16) -> Device {
+    let txt = txt_map(&[
+        b"id=1c4f3a2b9d8e7f60a1b2c3d4e5f60718".to_vec(),
+        b"md=Chromecast".to_vec(),
+        b"fn=Living room TV".to_vec(),
+        b"ca=4101".to_vec(),
+    ]);
+    mdns::device("127.0.0.1", port, &txt).unwrap()
+}
+
+fn entry(kind: Kind, id: &str, address: &str) -> Entry {
+    Entry {
+        kind,
+        id: id.into(),
+        name: format!("TV {id}"),
+        model: String::new(),
+        address: address.into(),
+        port: 1,
+        can: kind.can().to_vec(),
+        screen: true,
+    }
+}
+
+#[test]
+fn one_row_per_tv_with_the_best_way_first() {
+    let groups = group([
+        entry(Kind::Cast, "cast:a", "192.168.1.40"),
+        entry(Kind::Luch, "luch-a", "192.168.1.40"),
+        // A speaker group at the TV's address is another Chromecast: its own row.
+        entry(Kind::Cast, "cast:group", "192.168.1.40"),
+        entry(Kind::Miracast, "miracast:b", "192.168.1.41"),
+    ]);
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    // Rows go Luch, then by the way mirroring takes: Cast before Miracast.
+    let firsts: Vec<&str> = groups.iter().map(|g| g.ways[0].id.as_str()).collect();
+    assert_eq!(firsts, ["luch-a", "cast:group", "miracast:b"]);
+    let kinds: Vec<Kind> = groups[0].ways.iter().map(|w| w.kind).collect();
+    assert_eq!(kinds, [Kind::Luch, Kind::Cast]);
+    assert_eq!(best_for(&groups[0], "mirror").unwrap().id, "luch-a");
+    // "Other ways…": a way named by its id takes it.
+    assert_eq!(
+        mirror_way(&groups[0], "cast:a", "mirror").unwrap().id,
+        "cast:a"
+    );
+    assert!(can(&groups[2]).contains(&"mirror"));
+    assert!(!can(&groups[2]).contains(&"audio"));
+}
+
+#[test]
+fn mirroring_takes_cast_then_miracast_then_airplay() {
+    // A Cast TV that is a MICE sink too: Cast Streaming mirrors; the MICE way stays to pick by hand.
+    let cast = group([
+        entry(Kind::Cast, "cast:c", "192.168.1.44"),
+        entry(Kind::Miracast, "miracast:c", "192.168.1.44"),
+    ]);
+    assert_eq!(cast.len(), 1);
+    assert_eq!(cast[0].ways[0].id, "cast:c");
+    assert_eq!(
+        mirror_way(&cast[0], "cast:c", "mirror").unwrap().id,
+        "cast:c"
+    );
+    assert_eq!(
+        mirror_way(&cast[0], "miracast:c", "mirror").unwrap().id,
+        "miracast:c"
+    );
+    // Miracast sends no sound alone: named for it, the best way that does takes it.
+    assert_eq!(
+        mirror_way(&cast[0], "miracast:c", "audio").unwrap().id,
+        "cast:c"
+    );
+    // An AirPlay 2 TV that is a Miracast sink too: Miracast shows the screen (AirPlay's lead is longer), AirPlay
+    // takes the sound alone.
+    let tv = group([
+        entry(Kind::AirPlay, "airplay:a", "192.168.1.50"),
+        entry(Kind::Miracast, "miracast:a", "192.168.1.50"),
+    ]);
+    assert_eq!(tv.len(), 1);
+    assert_eq!(
+        mirror_way(&tv[0], "airplay:a", "mirror").unwrap().id,
+        "miracast:a"
+    );
+    assert_eq!(
+        mirror_way(&tv[0], "airplay:a", "audio").unwrap().id,
+        "airplay:a"
+    );
+    // Every kind that mirrors is ranked; the order is the task's: Luch, Cast, Miracast, AirPlay.
+    let mirror = RANKING.iter().find(|(n, _)| *n == "mirror").unwrap().1;
+    assert_eq!(
+        mirror,
+        [Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay]
+    );
+    for k in [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Miracast] {
+        if k.can().contains(&"mirror") {
+            assert!(mirror.contains(&k), "{k:?}");
+        }
+    }
+    // A Luch receiver at the address takes everything.
+    let luch = group([
+        entry(Kind::AirPlay, "airplay:d", "192.168.1.52"),
+        entry(Kind::Cast, "cast:d", "192.168.1.52"),
+        entry(Kind::Luch, "luch-d", "192.168.1.52"),
+    ]);
+    for need in ["mirror", "audio"] {
+        assert_eq!(mirror_way(&luch[0], "luch-d", need).unwrap().id, "luch-d");
+    }
+    // The rows' order across TVs: Luch, Cast, Miracast, AirPlay, then speakers.
+    let speaker = Entry {
+        can: vec!["audio", "volume"],
+        screen: false,
+        ..entry(Kind::AirPlay, "airplay:s", "192.168.1.60")
+    };
+    let rows = group([
+        speaker,
+        entry(Kind::AirPlay, "airplay:e", "192.168.1.61"),
+        entry(Kind::Miracast, "miracast:f", "192.168.1.62"),
+        entry(Kind::Cast, "cast:g", "192.168.1.63"),
+        entry(Kind::Luch, "luch-h", "192.168.1.64"),
+    ]);
+    let ids: Vec<&str> = rows.iter().map(|g| g.ways[0].id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["luch-h", "cast:g", "miracast:f", "airplay:e", "airplay:s"]
+    );
+    assert_eq!(screen(&rows[4]), Some(false));
+    assert!(mirror_way(&rows[4], "airplay:s", "mirror").is_none());
+    assert_eq!(
+        mirror_way(&rows[4], "airplay:s", "audio").unwrap().id,
+        "airplay:s"
+    );
+}
+
+#[test]
+fn airplay_rows_say_what_they_do_and_speakers_have_no_screen() {
+    let txt = |model: &str, features: &str| {
+        txt_map(&[
+            b"deviceid=A2:8C:C9:00:40:60".to_vec(),
+            format!("model={model}").into_bytes(),
+            format!("features={features}").into_bytes(),
+        ])
+    };
+    let air = |name: &str, address: &str, model: &str, features: &str| {
+        airplay::from_airplay(name, address, 7000, &txt(model, features)).unwrap()
+    };
+    // An Apple TV: screen mirroring (7), the play queue (49), photos (1), transient pairing (48), sound (9).
+    let tv_bits = format!(
+        "{:#x},{:#x}",
+        1u32 << 0 | 1 << 1 | 1 << 7 | 1 << 9,
+        1u32 << (48 - 32) | 1 << (49 - 32)
+    );
+    let apple_tv = air("Living room TV", "192.168.1.50", "AppleTV14,1", &tv_bits);
+    let row = &group([Entry::from(&apple_tv)])[0];
+    assert_eq!(screen(row), None);
+    // Links are not played from Windows: mirroring, sound and volume only.
+    assert_eq!(can(row), ["mirror", "audio", "volume"]);
+    // A HomePod says it has video bits like any Apple device, but its model is a speaker's.
+    let homepod = air("Kitchen", "192.168.1.51", "AudioAccessory5,1", &tv_bits);
+    // A speaker of another maker: sound only by its features.
+    let speaker_bits = format!("{:#x},{:#x}", 1u32 << 9, 1u32 << (48 - 32));
+    let speaker = air("Bedroom speaker", "192.168.1.52", "Speaker1", &speaker_bits);
+    for d in [&homepod, &speaker] {
+        let row = &group([Entry::from(d)])[0];
+        assert_eq!(screen(row), Some(false), "{row:?}");
+        assert!(can(row).contains(&"audio"));
+        assert!(!can(row).contains(&"mirror"));
+    }
+}
+
+/// The tray's rows: a Luch receiver's row gets the other ways at its address; the rest are rows of their own, in the
+/// menu's order, each with its ways best first.
+#[test]
+fn the_trays_rows_put_each_way_with_its_tv() {
+    let dev = |kind: Kind, id: &str, at: &str| Device {
+        id: id.into(),
+        kind,
+        name: format!("TV {id}"),
+        model: String::new(),
+        address: at.parse().unwrap(),
+        port: 1,
+        local: None,
+        control: match kind {
+            Kind::Miracast => Control::Mice,
+            _ => Control::Cast,
+        },
+    };
+    let devices = [
+        dev(Kind::Miracast, "miracast:a", "192.168.1.40"),
+        dev(Kind::Cast, "cast:a", "192.168.1.40"),
+        dev(Kind::Miracast, "miracast:b", "192.168.1.41"),
+        dev(Kind::Cast, "cast:b", "192.168.1.41"),
+        dev(Kind::Miracast, "miracast:c", "192.168.1.42"),
+    ];
+    let (luch, others) = rows(&["192.168.1.40".parse().unwrap()], &devices);
+    let ids = |r: &Vec<Device>| r.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&luch[0]), ["cast:a", "miracast:a"]);
+    assert_eq!(others.len(), 2);
+    assert_eq!(ids(&others[0]), ["cast:b", "miracast:b"]);
+    assert_eq!(ids(&others[1]), ["miracast:c"]);
+}
+
+/// assets/transports/ways.json is what every app shows of a way: each way's `can` there holds what a row of that way
+/// does here (Windows does less than luchd: no links over Cast or AirPlay).
+#[test]
+fn the_shared_words_cover_what_each_way_does_here() {
+    let ways: Value = serde_json::from_str(include_str!("../../assets/ways/ways.json")).unwrap();
+    for k in [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Miracast] {
+        let shared = ways["ways"][k.way()]["can"].as_array().unwrap();
+        for c in k.can() {
+            assert!(shared.contains(&json!(c)), "{k:?} {c}");
+        }
+    }
+}
+
+mod cast_mirroring {
+    use std::{sync::Arc, time::Instant};
+
+    use crate::tvs::mime::{AV1, AVC, HEVC};
+    use tokio::sync::broadcast;
+
+    use super::*;
+    use crate::tvs::{
+        cast_stream::{self, aac, Want, AUDIO_APP, MIRRORING_APP},
+        fake_cast::{Got, Mirrored},
+        Cmd,
+    };
+
+    fn want(codecs: Vec<&'static str>, audio: bool) -> Want {
+        Want {
+            codecs,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            kbps: 20_000,
+            audio,
+            delay_ms: 100,
+        }
+    }
+
+    /// A frame's bytes: its number over and over, so a frame put together wrong or decrypted with the wrong id shows.
+    fn frame(n: u64, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (n as usize * 7 + i % 251) as u8).collect()
+    }
+
+    async fn event(rx: &mut broadcast::Receiver<Value>, want: impl Fn(&Value) -> bool) -> Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(v) if want(&v) => return v,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("the session ended: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("no such event in time")
+    }
+
+    /// Waits until the receiver has `n` frames of `ssrc`; returns them.
+    async fn frames(m: &Arc<std::sync::Mutex<Mirrored>>, video: bool, n: usize) -> Vec<Got> {
+        for _ in 0..500 {
+            let got = {
+                let m = m.lock().unwrap();
+                m.of(if video { m.video } else { m.audio })
+            };
+            if got.len() >= n {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{n} frames never came: {:?}", m.lock().unwrap().lose);
+    }
+
+    /// Sends video frames `range` (frame `key` an IDR, 6000 bytes; the others 3000) as a capture at 60 fps would:
+    /// 16.7 ms apart, in pts and in time, with three 5 ms frames of sound between two pictures when `sound`.
+    fn send_video(media: &cast_stream::Media, range: std::ops::Range<u64>, key: u64, sound: bool) {
+        let v = media.video.clone().unwrap();
+        for i in range {
+            let len = if i == key { 6000 } else { 3000 };
+            v.send_frame(
+                &frame(i, len),
+                i == key,
+                1_000_000 + i * 16_667,
+                Instant::now(),
+            );
+            for j in (3 * i..3 * i + 3).filter(|_| sound) {
+                let a = media.audio.as_ref().unwrap();
+                a.send_frame(
+                    &frame(100 + j, 160),
+                    false,
+                    1_000_000 + j * 5_000,
+                    Instant::now(),
+                );
+            }
+            std::thread::sleep(Duration::from_micros(16_667));
+        }
+    }
+
+    /// The whole session as a Chromecast sees it: the mirroring app launched as Chrome launches it, every codec we
+    /// encode offered and the one it takes used, its limits kept, the frames decrypted and whole, in order, with
+    /// their references and timestamps, Sender Reports answered (a round trip), and the app closed at the end.
+    #[tokio::test]
+    async fn a_chromecast_mirrors_in_the_codec_it_takes() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().constraints = json!({"video": {
+            "maxBitRate": 8_000_000, "maxDimensions": {"width": 1280, "height": 720}}});
+        let d = cast_txt(fake.port);
+        let mut s = cast_stream::start(&d, want(vec![AVC, HEVC, AV1], true))
+            .await
+            .unwrap();
+        assert_eq!(s.codec, Some(AVC));
+        assert_eq!((s.width, s.height, s.kbps), (1280, 720, 8000));
+        {
+            let t = fake.tv.lock().unwrap();
+            assert_eq!(t.app_id, MIRRORING_APP);
+            assert_eq!(t.launched["supportedAppTypes"], json!(["WEB"]));
+            let offered: Vec<&str> = t.offer["offer"]["supportedStreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["codecName"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                offered,
+                ["h264", "hevc", "av1", "opus", "aac"],
+                "Opus before AAC"
+            );
+            assert_eq!(t.offer["offer"]["supportedStreams"][0]["targetDelay"], 100);
+        }
+        // The control channel as mirror::run drives it.
+        s.cmd
+            .send(Cmd::Send(
+                json!({"t": "start", "mode": "mirror", "audio": {"codec": "audio/opus"}}),
+            ))
+            .await
+            .unwrap();
+        event(&mut s.events, |v| v["t"] == "ready").await;
+        let m = fake.mirrored().unwrap();
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..30, 0, true))
+            .await
+            .unwrap();
+        let video = frames(&m, true, 30).await;
+        let ids: Vec<i64> = video.iter().map(|f| f.id).collect();
+        assert_eq!(ids, (0..30).collect::<Vec<_>>());
+        for (i, f) in video.iter().enumerate() {
+            assert_eq!(f.key, i == 0, "frame {i}");
+            assert_eq!(f.referenced, if i == 0 { 0 } else { i as u8 - 1 });
+            assert_eq!(
+                f.data,
+                frame(i as u64, if i == 0 { 6000 } else { 3000 }),
+                "frame {i}"
+            );
+            if i > 0 {
+                // 16.667 ms on the 90 kHz clock (the pts are whole µs: a tick either way).
+                let d = f.rtp_timestamp.wrapping_sub(video[i - 1].rtp_timestamp);
+                assert!((1499..=1501).contains(&d), "{d}");
+            }
+        }
+        let sound = frames(&m, false, 90).await;
+        assert!(
+            sound.iter().all(|f| f.key),
+            "every sound frame stands alone"
+        );
+        assert_eq!(sound[89].data, frame(189, 160));
+        assert_eq!(
+            sound[1].rtp_timestamp.wrapping_sub(sound[0].rtp_timestamp),
+            240
+        );
+        {
+            let m = m.lock().unwrap();
+            assert!(
+                m.reports.iter().any(|(ssrc, _)| *ssrc == m.video),
+                "Sender Reports"
+            );
+        }
+        // The TV's feedback comes on its own time (at once for a frame completed, else every 30 ms): a stats line
+        // taken as the 30th frame goes out may still count the last ones in flight. Everything is ACKed within the
+        // next few lines; up to 5 s is waited for one that says so.
+        let mut stats = event(&mut s.events, |v| {
+            v["t"] == "stats" && v["video"]["frames"] == 30
+        })
+        .await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stats["video"]["in_flight"] != 0 && tokio::time::Instant::now() < until {
+            if let Ok(Ok(v)) = timeout(Duration::from_millis(500), s.events.recv()).await {
+                if v["t"] == "stats" {
+                    stats = v;
+                }
+            }
+        }
+        assert_eq!(stats["way"], "cast-stream");
+        assert_eq!(stats["delay_ms"], 100);
+        assert_eq!(stats["receiver_delay_ms"], 100);
+        assert!(
+            stats["rtt_ms"].as_f64().is_some(),
+            "a round trip from the reports: {stats}"
+        );
+        assert_eq!(stats["video"]["in_flight"], 0, "everything ACKed: {stats}");
+        assert_eq!(stats["retransmits"], 0);
+
+        s.cmd.send(Cmd::Send(json!({"t": "stop"}))).await.unwrap();
+        for _ in 0..100 {
+            if fake.tv.lock().unwrap().app.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let t = fake.tv.lock().unwrap();
+        assert!(
+            t.app.is_none() && t.log.iter().any(|l| l == "receiver STOP"),
+            "{:?}",
+            t.log
+        );
+    }
+
+    /// Packets the TV lost come again when it NACKs them, a frame lost whole too, and the newest frame lost whole
+    /// (the TV cannot know of it) comes again by itself, as a kickstart.
+    #[tokio::test]
+    async fn lost_packets_come_again() {
+        let fake = FakeCast::start(600.0).await;
+        let s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        // Frame 0 (6000 bytes) is 5 packets, the others 3.
+        let lose = vec![
+            (0, 1),
+            (0, 4),
+            (2, 0),
+            (4, 0),
+            (4, 1),
+            (4, 2),
+            (9, 0),
+            (9, 1),
+            (9, 2),
+        ];
+        m.lock().unwrap().lose = lose.clone();
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..10, 0, false))
+            .await
+            .unwrap();
+        let video = frames(&m, true, 10).await;
+        let mut ids: Vec<i64> = video.iter().map(|f| f.id).collect();
+        ids.sort();
+        assert_eq!(ids, (0..10).collect::<Vec<_>>());
+        for f in &video {
+            assert_eq!(
+                f.data,
+                frame(f.id as u64, if f.id == 0 { 6000 } else { 3000 }),
+                "frame {}",
+                f.id
+            );
+        }
+        let mut again = m.lock().unwrap().came_again.clone();
+        again.sort();
+        again.dedup();
+        assert_eq!(again, lose);
+        let st = s.media.video.as_ref().unwrap().stats();
+        assert!(st["retransmits"].as_u64().unwrap() >= 6, "{st}");
+        assert!(st["kickstarts"].as_u64().unwrap() >= 1, "{st}");
+    }
+
+    /// A PLI asks the encoder for a key frame; a new playout delay goes with the next frame, and the TV's feedback
+    /// says it plays at it.
+    #[tokio::test]
+    async fn a_lost_picture_asks_for_a_key_frame_and_the_delay_changes_live() {
+        let fake = FakeCast::start(600.0).await;
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        let v = s.media.video.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..3u64 {
+                v.send_frame(&frame(i, 3000), i == 0, i * 16_667, Instant::now());
+            }
+        })
+        .await
+        .unwrap();
+        frames(&m, true, 3).await;
+        m.lock().unwrap().picture_lost = true;
+        event(&mut s.events, |v| v["t"] == "keyframe").await;
+        s.media.set_delay(60);
+        let v = s.media.video.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            v.send_frame(&frame(3, 3000), true, 3 * 16_667, Instant::now());
+            v.send_frame(&frame(4, 3000), false, 4 * 16_667, Instant::now());
+        })
+        .await
+        .unwrap();
+        let got = frames(&m, true, 5).await;
+        assert_eq!(got[3].new_delay_ms, 60);
+        assert_eq!(got[4].new_delay_ms, 0, "said once");
+        let stats = event(&mut s.events, |v| {
+            v["t"] == "stats" && v["receiver_delay_ms"] == 60
+        })
+        .await;
+        assert_eq!(stats["delay_ms"], 60);
+    }
+
+    /// With nothing heard back, frames pile up in flight until the playout delay could not be kept: then they are
+    /// dropped and a key frame is asked for, deltas wait for it, and the frame ids the TV sees have no gap.
+    #[tokio::test]
+    async fn too_much_in_flight_waits_for_a_key_frame() {
+        let fake = FakeCast::start(600.0).await;
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        m.lock().unwrap().mute = true;
+        let v = s.media.video.clone().unwrap();
+        let v2 = v.clone();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..20u64 {
+                v2.send_frame(&frame(i, 3000), i == 0, i * 16_667, Instant::now());
+            }
+        })
+        .await
+        .unwrap();
+        event(&mut s.events, |v| v["t"] == "keyframe").await;
+        assert!(
+            v.stats()["dropped"].as_u64().unwrap() >= 10,
+            "{}",
+            v.stats()
+        );
+        m.lock().unwrap().mute = false;
+        // The TV's feedback frees the window; the key frame the encoder makes is the next frame id.
+        frames(&m, true, 5).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::task::spawn_blocking(move || {
+            v.send_frame(&frame(20, 3000), false, 20 * 16_667, Instant::now());
+            v.send_frame(&frame(21, 6000), true, 21 * 16_667, Instant::now());
+            v.send_frame(&frame(22, 3000), false, 22 * 16_667, Instant::now());
+        })
+        .await
+        .unwrap();
+        let got = frames(&m, true, 7).await;
+        let ids: Vec<i64> = got.iter().map(|f| f.id).collect();
+        assert_eq!(ids, (0..7).collect::<Vec<_>>());
+        assert!(
+            got[5].key && got[5].data == frame(21, 6000),
+            "{:?}",
+            got[5].key
+        );
+        assert_eq!(got[6].data, frame(22, 3000));
+    }
+
+    /// A TV that takes no sound offered mirrors without it: the start's sound is refused as a Luch receiver refuses
+    /// it.
+    #[tokio::test]
+    async fn a_tv_without_opus_mirrors_silent() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().takes = vec!["h264"];
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], true))
+            .await
+            .unwrap();
+        assert!(s.media.audio.is_none());
+        s.cmd
+            .send(Cmd::Send(
+                json!({"t": "start", "audio": {"codec": "audio/opus"}}),
+            ))
+            .await
+            .unwrap();
+        let e = event(&mut s.events, |v| v["t"] == "error").await;
+        assert_eq!(
+            (e["code"].as_str(), e["detail"].as_str()),
+            (Some("codec"), Some("audio/opus"))
+        );
+        s.cmd.send(Cmd::Send(json!({"t": "start"}))).await.unwrap();
+        event(&mut s.events, |v| v["t"] == "ready").await;
+    }
+
+    /// A TV that takes AAC and no Opus gets AAC-LC: the capture's 5 ms PCM frames come out as ADTS frames of 1024
+    /// samples, each whole, decrypted, 1024 apart on the 48 kHz clock; and the start's sound is taken.
+    #[tokio::test]
+    async fn a_tv_without_opus_gets_aac() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().takes = vec!["h264", "aac"];
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], true))
+            .await
+            .unwrap();
+        assert_eq!(s.media.sound, Some(aac::MIME));
+        {
+            let t = fake.tv.lock().unwrap();
+            let aac = &t.offer["offer"]["supportedStreams"][2];
+            assert_eq!(
+                (aac["codecName"].as_str(), aac["rtpPayloadType"].as_u64()),
+                (Some("aac"), Some(127))
+            );
+            assert_eq!(
+                (aac["sampleRate"].as_u64(), aac["channels"].as_u64()),
+                (Some(48_000), Some(2))
+            );
+        }
+        s.cmd
+            .send(Cmd::Send(
+                json!({"t": "start", "audio": {"codec": "audio/pcm"}}),
+            ))
+            .await
+            .unwrap();
+        event(&mut s.events, |v| v["t"] == "ready").await;
+        let a = s.media.audio.clone().unwrap();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..200u64 {
+                let pcm: Vec<u8> = (0..240u64)
+                    .flat_map(|n| {
+                        let x =
+                            ((i * 240 + n) as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin();
+                        let v = ((x * 8000.0) as i16).to_le_bytes();
+                        [v, v].concat()
+                    })
+                    .collect();
+                a.send_frame(&pcm, false, 1_000_000 + i * 5000, Instant::now());
+                // As a capture hands them out: the fake codec takes no time, and 200 frames at once would leave
+                // all their AAC frames in one burst the fake TV's socket drops some of.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+        .await
+        .unwrap();
+        let m = fake.mirrored().unwrap();
+        let got = frames(&m, false, 44).await;
+        for f in &got {
+            assert!(f.key);
+            assert_eq!(&f.data[..2], &[0xff, 0xf1], "ADTS, MPEG-4, no CRC");
+            assert_eq!(f.data[2], 0x4c, "AAC-LC, 48 kHz, stereo");
+            let len = ((f.data[3] as usize & 3) << 11)
+                | (f.data[4] as usize) << 3
+                | (f.data[5] as usize >> 5);
+            assert_eq!(len, f.data.len(), "frame {}", f.id);
+        }
+        for w in got.windows(2) {
+            assert_eq!(w[1].rtp_timestamp.wrapping_sub(w[0].rtp_timestamp), 1024);
+        }
+    }
+
+    /// Every socket to the TV leaves from our address on its network, as every other socket of this program to a
+    /// receiver does (a full-tunnel VPN must not carry it): the CASTV2 connection and the media's UDP, here loopback.
+    #[tokio::test]
+    async fn the_sockets_are_bound_to_the_tvs_network() {
+        let fake = FakeCast::start(600.0).await;
+        let d = cast_txt(fake.port);
+        assert_eq!(local_of(&d), Some(LOOPBACK));
+        let found = Device {
+            local: Some("192.168.1.20".parse().unwrap()),
+            ..d.clone()
+        };
+        assert_eq!(
+            local_of(&found),
+            Some("192.168.1.20".parse().unwrap()),
+            "where it was found"
+        );
+
+        let tls = crate::tvs::castv2::connect_tls(&d).await.unwrap();
+        assert_eq!(tls.get_ref().0.local_addr().unwrap().ip(), LOOPBACK);
+
+        let s = cast_stream::start(&d, want(vec![AVC], true)).await.unwrap();
+        let v = s.media.video.clone().unwrap();
+        assert_eq!(v.socket().local_addr().unwrap().ip(), LOOPBACK);
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..3, 0, false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        frames(&m, true, 3).await;
+        assert_eq!(m.lock().unwrap().from.unwrap().ip(), LOOPBACK);
+    }
+
+    /// A TV found at an IPv6 address mirrors over IPv6: the connection, the offer and the media in its family.
+    #[tokio::test]
+    async fn a_tv_at_an_ipv6_address_mirrors() {
+        let six: IpAddr = std::net::Ipv6Addr::LOCALHOST.into();
+        let fake = FakeCast::start_on(six, 600.0).await;
+        let txt = crate::tvs::txt_map(&[
+            b"id=6f".to_vec(),
+            b"fn=Living room TV".to_vec(),
+            b"ca=4101".to_vec(),
+        ]);
+        let d = mdns::device("::1", fake.port, &txt).unwrap();
+        let s = cast_stream::start(&d, want(vec![AVC], true)).await.unwrap();
+        assert_eq!(fake.tv.lock().unwrap().peers[0].ip(), six);
+        let v = s.media.video.clone().unwrap();
+        assert_eq!(v.socket().local_addr().unwrap().ip(), six);
+        let media = s.media.clone();
+        tokio::task::spawn_blocking(move || send_video(&media, 0..5, 0, false))
+            .await
+            .unwrap();
+        let m = fake.mirrored().unwrap();
+        let got = frames(&m, true, 5).await;
+        assert_eq!(got[4].data, frame(4, 3000));
+        assert_eq!(m.lock().unwrap().from.unwrap().ip(), six);
+    }
+
+    /// Sound only launches the audio mirroring app and offers Opus alone; a TV that takes nothing offered says no,
+    /// and its app is closed again.
+    #[tokio::test]
+    async fn sound_only_and_a_refusal() {
+        let fake = FakeCast::start(600.0).await;
+        let s = cast_stream::start(&cast_txt(fake.port), want(vec![], true))
+            .await
+            .unwrap();
+        assert_eq!(s.codec, None);
+        assert!(s.media.video.is_none() && s.media.audio.is_some());
+        {
+            let t = fake.tv.lock().unwrap();
+            assert_eq!(t.app_id, AUDIO_APP);
+            let offered: Vec<&str> = t.offer["offer"]["supportedStreams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["codecName"].as_str().unwrap())
+                .collect();
+            assert_eq!(offered, ["opus", "aac"], "the sound alone");
+        }
+        drop(s);
+        fake.tv.lock().unwrap().takes = vec!["vp8"];
+        let e = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], true))
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("no supported streams"), "{e}");
+        assert!(fake.tv.lock().unwrap().app.is_none(), "closed again");
+    }
+
+    /// The TV's volume goes through the session; the mirroring app closed on the TV (or taken by another phone)
+    /// stops the mirror and ends the session.
+    #[tokio::test]
+    async fn volume_and_the_end_on_the_tv() {
+        let fake = FakeCast::start(600.0).await;
+        let mut s = cast_stream::start(&cast_txt(fake.port), want(vec![AVC], false))
+            .await
+            .unwrap();
+        let v = s
+            .session
+            .ask(Ask::Volume(json!({"t": "volume", "level": 40})))
+            .await
+            .unwrap();
+        assert_eq!(v["level"], 40);
+        assert!(s
+            .session
+            .ask(Ask::Cmd(json!({"do": "pause"})))
+            .await
+            .is_err());
+        fake.take_over();
+        let stop = event(&mut s.events, |v| v["t"] == "stop").await;
+        assert_eq!(stop["reason"], "screen_closed");
+        for _ in 0..100 {
+            if s.session.ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the session did not end");
+    }
+}

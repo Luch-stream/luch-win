@@ -44,6 +44,7 @@ pub mod shell;
 pub mod sound_format;
 pub mod speakers;
 pub mod sync;
+pub mod tvs;
 pub mod tx;
 pub mod update;
 pub mod wake;

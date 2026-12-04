@@ -2,8 +2,8 @@
 //! an icon, a name and one line on what it is and why to pick it, the same words and pictures as the GNOME extension,
 //! the Mac and the phone (luch-linux `assets/transports/`, copied to `assets/ways/`).
 //!
-//! This PC reaches Luch receivers and browsers on the web receiver; the rest is here so that a row of any kind reads
-//! the same once Windows reaches more.
+//! This PC reaches Luch receivers, browsers on the web receiver, and TVs over Google Cast, AirPlay and Miracast on the
+//! network (tvs/); DLNA is here so that a row of any kind reads the same.
 
 use std::sync::OnceLock;
 

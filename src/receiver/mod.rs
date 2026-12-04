@@ -110,7 +110,8 @@ pub struct AudioFormat {
     pub pcm: bool,
     pub rate: u32,
     pub channels: u16,
-    pub frame_ms: u32,
+    /// A packet's length, µs: `frame_ms` (2.5 to 60; 5 when left out).
+    pub frame_us: u32,
 }
 
 /// The platform's half: what the welcome says this PC can do, the questions, the picture and the sound.
@@ -141,7 +142,7 @@ pub fn parse_start(v: &Value, decoders: &[String], from: &str) -> Result<Start, 
             pcm: a["codec"] == crate::sound_format::PCM,
             rate: a["rate"].as_u64().unwrap_or(48_000) as u32,
             channels: a["channels"].as_u64().unwrap_or(2) as u16,
-            frame_ms: a["frame_ms"].as_u64().unwrap_or(5) as u32,
+            frame_us: (a["frame_ms"].as_f64().unwrap_or(5.0) * 1000.0).round() as u32,
         });
     if let Some(a) = audio {
         let codec = v["audio"]["codec"]
@@ -944,7 +945,10 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
             media(key.and_then(|k| Seal::new(&k))),
         );
         threads.push(std::thread::spawn(move || match host.audio(&start) {
-            Ok(mut out) => media::audio(&sock, &m, &mut *out),
+            Ok(mut out) => {
+                media::audio_backlog(&sock, &m, &mut *out);
+                media::audio(&sock, &m, &mut *out)
+            }
             Err(e) => eprintln!("[luch-win] no sound: {e}"),
         }));
     }
