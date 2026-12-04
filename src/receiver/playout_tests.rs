@@ -276,25 +276,45 @@ struct Net {
     /// From `.0` µs for `.1` µs nothing gets through; with `.2` what was sent comes at once after, else it is lost
     /// (a sender that stopped sending).
     outage: Option<(f64, f64, bool)>,
+    /// Frame `.0` this many µs (`.1`) longer on the way.
+    late: Option<(usize, f64)>,
     /// Up to this much more on the way, uniform (µs).
     jitter_us: f64,
-    /// A Wi-Fi link that stalls, as a Mac's did: until `.0` µs, every 5 to 20 s nothing gets through for 80 to 250 ms
-    /// (seeded with `.1`), and what was held back comes at the stall's end, in order, 50 µs apart (`wifi_stalls`).
+    /// A Mac's Wi-Fi as real runs showed it, for `.0` s (seeded with `.1`): nothing through for 40 to 80 ms every
+    /// 0.3 to 1.2 s, for 150 to 250 ms every 10 to 20 s, what was held back coming at the stall's end in a burst, 50 µs
+    /// apart (`wifi`). The same stalls as luch-recv's tests for the same seed.
     wifi: Option<(f64, u64)>,
 }
 
-/// `Net::wifi`'s stalls: (from, to), µs from the start.
-fn wifi_stalls((until, seed): (f64, u64)) -> Vec<(f64, f64)> {
-    let mut v = Vec::new();
-    let mut rng = Rng(seed | 1);
-    let mut t = 0.0;
-    loop {
-        t += 5e6 + 15e6 * rng.next();
-        if t >= until {
-            return v;
-        }
-        v.push((t, t + 80e3 + 170e3 * rng.next()));
+/// luch-recv's test generator (xorshift), for the same Wi-Fi stalls as its tests.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
     }
+}
+
+/// `Net::wifi`'s stalls: (from, to), µs from the start.
+fn wifi((secs, seed): (f64, u64)) -> Vec<(f64, f64)> {
+    let mut v = Vec::new();
+    let mut rng = Xorshift(seed);
+    let (mut t, mut long) = (0.0, 10e6 * rng.next());
+    while t < secs * 1e6 {
+        let len = if t >= long {
+            long = t + 10e6 + 10e6 * rng.next();
+            150e3 + 100e3 * rng.next()
+        } else {
+            40e3 + 40e3 * rng.next()
+        };
+        v.push((t, t + len));
+        t += len + 300e3 + 900e3 * rng.next();
+    }
+    v.retain(|s| s.0 > 0.0);
+    v
 }
 
 const CLEAN: Net = Net {
@@ -303,6 +323,7 @@ const CLEAN: Net = Net {
     loss: 0.0,
     stalls: None,
     outage: None,
+    late: None,
     jitter_us: 0.0,
     wifi: None,
 };
@@ -349,11 +370,10 @@ struct Outcome {
     stalled_at: Vec<f64>,
     /// What the card played, interleaved stereo.
     out: Vec<f32>,
-    /// When the playout ran dry (an underrun) or started or skipped (a resync), s.
-    dry_at: Vec<f64>,
-    resync_at: Vec<f64>,
-    /// The lag allowed over the best (the network's share of the delay), ms, every 10 ms: (s, ms).
+    /// The lag allowed over the floor (the network's share of the delay), ms, every 10 ms: (s, ms).
     allowance: Vec<(f64, f64)>,
+    /// How far behind its arrival the sound was heard (the playout's `audio_ms`), each time the card asked, ms.
+    heard: Vec<f32>,
 }
 
 struct Codecs;
@@ -433,8 +453,8 @@ fn simulate(r: Run) -> Outcome {
     let mut pcm = vec![0f32; r.frame * 2];
     let mut buf = [0u8; 1500];
     let mut raw = Vec::new();
-    let wifi = r.net.wifi.map(wifi_stalls).unwrap_or_default();
-    let mut held_in: Option<(f64, u32)> = None;
+    let wifi = r.net.wifi.map(wifi).unwrap_or_default();
+    let mut burst = 0u32;
     for k in 0..frames {
         for i in 0..r.frame {
             let t = (k * r.frame + i) as f64 / snd_rate;
@@ -488,16 +508,21 @@ fn simulate(r: Run) -> Outcome {
         if r.net.jitter_us > 0.0 {
             at += rng.next() * r.net.jitter_us;
         }
-        if let Some(&(from, to)) = wifi
+        // Held back by a stall that the packet's way crosses: out at its end, behind those before it (as luch-recv's
+        // tests hold them).
+        if let Some(&(_, to)) = wifi
             .iter()
-            .find(|&&(from, to)| at - start_us > from && at - start_us < to)
+            .find(|&&(from, to)| at - start_us > from && sent - start_us < to)
         {
-            // Held back: out at the stall's end, behind those before it.
-            held_in = match held_in {
-                Some((f, n)) if f == from => Some((f, n + 1)),
-                _ => Some((from, 0)),
-            };
-            at = start_us + to + 50.0 * held_in.unwrap().1 as f64;
+            if at - start_us < to {
+                burst += 1;
+            }
+            at = at.max(start_us + to + r.net.base_us + 50.0 * burst as f64);
+        } else {
+            burst = 0;
+        }
+        if r.net.late.is_some_and(|l| l.0 == k) {
+            at += r.net.late.unwrap().1;
         }
         if let Some((from, len, delivered)) = r.net.outage {
             let t = at - start_us;
@@ -529,10 +554,12 @@ fn simulate(r: Run) -> Outcome {
         .collect();
     let head = enc.as_ref().map(|e| e.head());
 
+    let tuning = TUNING.with(|c| c.get());
     let mut play = Playout::new(
         Codecs::decoder(r.kind),
         (r.frame as u64 * 1_000_000 / RATE as u64) as u32,
-    );
+    )
+    .with_tuning(tuning.0, tuning.1, tuning.2);
     let mut old = Old {
         codec: Codecs::decoder(r.kind),
         last: None,
@@ -563,8 +590,8 @@ fn simulate(r: Run) -> Outcome {
     let mut stats = Stats::default();
     let mut w = vec![0f32; 4 * p + 288];
     let mut last_stats = tick;
-    let (mut dry_at, mut resync_at, mut allowance) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut runs, mut resyncs) = (0, 0);
+    let mut allowance = Vec::new();
+    let mut heard = Vec::new();
     while tick < end {
         while next < packets.len() && packets[next].0 <= tick {
             let (at, seq, pts, ref data, ref copies) = packets[next];
@@ -632,16 +659,8 @@ fn simulate(r: Run) -> Outcome {
             );
             card.extend(&w[..n * 2]);
             let t = (tick - start_us) / 1e6;
-            if play.stats.underruns > runs {
-                runs = play.stats.underruns;
-                dry_at.push(t);
-            }
-            if play.stats.resyncs > resyncs {
-                resyncs = play.stats.resyncs;
-                resync_at.push(t);
-            }
             if allowance.last().is_none_or(|&(l, _)| t - l >= 0.01) {
-                allowance.push((t, (play.lag - play.best()) / 1000.0));
+                allowance.push((t, play.allow.unwrap_or(0.0) / 1000.0));
             }
         }
         if tick - last_stats >= 1e6 {
@@ -656,6 +675,7 @@ fn simulate(r: Run) -> Outcome {
             if let Some((t0, s0)) = slip_from {
                 rate_end = (slip - s0) / ((tick - t0) / 1e6 * RATE as f64) * 1e6;
             }
+            heard.extend_from_slice(&play.heard);
             let s = play.take_stats();
             stats.audio_ms_p99 = stats.audio_ms_p99.max(s.audio_ms_p99);
             stats = Stats {
@@ -691,9 +711,8 @@ fn simulate(r: Run) -> Outcome {
         rate_end,
         stalled_at,
         out,
-        dry_at,
-        resync_at,
         allowance,
+        heard,
     }
 }
 
@@ -721,6 +740,7 @@ const NETEM: Net = Net {
     loss: 0.01,
     stalls: None,
     outage: None,
+    late: None,
     jitter_us: 0.0,
     wifi: None,
 };
@@ -820,12 +840,12 @@ fn a_cut_is_a_click_and_a_fade_is_a_soft_gap() {
 // ---------- the playout ----------
 
 /// Nothing lost, nothing late: no click, and the sound close behind. Capture to ear is the sender's 5 ms frame and
-/// up to 10 ms waiting for its card's period, the network's 2 ms, the lags' spread (two frames a period: 5 ms, 10
-/// for the first minute), a card period decoded at once, the margin, and a period and a half in the card: 39 ms on
-/// IAudioClient's 10 ms period, 23 on IAudioClient3's 128 frames (the old way: 30, clicking at any jitter).
+/// up to 10 ms waiting for its card's period, the network's 2 ms, the lags' spread (two frames a period: 5 ms), a
+/// card period decoded at once, the splice's 2 ms look ahead, the margin, and a period and a half in the card: 42 ms
+/// on IAudioClient's 10 ms period, 26 on IAudioClient3's 128 frames (the old way: 30, clicking at any jitter).
 #[test]
 fn a_clean_network_plays_a_clean_tone_close_behind() {
-    for (period, most) in [(480, 40.0), (128, 24.0)] {
+    for (period, most) in [(480, 43.0), (128, 27.0)] {
         let mut r = run(Kind::Clock, 90.0);
         r.period = period;
         let o = simulate(r);
@@ -868,20 +888,30 @@ fn clocks_200_ppm_apart_either_way_are_followed_without_a_click() {
             ),
             (0, 0, 0)
         );
-        // The rate settles on the difference (positive: played faster), and the samples taken out over the run
-        // are that much, give or take the delay's own change (its first minute's spread let go: 5 ms).
+        // The rate follows the difference (positive: played faster): the samples taken out over the run are that
+        // much, give or take the delay's own change and what stretches put in. The delay follows the floor, which the
+        // sender's 10 ms sends move: as its clock slides against them, the lags drift by up to 5 ms and jump back,
+        // every 25 s at 200 ppm. Jumping down, the floor follows at once and the rate takes up the 5 ms; up (the
+        // sender slow), a pair comes 5 ms later than the floor says, waited for with a stretch, and half a second
+        // later the floor goes up. (The lags' hold took that up before December 2026: the rate over the last 30 s
+        // was the difference to 20 ppm, and the delay never more than 60 ms.)
         let want = snd - card;
-        assert!((o.rate_end - want).abs() < 20.0, "{} vs {want}", o.rate_end);
         let slipped = o.stats.dropped as f64 - o.stats.repeated as f64;
         let want = want * 1e-6 * RATE as f64 * 120.0;
-        assert!((slipped - want).abs() < 300.0, "{slipped} vs {want}");
-        assert!(o.delay_max < 60.0, "{}", o.delay_max);
+        let stretched = o.stats.stretched as f64 * MAX_LAG as f64;
+        assert!(
+            slipped > want - 300.0 && slipped < want + 300.0 + stretched,
+            "{slipped} vs {want}"
+        );
+        assert!(o.delay_max < 75.0, "{}", o.delay_max);
     }
 }
 
 /// Following a drift moves the phase by a slow rate change, never a step: the Linux playout's single dropped or
 /// repeated sample was a 0.13 rad step (0.026 rad a ms once spread over 5 ms, 0.007 over 20 ms); the resampler at
-/// most 0.1 % fast or slow moves a 997 Hz tone 0.006 rad a ms, and that only as the rate changes.
+/// most 0.1 % fast or slow moves a 997 Hz tone 0.006 rad a ms, and that only as the rate changes: up to 0.0125 when it
+/// swings across its range, as when the floor falls back by the sender's 5 ms (0.0073 seen; 0.007 was the bound
+/// while the lags were held).
 #[test]
 fn a_drift_is_followed_without_a_phase_step() {
     for (snd, card) in [(200.0, 0.0), (-200.0, 0.0), (0.0, 200.0)] {
@@ -893,7 +923,7 @@ fn a_drift_is_followed_without_a_phase_step() {
             "drift {snd}/{card} ppm: largest phase step {:.4} rad",
             o.max_step
         );
-        assert!(o.max_step < 0.007, "{snd}/{card} ppm: {} rad", o.max_step);
+        assert!(o.max_step < 0.01, "{snd}/{card} ppm: {} rad", o.max_step);
         assert!(o.stats.dropped + o.stats.repeated > 400, "{:?}", o.stats);
     }
 }
@@ -938,9 +968,9 @@ fn losses_close_together_are_concealed_without_a_click() {
 }
 
 /// Heavy loss, with and without jitter: a lost packet with nothing after it here yet (the last of the sender's 10 ms
-/// pair) is a loss, not a stall. Never a stall; with copies, as senders send them while losses come, never a click
-/// past the start either. (Opus without copies clicks a few times a minute here: after two or three losses close
-/// together the decoder comes back off from the encoder; PCM does not.)
+/// pair) is waited for, the sound stretched, and concealed when the packets after it come. Never a stall, never a
+/// step off the tone's course, never a gap; with copies, as senders send them while losses come, not even a move of
+/// the tone's phase past the start. (Before December 2026 such a loss was concealed in its place at once.)
 #[test]
 fn heavy_loss_never_stalls() {
     for kind in [Kind::Opus, Kind::Pcm] {
@@ -967,13 +997,22 @@ fn heavy_loss_never_stalls() {
                     jitter.is_some()
                 );
                 report(&name, &o);
+                let (clicks, gaps) = steps_and_gaps(&left(&o.out));
                 assert_eq!(
                     (o.stats.underruns, o.card_underruns),
                     (0, 0),
                     "{name}: {:?}",
                     o.stats
                 );
-                if red || kind == Kind::Pcm {
+                // No step off the tone's course, no gap. A wait for a packet that was lost (a stretch, then the loss
+                // concealed after all) moves the tone's phase, over the splice's 2 ms: by up to 0.12 rad, which the
+                // 1 ms blocks' 0.05 rad takes for a click, and which is no step.
+                assert!(
+                    clicks.is_empty() && gaps.is_empty() && o.max_step < 0.15,
+                    "{name}: {clicks:?} {gaps:?} {}",
+                    o.max_step
+                );
+                if red {
                     assert!(o.clicks.iter().all(|&c| c < 1000), "{name}: {:?}", o.clicks);
                 }
             }
@@ -983,7 +1022,9 @@ fn heavy_loss_never_stalls() {
 
 /// netem's `delay 5ms 10ms distribution pareto loss 1%` with the sender 200 ppm fast: packets reordered, late and
 /// lost. A lost packet is concealed (a click on a pure tone, more often than not), a late one too, once; nothing
-/// else clicks, the card never runs dry, and the delay stays within the worst lag and the rest.
+/// else clicks, the card never runs dry, and the delay stays within the network's 30 ms cap and the rest. Past the
+/// cap is Pareto's tail: 1 to 2.5 % of the packets come later (as luch-recv's tests find), concealed. While late
+/// packets were held for a minute (until December 2026), a few dozen in 24 000 were.
 #[test]
 fn netem_jitter_loss_and_reordering() {
     for kind in [Kind::Opus, Kind::Pcm, Kind::Clock] {
@@ -1003,9 +1044,9 @@ fn netem_jitter_loss_and_reordering() {
             o.stats.plc
         );
         // Late or stalled: one packet in 500 at most (24 000 sent).
-        assert!(o.stats.late + o.stats.underruns <= 48, "{:?}", o.stats);
+        assert!(o.stats.late + o.stats.underruns <= 720, "{:?}", o.stats);
         if kind == Kind::Clock {
-            assert!(o.delay_max < 105.0, "{}", o.delay_max);
+            assert!(o.delay_max < 120.0, "{}", o.delay_max);
         }
     }
     // Without the loss, nothing but the few late ones (and what makes up for them) is concealed.
@@ -1020,7 +1061,7 @@ fn netem_jitter_loss_and_reordering() {
         o.clicks.len(),
         o.stats.plc
     );
-    assert!(o.stats.late + o.stats.underruns <= 48, "{:?}", o.stats);
+    assert!(o.stats.late + o.stats.underruns <= 720, "{:?}", o.stats);
 }
 
 /// The same network with copies of n−2 and n−4 in each packet: nearly every lost frame is played from a copy, so
@@ -1067,7 +1108,7 @@ fn netem_with_copies_repairs_the_lost_frames() {
 
 /// Opus of 5, 10, 20 and 40 ms (a Mac sends 20 ms; luch-recv and the web receiver once took every packet for 5 ms):
 /// each packet plays whole, at its own length. A clean network: not a click, nothing concealed. Netem's jitter
-/// without loss: a few late packets concealed (fewer than with 5 ms), the card never dry; a concealment of 20 ms or
+/// without loss: the late packets past the 30 ms cap concealed (under 3 %), the card never dry; a concealment of 20 ms or
 /// more of Opus is heard (libopus takes that long to come back after a gap). With 1 % lost, copies (n−1 and n−2 for
 /// 10 ms, n−1 for longer) take the place of most of what would be concealed.
 #[test]
@@ -1092,7 +1133,13 @@ fn opus_of_longer_frames_plays_each_packet_whole() {
         let jitter = simulate(r);
         report(&format!("{ms} ms opus, netem without loss"), &jitter);
         assert_eq!(jitter.card_underruns, 0, "{ms} ms");
-        assert!(jitter.stats.plc <= 25, "{ms} ms: {:?}", jitter.stats);
+        // (Pareto's tail past the 30 ms cap: under 3 % of the packets.)
+        let sent = 60_000.0 / ms as f64;
+        assert!(
+            (jitter.stats.plc as f64) < sent * 0.03,
+            "{ms} ms: {:?}",
+            jitter.stats
+        );
         assert!(jitter.clicks.len() as u32 <= jitter.stats.plc, "{ms} ms");
 
         r.net = NETEM;
@@ -1115,7 +1162,9 @@ fn opus_of_longer_frames_plays_each_packet_whole() {
 }
 
 /// While losses come the delay also covers the wait for a lost frame's nearest copy (10 ms with copies of n−2 and
-/// n−4 in 5 ms frames), and only then: on one steady stream, a frame lost raises the delay by that at once.
+/// n−4 in 5 ms frames), and only then: on one steady stream, a frame lost raises the delay by that at once. The first
+/// loss itself is concealed, its copy coming after its time (the first minute's 10 ms spread covered it before: there
+/// is none now).
 #[test]
 fn a_gap_raises_the_delay_by_the_copies_wait() {
     let mut p = Playout::new(Box::new(Floats), 5_000);
@@ -1136,7 +1185,17 @@ fn a_gap_raises_the_delay_by_the_copies_wait() {
             before = p.stats.target_ms;
         }
     }
-    assert_eq!((p.stats.repaired, p.stats.underruns), (1, 0));
+    assert_eq!(
+        (
+            p.stats.repaired,
+            p.stats.late,
+            p.stats.plc,
+            p.stats.underruns
+        ),
+        (0, 1, 1, 0),
+        "{:?}",
+        p.stats
+    );
     assert!(
         (p.stats.target_ms - before - 10.0).abs() < 0.1,
         "{} after the gap, {before} before",
@@ -1151,45 +1210,58 @@ fn a_gap_raises_the_delay_by_the_copies_wait() {
 fn a_copy_takes_the_place_of_a_lost_frame_and_only_then() {
     let mut p = Playout::new(Box::new(Floats), 5_000);
     let frame = |v: f32| -> Vec<u8> { (0..FRAME * 2).flat_map(|_| v.to_le_bytes()).collect() };
+    let mut out = vec![0f32; 2 * FRAME];
+    // Half a second of a steady stream first: the sound has started (it waits for 300 ms of arrivals).
+    const B: u32 = 100;
     let t0 = 1_000_000u64;
-    for k in 0..4u32 {
-        p.push(k, k * 5000, &frame(0.1), t0 + k as u64 * 5000);
+    for k in 0..B {
+        let t = t0 + k as u64 * 5000;
+        p.push(k, k * 5000, &frame(0.1), t);
+        p.render(&mut out, t, 0);
+    }
+    assert!(p.next.is_some(), "playing");
+    let t0 = t0 + B as u64 * 5000;
+    let (k, pts) = (|k: u32| B + k, |k: u32| (B + k) * 5000);
+    for i in 0..4u32 {
+        p.push(k(i), pts(i), &frame(0.1), t0 + i as u64 * 5000);
     }
     // 4 lost, 5 came: 4 from a copy, then its own (reordered) packet: nothing more.
-    p.push(5, 25_000, &frame(0.1), t0 + 25_000);
-    p.repair(4, 20_000, &frame(0.4), t0 + 25_000);
-    p.repair(4, 20_000, &frame(0.9), t0 + 30_000);
+    p.push(k(5), pts(5), &frame(0.1), t0 + 25_000);
+    p.repair(k(4), pts(4), &frame(0.4), t0 + 25_000);
+    p.repair(k(4), pts(4), &frame(0.9), t0 + 30_000);
     assert_eq!(p.stats.repaired, 1);
+    // (The stream began at 0: its sequence numbers are the playout's own.)
+    let at = |i: u32| k(i) as i64;
     assert_eq!(
-        p.packets[&4].data.as_deref(),
+        p.packets[&at(4)].data.as_deref(),
         Some(&frame(0.4)[..]),
         "the first copy"
     );
-    p.repair(3, 15_000, &frame(0.9), t0 + 25_000);
+    p.repair(k(3), pts(3), &frame(0.9), t0 + 25_000);
     assert_eq!(
-        p.packets[&3].data.as_deref(),
+        p.packets[&at(3)].data.as_deref(),
         Some(&frame(0.1)[..]),
         "had: untouched"
     );
     // 7 lost and its copy came, then 7 itself after all: not repaired.
-    p.push(8, 40_000, &frame(0.1), t0 + 40_000);
-    p.repair(7, 35_000, &frame(0.1), t0 + 40_000);
+    p.push(k(8), pts(8), &frame(0.1), t0 + 40_000);
+    p.repair(k(7), pts(7), &frame(0.1), t0 + 40_000);
     assert_eq!(p.stats.repaired, 2);
-    p.push(7, 35_000, &frame(0.1), t0 + 41_000);
+    p.push(k(7), pts(7), &frame(0.1), t0 + 41_000);
     assert_eq!(p.stats.repaired, 1);
     // Too far back, or ahead of everything: no copy.
-    p.repair(u32::MAX, 0, &frame(0.1), t0 + 41_000); // nine back from 8
-    p.repair(9, 45_000, &frame(0.1), t0 + 41_000);
-    assert!(!p.packets.contains_key(&9));
-    // Play it all; then a copy of 6, which was concealed, is late.
-    let mut out = vec![0f32; 2 * FRAME];
-    for i in 0..40 {
-        p.render(&mut out, t0 + i * 5000, 0);
+    p.repair(k(8) - 9, pts(8) - 45_000, &frame(0.1), t0 + 41_000);
+    p.repair(k(9), pts(9), &frame(0.1), t0 + 41_000);
+    assert!(!p.packets.contains_key(&at(9)));
+    // Play it all (and no longer: 90 ms of nothing more, and the sound stops); then a copy of 6, which was concealed,
+    // is late.
+    for i in 0..20 {
+        p.render(&mut out, t0 + 41_000 + i * 5000, 0);
     }
     let plc = p.stats.plc;
-    assert!(p.next.is_some_and(|n| n > 6), "{:?}", p.next);
+    assert!(p.next.is_some_and(|n| n > at(6)), "{:?}", p.next);
     let late = p.stats.late;
-    p.repair(6, 30_000, &frame(0.1), t0 + 200_000);
+    p.repair(k(6), pts(6), &frame(0.1), t0 + 200_000);
     assert_eq!(
         (p.stats.late, p.stats.plc, p.stats.repaired),
         (late + 1, plc, 1)
@@ -1197,30 +1269,42 @@ fn a_copy_takes_the_place_of_a_lost_frame_and_only_then() {
     assert_eq!(p.take_stats().json()["repaired"], 1);
 }
 
-/// 60 ms with nothing through every 5 s for the first 30 s: the first stall is concealed, the delay rising at once by
-/// its length, held for a minute, so the four after it are played through; a minute after the last it comes back
-/// down by 1 ms a second. (With a stall held only 20 ms past the p95, each of the five ran dry.)
+/// 60 ms with nothing through every 5 s for the first 30 s: each is stretched over (shorter than the 90 ms a
+/// concealment lasts), the timeline waiting, and what it left behind is caught up by leaving out periods: no underrun,
+/// no click, no gap; a minute after the last the delay is a clean network's. Before (December 2026) the first stall
+/// ran the sound dry and its length was held for a minute, the four after it played through on a delay 60 ms longer.
 #[test]
-fn stalls_raise_the_delay_at_once_and_it_comes_back_down() {
-    let mut r = run(Kind::Clock, 200.0);
+fn stalls_are_stretched_over_and_caught_up() {
+    let mut r = run(Kind::Clock, 100.0);
     r.net.stalls = Some((5e6, 60_000.0, 30e6));
     let o = simulate(r);
     report("stalls", &o);
-    let clean = simulate(run(Kind::Clock, 200.0));
-    assert_eq!(o.stats.underruns, 1);
-    assert!(o.clicks.len() <= 2, "{:?}", o.clicks);
-    assert!(o.delay_max < 120.0, "{}", o.delay_max);
+    let clean = simulate(run(Kind::Clock, 100.0));
+    let (clicks, gaps) = steps_and_gaps(&left(&o.out));
+    assert_eq!(
+        (o.stats.underruns, o.card_underruns),
+        (0, 0),
+        "{:?}",
+        o.stats
+    );
     assert!(
-        o.delay_end < clean.delay_end + 2.0,
+        o.stats.stretched > 0 && o.stats.accelerated > 0,
+        "{:?}",
+        o.stats
+    );
+    assert!(clicks.is_empty() && gaps.is_empty(), "{clicks:?} {gaps:?}");
+    assert!(
+        (o.delay_end - clean.delay_end).abs() < 2.0,
         "{} vs {}",
         o.delay_end,
         clean.delay_end
     );
 }
 
-/// One stall of 60 to 150 ms (shorter than a pause), then all of it at once: concealed, silent, and the sound comes
-/// back. The lag of the packet that ended it raised the delay past a frame, to be made up while the sound was already
-/// silent; that waited for good, and the sound never came back (the packets piled up and were thrown away).
+/// One stall of 60 to 150 ms (shorter than a pause), then all of it at once: stretched over, concealed, and the sound
+/// comes back. 60 ms is shorter than a concealment lasts (90 ms): no underrun; a longer one fades out softly and
+/// starts again. The lag of the packet that ended it once raised the delay past a frame, to be made up while the
+/// sound was already silent; that waited for good, and the sound never came back.
 #[test]
 fn after_a_single_stall_the_sound_comes_back() {
     for len in [60_000.0, 100_000.0, 150_000.0] {
@@ -1228,220 +1312,256 @@ fn after_a_single_stall_the_sound_comes_back() {
         r.net.outage = Some((10e6, len, true));
         let o = simulate(r);
         report(&format!("one stall of {} ms", len / 1000.0), &o);
-        assert_eq!((o.stats.underruns, o.card_underruns), (1, 0));
+        let (clicks, gaps) = steps_and_gaps(&left(&o.out));
+        assert_eq!(o.card_underruns, 0);
+        assert!(
+            o.stats.underruns == (len > 100_000.0) as u32,
+            "{len}: {:?}",
+            o.stats
+        );
         assert!(o.stats.overflow_dropped < 40, "{:?}", o.stats);
         assert!(o.delay_end > 0.0, "nothing heard in the last 10 s");
-        assert!(o.clicks.len() <= 2, "{:?}", o.clicks);
+        assert!(clicks.is_empty(), "{clicks:?}");
+        assert!(gaps.iter().all(|g| g.soft), "{gaps:?}");
     }
 }
 
-/// One stall of 150 ms, then all of it at once: its length is held for a minute (the next one as long is played
-/// through, `a_stall_is_played_through_once_its_length_is_held`), and no more: the burst is one arrival, which leaves
-/// the p95 where it was (with its 30 packets counted one by one, their lags were the window's p95). 20 to 30 s later
-/// the allowance is the stall, give or take a packet, and the sound that much further behind than the allowance of a
-/// clean network (the first minute's 10 ms) leaves it.
+/// One packet 100 ms late in a steady stream: concealed in its place (the one after it is here) and late when it
+/// comes, and it raises the delay for no more than the 2 s it is in the jitter's window: one late slot of the 60 is
+/// not in their 95th percentile. Before (December 2026) its lag was held for a minute (20 ms of it past the p95).
 #[test]
-fn a_stall_is_held_as_long_as_it_was() {
+fn one_late_packet_is_concealed_and_not_kept_as_a_delay() {
+    let clean = simulate(run(Kind::Pcm, 30.0));
+    let mut r = run(Kind::Pcm, 30.0);
+    r.net.late = Some((1_000, 100_000.0));
+    let o = simulate(r);
+    report("one packet 100 ms late", &o);
+    let (clicks, gaps) = steps_and_gaps(&left(&o.out));
+    assert_eq!(
+        (o.stats.late, o.stats.underruns, o.stats.resyncs),
+        (1, 0, 1),
+        "{:?}",
+        o.stats
+    );
+    assert!(
+        o.stats.plc >= 1 && o.stats.plc - o.stats.stretched <= 1,
+        "{:?}",
+        o.stats
+    );
+    let (now, was) = (
+        o.allowance.last().unwrap().1,
+        clean.allowance.last().unwrap().1,
+    );
+    assert!((now - was).abs() < 0.5, "{now} vs {was}");
+    assert!(clicks.is_empty() && gaps.is_empty(), "{clicks:?} {gaps:?}");
+}
+
+/// One stall of 150 ms, then all of it at once: it runs the sound dry (softly), and is not kept as a delay: the burst
+/// is one arrival, and one late slot of the 60 is not in their 95th percentile. 20 to 30 s later the allowance is a
+/// clean network's, and so is the delay. Before (December 2026) its length was held for a minute: an allowance of 150
+/// ms, the sound that much further behind.
+#[test]
+fn one_stall_is_not_kept_as_a_delay() {
     let clean = simulate(run(Kind::Clock, 40.0));
     let mut r = run(Kind::Clock, 40.0);
     r.net.outage = Some((10e6, 150_000.0, true));
     let o = simulate(r);
-    report("one stall of 150 ms, held", &o);
-    let (held, was) = (
+    report("one stall of 150 ms", &o);
+    let (now, was) = (
         o.allowance.last().unwrap().1,
         clean.allowance.last().unwrap().1,
     );
-    assert!(held > 150.0 && held < 160.0, "{held}");
+    assert!((now - was).abs() < 0.5, "{now} vs {was}");
     assert!(
-        (o.delay_end - clean.delay_end - (held - was)).abs() < 3.0,
+        (o.delay_end - clean.delay_end).abs() < 2.0,
         "{} vs {}",
         o.delay_end,
         clean.delay_end
     );
 }
 
-/// Wi-Fi that stalls, as a Mac's did on real runs (nothing through for 40 to 420 ms every few seconds, then all of it
-/// at once; 4 ms on the way otherwise): here 80 to 250 ms every 5 to 20 s for 90 s, then 150 s without one. Opus of
-/// 5, 10 and 20 ms with copies and without, and PCM, each packet sent as it is made.
-///
-/// The first stall runs the sound dry: nothing was there to play. Its length is then held for a minute as a late
-/// packet's lag is, so the stalls after it that are no longer are played through: no underrun, no skip, no click.
-/// The allowance is no more than the longest stall of the last minute needs; a minute after the last one it falls.
-///
-/// Before, a stall's lag was held only 20 ms past the p95: every stall ran it dry, and its burst was skipped or
-/// started afresh, with clicks each time.
-#[test]
-fn a_stall_is_played_through_once_its_length_is_held() {
-    const WIFI: (f64, u64) = (90e6, 23);
-    const SECS: f64 = 240.0;
-    let st = wifi_stalls(WIFI);
-    let hold = HOLD_US;
-    // The stalls longer than any of the minute before: only these may run the sound dry.
-    let longest = |i: usize| {
-        st[..i]
-            .iter()
-            .filter(|p| st[i].1 - p.1 < hold)
-            .map(|p| p.1 - p.0)
-            .fold(0.0, f64::max)
+thread_local! {
+    /// What the simulations' playouts get: the most the network's share of the delay may be (ms), how fast it falls,
+    /// the skip's threshold (ms).
+    static TUNING: std::cell::Cell<(f64, f64, f64)> =
+        const { std::cell::Cell::new((MAX_WAIT_US / 1000.0, SHRINK, HARD_LATE_US / 1000.0)) };
+}
+
+/// What a take through `Net::wifi` came to.
+struct Take {
+    p50: f64,
+    p99: f64,
+    clicks: Vec<(f64, f64)>,
+    gaps: Vec<Gap>,
+    o: Outcome,
+}
+
+impl Take {
+    fn soft(&self) -> usize {
+        self.gaps.iter().filter(|g| g.soft).count()
+    }
+
+    fn line(&self) -> String {
+        let s = &self.o.stats;
+        format!(
+            "delay p50 {:5.1} p99 {:5.1} ms | clicks {:3} | gaps {:3} ({:3} soft, {:5.0} ms) | underruns {} plc {} \
+             stretched {} late {} accel {} skipped {} resyncs {} repaired {} target {:.1} ms",
+            self.p50,
+            self.p99,
+            self.clicks.len(),
+            self.gaps.len(),
+            self.soft(),
+            self.gaps.iter().map(|g| g.ms).sum::<f64>(),
+            s.underruns,
+            s.plc,
+            s.stretched,
+            s.late,
+            s.accelerated,
+            s.overflow_dropped,
+            s.resyncs,
+            s.repaired,
+            s.target_ms,
+        )
+    }
+}
+
+/// `secs` of the tone in `ms` packets of `kind` (with copies if `red`), each sent as it is made, over a Mac's Wi-Fi
+/// (`Net::wifi`, seed `seed`; 4 ms on the way otherwise), the sender 50 ppm fast, on IAudioClient's 10 ms period:
+/// arrival to ear's p50 and p99 over the whole take (the card's buffer in it), its clicks and gaps.
+fn wifi_take(kind: Kind, ms: usize, red: bool, secs: f64, seed: u64) -> Take {
+    let mut r = run(kind, secs);
+    r.frame = RATE as usize * ms / 1000;
+    r.sends = ((ms * 1000) as f64, 0.0);
+    r.sender_ppm = 50.0;
+    r.red = red;
+    r.net = Net {
+        base_us: 4_000.0,
+        jitter_us: 500.0,
+        wifi: Some((secs, seed)),
+        ..CLEAN
     };
-    let records: Vec<usize> = (0..st.len())
-        .filter(|&i| st[i].1 - st[i].0 > longest(i))
-        .collect();
-    // The longest of the last minute's stalls, held after the last.
-    let last = *st.last().unwrap();
-    let held = *st
-        .iter()
-        .filter(|p| last.1 - p.1 < hold)
-        .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
-        .unwrap();
-    let held_ms = (held.1 - held.0) / 1000.0;
-    let mut cases = vec![(Kind::Pcm, 5usize, false)];
+    let o = simulate(r);
+    let (clicks, gaps) = steps_and_gaps(&left(&o.out));
+    let mut h: Vec<f64> = o.heard.iter().map(|&v| v as f64).collect();
+    Take {
+        p50: pct(&mut h, 0.5),
+        p99: pct(&mut h, 0.99),
+        clicks,
+        gaps,
+        o,
+    }
+}
+
+/// The cases the Wi-Fi takes run: PCM, and Opus of 5, 10 and 20 ms with copies and without.
+fn wifi_cases() -> Vec<(Kind, usize, bool)> {
+    let mut cases = vec![(Kind::Pcm, 5, false)];
     for ms in [5, 10, 20] {
         cases.extend([(Kind::Opus, ms, false), (Kind::Opus, ms, true)]);
     }
+    cases
+}
+
+fn case_name(kind: Kind, ms: usize, red: bool) -> String {
+    format!(
+        "{} {ms}{}",
+        ["opus", "pcm"][kind as usize],
+        if red { " red" } else { "" }
+    )
+}
+
+/// A Mac's Wi-Fi as real runs showed it (`Net::wifi`: 40 to 80 ms with nothing through every 0.3 to 1.2 s, 150 to
+/// 250 ms every 10 to 20 s, a burst after each), 60 s of PCM and of Opus in 5, 10 and 20 ms packets, with copies and
+/// without. The short stalls are waited out within the cap (30 ms) and stretched past it, what they leave behind
+/// caught up by leaving out periods; only the long ones run dry, faded. No click anywhere, every gap soft, and the
+/// sound no further behind than the cap, the copies' wait and the card's buffer. Before (December 2026), each stall's
+/// length was held for a minute: 250 to 300 ms of delay; before that, every stall ran the sound dry and its burst
+/// was skipped or started afresh, with clicks each time.
+#[test]
+fn a_wifi_that_stalls_plays_without_a_click_at_a_low_wait() {
+    let long = wifi((60.0, 5)).iter().filter(|s| s.1 - s.0 > 100e3).count() as u32;
     let mut bad = Vec::new();
-    for (kind, ms, red) in cases {
-        let mut r = run(kind, SECS);
-        r.frame = RATE as usize * ms / 1000;
-        r.sends = ((ms * 1000) as f64, 0.0);
-        r.sender_ppm = 50.0;
-        r.red = red;
-        r.net = Net {
-            base_us: 4_000.0,
-            jitter_us: 500.0,
-            wifi: Some(WIFI),
-            ..CLEAN
-        };
-        let o = simulate(r);
-        let name = format!(
-            "{} {ms} ms{}",
-            ["opus", "pcm"][kind as usize],
-            if red { " with copies" } else { "" }
-        );
-        report(&name, &o);
-        // Within a stall that was the longest of its minute, or just after it (s).
-        let in_record = |t: f64| {
-            records
-                .iter()
-                .any(|&i| t * 1e6 > st[i].0 && t * 1e6 < st[i].1 + 300e3)
-        };
-        let stray_dry: Vec<f64> = o
-            .dry_at
-            .iter()
-            .cloned()
-            .filter(|&t| !in_record(t))
-            .collect();
-        // (The first resync is the start.)
-        let stray_resyncs: Vec<f64> = o.resync_at[1..]
-            .iter()
-            .cloned()
-            .filter(|&t| !in_record(t))
-            .collect();
-        let stray_clicks: Vec<f64> = o
-            .clicks
-            .iter()
-            .map(|&k| k as f64 / 1000.0)
-            .filter(|&t| t > 1.0 && !in_record(t))
-            .collect();
-        let at = |s: f64| {
-            o.allowance
-                .iter()
-                .find(|a| a.0 >= s)
-                .map_or(f64::NAN, |a| a.1)
-        };
-        // Every second from just after the first stall: the allowance covers the longest stall of the minute before
-        // (give or take the sender's clock drifting against the lags held: 3 ms a minute at 50 ppm), and is no more
-        // than what any stall needed: it, a packet (the stall may have begun as one was sent), 15 ms (the jitter,
-        // a packet's hold), with copies the wait for one; less 1 ms a second once its minute is over.
-        let extra = ms as f64 + 15.0 + if red { 20.0 } else { 0.0 };
-        let mut off = Vec::new();
-        let mut t = st[0].1 + 1e6;
-        while t < SECS * 1e6 {
-            let lo = st
-                .iter()
-                .filter(|p| p.1 < t - 0.5e6 && t - p.1 < hold)
-                .map(|p| (p.1 - p.0) / 1000.0)
-                .fold(0.0, f64::max);
-            let hi = st
-                .iter()
-                .filter(|p| p.1 < t)
-                .map(|p| {
-                    (p.1 - p.0) / 1000.0 + extra
-                        - ((t - p.1 - hold) / 1000.0 - 500.0).max(0.0) / 1000.0
-                })
-                .fold(extra, f64::max);
-            let a = at(t / 1e6);
-            if a < lo - 3.0 || a > hi {
-                off.push((t / 1e6, a, lo, hi));
-            }
-            t += 1e6;
-        }
-        // The longest of the last minute's, held until its minute is over, then let go.
-        let ending = at((held.1 + hold) / 1e6 - 1.0);
-        let end = o.allowance.last().unwrap().1;
-        let line = format!(
-            "{name}: {} stalls, {} longest of their minute, underruns at {:?}, resyncs at {:?}, {} clicks, stray: \
-             {stray_dry:?} dry, {stray_resyncs:?} resyncs, {stray_clicks:?} clicks; allowance {:.1} ms after the \
-             last stall (the longest of its minute {held_ms:.1}), {ending:.1} as its hold ends, {end:.1} at the end; \
-             off its bounds at (s, ms, lo, hi) {:?}",
-            st.len(),
-            records.len(),
-            o.dry_at,
-            o.resync_at,
-            o.clicks.len(),
-            at(last.1 / 1e6 + 1.0),
-            &off[..off.len().min(5)],
-        );
-        let ok = stray_dry.is_empty()
-            && stray_resyncs.is_empty()
-            && stray_clicks.is_empty()
-            && o.card_underruns as usize <= records.len()
-            && off.is_empty()
-            && ending > held_ms
-            && end < ending - 50.0;
-        if ok {
-            eprintln!("{line}");
-        } else {
-            eprintln!("FAILED {line}");
+    for (kind, ms, red) in wifi_cases() {
+        let t = wifi_take(kind, ms, red, 60.0, 5);
+        let s = &t.o.stats;
+        let line = format!("{}: {}", case_name(kind, ms, red), t.line());
+        // (Each start is a resync: the first, and one after each underrun; nothing else jumped.)
+        let ok = t.clicks.is_empty()
+            && t.soft() == t.gaps.len()
+            && t.p50 < 70.0
+            && s.underruns <= long + 1
+            && s.resyncs == 1 + s.underruns
+            && t.o.card_underruns == 0;
+        eprintln!("{}{line}", if ok { "" } else { "FAILED " });
+        if !ok {
             bad.push(line);
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 300 ms with nothing through, then all of it at once; and a sender silent for a second. Each is concealed, then
-/// silent, and the sound starts again from what is due. After the burst, a stall: its length is held, up to 250 ms,
-/// and the sound starts again that far behind (what of the burst is older is dropped), not 300 ms behind, nor at the
-/// delay from before to jump to the hold a window later. After the silent sender, with the delay it had before: what
-/// comes after a silence is no later than ever.
+/// The Wi-Fi takes, printed: `cargo test --release --lib wifi_table -- --ignored --nocapture`. TUNING="max wait
+/// ms,shrink,hard ms;..." to try others, SEEDS="5,6", ONLY="opus 20 red".
+#[test]
+#[ignore]
+fn wifi_table() {
+    let tunings: Vec<(f64, f64, f64)> = std::env::var("TUNING")
+        .map(|t| {
+            t.split(';')
+                .map(|c| {
+                    let v: Vec<f64> = c.split(',').map(|x| x.parse().unwrap()).collect();
+                    (v[0], v[1], v[2])
+                })
+                .collect()
+        })
+        .unwrap_or(vec![TUNING.with(|c| c.get())]);
+    let seeds: Vec<u64> = std::env::var("SEEDS")
+        .unwrap_or("5,6".into())
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    for tuning in tunings {
+        TUNING.with(|c| c.set(tuning));
+        for &seed in &seeds {
+            for (kind, ms, red) in wifi_cases() {
+                let name = case_name(kind, ms, red);
+                if std::env::var("ONLY").is_ok_and(|o| o != name) {
+                    continue;
+                }
+                let t = wifi_take(kind, ms, red, 150.0, seed);
+                eprintln!("{tuning:?} seed {seed} {name:12} {}", t.line());
+            }
+        }
+    }
+}
+
+/// 300 ms with nothing through, then all of it at once; and a sender silent for a second. Each is stretched over,
+/// faded out, and the sound starts again from what is due, at the delay from before: what of the burst is older is
+/// dropped (300 ms of it, less the delay wanted), and what comes after a silence is no later than ever. Before
+/// (December 2026) the burst's stall was held (up to 250 ms), and the sound started again that far behind.
 #[test]
 fn after_an_outage_the_sound_starts_again_where_it_should() {
     let clean = simulate(run(Kind::Clock, 40.0));
-    for (name, delivered, len, held) in [
-        ("burst", true, 300_000.0, STALL_MAX_US / 1000.0),
-        ("silent sender", false, 1e6, 0.0),
-    ] {
+    for (name, delivered, len) in [("burst", true, 300_000.0), ("silent sender", false, 1e6)] {
         let mut r = run(Kind::Clock, 40.0);
         r.net.outage = Some((10e6, len, delivered));
         let o = simulate(r);
         report(name, &o);
         assert_eq!((o.stats.underruns, o.stats.resyncs), (1, 2));
-        // The 50 ms of the burst past the hold: 10 packets, give or take the concealment's frames.
+        // The burst's 60 packets but the 3 or 4 the delay wanted covers.
         assert!(
-            !delivered || (5..=15).contains(&o.stats.overflow_dropped),
+            !delivered || (50..=58).contains(&o.stats.overflow_dropped),
             "{:?}",
             o.stats
         );
         assert!(o.clicks.len() <= 2, "{:?}", o.clicks);
-        // The allowance: the stall's hold, or a clean network's (the first minute's 10 ms); the sound that much
-        // behind.
+        // The allowance and the delay: a clean network's.
         let (now, was) = (
             o.allowance.last().unwrap().1,
             clean.allowance.last().unwrap().1,
         );
-        assert!((now - held.max(was)).abs() < 1.0, "{name}: {now} vs {was}");
+        assert!((now - was).abs() < 0.5, "{name}: {now} vs {was}");
         assert!(
-            (o.delay_end - clean.delay_end - (now - was)).abs() < 3.0,
+            (o.delay_end - clean.delay_end).abs() < 2.0,
             "{name}: {} vs {}",
             o.delay_end,
             clean.delay_end
@@ -1449,25 +1569,29 @@ fn after_an_outage_the_sound_starts_again_where_it_should() {
     }
 }
 
-/// The speakers' thread held up for 100 ms: the sound behind by that much is skipped at once, with fades, rather
-/// than slowly.
+/// The speakers' thread held up for 100 ms: the sound behind by that much is caught up by leaving out periods
+/// (cross-faded, one every 30 ms while more than 50 ms late), within a second; held up for 200 ms (past 120), it is
+/// skipped at once, cross-faded. Before (December 2026) both were skipped with 3 ms fades.
 #[test]
-fn far_too_much_delay_is_skipped_with_fades() {
+fn far_too_much_delay_is_left_out() {
     let clean = simulate(run(Kind::Clock, 40.0));
-    let mut r = run(Kind::Clock, 40.0);
-    r.card_pause = Some((10e6, 100_000.0));
-    let o = simulate(r);
-    report("card held up", &o);
-    assert_eq!((o.stats.resyncs, o.stats.underruns), (2, 0));
-    assert!(o.stats.overflow_dropped >= 10, "{:?}", o.stats);
-    // The card's own gap is a click or two; the skip after it is faded.
-    assert!(o.clicks.len() <= 3, "{:?}", o.clicks);
-    assert!(
-        (o.delay_end - clean.delay_end).abs() < 3.0,
-        "{} vs {}",
-        o.delay_end,
-        clean.delay_end
-    );
+    for (pause, skips) in [(100_000.0, 0), (200_000.0, 1)] {
+        let mut r = run(Kind::Clock, 40.0);
+        r.card_pause = Some((10e6, pause));
+        let o = simulate(r);
+        report(&format!("card held up {} ms", pause / 1000.0), &o);
+        assert_eq!((o.stats.resyncs, o.stats.underruns), (1 + skips, 0));
+        assert!(skips > 0 || o.stats.accelerated >= 5, "{:?}", o.stats);
+        assert!(o.stats.overflow_dropped >= 10, "{:?}", o.stats);
+        // The card's own gap is a click or two; what leaves out the sound after it is cross-faded.
+        assert!(o.clicks.len() <= 3, "{:?}", o.clicks);
+        assert!(
+            (o.delay_end - clean.delay_end).abs() < 3.0,
+            "{} vs {}",
+            o.delay_end,
+            clean.delay_end
+        );
+    }
 }
 
 /// Opus's sound of a packet starts its pre-skip (2.5 ms) before the packet's pts, so the packet is due that much
