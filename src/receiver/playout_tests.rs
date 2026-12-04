@@ -1,7 +1,9 @@
 //! The playout against a simulated sender, network and sound card, and the old way (decode on arrival, a queue
 //! drained from 40 to 20 ms, the card given whatever there is) for comparison. A 997 Hz tone goes through the whole
 //! path; what comes out of the card is checked block by block for clicks: a phase step over 0.05 rad or a dip over
-//! 1 dB in any 1 ms (research/audio-crackle-2026-12.md), and for THD+N.
+//! 1 dB in any 1 ms (research/audio-crackle-2026-12.md), and for THD+N. `steps_and_gaps` also tells clicks as
+//! luch-latency's tone detector does (a sample the tone's own course does not lead to, -30 dB of it or more) and gaps
+//! (the tone 20 dB or more down), soft when no click is at their edges: a fade to silence is a gap, not a click.
 
 use super::*;
 use crate::receiver::pcm::PcmIn;
@@ -73,6 +75,84 @@ fn largest_step(x: &[f32]) -> f64 {
     (1002..b.len())
         .map(|k| wrap(wrap(b[k].1 - b[k - 1].1) - wrap(b[k - 1].1 - b[k - 2].1)).abs())
         .fold(0.0, f64::max)
+}
+
+/// A click (a step off the tone's course) or a gap (the tone 20 dB or more down, from `at_s` for `ms`, soft when no
+/// click is at its edges), as luch-latency's tone detector (luch-linux, luch-latency/src/tone.rs) tells them.
+#[derive(Debug, Clone)]
+struct Gap {
+    at_s: f64,
+    ms: f64,
+    soft: bool,
+}
+
+/// The clicks (where, s, and how big a step, dB of the tone) and gaps of one channel, from a second after the tone
+/// first sounds to 20 ms before it last does. Each sample is checked against the two before it: a sine of the tone's
+/// frequency, whatever its level or phase, has x[n+1] = 2 cos ω x[n] − x[n−1]; what is left is the step, a click
+/// above -30 dB of the tone (those within 10 ms of each other one). A fade of 5 ms leaves -59 dB, a phase jumping
+/// 0.05 rad at once up to -26 dB.
+fn steps_and_gaps(x: &[f32]) -> (Vec<(f64, f64)>, Vec<Gap>) {
+    let s = |n: usize| n as f64 / RATE as f64;
+    let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let (mut clicks, mut gaps) = (Vec::new(), Vec::new());
+    if peak == 0.0 {
+        return (clicks, gaps);
+    }
+    let first = x.iter().position(|v| v.abs() > peak * 0.1).unwrap_or(0);
+    let last = x.iter().rposition(|v| v.abs() > peak * 0.1).unwrap_or(0);
+    let start = first + RATE as usize;
+    let end = last.saturating_sub(RATE as usize / 50);
+    if end <= start + 4 * BLOCK {
+        return (clicks, gaps);
+    }
+    let mut amp: Vec<f64> = blocks(&x[start..end], TONE).iter().map(|b| b.0).collect();
+    let level = pct(&mut amp, 0.5);
+    let c = 2.0 * (2.0 * std::f64::consts::PI * TONE / RATE as f64).cos();
+    let mut last_click: Option<usize> = None;
+    for n in start..end - 1 {
+        let e = (x[n + 1] as f64 - c * x[n] as f64 + x[n - 1] as f64).abs() / level;
+        if e > 0.03 {
+            let db = 20.0 * e.log10();
+            match clicks.last_mut() {
+                Some((_, d)) if last_click.is_some_and(|l| n - l < RATE as usize / 100) => {
+                    *d = f64::max(*d, db)
+                }
+                _ => clicks.push((s(n), db)),
+            }
+            last_click = Some(n);
+        }
+    }
+    let quiet = level / 2f64.sqrt() * 0.1;
+    let mut from: Option<usize> = None;
+    let mut b = start;
+    while b + BLOCK <= end {
+        let rms = (x[b..b + BLOCK]
+            .iter()
+            .map(|&v| v as f64 * v as f64)
+            .sum::<f64>()
+            / BLOCK as f64)
+            .sqrt();
+        match (rms < quiet, from) {
+            (true, None) => from = Some(b),
+            (false, Some(f)) => {
+                gaps.push(Gap {
+                    at_s: s(f),
+                    ms: (b - f) as f64 * 1000.0 / RATE as f64,
+                    soft: true,
+                });
+                from = None;
+            }
+            _ => {}
+        }
+        b += BLOCK;
+    }
+    for g in &mut gaps {
+        let end_s = g.at_s + g.ms / 1000.0;
+        g.soft = !clicks
+            .iter()
+            .any(|k| (k.0 - g.at_s).abs() < 0.005 || (k.0 - end_s).abs() < 0.005);
+    }
+    (clicks, gaps)
 }
 
 /// THD+N in dB of one channel: in 100 ms windows clear of clicks, the tone fitted at its own frequency (from the
@@ -689,6 +769,52 @@ fn the_detector_finds_a_dropped_sample_a_dip_and_nothing_in_a_clean_tone() {
         })
         .collect();
     assert_eq!(clicks(&dip).len(), 1);
+}
+
+/// The step detector (`steps_and_gaps`, as luch-latency's): silence cut in at once is a gap with clicks at its edges;
+/// the same faded out and in over 5 ms is a soft gap with none, and over 1 ms none either. A phase jump of 0.3 rad at
+/// once is a click, the same jump over a cross-fade of 5 ms is not.
+#[test]
+fn a_cut_is_a_click_and_a_fade_is_a_soft_gap() {
+    let w = 2.0 * std::f64::consts::PI * TONE / RATE as f64;
+    let sine = |d: &dyn Fn(usize) -> f64, n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| LEVEL * (w * i as f64 + d(i)).sin() as f32)
+            .collect()
+    };
+    let mut x = sine(&|_| 0.0, RATE as usize * 4);
+    x[96_010..96_970].fill(0.0);
+    let (c, g) = steps_and_gaps(&x);
+    assert_eq!(
+        (c.len(), g.len(), g.iter().filter(|g| g.soft).count()),
+        (2, 1, 0)
+    );
+    for fade in [240usize, 48] {
+        let mut x = sine(&|_| 0.0, RATE as usize * 4);
+        let (a, b) = (96_010, 96_010 + 2 * fade + 480);
+        for (i, v) in x[a..b].iter_mut().enumerate() {
+            let g = if i < fade {
+                1.0 - i as f32 / fade as f32
+            } else if i >= b - a - fade {
+                (i - (b - a - fade)) as f32 / fade as f32
+            } else {
+                0.0
+            };
+            *v *= g;
+        }
+        let (c, g) = steps_and_gaps(&x);
+        assert_eq!((c.len(), g.len(), g[0].soft), (0, 1, true), "{fade}");
+    }
+    let jump = sine(&|i| if i < 96_013 { 0.0 } else { 0.3 }, RATE as usize * 3);
+    assert_eq!(steps_and_gaps(&jump).0.len(), 1);
+    let blend: Vec<f32> = (0..RATE as usize * 3)
+        .map(|i| {
+            let g = ((i as f64 - 96_013.0) / 240.0).clamp(0.0, 1.0);
+            ((1.0 - g) * (w * i as f64).sin() + g * (w * i as f64 + 0.3).sin()) as f32 * LEVEL
+        })
+        .collect();
+    let (c, g) = steps_and_gaps(&blend);
+    assert!(c.is_empty() && g.is_empty(), "{c:?} {g:?}");
 }
 
 // ---------- the playout ----------
