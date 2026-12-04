@@ -13,7 +13,7 @@
       "line": {"en": "Chromecast, Google TV: screen ~150 ms, videos in full quality", "ru": "Chromecast, Google TV: экран ~150 мс, видео в полном качестве"},
       "line_no_mirror": {"en": "Chromecast, Google TV: videos and photos in full quality, ~2 s to start", "ru": "Chromecast, Google TV: видео и фото в полном качестве, старт ~2 с"},
       "screen_ms": [150, 250],
-      "can": ["mirror", "media", "photo", "volume", "subs", "rate", "audio"],
+      "can": ["mirror", "media", "photo", "doc", "volume", "subs", "rate", "audio"],
       "color": "#2F6FDB"
     },
     "miracast": {
@@ -33,9 +33,9 @@
     "airplay": {
       "name": {"en": "AirPlay", "ru": "AirPlay"},
       "line": {"en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos", "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео"},
-      "line_no_mirror": {"en": "HomePod, AirPlay speakers: this computer's sound", "ru": "HomePod, колонки AirPlay: звук этого компьютера"},
+      "line_no_mirror": {"en": "HomePod, AirPlay speakers, TVs with AirPlay 1: this computer's sound", "ru": "HomePod, колонки AirPlay, ТВ с AirPlay 1: звук этого компьютера"},
       "screen_ms": [250, 300],
-      "can": ["mirror", "media", "photo", "audio", "volume", "rate"],
+      "can": ["mirror", "media", "photo", "doc", "audio", "volume", "rate"],
       "color": "#5E6472"
     },
     "browser": {
@@ -49,7 +49,7 @@
       "name": {"en": "DLNA", "ru": "DLNA"},
       "line": {"en": "Almost any smart TV: videos and photos only; the screen comes seconds late", "ru": "Почти любой умный ТВ: только видео и фото; экран — с опозданием в секунды"},
       "screen_ms": [1000, 4000],
-      "can": ["media", "photo", "volume", "subs"],
+      "can": ["media", "photo", "doc", "volume", "subs"],
       "color": "#A0662B"
     }
   },
