@@ -384,10 +384,21 @@ mod cast_mirroring {
                 "Sender Reports"
             );
         }
-        let stats = event(&mut s.events, |v| {
+        // The TV's feedback comes on its own time (at once for a frame completed, else every 30 ms): a stats line
+        // taken as the 30th frame goes out may still count the last ones in flight. Everything is ACKed within the
+        // next few lines; up to 5 s is waited for one that says so.
+        let mut stats = event(&mut s.events, |v| {
             v["t"] == "stats" && v["video"]["frames"] == 30
         })
         .await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stats["video"]["in_flight"] != 0 && tokio::time::Instant::now() < until {
+            if let Ok(Ok(v)) = timeout(Duration::from_millis(500), s.events.recv()).await {
+                if v["t"] == "stats" {
+                    stats = v;
+                }
+            }
+        }
         assert_eq!(stats["way"], "cast-stream");
         assert_eq!(stats["delay_ms"], 100);
         assert_eq!(stats["receiver_delay_ms"], 100);
