@@ -1391,9 +1391,33 @@ pub fn wait(max: Duration) {
     }
 }
 
+/// `f`'s answer, a panic in it turned into an error (the hook has reported it already): a session's thread ends
+/// through its usual way out, the tray's state put back, instead of dying with it.
+pub fn caught<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        Err(p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".into()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_is_caught_as_an_error() {
+        assert_eq!(caught(|| Ok::<_, String>(5)), Ok(5));
+        assert_eq!(caught(|| Err::<(), _>("no".to_string())), Err("no".into()));
+        assert_eq!(
+            caught::<()>(|| panic!("index out of range")),
+            Err("index out of range".into())
+        );
+        let n = 3;
+        assert_eq!(caught::<()>(|| panic!("at {n}")), Err("at 3".into()));
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("luch-crash-{name}-{}", random_id()));

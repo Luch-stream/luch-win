@@ -1657,8 +1657,18 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
             });
             crate::tvs::show::run(&d, &opts, src, ui, signals.clone())
         };
-        let r = run();
-        shared().lock().unwrap().session = None;
+        // A panic in the protocol code ends this session like an error, never leaving the tray "in session".
+        let r = crate::crash::caught(run);
+        // Only this session's own entry: one started meanwhile (stop_session waits 3 s at most) stays.
+        {
+            let mut s = shared().lock().unwrap_or_else(|p| p.into_inner());
+            if s.session
+                .as_ref()
+                .is_some_and(|m| Arc::ptr_eq(&m.signals, &signals))
+            {
+                s.session = None;
+            }
+        }
         match r {
             Ok(why) if why == "stopped" => note(&d.name, w.ended, false),
             Ok(why) => note(&d.name, &format!("{}: {why}", w.ended), false),
