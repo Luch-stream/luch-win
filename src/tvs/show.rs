@@ -166,6 +166,16 @@ pub fn fit(screen: (u32, u32), max: (u32, u32)) -> (u32, u32) {
     (even(w as f64 * s), even(h as f64 * s))
 }
 
+/// The smallest 16:9 size `screen` fits in whole.
+pub fn widened(screen: (u32, u32)) -> (u32, u32) {
+    let (w, h) = screen;
+    if w as u64 * 9 >= h as u64 * 16 {
+        (w, (w * 9).div_ceil(16))
+    } else {
+        ((h * 16).div_ceil(9), h)
+    }
+}
+
 /// The moment `pts_us` (on the source's clock) was, as an Instant.
 fn instant_of(src: &dyn Source, pts_us: u64) -> Instant {
     let ago = src.now_us().saturating_sub(pts_us);
@@ -259,7 +269,9 @@ async fn cast(
     ui: &Arc<dyn Ui>,
     signals: &Arc<Signals>,
 ) -> Result<String, String> {
-    let (w, h) = fit(src.screen(), MAX);
+    // A Chromecast fills its screen with the picture it gets: a 16:10 screen at its own shape lost its top and bottom
+    // on a Google TV. In a 16:9 picture the conversion puts bars around it (fit_rect), as Chrome does with a tab.
+    let (w, h) = fit(widened(src.screen()), MAX);
     let want = Want {
         codecs: if o.sound_only { vec![] } else { vec![AVC] },
         width: w,

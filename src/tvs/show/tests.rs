@@ -98,6 +98,18 @@ fn a_screen_fits_in_the_largest_picture_with_its_shape() {
     assert_eq!(fit((3440, 1440), (1920, 1080)), (1920, 804));
 }
 
+/// A Chromecast fills its screen with the picture: it gets 16:9, with the screen whole inside it.
+#[test]
+fn a_cast_tv_gets_a_16_by_9_picture_the_screen_fits_in() {
+    assert_eq!(widened((1920, 1200)), (2134, 1200));
+    assert_eq!(fit(widened((1920, 1200)), MAX), (1920, 1080));
+    assert_eq!(fit(widened((2560, 1600)), MAX), (1920, 1080));
+    assert_eq!(widened((3440, 1440)), (3440, 1935));
+    assert_eq!(fit(widened((3440, 1440)), MAX), (1920, 1080));
+    assert_eq!(widened((1920, 1080)), (1920, 1080));
+    assert_eq!(fit(widened((1280, 720)), MAX), (1280, 720), "never larger");
+}
+
 /// 48 kHz in, 44.1 kHz out: 147 frames for every 160, whatever the blocks' sizes, and a tone comes out the same tone.
 #[test]
 fn the_sound_for_airplay_is_resampled_to_44_1_khz() {
