@@ -398,16 +398,20 @@ fn cert_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
             (l0, 2)
         } else {
             let n = l0 & 0x7f;
+            if n == 0 || n > 4 {
+                return Err(format!("certificate: a length of {n} bytes"));
+            }
             let mut len = 0usize;
             for i in 0..n {
                 len = len << 8 | *b.get(at + 2 + i).ok_or("certificate cut short")? as usize;
             }
             (len, 2 + n)
         };
-        if at + hdr + len > b.len() {
+        let start = at.checked_add(hdr).ok_or("certificate cut short")?;
+        if start.checked_add(len).is_none_or(|end| end > b.len()) {
             return Err("certificate cut short".into());
         }
-        Ok((tag, at + hdr, len))
+        Ok((tag, start, len))
     }
     let (_, cert, _) = tlv(der, 0)?;
     let (_, tbs, _) = tlv(der, cert)?;
@@ -428,9 +432,12 @@ fn cert_key(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
     if bits_len < 1 {
         return Err("certificate key empty".into());
     }
+    let short = || "certificate cut short".to_string();
     Ok((
-        der[oid..oid + oid_len].to_vec(),
-        der[bits + 1..bits + bits_len].to_vec(),
+        der.get(oid..oid + oid_len).ok_or_else(short)?.to_vec(),
+        der.get(bits + 1..bits + bits_len)
+            .ok_or_else(short)?
+            .to_vec(),
     ))
 }
 
@@ -997,6 +1004,28 @@ mod tests {
         let sig = id.sign(b"hello", &rng);
         verify(&id.cert, ECDSA_SHA256, b"hello", &sig).unwrap();
         assert!(verify(&id.cert, ECDSA_SHA256, b"hellp", &sig).is_err());
+    }
+
+    #[test]
+    fn a_certificate_length_of_many_bytes_is_refused_not_wrapped() {
+        let rng = SystemRandom::new();
+        let id = Identity::new("Linux Laptop", &rng);
+        // The key's BIT STRING (03 42 00 04 ...) told as 2^64 - 1 bytes long: past the end only by wrapping.
+        let at = id
+            .cert
+            .windows(4)
+            .position(|w| w == [0x03, 0x42, 0x00, 0x04])
+            .unwrap();
+        let mut der = id.cert[..at + 1].to_vec();
+        der.push(0x88);
+        der.extend_from_slice(&[0xff; 8]);
+        der.extend_from_slice(&id.cert[at + 2..]);
+        assert!(cert_key(&der).is_err());
+        // Four length bytes are still read.
+        let mut der = id.cert[..at + 1].to_vec();
+        der.extend_from_slice(&[0x84, 0, 0, 0, 0x42]);
+        der.extend_from_slice(&id.cert[at + 2..]);
+        assert_eq!(cert_key(&der).unwrap().1.len(), 65);
     }
 
     /// A handshake record of epoch 0 holding one fragment.
