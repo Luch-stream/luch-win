@@ -54,6 +54,8 @@ pub const PIN_DIGITS: usize = 8;
 /// How long one DTLS flight may wait for the answer. The spec's 1 s is for a sink's own timer; over a busy Wi-Fi a
 /// little more keeps a slow TV in.
 const HANDSHAKE_STEP: Duration = Duration::from_secs(3);
+/// The sink's messages a handshake may take: a few flights, each sent again a few times at most.
+const HANDSHAKE_MESSAGES: usize = 32;
 
 /// What `refused` says: the sink closed the 7250 connection instead of connecting to our RTSP port.
 pub const REFUSED: &str = "refused the invitation";
@@ -425,7 +427,7 @@ impl Mice {
             .await?;
         let (mut client, hello) = dtls::Client::start(&name);
         link.send(&security_handshake(&hello, id)).await?;
-        loop {
+        for _ in 0..HANDSHAKE_MESSAGES {
             let m = link.expect(SECURITY_HANDSHAKE, HANDSHAKE_STEP).await?;
             let token = m
                 .tlv(TLV_SECURITY_TOKEN)
@@ -439,6 +441,9 @@ impl Mice {
                 return Ok(());
             }
         }
+        Err(format!(
+            "the DTLS handshake did not end in {HANDSHAKE_MESSAGES} messages"
+        ))
     }
 
     /// The PIN typed by the person, proved to the sink, and the sink's proof checked. A wrong one ends this

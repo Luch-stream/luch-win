@@ -952,3 +952,29 @@ async fn a_wrong_pin_is_refused_and_says_so() {
     assert!(!m.secured(), "the connection is given up");
     sink.until(|s| *s == Seen::PinChecked { ok: false }).await;
 }
+
+#[tokio::test]
+async fn a_sink_whose_dtls_handshake_never_ends_is_given_up() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = l.local_addr().unwrap();
+    let sink = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut drain = [0u8; 4096];
+        let _ = s.read(&mut drain).await;
+        // Empty tokens: each a step of the handshake that neither fails nor ends it.
+        let m = super::mice::security_handshake(&[], [0; 16]).to_bytes();
+        for _ in 0..1000 {
+            if s.write_all(&m).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut m = Mice::new(at, "Linux Laptop").unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), m.secure())
+        .await
+        .expect("secure did not end")
+        .unwrap_err();
+    assert!(e.contains("did not end"), "{e}");
+    sink.abort();
+}
