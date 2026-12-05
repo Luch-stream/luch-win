@@ -254,6 +254,9 @@ pub fn decode(b: &[u8]) -> Result<Plist, String> {
         ref_size,
         count,
         table,
+        // Each object is reached by a reference of at least one byte, unless one is shared: shared ones could
+        // stand for 2^32 objects in 200 bytes (and /info is read before any pairing).
+        budget: std::cell::Cell::new(b.len().saturating_mul(2).saturating_add(16).min(NODES_MAX)),
     };
     r.object(top, 0)
 }
@@ -262,12 +265,17 @@ fn be(b: &[u8]) -> u64 {
     b.iter().fold(0u64, |a, x| a << 8 | *x as u64)
 }
 
+/// The most objects a property list read is taken apart into.
+const NODES_MAX: usize = 100_000;
+
 struct Reader<'a> {
     b: &'a [u8],
     offset_size: usize,
     ref_size: usize,
     count: usize,
     table: usize,
+    /// The objects that may still be read.
+    budget: std::cell::Cell<usize>,
 }
 
 impl Reader<'_> {
@@ -281,7 +289,20 @@ impl Reader<'_> {
         if id >= self.count {
             return Err("property list: no such object".into());
         }
-        Ok(be(self.slice(self.table + id * self.offset_size, self.offset_size)?) as usize)
+        let at = id
+            .checked_mul(self.offset_size)
+            .and_then(|o| o.checked_add(self.table))
+            .ok_or("property list: no such object")?;
+        Ok(be(self.slice(at, self.offset_size)?) as usize)
+    }
+
+    /// The `i`th reference of a list of them at `from`.
+    fn reference(&self, from: usize, i: usize) -> Result<usize, String> {
+        let at = i
+            .checked_mul(self.ref_size)
+            .and_then(|o| o.checked_add(from))
+            .ok_or("property list: too long")?;
+        Ok(be(self.slice(at, self.ref_size)?) as usize)
     }
 
     /// The size in a marker's low nibble, or the integer after it; and where the content starts.
@@ -302,6 +323,11 @@ impl Reader<'_> {
         if depth > 32 {
             return Err("property list: nested too deep".into());
         }
+        let left = self.budget.get();
+        if left == 0 {
+            return Err("property list: too many objects".into());
+        }
+        self.budget.set(left - 1);
         let at = self.offset(id)?;
         let m = self.slice(at, 1)?[0];
         Ok(match m >> 4 {
@@ -348,7 +374,7 @@ impl Reader<'_> {
             }
             6 => {
                 let (n, from) = self.size(at)?;
-                let d = self.slice(from, n * 2)?;
+                let d = self.slice(from, n.checked_mul(2).ok_or("property list: too long")?)?;
                 let units: Vec<u16> = d
                     .chunks(2)
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -359,8 +385,7 @@ impl Reader<'_> {
                 let (n, from) = self.size(at)?;
                 let mut a = Vec::with_capacity(n.min(1024));
                 for i in 0..n {
-                    let r = be(self.slice(from + i * self.ref_size, self.ref_size)?) as usize;
-                    a.push(self.object(r, depth + 1)?);
+                    a.push(self.object(self.reference(from, i)?, depth + 1)?);
                 }
                 Plist::Array(a)
             }
@@ -368,8 +393,9 @@ impl Reader<'_> {
                 let (n, from) = self.size(at)?;
                 let mut d = Vec::with_capacity(n.min(1024));
                 for i in 0..n {
-                    let k = be(self.slice(from + i * self.ref_size, self.ref_size)?) as usize;
-                    let v = be(self.slice(from + (n + i) * self.ref_size, self.ref_size)?) as usize;
+                    let k = self.reference(from, i)?;
+                    let v =
+                        self.reference(from, n.checked_add(i).ok_or("property list: too long")?)?;
                     let key = match self.object(k, depth + 1)? {
                         Plist::Str(s) => s,
                         _ => return Err("property list: a key that is no string".into()),
@@ -447,6 +473,58 @@ mod tests {
         assert_eq!(&b[..8], b"bplist00");
         assert_eq!(&b[8..13], &[0xd1, 1, 2, 0x51, b'a']);
         assert_eq!(&b[13..15], &[0x10, 1]);
+    }
+
+    /// 31 arrays each holding the next one twice, then `true`: 2^31 objects when taken apart, in 140 bytes.
+    fn doubling() -> Vec<u8> {
+        let mut b = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for i in 0..31u8 {
+            offsets.push(b.len() as u8);
+            b.extend_from_slice(&[0xa2, i + 1, i + 1]);
+        }
+        offsets.push(b.len() as u8);
+        b.push(0x09);
+        let table = b.len();
+        b.extend_from_slice(&offsets);
+        let mut t = [0u8; 32];
+        t[6] = 1;
+        t[7] = 1;
+        t[8..16].copy_from_slice(&32u64.to_be_bytes());
+        t[24..32].copy_from_slice(&(table as u64).to_be_bytes());
+        b.extend_from_slice(&t);
+        b
+    }
+
+    #[test]
+    fn shared_objects_do_not_multiply_without_end() {
+        let b = doubling();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode(&b).is_err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("still reading after 5 s");
+        assert!(refused);
+        // Shared strings, as plistlib writes them, are still read.
+        let list: Vec<Plist> = (0..2000).map(|_| "same".into()).collect();
+        let p = Plist::Array(list.clone());
+        assert_eq!(decode(&encode(&p)).unwrap(), p);
+    }
+
+    #[test]
+    fn offsets_past_the_end_of_memory_do_not_wrap() {
+        let r = Reader {
+            b: b"bplist00\x09",
+            offset_size: 1,
+            ref_size: 1,
+            count: 4,
+            table: usize::MAX,
+            budget: std::cell::Cell::new(10),
+        };
+        assert!(r.offset(1).is_err());
+        assert!(r.reference(usize::MAX, 1).is_err());
     }
 
     #[test]
