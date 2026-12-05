@@ -1951,3 +1951,85 @@ fn ten_minutes_of_netem() {
         report(&format!("10 min {name}"), &simulate(r));
     }
 }
+
+/// Frames `ks` of a steady 5 ms stream into `p`, the k-th's pts `shift` µs off its time (wrapping as a u32 does),
+/// each rendered as it comes; the largest FIFO meanwhile (samples a channel), and how many renders gave sound.
+fn steady(p: &mut Playout, ks: std::ops::Range<u32>, shift: i64) -> (usize, usize) {
+    let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    let mut out = vec![0f32; 2 * FRAME];
+    let (mut most, mut sounding) = (0, 0);
+    for k in ks {
+        let now = 1_000_000 + k as u64 * 5000;
+        p.push(k, (k as i64 * 5000 + shift) as u32, &frame, now);
+        p.render(&mut out, now, 0);
+        most = most.max(p.fifo.len() / 2);
+        sounding += out.iter().any(|v| *v != 0.0) as usize;
+    }
+    (most, sounding)
+}
+
+/// A datagram whose pts is an hour off the stream's (spoofed, or from another sender) is neither played nor waited
+/// for: the sound goes on, with no jump. Before (December 2026) one ahead of the stream asked for its distance in
+/// silence, an hour of it in the FIFO (some 1.4 GB).
+#[test]
+fn a_packet_with_a_pts_far_off_is_left_out() {
+    for off in [3_600_000_000i64, -3_600_000_000, 10_000_000] {
+        let mut p = Playout::new(Box::new(Floats), 5_000);
+        steady(&mut p, 0..200, 0);
+        let resyncs = p.stats.resyncs;
+        // The next frame's number, its pts far off; a copy of a frame before it, as far off.
+        let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.9f32.to_le_bytes()).collect();
+        p.push(
+            200,
+            (200i64 * 5000 + off) as u32,
+            &frame,
+            1_000_000 + 200 * 5000,
+        );
+        p.repair(
+            198,
+            (198i64 * 5000 + off) as u32,
+            &frame,
+            1_000_000 + 200 * 5000,
+        );
+        assert!(!p
+            .packets
+            .values()
+            .any(|q| q.data.as_deref() == Some(&frame[..])));
+        let (most, sounding) = steady(&mut p, 200..600, 0);
+        assert!(most < RATE as usize / 10, "{off}: a FIFO of {most}");
+        assert_eq!(sounding, 400, "{off}: {:?}", p.stats);
+        assert_eq!(
+            (p.stats.resyncs, p.stats.underruns),
+            (resyncs, 0),
+            "{:?}",
+            p.stats
+        );
+    }
+}
+
+/// The sender's clock set anew, its pts seconds behind or ahead from one packet on: after the first few the stream
+/// goes on from them, the sound stopped and started again where needed, never a silence of the clock's jump in the
+/// FIFO (half a minute of it, 11 MB, before December 2026).
+#[test]
+fn a_sender_clock_set_anew_plays_on_without_its_jump_in_silence() {
+    for shift in [-30_000_000i64, 30_000_000, 3_600_000_000] {
+        let mut p = Playout::new(Box::new(Floats), 5_000);
+        steady(&mut p, 0..200, 0);
+        let (most, _) = steady(&mut p, 200..400, shift);
+        assert!(
+            most <= MAX_SILENCE + RATE as usize / 10,
+            "{shift}: a FIFO of {most}"
+        );
+        let (most, sounding) = steady(&mut p, 400..800, shift);
+        assert!(most < RATE as usize / 10, "{shift}: a FIFO of {most}");
+        assert_eq!(sounding, 400, "{shift}: the sound is back, {:?}", p.stats);
+    }
+}
+
+/// The regulator's silence is a second at most, however far too soon the sound is.
+#[test]
+fn a_silence_is_a_second_at_most() {
+    let mut p = Playout::new(Box::new(Floats), 5_000);
+    p.silence(usize::MAX / 4);
+    assert_eq!(p.fifo.len(), 2 * MAX_SILENCE);
+}

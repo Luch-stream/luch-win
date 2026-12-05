@@ -112,6 +112,14 @@ const HEARD: usize = 8 * MS5;
 const SPLICE: usize = 96;
 /// Packets held at most (two seconds of 5 ms frames): past that the oldest go.
 const MAX_PACKETS: usize = 400;
+/// The longest silence waited in at once (samples a channel): one second. Too soon by more, the sound stops and
+/// starts again when its packet is due, as after an underrun, instead of a FIFO of silence as long as any pts says.
+const MAX_SILENCE: usize = RATE as usize;
+/// A packet (or a copy) whose lag is this far off the floor (µs) is no part of the stream: a datagram with a pts of
+/// its own is not played, measured or waited for. FAR_RUN of them in a row, within a second of each other, are the
+/// sender's clock set anew, and the stream goes on from them.
+const FAR_US: f64 = 3_000_000.0;
+const FAR_RUN: u32 = 3;
 /// After a gap in the sequence, the delay also covers the wait for the nearest copy (red.rs) this long: 30 s, as the
 /// other receivers do.
 const RED_WAIT_FOR_US: f64 = 30_000_000.0;
@@ -173,8 +181,8 @@ pub fn stereo(pcm: &[f32], channels: usize, out: &mut Vec<f32>) {
 pub struct Stats {
     /// Times the sound ran dry and faded out.
     pub underruns: u32,
-    /// Packets thrown away for too much delay (a hard skip, a start on a burst, more than the queue holds), and those
-    /// left out whole by an accelerate.
+    /// Packets thrown away for too much delay (a hard skip, a start on a burst, more than the queue holds), those
+    /// left out whole by an accelerate, and those with a pts seconds off the stream's.
     pub overflow_dropped: u32,
     /// Frames concealed: lost, or waited for (`stretched`).
     pub plc: u32,
@@ -253,6 +261,8 @@ pub struct Playout {
     pts: Option<(u32, f64)>,
     /// The packet to decode next; None before the start, and once the sound has stopped (an underrun).
     next: Option<i64>,
+    /// Packets far off the floor in a row (FAR_US): the last one's lag, and how many.
+    far: Option<(f64, u32)>,
     /// The floor of the lags (µs), and when it was last moved; since when no packet has come within REBASE_US of it,
     /// and the least late of them.
     floor: Option<(f64, f64)>,
@@ -328,6 +338,7 @@ impl Playout {
             seq: None,
             pts: None,
             next: None,
+            far: None,
             floor: None,
             rebase: None,
             window: VecDeque::new(),
@@ -399,6 +410,10 @@ impl Playout {
     /// A packet as it came, at `now_us` on this PC's clock.
     pub fn push(&mut self, seq: u32, pts: u32, data: &[u8], now_us: u64) {
         let now = now_us as f64;
+        if self.far(now, self.peek_pts(pts)) {
+            self.stats.overflow_dropped += 1;
+            return;
+        }
         let before = self.seq.map(|s| s.1);
         let Some(k) = self.unwrap_seq(seq) else {
             return;
@@ -436,7 +451,7 @@ impl Playout {
 
     /// A copy of an earlier frame from a later packet (red.rs), at `now_us`: it takes the place of a frame not had,
     /// if its time has not gone by. It is not measured: it was meant to come late.
-    pub fn repair(&mut self, seq: u32, pts: u32, data: &[u8], _now_us: u64) {
+    pub fn repair(&mut self, seq: u32, pts: u32, data: &[u8], now_us: u64) {
         let Some((raw, last)) = self.seq else { return };
         let k = last + seq.wrapping_sub(raw) as i32 as i64;
         if k >= last || last - k > crate::red::MAX_BACK as i64 {
@@ -457,6 +472,10 @@ impl Playout {
             Some((raw, t)) => t + pts.wrapping_sub(raw) as i32 as f64,
             None => return,
         };
+        let now = now_us as f64;
+        if self.floor.is_some() && (now - pts - self.best(now)).abs() > FAR_US {
+            return; // not of this stream's time
+        }
         if self.next.is_some_and(|n| k < n) {
             // Concealed already.
             self.stats.late += 1;
@@ -600,12 +619,35 @@ impl Playout {
     }
 
     fn unwrap_pts(&mut self, pts: u32) -> f64 {
-        let t = match self.pts {
-            None => pts as f64,
-            Some((raw, t)) => t + pts.wrapping_sub(raw) as i32 as f64,
-        };
+        let t = self.peek_pts(pts);
         self.pts = Some((pts, t));
         t
+    }
+
+    fn peek_pts(&self, pts: u32) -> f64 {
+        match self.pts {
+            None => pts as f64,
+            Some((raw, t)) => t + pts.wrapping_sub(raw) as i32 as f64,
+        }
+    }
+
+    /// Whether a packet of pts `pts` arriving now is to be left out: its lag FAR_US off the floor, and not yet the
+    /// FAR_RUN-th such in a row.
+    fn far(&mut self, now: f64, pts: f64) -> bool {
+        if self.floor.is_none() {
+            return false;
+        }
+        let lag = now - pts;
+        if (lag - self.best(now)).abs() <= FAR_US {
+            self.far = None;
+            return false;
+        }
+        let n = match self.far {
+            Some((l, n)) if (lag - l).abs() < 1e6 => n + 1,
+            _ => 1,
+        };
+        self.far = (n < FAR_RUN).then_some((lag, n));
+        n < FAR_RUN
     }
 
     /// The jitter of a packet arriving now, `lag` behind its pts, and the network's share of the delay from it.
@@ -801,6 +843,11 @@ impl Playout {
             jump(self);
             return;
         }
+        if e < -(MAX_SILENCE as f64) * 1e6 / RATE as f64 {
+            // Seconds too soon (a sender's clock set anew): stopped, and started again when its packet is due.
+            self.stop();
+            return;
+        }
         if e < -HARD_SOON_US {
             // Far too soon (the delay wanted rose): faded out, and silence until the next packet is due.
             self.act = Some(Act::Silence((-e * RATE as f64 / 1e6) as usize));
@@ -989,6 +1036,7 @@ impl Playout {
 
     /// `n` samples a channel of silence onto the FIFO, the timeline waiting.
     fn silence(&mut self, n: usize) {
+        let n = n.min(MAX_SILENCE);
         if n == 0 {
             return;
         }
