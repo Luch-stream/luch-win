@@ -232,8 +232,11 @@ async fn negotiate(
         .copied()
         .filter(|m| offer::codec_name(m).is_some())
         // Opus first; AAC for a TV without it, when this system has the encoder.
-        .chain(want.audio.then_some(OPUS))
-        .chain((want.audio && aac::available()).then_some(aac::MIME))
+        .chain(sound_offer(
+            want.audio,
+            aac::available(),
+            std::env::var("LUCH_CAST_SOUND").ok().as_deref(),
+        ))
     {
         streams.push(offer::Stream {
             index: streams.len() as u32,
@@ -478,9 +481,36 @@ impl Bridge {
     }
 }
 
+/// The sound's codecs offered, best first: Opus, then AAC where this build can encode it. `LUCH_CAST_SOUND` (`aac`
+/// or `opus`) offers one alone, to try the other on a TV that takes both.
+fn sound_offer(audio: bool, aac_ok: bool, only: Option<&str>) -> Vec<&'static str> {
+    match (audio, only) {
+        (false, _) => vec![],
+        (true, Some("aac")) if aac_ok => vec![aac::MIME],
+        (true, Some("opus")) => vec![OPUS],
+        (true, _) if aac_ok => vec![OPUS, aac::MIME],
+        (true, _) => vec![OPUS],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sound_offered_is_opus_then_aac_or_one_alone_when_asked() {
+        let (o, a) = (OPUS, aac::MIME);
+        assert_eq!(sound_offer(true, true, None), vec![o, a]);
+        assert_eq!(sound_offer(true, false, None), vec![o]);
+        assert_eq!(sound_offer(true, true, Some("aac")), vec![a]);
+        assert_eq!(
+            sound_offer(true, false, Some("aac")),
+            vec![o],
+            "no encoder: Opus all the same"
+        );
+        assert_eq!(sound_offer(true, true, Some("opus")), vec![o]);
+        assert!(sound_offer(false, true, Some("aac")).is_empty());
+    }
 
     #[test]
     fn a_picture_is_fitted_to_what_the_tv_takes() {
