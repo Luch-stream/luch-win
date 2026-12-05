@@ -14,6 +14,8 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # Pairing and sealed media (pair.rs, tx.rs): the same crypto as luchd.
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 rcgen = "0.13.2"
+# An X.509 v1 certificate's key checked by hand (tvs/castv2.rs): the webpki rustls uses.
+rustls-webpki = { version = "0.103", default-features = false }
 ring = "0.17"
 base64 = "0.22"
 # The TV's log (logs.rs) comes gzipped (PROTOCOL.md 6a).

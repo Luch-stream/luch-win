@@ -257,6 +257,7 @@ dependencies = [
  "rcgen",
  "ring",
  "rustls",
+ "rustls-webpki",
  "serde_json",
  "socket2",
  "tokio",

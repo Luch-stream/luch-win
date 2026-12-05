@@ -21,8 +21,8 @@ use tokio_rustls::{
     rustls::{
         self,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        pki_types::{CertificateDer, ServerName, UnixTime},
-        DigitallySignedStruct, SignatureScheme,
+        pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
+        CertificateError, DigitallySignedStruct, OtherError, SignatureScheme,
     },
 };
 
@@ -212,7 +212,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Me
 
 // ---------- TLS ----------
 
-/// Accepts the TV's self-signed certificate, but still checks that the handshake is signed with its key.
+/// Accepts the TV's self-signed certificate, but still checks that the handshake is signed with its key. An X.509
+/// v1 certificate (an LG TV's Cast receiver) is one webpki does not read: its key is taken out by hand.
 #[derive(Debug)]
 struct AnyCertificate(Arc<rustls::crypto::CryptoProvider>);
 
@@ -234,12 +235,23 @@ impl ServerCertVerifier for AnyCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
+        let algs = &self.0.signature_verification_algorithms;
+        match rustls::crypto::verify_tls12_signature(message, cert, dss, algs) {
+            Err(e) if old_certificate(&e) => {
+                let spki = public_key_info(cert).ok_or(e)?;
+                let key = webpki::RawPublicKeyEntity::try_from(&spki).map_err(bad_key)?;
+                let mut last = None;
+                let candidates = algs.mapping.iter().filter(|m| m.0 == dss.scheme);
+                for alg in candidates.flat_map(|m| m.1) {
+                    match key.verify_signature(*alg, message, dss.signature()) {
+                        Ok(()) => return Ok(HandshakeSignatureValid::assertion()),
+                        Err(e) => last = Some(e),
+                    }
+                }
+                Err(bad_key(last.unwrap_or(webpki::Error::BadDer)))
+            }
+            r => r,
+        }
     }
 
     fn verify_tls13_signature(
@@ -248,12 +260,14 @@ impl ServerCertVerifier for AnyCertificate {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
+        let algs = &self.0.signature_verification_algorithms;
+        match rustls::crypto::verify_tls13_signature(message, cert, dss, algs) {
+            Err(e) if old_certificate(&e) => {
+                let spki = public_key_info(cert).ok_or(e)?;
+                rustls::crypto::verify_tls13_signature_with_raw_key(message, &spki, dss, algs)
+            }
+            r => r,
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -261,18 +275,71 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
+/// webpki's refusal of a certificate that is not X.509 v3.
+fn old_certificate(e: &rustls::Error) -> bool {
+    matches!(e, rustls::Error::InvalidCertificate(CertificateError::Other(o))
+        if matches!(o.0.downcast_ref(), Some(webpki::Error::UnsupportedCertVersion)))
+}
+
+fn bad_key(e: webpki::Error) -> rustls::Error {
+    rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(e))))
+}
+
+/// The SubjectPublicKeyInfo of a DER certificate, any version: `Certificate` is a SEQUENCE whose first element, the
+/// `TBSCertificate`, holds an optional `[0]` version, then the serial, signature algorithm, issuer, validity and
+/// subject, then the key.
+fn public_key_info<'a>(cert: &'a CertificateDer<'_>) -> Option<SubjectPublicKeyInfoDer<'a>> {
+    let (tag, outer, _) = der(cert.as_ref())?;
+    let (tbs_tag, mut tbs, _) = der(outer).filter(|_| tag == 0x30)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    if tbs.first() == Some(&0xa0) {
+        tbs = der(tbs)?.2;
+    }
+    for _ in 0..5 {
+        tbs = der(tbs)?.2;
+    }
+    let (tag, body, rest) = der(tbs)?;
+    let whole = &tbs[..tbs.len() - rest.len()];
+    (tag == 0x30 && !body.is_empty()).then(|| SubjectPublicKeyInfoDer::from(whole))
+}
+
+/// One DER element: its tag, its contents and what follows it.
+fn der(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, b) = b.split_first()?;
+    let (&first, b) = b.split_first()?;
+    let (len, b) = match first {
+        0..=0x7f => (first as usize, b),
+        0x81..=0x84 => {
+            let n = (first & 0x7f) as usize;
+            let len = b.get(..n)?.iter().fold(0usize, |a, &x| a << 8 | x as usize);
+            (len, &b[n..])
+        }
+        _ => return None,
+    };
+    (len <= b.len()).then(|| (tag, &b[..len], &b[len..]))
+}
+
 type Tls = TlsStream<TcpStream>;
+
+/// TLS 1.2 or 1.3, any certificate the TV has.
+fn tls_config() -> io::Result<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth(),
+    )
+}
 
 /// TLS to a Cast device from the LAN address it is reached from (`super::local_of`), in its address's family.
 pub(super) async fn connect_tls(d: &Device) -> io::Result<Tls> {
     let (address, port) = (d.address, d.port);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(io::Error::other)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-        .with_no_client_auth();
+    let config = tls_config()?;
     let sock = if address.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
@@ -487,6 +554,100 @@ pub(super) fn volume_now(volume: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DER element: tag, length, contents.
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![tag];
+        match body.len() {
+            n @ 0..=0x7f => v.push(n as u8),
+            n @ 0x80..=0xff => v.extend([0x81, n as u8]),
+            n => v.extend([0x82, (n >> 8) as u8, n as u8]),
+        }
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// The certificate as an X.509 v1 one: no `[0]` version, no `[3]` extensions (its signature no longer matches,
+    /// which nothing here checks, as on the TV's self-signed one).
+    fn as_v1(cert: &[u8]) -> Vec<u8> {
+        let (_, outer, _) = der(cert).unwrap();
+        let (_, mut tbs, after) = der(outer).unwrap();
+        let mut kept = Vec::new();
+        while !tbs.is_empty() {
+            let (tag, _, rest) = der(tbs).unwrap();
+            if tag != 0xa0 && tag != 0xa3 {
+                kept.extend_from_slice(&tbs[..tbs.len() - rest.len()]);
+            }
+            tbs = rest;
+        }
+        let mut body = tlv(0x30, &kept);
+        body.extend_from_slice(after);
+        tlv(0x30, &body)
+    }
+
+    #[derive(Debug)]
+    struct One(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for One {
+        fn resolve(
+            &self,
+            _: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// An LG TV's Cast receiver shows an X.509 v1 certificate, which webpki refuses: the key in it still signs the
+    /// handshake, in TLS 1.2 and 1.3; and a handshake signed with another key is still refused.
+    #[tokio::test]
+    async fn a_cast_receiver_with_an_x509_v1_certificate_is_connected_to() {
+        use tokio_rustls::rustls::version::{TLS12, TLS13};
+        let real = rcgen::KeyPair::generate().unwrap();
+        let other = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["cast".into()])
+            .unwrap()
+            .self_signed(&real)
+            .unwrap();
+        let v1 = CertificateDer::from(as_v1(cert.der()));
+        assert_eq!(
+            public_key_info(&v1).unwrap().as_ref(),
+            real.public_key_der(),
+            "the key read out of the v1 certificate"
+        );
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        for (version, signer, works) in [
+            (&TLS12, &real, true),
+            (&TLS13, &real, true),
+            (&TLS12, &other, false),
+            (&TLS13, &other, false),
+        ] {
+            let key = rustls::pki_types::PrivateKeyDer::try_from(signer.serialize_der()).unwrap();
+            let signing = provider.key_provider.load_private_key(key).unwrap();
+            let ck = rustls::sign::CertifiedKey::new(vec![v1.clone()], signing);
+            let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(One(Arc::new(ck))));
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = l.local_addr().unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let serving = tokio::spawn(async move {
+                let (tcp, _) = l.accept().await.unwrap();
+                let _ = acceptor.accept(tcp).await;
+            });
+            let tcp = TcpStream::connect(at).await.unwrap();
+            let r = tokio_rustls::TlsConnector::from(Arc::new(tls_config().unwrap()))
+                .connect(ServerName::IpAddress(at.ip().into()), tcp)
+                .await;
+            assert_eq!(
+                r.is_ok(),
+                works,
+                "{version:?}, the right key: {works}: {r:?}"
+            );
+            serving.abort();
+        }
+    }
 
     /// The bytes cast_channel.proto gives for a CONNECT, worked out by hand from the field numbers.
     #[test]
