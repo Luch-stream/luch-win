@@ -680,7 +680,7 @@ pub struct Screen {
     events: Option<Events>,
     data: Option<TcpStream>,
     audio: Option<Audio>,
-    timing: UdpSocket,
+    timing: Arc<UdpSocket>,
     clock: rtp::Clock,
     key: [u8; 32],
     pub canvas: Canvas,
@@ -752,8 +752,11 @@ impl Screen {
         let local = c.local.ip();
         let peer = c.peer;
         let udp = || udp_near(local).map_err(other);
-        let timing = udp()?;
+        let timing = Arc::new(udp()?);
         let timing_port = timing.local_addr().map_err(other)?.port();
+        let clock = rtp::Clock::new();
+        // An LG TV asks our time during the setup and answers no SETUP until it has it.
+        let _answering = session::AnswerTiming::start(timing.clone(), clock);
         let (audio_id, video_id) = (random_id(), random_id());
         let host = match peer.ip() {
             IpAddr::V6(a) => format!("[{a}]"),
@@ -1044,7 +1047,7 @@ impl Screen {
             data: Some(data),
             audio,
             timing,
-            clock: rtp::Clock::new(),
+            clock,
             key: picture_key(&secret, video_id),
             canvas,
             size,

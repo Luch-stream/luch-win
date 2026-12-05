@@ -57,6 +57,8 @@ pub struct Config {
     /// A TV that takes a mirroring session only with the sound's SETUP (455 to one without streams), and RECORD
     /// only once the streams are set up.
     pub media_first: bool,
+    /// An LG TV: answers the sound's SETUP only once its timing request is answered.
+    pub clock_first: bool,
 }
 
 impl Default for Config {
@@ -69,6 +71,7 @@ impl Default for Config {
             lose: Some(5),
             tv: false,
             media_first: false,
+            clock_first: false,
         }
     }
 }
@@ -391,6 +394,20 @@ impl Conn {
                         _ => panic!("shk is no data"),
                     };
                     ports.1 = st.get("controlPort").and_then(Plist::as_u64).unwrap() as u16;
+                    if self.cfg.clock_first {
+                        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let mut ask = [0u8; 32];
+                        ask[..2].copy_from_slice(&[0x80, 0xd2]);
+                        sock.send_to(&ask, ("127.0.0.1", ports.0)).await.unwrap();
+                        let mut reply = [0u8; 64];
+                        let wait = std::time::Duration::from_secs(2);
+                        if tokio::time::timeout(wait, sock.recv_from(&mut reply))
+                            .await
+                            .is_err()
+                        {
+                            return (500, Vec::new(), Vec::new(), None);
+                        }
+                    }
                     self.log.lock().unwrap().setup_stream = Some(p.clone());
                     // Media first: the session's keys come with the sound's SETUP.
                     let mut answer = Vec::new();

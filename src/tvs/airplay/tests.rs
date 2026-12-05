@@ -765,3 +765,43 @@ async fn the_session_starts_at_the_first_picture_however_late_it_comes() {
     );
     assert!(g.log.lock().unwrap().requests.is_empty());
 }
+
+#[tokio::test]
+async fn a_tv_that_asks_the_time_during_the_setup_gets_it() {
+    use super::screen::{Options, Screen};
+    let f = Fake::start(fake::Config {
+        clock_first: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = Options {
+        latency: "normal".into(),
+        hevc: false,
+        size: None,
+        audio: true,
+    };
+    if let Err(e) = Screen::start(&t, link, &o).await {
+        panic!("{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_speaker_that_asks_the_time_during_the_setup_gets_it() {
+    let f = Fake::start(fake::Config {
+        clock_first: true,
+        ..fake::Config::default()
+    })
+    .await;
+    let o = Options {
+        delay: Duration::from_millis(300),
+        volume: None,
+    };
+    if let Err(e) = Session::start(&target(f.addr, Proto::AirPlay2), &Auth::None, &o).await {
+        panic!("{e}");
+    }
+}
