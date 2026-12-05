@@ -4,8 +4,9 @@
 //! - **audio** to the device's data port: RTP, payload type 0x60 (0xe0 on the first: marker), a sequence number, the
 //!   RTP time (one tick per sample), the SSRC, then 352 frames of 16-bit big-endian stereo PCM at 44.1 kHz. AirPlay 2
 //!   seals the payload: ChaCha20-Poly1305 with the stream key `shk` sent in SETUP, bytes 4..12 of the header (time and
-//!   SSRC) as the AAD, the nonce's last 8 bytes appended after the tag (the sequence number in little endian, as
-//!   OwnTone does: a resent packet is the same bytes).
+//!   SSRC) as the AAD, the nonce's last 8 bytes appended after the tag: a 64-bit count of the session's packets in
+//!   little endian (the 16-bit sequence number would come back after 65536 packets, under nine minutes, and a nonce
+//!   must never repeat under one key; the receiver reads it from the tail, and a resent packet is the same bytes).
 //! - **sync** (0xd4) from our control port to the device's, once a second (0x90 on the first): "the frame with RTP
 //!   time `a` plays at NTP time `t`", and the newest RTP time. That is what puts the sound at a moment of our choosing.
 //! - **timing** (0xd2 asked by the device, 0xd3 answered): NTP-style exchanges on our timing port, from which the
@@ -82,13 +83,13 @@ pub fn header(first: bool, seq: u16, rtptime: u32, ssrc: u32) -> [u8; 12] {
     h
 }
 
-/// An audio packet: the header, then the payload, sealed with `key` (AirPlay 2) or not (RAOP).
-pub fn audio(header: &[u8; 12], pcm: &[u8], key: Option<&[u8; 32]>) -> Vec<u8> {
+/// An audio packet: the header, then the payload, sealed with `key` (AirPlay 2) or not (RAOP). `n` is the packet's
+/// number in the session, the nonce: never the same twice under one key.
+pub fn audio(header: &[u8; 12], pcm: &[u8], key: Option<&[u8; 32]>, n: u64) -> Vec<u8> {
     let mut p = header.to_vec();
     match key {
         Some(k) => {
-            let seq = u16::from_be_bytes([header[2], header[3]]) as u64;
-            let nonce = seq.to_le_bytes();
+            let nonce = n.to_le_bytes();
             p.extend_from_slice(&hap::seal(k, nonce, &header[4..12], pcm));
             p.extend_from_slice(&nonce);
         }
@@ -245,14 +246,27 @@ mod tests {
         let key = [5u8; 32];
         let h = header(false, 513, 44100, 99);
         let pcm = vec![0x11; PAYLOAD];
-        let p = audio(&h, &pcm, Some(&key));
+        let p = audio(&h, &pcm, Some(&key), 513);
         assert_eq!(p.len(), 12 + PAYLOAD + 16 + 8);
         assert_eq!(&p[p.len() - 8..], &[1, 2, 0, 0, 0, 0, 0, 0]); // 513, little endian
         assert_eq!(open_audio(&p, &key).unwrap(), pcm);
         let mut moved = p.clone();
         moved[7] ^= 1; // another time: the AAD no longer matches
         assert!(open_audio(&moved, &key).is_err());
-        assert_eq!(audio(&h, &pcm, None)[12..], pcm[..]);
+        assert_eq!(audio(&h, &pcm, None, 513)[12..], pcm[..]);
+    }
+
+    #[test]
+    fn the_nonce_does_not_come_back_when_the_sequence_number_wraps() {
+        let key = [5u8; 32];
+        let pcm = vec![0x11; PAYLOAD];
+        // Packet 5 and packet 65541 of one session carry the same 16-bit sequence number.
+        let a = audio(&header(false, 5, 0, 99), &pcm, Some(&key), 5);
+        let b = audio(&header(false, 5, 0, 99), &pcm, Some(&key), 5 + 65_536);
+        assert_ne!(a[a.len() - 8..], b[b.len() - 8..]);
+        assert_eq!(&b[b.len() - 8..], &(5u64 + 65_536).to_le_bytes());
+        assert_ne!(a, b);
+        assert_eq!(open_audio(&b, &key).unwrap(), pcm);
     }
 
     #[test]
@@ -272,7 +286,7 @@ mod tests {
             resend_asked(&[0x80, 0xd5, 0, 1, 0x01, 0x00, 0, 3]),
             Some((256, 3))
         );
-        let orig = audio(&header(false, 300, 1, 2), &[0; 8], None);
+        let orig = audio(&header(false, 300, 1, 2), &[0; 8], None, 0);
         assert_eq!(&resent(&orig)[..4], &[0x80, 0xd6, 0x01, 0x2c]);
     }
 

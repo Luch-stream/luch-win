@@ -1034,7 +1034,7 @@ impl Media {
                 self.rtp_of(s, self.sent_frames),
                 s.ssrc,
             );
-            let p = rtp::audio(&h, &payload, s.key.as_ref());
+            let p = rtp::audio(&h, &payload, s.key.as_ref(), self.packets);
             let _ = s.data.try_send(&p);
             self.backlog.push_back((seq, p));
             if self.backlog.len() > BACKLOG {
