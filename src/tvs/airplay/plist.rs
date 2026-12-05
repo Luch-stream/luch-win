@@ -257,6 +257,8 @@ pub fn decode(b: &[u8]) -> Result<Plist, String> {
         // Each object is reached by a reference of at least one byte, unless one is shared: shared ones could
         // stand for 2^32 objects in 200 bytes (and /info is read before any pairing).
         budget: std::cell::Cell::new(b.len().saturating_mul(2).saturating_add(16).min(NODES_MAX)),
+        // So too a shared string or data many times over: what is copied out is held to a few times the input.
+        bytes: std::cell::Cell::new(b.len().saturating_mul(4).min(BYTES_MAX)),
     };
     r.object(top, 0)
 }
@@ -267,6 +269,8 @@ fn be(b: &[u8]) -> u64 {
 
 /// The most objects a property list read is taken apart into.
 const NODES_MAX: usize = 100_000;
+/// The most bytes of strings and data copied out of one.
+const BYTES_MAX: usize = 32 << 20;
 
 struct Reader<'a> {
     b: &'a [u8],
@@ -276,6 +280,8 @@ struct Reader<'a> {
     table: usize,
     /// The objects that may still be read.
     budget: std::cell::Cell<usize>,
+    /// The bytes of strings and data that may still be copied.
+    bytes: std::cell::Cell<usize>,
 }
 
 impl Reader<'_> {
@@ -283,6 +289,16 @@ impl Reader<'_> {
         self.b
             .get(at..at.checked_add(len).ok_or("property list: too long")?)
             .ok_or_else(|| "property list: cut short".to_string())
+    }
+
+    /// `len` bytes more copied out, if the budget has them.
+    fn spend(&self, len: usize) -> Result<(), String> {
+        let left = self.bytes.get();
+        if len > left {
+            return Err("property list: too much to copy out".into());
+        }
+        self.bytes.set(left - len);
+        Ok(())
     }
 
     fn offset(&self, id: usize) -> Result<usize, String> {
@@ -366,15 +382,20 @@ impl Reader<'_> {
             }
             4 => {
                 let (n, from) = self.size(at)?;
-                Plist::Data(self.slice(from, n)?.to_vec())
+                let d = self.slice(from, n)?;
+                self.spend(n)?;
+                Plist::Data(d.to_vec())
             }
             5 => {
                 let (n, from) = self.size(at)?;
-                Plist::Str(String::from_utf8_lossy(self.slice(from, n)?).into_owned())
+                let d = self.slice(from, n)?;
+                self.spend(n)?;
+                Plist::Str(String::from_utf8_lossy(d).into_owned())
             }
             6 => {
                 let (n, from) = self.size(at)?;
                 let d = self.slice(from, n.checked_mul(2).ok_or("property list: too long")?)?;
+                self.spend(d.len())?;
                 let units: Vec<u16> = d
                     .chunks(2)
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -513,6 +534,47 @@ mod tests {
         assert_eq!(decode(&encode(&p)).unwrap(), p);
     }
 
+    /// An array of `refs` references to one data of 1 MB.
+    fn shared_data(refs: usize) -> Vec<u8> {
+        let mut b = b"bplist00".to_vec();
+        let array = b.len();
+        b.push(0xaf);
+        b.push(0x12);
+        b.extend_from_slice(&(refs as u32).to_be_bytes());
+        b.extend(std::iter::repeat_n(1u8, refs));
+        let data = b.len();
+        b.push(0x4f);
+        b.push(0x12);
+        b.extend_from_slice(&(1u32 << 20).to_be_bytes());
+        b.extend(std::iter::repeat_n(0x55u8, 1 << 20));
+        let table = b.len();
+        b.extend_from_slice(&(array as u32).to_be_bytes());
+        b.extend_from_slice(&(data as u32).to_be_bytes());
+        let mut t = [0u8; 32];
+        t[6] = 4;
+        t[7] = 1;
+        t[8..16].copy_from_slice(&2u64.to_be_bytes());
+        t[24..32].copy_from_slice(&(table as u64).to_be_bytes());
+        b.extend_from_slice(&t);
+        b
+    }
+
+    #[test]
+    fn one_shared_data_many_times_over_is_not_copied_without_end() {
+        // 100 000 copies of 1 MB, and 50 000 (within the budget of objects: only the bytes stop it).
+        for refs in [100_000, 50_000] {
+            assert!(decode(&shared_data(refs)).is_err(), "{refs}");
+        }
+        // A few copies are read.
+        match decode(&shared_data(3)).unwrap() {
+            Plist::Array(a) => {
+                assert_eq!(a.len(), 3);
+                assert_eq!(a[2].as_data().map(<[u8]>::len), Some(1 << 20));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn offsets_past_the_end_of_memory_do_not_wrap() {
         let r = Reader {
@@ -522,6 +584,7 @@ mod tests {
             count: 4,
             table: usize::MAX,
             budget: std::cell::Cell::new(10),
+            bytes: std::cell::Cell::new(10),
         };
         assert!(r.offset(1).is_err());
         assert!(r.reference(usize::MAX, 1).is_err());
