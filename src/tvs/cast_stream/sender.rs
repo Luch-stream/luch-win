@@ -104,6 +104,8 @@ struct State {
     /// The first frame's capture time and pts: the RTP clock's tie to this computer's.
     origin: Option<(Instant, u64)>,
     last_rtp: Option<(u32, Instant)>,
+    /// The pts of the last frame sent, for sound's step from it.
+    last_pts: Option<u64>,
     delay_ms: u16,
     /// A new playout delay to announce with the next frame.
     announce: u16,
@@ -154,6 +156,7 @@ impl Stream {
             rtp_base,
             origin: None,
             last_rtp: None,
+            last_pts: None,
             delay_ms: cfg.delay_ms,
             announce: 0,
             receiver_delay_ms: 0,
@@ -275,6 +278,17 @@ impl State {
         // Rounded: a sound frame's pts in whole µs still lands on its exact sample.
         let ticks = ((pts_us as u128 * cfg.clock as u128 + 500_000) / 1_000_000) as u32;
         let mut rtp_ts = self.rtp_base.wrapping_add(ticks);
+        // Sound steps from the frame before it: rounded from the start, a pts in whole µs lands a sample early or
+        // late whenever the start sits half a sample off the grid (AAC's 1024 became 1023 or 1025). Pictures keep
+        // the time from the start, as a frame-to-frame sum would drift from the sound.
+        if !cfg.video {
+            if let (Some((last, _)), Some(lp)) = (self.last_rtp, self.last_pts) {
+                if pts_us > lp && pts_us - lp < 1_000_000 {
+                    let step = ((pts_us - lp) as u128 * cfg.clock as u128 + 500_000) / 1_000_000;
+                    rtp_ts = last.wrapping_add(step as u32);
+                }
+            }
+        }
         if let Some((last, _)) = self.last_rtp {
             if (rtp_ts.wrapping_sub(last) as i32) <= 0 {
                 rtp_ts = last.wrapping_add(1);
@@ -321,6 +335,7 @@ impl State {
             self.last_key = Some((id, now));
         }
         self.last_rtp = Some((rtp_ts, at));
+        self.last_pts = Some(pts_us);
         self.counts.frames += 1;
         // Before the first answer the receiver needs a report to place frames in time: send one right away.
         if self.rtt.is_none()
@@ -522,4 +537,38 @@ pub fn spawn_reader(sock: Arc<UdpSocket>, streams: Vec<Weak<Stream>>) {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod sound_time_tests {
+    use super::*;
+
+    /// AAC frames of 1024 samples whose pts, in whole µs, start half a sample off the 48 kHz grid: each is still
+    /// exactly 1024 on from the one before (rounded from the start, some came 1023 or 1025 apart).
+    #[test]
+    fn sound_frames_are_their_samples_apart_wherever_the_start_falls() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let cfg = || Config {
+            ssrc: 1,
+            payload_type: 127,
+            clock: 48_000,
+            video: false,
+            key: [0; 16],
+            mask: [0; 16],
+            delay_ms: 10_000,
+        };
+        for start in [1_000_000_011u64, 1_000_000_073, 1_000_000_010] {
+            let s = Stream::new(cfg(), sock.clone(), 0, Box::new(|| {}));
+            let mut times = Vec::new();
+            for k in 0..100u64 {
+                let pts = start + k * 1024 * 1_000_000 / 48_000;
+                let mut st = s.st.lock().unwrap();
+                st.enqueue(&s.cfg, &[0; 8], true, pts, Instant::now());
+                times.push(st.last_rtp.unwrap().0);
+            }
+            for w in times.windows(2) {
+                assert_eq!(w[1].wrapping_sub(w[0]), 1024, "from {start}");
+            }
+        }
+    }
 }
