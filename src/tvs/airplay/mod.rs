@@ -9,6 +9,7 @@
 //! luchd's `airplay/` (luch-linux docs/airplay.md has the protocol and its sources), without its links (play.rs),
 //! stills, in-step groups and GStreamer capture: the sound comes from WASAPI here (tvs/show.rs).
 
+pub mod group;
 mod hap;
 mod md5;
 pub mod play;
