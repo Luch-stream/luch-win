@@ -655,6 +655,18 @@ pub type Load = Arc<
 /// Makes a photo's bytes a picture of a size (`decode`; a test gives its own).
 pub type Render = Arc<dyn Fn(Vec<u8>, (u32, u32)) -> Result<I420, String> + Send + Sync>;
 
+static RENDER: std::sync::OnceLock<Render> = std::sync::OnceLock::new();
+
+/// The system's picture decoder (WIC on Windows: win/still.rs), set once at start.
+pub fn set_render(r: Render) {
+    let _ = RENDER.set(r);
+}
+
+/// The system's picture decoder, if one is set.
+pub fn render() -> Option<Render> {
+    RENDER.get().cloned()
+}
+
 /// Every how long the picture goes again (a device that lost it, a decoder that wants one now and then).
 const AGAIN: Duration = Duration::from_secs(10);
 

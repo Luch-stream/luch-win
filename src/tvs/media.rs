@@ -138,33 +138,36 @@ impl Player {
             .ok()
             .filter(|a| a.items.len() > 1 || interval.is_some());
         let d2 = d.clone();
+        let serves = Arc::new(serves);
         let airplay = match &d.control {
             Control::AirPlay(info) => {
                 let us = self.airplay.clone().ok_or_else(|| {
                     format!("{}: AirPlay plays no files or links from here", d.name)
                 })?;
-                if album.is_some() {
-                    return Err(format!(
-                        "{}: AirPlay takes one photo at a time from here, not an album",
-                        d.name
-                    ));
-                }
-                // A photo goes as its bytes (`PUT /photo`), not by its link.
-                let jpeg = match (&serves, m.photo) {
-                    (Serves::Files(srv), true) => Some(
-                        srv.read(&m.url)
-                            .map_err(|e| format!("{}: the photo: {e}", d.name))?,
-                    ),
-                    _ => None,
-                };
-                Some((info.clone(), us, jpeg, self.fetch.clone()))
+                // Photos: their bytes, read here (`PUT /photo`, or mirrored as stills).
+                let urls: Vec<String> = msg["items"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|i| i["url"].as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let photos = (kind == "photo").then(|| Photos {
+                    load: loader(serves.clone(), self.fetch.clone(), urls.clone()),
+                    count: urls.len().max(1),
+                    index: msg["index"].as_u64().unwrap_or(0) as usize,
+                    // Several, or a device of the old way (no `/photo` by its pairing): mirrored as stills.
+                    stills: album.is_some() || info.old_way(),
+                });
+                Some((info.clone(), us, photos, self.fetch.clone()))
             }
             _ => None,
         };
         let (session, states) = self.rt.block_on(async move {
             let (s, st) = match (album, airplay) {
-                (_, Some((info, us, jpeg, http))) => {
-                    airplay_play(&d2, &info, &us, m, jpeg, http).await?
+                (_, Some((info, us, photos, http))) => {
+                    airplay_play(&d2, &info, &us, m, photos, http).await?
                 }
                 (Some(a), None) => super::show_photos(&d2, a).await?,
                 (None, None) => super::play(&d2, m).await?,
@@ -176,7 +179,6 @@ impl Player {
                 _ => (s, st),
             })
         })?;
-        let serves = Arc::new(serves);
         let old = self.sessions.lock().unwrap().insert(
             row.to_string(),
             Playing {
@@ -305,10 +307,10 @@ async fn airplay_play(
     info: &super::airplay::Info,
     us: &AirPlayUs,
     m: Media,
-    jpeg: Option<Vec<u8>>,
+    photos: Option<Photos>,
     http: Arc<dyn relay::Fetch>,
 ) -> Result<(Session, tokio::sync::mpsc::UnboundedReceiver<Value>), String> {
-    use super::airplay::{self, play, session::Fail};
+    use super::airplay::{self, play, session::Fail, still};
     let t = airplay::target(d, info, &us.sender_id, &us.host)
         .ok_or_else(|| format!("{}: no AirPlay way to it from here", d.name))?;
     let said = |f: Fail| {
@@ -322,12 +324,84 @@ async fn airplay_play(
         f => format!("{}: {f}", d.name),
     }
     };
-    let link = airplay::session::link(&t, &airplay::auth(&us.dir, &d.id))
-        .await
-        .map_err(said)?;
-    play::play(&t, &d.id, link, m, &http, jpeg)
-        .await
-        .map_err(said)
+    let link = || async {
+        airplay::session::link(&t, &airplay::auth(&us.dir, &d.id))
+            .await
+            .map_err(said)
+    };
+    let stills = |p: &Photos, link: airplay::session::Link| {
+        let (load, count, index) = (p.load.clone(), p.count, p.index);
+        let t = t.clone();
+        async move {
+            let render = still::render().ok_or(
+                "photos are mirrored as stills only where this PC decodes pictures (Windows)",
+            )?;
+            let coder = tokio::task::spawn_blocking(still::Coder::best)
+                .await
+                .map_err(|e| e.to_string())?;
+            still::show(&t, link, count, index, load, render, coder, None)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    };
+    match photos {
+        Some(p) if p.stills => stills(&p, link().await?).await,
+        Some(p) => {
+            // One photo: as it is (`PUT /photo`, a JPEG); one it cannot take that way is mirrored as a still.
+            let bytes = (p.load)(p.index).await?;
+            let jpeg = bytes.starts_with(&[0xff, 0xd8]).then_some(bytes);
+            match play::play(&t, &d.id, link().await?, m, &http, jpeg).await {
+                Err(Fail::Other(w)) if w == play::NO_PHOTO => {
+                    eprintln!("[luch-win] {}: {w}: mirroring the photo", d.name);
+                    stills(&p, link().await?).await
+                }
+                r => r.map_err(said),
+            }
+        }
+        None => play::play(&t, &d.id, link().await?, m, &http, None)
+            .await
+            .map_err(said),
+    }
+}
+
+/// Photos for an AirPlay device: how each is read, how many, which first, and whether they go as stills.
+struct Photos {
+    load: super::airplay::still::Load,
+    count: usize,
+    index: usize,
+    stills: bool,
+}
+
+/// Reads photo `n` of `urls`: from our file server, else fetched (a page's link).
+fn loader(
+    serves: Arc<Serves>,
+    fetch: Arc<dyn relay::Fetch>,
+    urls: Vec<String>,
+) -> super::airplay::still::Load {
+    let urls = Arc::new(urls);
+    Arc::new(move |n| {
+        let (serves, fetch, urls) = (serves.clone(), fetch.clone(), urls.clone());
+        Box::pin(async move {
+            let url = urls.get(n).cloned().ok_or("no such photo")?;
+            tokio::task::spawn_blocking(move || match &*serves {
+                Serves::Files(srv) => srv.read(&url).map_err(|e| format!("the photo: {e}")),
+                _ => {
+                    use std::io::Read;
+                    let r = fetch
+                        .get(&url, &[])
+                        .map_err(|e| format!("the photo: {e}"))?;
+                    let mut b = Vec::new();
+                    r.body
+                        .take(64 << 20)
+                        .read_to_end(&mut b)
+                        .map_err(|e| e.to_string())?;
+                    Ok(b)
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+    })
 }
 
 /// The rows of the TVs without Luch among `devices` (those at a Luch receiver's address in `luch` are that
@@ -730,8 +804,8 @@ mod tests {
     }
 
     /// An AirPlay TV (HomeKit pairing, the play queue): a file goes by its link, the TV fetches it from our file
-    /// server and its states come back; several photos are refused (no stills from here yet), and without who we
-    /// are to AirPlay (`with_airplay`) it is not tried.
+    /// server and its states come back; several photos are an album of stills; and without who we are to AirPlay
+    /// (`with_airplay`) it is not tried.
     #[test]
     fn an_airplay_tv_plays_a_file_by_its_link() {
         use crate::tvs::airplay::{self, fake};
@@ -796,9 +870,93 @@ mod tests {
         until(&states, |v| v["state"] == "stopped");
         let (tell, _) = heard();
         let photos = vec![temp("a.jpg", b"\xff\xd8a"), temp("b.jpg", b"\xff\xd8b")];
-        let e = p
+        // Several photos: an album, mirrored as stills (the pictures from the system's decoder).
+        crate::tvs::airplay::still::set_render(Arc::new(|_b: Vec<u8>, (w, h): (u32, u32)| {
+            Ok(crate::tvs::airplay::still::I420::filled(
+                w,
+                h,
+                (90, 128, 128),
+            ))
+        }));
+        let kind = p
             .start("airplay:row", &d, What::Files(photos), None, tell)
-            .unwrap_err();
-        assert!(e.contains("one photo"), "{e}");
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kind, "photo");
+        p.stop("airplay:row");
+    }
+
+    /// A projector of the old way (FairPlay, XGIMI's receiver): photos are mirrored as stills, turned on asking; the
+    /// pictures come from the system's decoder (`still::set_render`, WIC on Windows) and encoder.
+    #[test]
+    fn an_old_way_airplay_tv_shows_photos_as_stills_that_turn() {
+        use crate::tvs::airplay::{self, fake, still};
+        still::set_render(Arc::new(|bytes: Vec<u8>, (w, h): (u32, u32)| {
+            // Each photo's first byte is its grey.
+            Ok(still::I420::filled(w, h, (bytes[2], 128, 128)))
+        }));
+        let rt = fakes();
+        let f = rt.block_on(fake::Fake::start(fake::Config {
+            tv: true,
+            old_way: true,
+            raw_pairing: true,
+            lose: None,
+            ..Default::default()
+        }));
+        let ft: u64 = 0x1E_527F_FFF7 | 1 << 27;
+        let d = crate::tvs::Device {
+            id: "airplay:0200005e1022".into(),
+            kind: crate::tvs::Kind::AirPlay,
+            name: "Projector".into(),
+            model: "AppleTV3,2".into(),
+            address: f.addr.ip(),
+            port: f.addr.port(),
+            local: Some(f.addr.ip()),
+            control: crate::tvs::Control::AirPlay(airplay::Info {
+                ap2: None,
+                raop: Some(airplay::Announce {
+                    port: f.addr.port(),
+                    features: ft,
+                    flags: 0x4,
+                    password: false,
+                    et: vec![0, 3, 5],
+                    home_only: false,
+                }),
+            }),
+        };
+        let dir = std::env::temp_dir().join(format!("luch-media-ap-{}", crate::cast::token()));
+        let p = Player::new()
+            .unwrap()
+            .with_airplay(dir, "sender-1".into(), "This PC".into());
+        let photos = vec![
+            temp("a.jpg", &[0xff, 0xd8, 60, 0xff, 0xd9]),
+            temp("b.jpg", &[0xff, 0xd8, 200, 0xff, 0xd9]),
+        ];
+        let (tell, states) = heard();
+        let kind = p
+            .start("airplay:row", &d, What::Files(photos), None, tell)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kind, "photo");
+        let first = until(&states, |v| v["state"] == "playing");
+        assert_eq!(
+            (first["photos"].as_u64(), first["photo_index"].as_u64()),
+            (Some(2), Some(0))
+        );
+        let frames = |n: usize| {
+            for _ in 0..300 {
+                if f.log.lock().unwrap().frames.len() >= n {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no {n} frames");
+        };
+        frames(1);
+        p.cmd("airplay:row", json!({"do": "next"}))
+            .unwrap()
+            .unwrap();
+        until(&states, |v| v["photo_index"] == 1);
+        frames(2);
+        p.stop("airplay:row").unwrap().unwrap();
+        until(&states, |v| v["state"] == "stopped");
     }
 }
