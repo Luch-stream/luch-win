@@ -16,7 +16,7 @@ asked is used, and *Other ways…* lets the person pick another:
 |---|---|
 | Show the screen | Luch, Google Cast, Miracast, AirPlay |
 | This PC's sound alone | Luch, Google Cast, AirPlay |
-| A file, photos or a link | Luch, Google Cast, AirPlay, DLNA |
+| A file, photos or a link | Luch, Google Cast, AirPlay, DLNA, then an AirPlay of the old way (XGIMI's: its unpaired `/play` tells nothing of what plays or when it ends, which DLNA does). The same order as luchd and the Mac |
 
 Rows come in the same order: Luch receivers first, then TVs whose best way is Cast, then Miracast, then AirPlay,
 then speakers (AirPlay devices with no screen). A way found at a Luch receiver's address is one of that row's

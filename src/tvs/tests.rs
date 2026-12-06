@@ -87,7 +87,31 @@ fn entry(kind: Kind, id: &str, address: &str) -> Entry {
         port: 1,
         can: kind.can().to_vec(),
         screen: true,
+        old_way: false,
     }
+}
+
+/// Links, files and photos: an AirPlay TV of the old way (XGIMI's; unpaired `/play`, it tells nothing of what plays
+/// or when it ends) comes after DLNA, which does; a paired AirPlay keeps its place before DLNA. The same order on
+/// every platform (luchd, the Mac).
+#[test]
+fn media_takes_dlna_before_an_old_way_airplay() {
+    let old = Entry {
+        old_way: true,
+        ..entry(Kind::AirPlay, "airplay:x", "192.168.1.70")
+    };
+    let tv = group([old.clone(), entry(Kind::Dlna, "dlna:x", "192.168.1.70")]);
+    assert_eq!(tv.len(), 1);
+    assert_eq!(best_for(&tv[0], "media").unwrap().id, "dlna:x");
+    // Alone, it still plays them.
+    let alone = group([old]);
+    assert_eq!(best_for(&alone[0], "media").unwrap().id, "airplay:x");
+    // A paired AirPlay before DLNA, as before.
+    let paired = group([
+        entry(Kind::AirPlay, "airplay:y", "192.168.1.71"),
+        entry(Kind::Dlna, "dlna:y", "192.168.1.71"),
+    ]);
+    assert_eq!(best_for(&paired[0], "media").unwrap().id, "airplay:y");
 }
 
 /// What a TV without Luch is given comes from the message a Luch receiver would get: this PC's files

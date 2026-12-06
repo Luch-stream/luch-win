@@ -252,6 +252,9 @@ pub struct Entry {
     pub can: Vec<&'static str>,
     /// False for a device without a screen (an AirPlay speaker, a HomePod, an AirPort): sound only.
     pub screen: bool,
+    /// An AirPlay device of the old way (FairPlay, no HomeKit pairing): its videos and links go by AirPlay 1's
+    /// unpaired `/play`, which tells nothing of what plays or when it ends.
+    pub old_way: bool,
 }
 
 impl From<&Device> for Entry {
@@ -274,6 +277,7 @@ impl From<&Device> for Entry {
                 _ => d.kind.can().to_vec(),
             },
             screen: !matches!(&d.control, Control::AirPlay(info) if info.speaker(&d.model)),
+            old_way: matches!(&d.control, Control::AirPlay(info) if info.old_way()),
         }
     }
 }
@@ -334,16 +338,27 @@ pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     groups
 }
 
-/// The TV's best way that does `need`, by `RANKING`: one whose own `can` has it (an AirPlay speaker shows no screen);
+/// The TV's best way that does `need`, by `RANKING`: one whose own `can` has it (an AirPlay speaker shows no screen),
+/// and for "media" an old-way AirPlay after the rest (Luch, Cast, DLNA, then it: docs/other-tvs.md);
 /// "audio" is done by every way that mirrors but Miracast, and by AirPlay's sound.
 pub fn best_for<'a>(g: &'a Group, need: &str) -> Option<&'a Entry> {
     let order = RANKING
         .iter()
         .find(|(n, _)| *n == need)
         .map_or(&[][..], |(_, o)| *o);
-    order
-        .iter()
-        .find_map(|k| g.ways.iter().find(|w| w.kind == *k && does(w, need)))
+    let pick = |after_all: bool| {
+        order.iter().find_map(|k| {
+            g.ways
+                .iter()
+                .find(|w| w.kind == *k && does(w, need) && !(after_all && w.old_way))
+        })
+    };
+    // Links, files and photos: an old-way AirPlay tells nothing of what plays, so it goes after every other way.
+    if need == "media" {
+        pick(true).or_else(|| pick(false))
+    } else {
+        pick(false)
+    }
 }
 
 /// Whether a way does `need`: its kind is ranked for it and its `can` says so; for this PC's sound alone a way that
