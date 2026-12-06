@@ -42,6 +42,7 @@ fn options(dir: &std::path::Path) -> Options {
         sender_id: "0b6f6a3e-test".into(),
         host: "Office PC".into(),
         dir: dir.to_path_buf(),
+        cast_way: None,
     }
 }
 

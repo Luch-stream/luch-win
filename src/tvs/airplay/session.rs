@@ -8,6 +8,13 @@
 //! `airplay.c` does it (its start sequence: `/info`, pair, `SETUP` session, `RECORD`, `SETUP` stream, volume) with
 //! pyatv's stream (`airplayv2.py`: `ct` 1, raw PCM, `audioFormat` 0x800).
 //!
+//! **The old way, keyed by FairPlay** (Apple's older AirPlay: an Apple TV 3, a projector's AirPlay receiver; no
+//! HomeKit pairing, FairPlay SAP announced): `GET /info`, the raw pairing where it has one (hap.rs `raw`), FairPlay's
+//! `/fp-setup` (fairplay.rs); the RTSP stays plain; `SETUP` of the session with our AES key wrapped in `ekey`, `eiv`
+//! and `et` 32 at its root; `RECORD`; `SETUP` of a realtime stream (type 96, verbatim ALAC); packets whose whole
+//! 16-byte blocks go under AES-128-CBC (doubletake's sender, UxPlay's receiver). A projector of this kind answered RAOP's
+//! `SETUP` with nothing, so a device that mirrors this way gets its sound this way too.
+//!
 //! **AirPlay 1 (RAOP)**, for devices without it: `ANNOUNCE` of an SDP (L16 44100/2), `SETUP` with a `Transport`
 //! header, `RECORD`, plain packets (pyatv `airplayv1.py`, `rtsp.py`); an AirPort's `auth-setup` with OwnTone's
 //! public key and the "no encryption" flag; a password as an HTTP digest.
@@ -33,7 +40,7 @@ use tokio::{
 };
 
 use super::{
-    hap,
+    fairplay, hap,
     plist::{self, Plist},
     rtp, rtsp,
 };
@@ -41,6 +48,8 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Proto {
     AirPlay2,
+    /// Apple's older AirPlay 2-like sessions, keyed by FairPlay (session.rs `legacy_link`).
+    FairPlay,
     Raop,
 }
 
@@ -48,6 +57,7 @@ impl Proto {
     pub fn as_str(self) -> &'static str {
         match self {
             Proto::AirPlay2 => "airplay2",
+            Proto::FairPlay => "fairplay",
             Proto::Raop => "raop",
         }
     }
@@ -329,6 +339,8 @@ pub struct Session {
     pub proto: Proto,
     name: String,
     key: Option<[u8; 32]>,
+    /// The old way: the AES key and IV of the packets (whole blocks under CBC, ALAC inside).
+    aes: Option<([u8; 16], [u8; 16])>,
     data: UdpSocket,
     control: UdpSocket,
     timing: Arc<UdpSocket>,
@@ -387,8 +399,30 @@ pub struct Link {
     pub secret: Vec<u8>,
     /// The device's `/info`, asked before pairing (an empty dictionary when it had none).
     pub info: Plist,
-    /// "paired" or "transient".
+    /// "paired", "transient", or the old way's "fairplay" (with its raw pairing, "fairplay+pairing").
     pub how: &'static str,
+    /// The old way's keys: the RTSP is not sealed then, and the media are keyed by these.
+    pub fair: Option<Fair>,
+}
+
+/// What FairPlay's setup gave a session of the old way: `ekey` and `eiv` for the session's `SETUP`, and the key the
+/// device decrypts with (ours, or hashed with the raw pairing's secret).
+#[derive(Clone)]
+pub struct Fair {
+    pub ekey: [u8; 72],
+    pub eiv: [u8; 16],
+    pub key: [u8; 16],
+}
+
+impl Fair {
+    /// The session root's keys of the old way.
+    pub fn root(&self) -> [(String, Plist); 3] {
+        [
+            ("ekey".into(), Plist::Data(self.ekey.to_vec())),
+            ("eiv".into(), Plist::Data(self.eiv.to_vec())),
+            ("et".into(), 32u64.into()),
+        ]
+    }
 }
 
 impl Link {
@@ -404,6 +438,9 @@ impl Link {
 /// Connects to an AirPlay 2 device and pairs as it asks: a kept pairing (pair-verify), else transient pairing, else
 /// it asks for its code or its password (`Fail::Code`, `Fail::Password`).
 pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
+    if t.proto == Proto::FairPlay {
+        return legacy_link(t).await;
+    }
     let mut c = connect(t).await?;
     let r = c.request("GET", Some("/info"), &[], None, &[]).await?;
     let info = plist::decode(&r.body).unwrap_or(Plist::Dict(Vec::new()));
@@ -440,7 +477,121 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
         secret,
         info,
         how,
+        fair: None,
     })
+}
+
+/// The link of the old way: `/info`, the raw pairing where the device has it (feature 27), FairPlay's setup and our
+/// key wrapped for it. The connection stays plain.
+async fn legacy_link(t: &Target) -> Result<Link, Fail> {
+    let mut c = connect(t).await?;
+    let r = c.request("GET", Some("/info"), &[], None, &[]).await?;
+    let info = plist::decode(&r.body).ok();
+    if info.is_none() && r.header("CSeq").is_none() {
+        // XGIMI's port 7000 (its `_airplay._tcp` one) is AirPlay 1's HTTP server: a bare 200 to everything.
+        return Err(Fail::Other(format!(
+            "its port {} answers as AirPlay 1's web server, not as AirPlay's RTSP; its _raop._tcp announcement \
+             (with the right port) has not been heard yet: try again in a moment",
+            t.addr.port()
+        )));
+    }
+    let info = info.unwrap_or(Plist::Dict(Vec::new()));
+    let flags = info
+        .get("statusFlags")
+        .and_then(Plist::as_u64)
+        .unwrap_or(t.flags);
+    if flags & SF_BUSY != 0 {
+        return Err(Fail::Busy);
+    }
+    if flags & (SF_PASSWORD | SF_PIN) != 0 || t.password {
+        return Err(Fail::Refused(
+            "it asks for a code or a password, which Luch does not send the old (FairPlay) way yet: turn it off \
+             in its AirPlay settings"
+                .into(),
+        ));
+    }
+    let features = info.get("features").and_then(Plist::as_bits).unwrap_or(0) | t.features;
+    let mut how = "fairplay";
+    let mut secret = Vec::new();
+    if super::has(features, super::F_LEGACY_PAIRING) {
+        if let Some(s) = raw_pair(&mut c).await? {
+            secret = s;
+            how = "fairplay+pairing";
+        }
+    }
+    let mut sap = fairplay::Sap::new();
+    let et = [("X-Apple-ET", "32".to_string())];
+    let octets = Some("application/octet-stream");
+    let fp = |e: String| Fail::Other(format!("FairPlay: {e}"));
+    let r = c
+        .request("POST", Some("/fp-setup"), &et, octets, &sap.m1())
+        .await?;
+    if r.code() != 200 {
+        return Err(code_fail(r.code(), "FairPlay's setup"));
+    }
+    let m3 = sap.m3(&r.body).map_err(fp)?;
+    let r = c
+        .request("POST", Some("/fp-setup"), &et, octets, &m3)
+        .await?;
+    if r.code() != 200 {
+        return Err(code_fail(r.code(), "FairPlay's setup"));
+    }
+    sap.m4(&r.body).map_err(fp)?;
+    let raw = hap::random::<16>();
+    let fair = Fair {
+        ekey: sap.wrap(&raw).map_err(fp)?,
+        eiv: hap::random::<16>(),
+        key: fairplay::stream_key(&raw, Some(&secret)),
+    };
+    Ok(Link {
+        rtsp: c,
+        secret,
+        info,
+        how,
+        fair: Some(fair),
+    })
+}
+
+/// The raw pairing (hap.rs `raw`) with a key of this session: the X25519 secret, or None when the device takes no
+/// pair-setup (its key is then used as it is).
+async fn raw_pair(c: &mut rtsp::Client) -> Result<Option<Vec<u8>>, Fail> {
+    let seed = hap::random::<32>();
+    let octets = Some("application/octet-stream");
+    let r = c
+        .request(
+            "POST",
+            Some("/pair-setup"),
+            &[],
+            octets,
+            &hap::seed_public(&seed),
+        )
+        .await?;
+    let Ok(theirs) = <[u8; 32]>::try_from(r.body.as_slice()) else {
+        return Ok(None);
+    };
+    if r.code() != 200 {
+        return Ok(None);
+    }
+    // Apple's senders ask for the key's mixture with X-Apple-PD: 1 (doubletake), which the device then does.
+    let h = [
+        ("X-Apple-PD", "1".to_string()),
+        ("X-Apple-ProtocolVersion", "1".to_string()),
+    ];
+    let v = hap::raw::Verify::start(seed);
+    let r = c
+        .request("POST", Some("/pair-verify"), &h, octets, &v.m1())
+        .await?;
+    if r.code() != 200 {
+        return Err(code_fail(r.code(), "the raw pair-verify"));
+    }
+    let (m3, shared) = v.m3(&r.body, &theirs).map_err(Fail::Other)?;
+    let r = c
+        .request("POST", Some("/pair-verify"), &h, octets, &m3)
+        .await?;
+    if r.code() != 200 {
+        return Err(code_fail(r.code(), "the raw pair-verify"));
+    }
+    Ok(Some(shared))
 }
 
 /// Answers the device's timing requests while a session is set up (an LG TV answers no `SETUP` until its clock is
@@ -466,14 +617,28 @@ impl Drop for AnswerTiming {
     }
 }
 
+/// Receivers of the AirServer kind and the old way want the sender to start the clock exchange: three requests to
+/// their timing port.
+pub async fn ask_clock(timing: &UdpSocket, to: SocketAddr, clock: &rtp::Clock) {
+    for seq in 1..=3u16 {
+        let mut req = [0u8; 32];
+        req[0] = 0x80;
+        req[1] = 0xd2;
+        req[2..4].copy_from_slice(&seq.to_be_bytes());
+        req[24..32].copy_from_slice(&clock.now().to_be_bytes());
+        let _ = timing.send_to(&req, to).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 impl Session {
     pub async fn start(t: &Target, auth: &Auth, o: &Options) -> Result<Session, Fail> {
-        let (c, secret) = match t.proto {
-            Proto::AirPlay2 => {
+        let (c, secret, fair) = match t.proto {
+            Proto::AirPlay2 | Proto::FairPlay => {
                 let l = link(t, auth).await?;
-                (l.rtsp, Some((l.secret, l.how)))
+                (l.rtsp, Some((l.secret, l.how)), l.fair)
             }
-            Proto::Raop => (connect(t).await?, None),
+            Proto::Raop => (connect(t).await?, None, None),
         };
         let local = c.local.ip();
         let udp = || udp_near(local).map_err(|e| Fail::Other(e.to_string()));
@@ -486,6 +651,7 @@ impl Session {
             proto: t.proto,
             name: t.name.clone(),
             key: None,
+            aes: None,
             data,
             control,
             timing,
@@ -504,12 +670,16 @@ impl Session {
             how: "",
             rtsp: c,
         };
-        match secret {
-            Some((secret, how)) => {
+        match (secret, fair) {
+            (Some((_, how)), Some(fair)) => {
+                s.how = how;
+                s.start_legacy(t, &fair, control_port, timing_port).await?
+            }
+            (Some((secret, how)), None) => {
                 s.how = how;
                 s.start_ap2(t, &secret, control_port, timing_port).await?
             }
-            None => s.start_raop(t, auth, control_port, timing_port).await?,
+            (None, _) => s.start_raop(t, auth, control_port, timing_port).await?,
         }
         if let Some(v) = o.volume {
             s.level = v.clamp(0.0, 100.0);
@@ -560,7 +730,7 @@ impl Session {
             .and_then(Plist::as_u64)
             .filter(|p| *p > 0)
         {
-            self.events = Events::connect(&self.rtsp, port as u16, secret, t).await;
+            self.events = Events::connect(&self.rtsp, port as u16, Some(secret), t).await;
         }
         let r = self.rtsp.request("RECORD", None, &[], None, &[]).await?;
         if r.code() != 200 {
@@ -610,6 +780,103 @@ impl Session {
             .await
             .map_err(|e| Fail::Other(e.to_string()))?;
         self.their_control = SocketAddr::new(t.addr.ip(), ctl);
+        self.feedback = true;
+        Ok(())
+    }
+
+    /// The old way: the session's SETUP with our key wrapped by FairPlay at its root, RECORD, the stream's SETUP
+    /// (verbatim ALAC, no key of its own: the packets are keyed by the session's).
+    async fn start_legacy(
+        &mut self,
+        t: &Target,
+        fair: &Fair,
+        control_port: u16,
+        timing_port: u16,
+    ) -> Result<(), Fail> {
+        let session_uuid = uuid_like();
+        let mut root = vec![
+            ("deviceID".to_string(), Plist::from(t.our_id.as_str())),
+            ("macAddress".into(), t.our_id.as_str().into()),
+            ("sessionUUID".into(), session_uuid.as_str().into()),
+            ("timingPort".into(), (timing_port as u64).into()),
+            ("timingProtocol".into(), "NTP".into()),
+            ("name".into(), t.our_name.as_str().into()),
+            ("model".into(), "Luch".into()),
+            ("osName".into(), "Linux".into()),
+            ("sourceVersion".into(), "550.10".into()),
+        ];
+        root.extend(fair.root());
+        let bplist = Some("application/x-apple-binary-plist");
+        let r = self
+            .rtsp
+            .request(
+                "SETUP",
+                None,
+                &[],
+                bplist,
+                &plist::encode(&Plist::Dict(root)),
+            )
+            .await?;
+        let p = answer_plist(&r, "SETUP")?;
+        let port = |k: &str| {
+            p.get(k)
+                .and_then(Plist::as_u64)
+                .filter(|p| *p > 0)
+                .map(|p| p as u16)
+        };
+        if let Some(port) = port("eventPort") {
+            self.events = Events::connect(&self.rtsp, port, None, t).await;
+        }
+        if let Some(port) = port("timingPort") {
+            ask_clock(
+                &self.timing,
+                SocketAddr::new(t.addr.ip(), port),
+                &self.clock,
+            )
+            .await;
+        }
+        let r = self.rtsp.request("RECORD", None, &[], None, &[]).await?;
+        if r.code() != 200 {
+            return Err(code_fail(r.code(), "RECORD"));
+        }
+        let stream = Plist::dict([(
+            "streams",
+            Plist::Array(vec![Plist::dict([
+                ("audioFormat", 0x40000u64.into()),
+                ("audioMode", "default".into()),
+                ("controlPort", (control_port as u64).into()),
+                ("ct", 2u64.into()),
+                ("isMedia", true.into()),
+                ("latencyMax", 88200u64.into()),
+                ("latencyMin", 11025u64.into()),
+                ("spf", (rtp::FRAMES as u64).into()),
+                ("sr", (rtp::RATE as u64).into()),
+                ("type", 96u64.into()),
+                ("supportsDynamicStreamID", false.into()),
+                ("streamConnectionID", (self.rtsp.session_id as u64).into()),
+            ])]),
+        )]);
+        let r = self
+            .rtsp
+            .request("SETUP", None, &[], bplist, &plist::encode(&stream))
+            .await?;
+        let p = answer_plist(&r, "SETUP of the stream")?;
+        let s = p
+            .get("streams")
+            .and_then(Plist::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| Fail::Other("SETUP of the stream: no stream in the answer".into()))?;
+        let data = s.get("dataPort").and_then(Plist::as_u64).unwrap_or(0) as u16;
+        let ctl = s.get("controlPort").and_then(Plist::as_u64).unwrap_or(0) as u16;
+        if data == 0 {
+            return Err(Fail::Other("SETUP of the stream: no data port".into()));
+        }
+        self.data
+            .connect(SocketAddr::new(t.addr.ip(), data))
+            .await
+            .map_err(|e| Fail::Other(e.to_string()))?;
+        self.their_control = SocketAddr::new(t.addr.ip(), ctl);
+        self.aes = Some((fair.key, fair.eiv));
         self.feedback = true;
         Ok(())
     }
@@ -692,11 +959,11 @@ impl Session {
         let tr = r.header("Transport").unwrap_or("").to_string();
         if tr.is_empty() {
             // XGIMI's AirPlay server (AirTunes/220.68, "AppleTV3,2") answers an AirPlay 1 SETUP with 200 and nothing:
-            // it wants AirPlay 2's plist SETUP with an AES key wrapped in FairPlay (ekey, eiv), which only Apple's
-            // senders make.
+            // it wants the plist SETUP with an AES key wrapped in FairPlay (ekey, eiv), the old way (Proto::FairPlay),
+            // which its screen-mirroring announcement leads to.
             return Err(Fail::Refused(
-                "it takes AirPlay sound only with Apple's FairPlay encryption, which Luch cannot do: \
-                 use its Google Cast or DLNA way"
+                "it takes AirPlay sound only keyed by FairPlay, and it has not said (in its _airplay._tcp \
+                 announcement) that it mirrors that way: try again in a moment"
                     .into(),
             ));
         }
@@ -904,14 +1171,21 @@ impl Session {
 /// "Events" keys. Every request is answered 200 at once, as Apple's senders do; what it said is the caller's.
 pub struct Events {
     s: TcpStream,
-    ch: hap::Channel,
+    /// None the old way: the events come plain.
+    ch: Option<hap::Channel>,
     plain: Vec<u8>,
     buf: Vec<u8>,
 }
 
 impl Events {
-    /// Connects to the device's `eventPort` (a few tries: it may open it a moment after answering).
-    pub async fn connect(c: &rtsp::Client, port: u16, secret: &[u8], t: &Target) -> Option<Events> {
+    /// Connects to the device's `eventPort` (a few tries: it may open it a moment after answering), sealed with the
+    /// pairing's `secret`, or plain without one (the old way).
+    pub async fn connect(
+        c: &rtsp::Client,
+        port: u16,
+        secret: Option<&[u8]>,
+        t: &Target,
+    ) -> Option<Events> {
         let addr = SocketAddr::new(c.peer.ip(), port);
         for _ in 0..3 {
             let sock = match addr {
@@ -927,7 +1201,7 @@ impl Events {
             {
                 return Some(Events {
                     s,
-                    ch: hap::Channel::events(secret, false),
+                    ch: secret.map(|s| hap::Channel::events(s, false)),
                     plain: Vec::new(),
                     buf: vec![0u8; 16 * 1024],
                 });
@@ -945,11 +1219,11 @@ impl Events {
                 Ok(Some((m, used))) => {
                     self.plain.drain(..used);
                     let cseq = m.header("CSeq").unwrap_or("0").to_string();
-                    let ok = self.ch.seal(&rtsp::write(
-                        "RTSP/1.0 200 OK",
-                        &[("CSeq".into(), cseq)],
-                        &[],
-                    ));
+                    let ok = rtsp::write("RTSP/1.0 200 OK", &[("CSeq".into(), cseq)], &[]);
+                    let ok = match &mut self.ch {
+                        Some(ch) => ch.seal(&ok),
+                        None => ok,
+                    };
                     // A few dozen bytes on an idle socket: written whole without waiting (nothing to cancel halfway).
                     if self.s.try_write(&ok).ok() != Some(ok.len()) {
                         return None;
@@ -963,8 +1237,13 @@ impl Events {
                 Ok(0) | Err(_) => return None,
                 Ok(n) => n,
             };
-            let opened = self.ch.open(&self.buf[..n]).ok()?;
-            self.plain.extend_from_slice(&opened);
+            match &mut self.ch {
+                Some(ch) => {
+                    let opened = ch.open(&self.buf[..n]).ok()?;
+                    self.plain.extend_from_slice(&opened);
+                }
+                None => self.plain.extend_from_slice(&self.buf[..n]),
+            }
         }
     }
 }
@@ -1069,7 +1348,14 @@ impl Media {
                 self.rtp_of(s, self.sent_frames),
                 s.ssrc,
             );
-            let p = rtp::audio(&h, &payload, s.key.as_ref(), self.packets);
+            let p = match &s.aes {
+                Some((key, iv)) => {
+                    let mut alac = super::screen::alac_verbatim(&payload);
+                    fairplay::cbc_encrypt(key, iv, &mut alac);
+                    [&h[..], &alac].concat()
+                }
+                None => rtp::audio(&h, &payload, s.key.as_ref(), self.packets),
+            };
             let _ = s.data.try_send(&p);
             self.backlog.push_back((seq, p));
             if self.backlog.len() > BACKLOG {
@@ -1126,7 +1412,7 @@ impl Media {
         let packet_bits = 8.0 * (12 + rtp::PAYLOAD + if s.key.is_some() { 24 } else { 0 }) as f64;
         json!({
             "sender": {"fps": fps.round() as u64, "mbps": (fps * packet_bits / 1e5).round() / 10.0,
-                       "encoder": "pcm"},
+                       "encoder": if s.aes.is_some() { "alac" } else { "pcm" }},
             "airplay": {
                 "proto": s.proto.as_str(),
                 "pairing": s.how,

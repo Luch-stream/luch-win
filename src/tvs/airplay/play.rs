@@ -566,7 +566,7 @@ impl Player {
             .and_then(Plist::as_u64)
             .filter(|p| *p > 0)
         {
-            self.events = Events::connect(&self.rtsp, port as u16, &self.secret, t).await;
+            self.events = Events::connect(&self.rtsp, port as u16, Some(&self.secret), t).await;
         }
         let r = self.rtsp.request("RECORD", None, &[], None, &[]).await?;
         if r.code() != 200 {

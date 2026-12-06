@@ -11,6 +11,12 @@
 //! the pairing and the header as AAD, heartbeats counted; `/feedback`; a `forceKeyFrame` event) and the play queue
 //! (a remote-control stream type 130, `/command`s opened from `params.data`, the link fetched with a `Range` as a TV
 //! does, `playbackState` events and answers to `playbackInfo`).
+//!
+//! The old way (`Config::old_way`, an Apple TV 3 or a projector's AirPlay receiver, UxPlay's handlers): no HomeKit;
+//! the raw pair-setup and pair-verify (`X-Apple-PD: 1` checked), FairPlay's `/fp-setup` (m1 checked, m2 of its own SAP,
+//! m3's exchange value checked, m4), the RTSP plain, the session's `SETUP` with `ekey` (its HMAC checked, the key taken
+//! out and hashed with the pairing's secret as a receiver does) and `eiv`; the sound opened with AES-CBC, the picture
+//! with the stream's AES-CTR, the events plain.
 
 use std::{
     collections::BTreeMap,
@@ -25,6 +31,7 @@ use tokio::{
 };
 
 use super::{
+    fairplay,
     hap::{self, device},
     md5,
     plist::{self, Plist},
@@ -59,6 +66,16 @@ pub struct Config {
     pub media_first: bool,
     /// An LG TV: answers the sound's SETUP only once its timing request is answered.
     pub clock_first: bool,
+    /// The old way: FairPlay, no HomeKit (with `tv`, a projector's AirPlay receiver).
+    pub old_way: bool,
+    /// The old way with the raw pairing (feature 27); without it, the key from `ekey` is used as it is.
+    pub raw_pairing: bool,
+    /// The mode its m2 picks (0-3).
+    pub fp_mode: u8,
+    /// Ends this many sessions by closing the connection at their `ends_at`th `/feedback`: at the first, an
+    /// Android TV behind its screensaver (XGIMI's "closed the connection at POST").
+    pub ends: u32,
+    pub ends_at: u32,
 }
 
 impl Default for Config {
@@ -72,6 +89,11 @@ impl Default for Config {
             tv: false,
             media_first: false,
             clock_first: false,
+            old_way: false,
+            raw_pairing: true,
+            fp_mode: 3,
+            ends: 0,
+            ends_at: 1,
         }
     }
 }
@@ -115,6 +137,20 @@ pub struct Log {
     pub first_setup: Option<Instant>,
     /// The events connection's, for a test to say something on it.
     pub events: Option<tokio::sync::mpsc::UnboundedSender<Plist>>,
+    /// The old way: FairPlay's setups done, the raw pairing done, and the key and IV the media were opened with.
+    pub fp_setups: u32,
+    pub raw_paired: bool,
+    pub fair: Option<([u8; 16], [u8; 16])>,
+    /// Sessions it ended (`Config::ends`).
+    pub ended: u32,
+}
+
+/// How the fake opens the sound.
+#[derive(Clone, Copy)]
+enum Key {
+    Plain,
+    Pairing([u8; 32]),
+    FairPlay([u8; 16], [u8; 16]),
 }
 
 pub struct Fake {
@@ -160,6 +196,10 @@ struct Conn {
     authorized: bool,
     /// Events to send on the events connection.
     events: Option<tokio::sync::mpsc::UnboundedSender<Plist>>,
+    /// The old way: its raw pairing, its FairPlay SAP, the media's key and IV once `ekey` came.
+    raw: hap::raw::Server,
+    fp: fairplay::device::Sap,
+    fair: Option<([u8; 16], [u8; 16])>,
 }
 
 impl Conn {
@@ -168,6 +208,7 @@ impl Conn {
             Pairing::Code(c) | Pairing::Password(c) => c.as_bytes().to_vec(),
             _ => b"0000".to_vec(),
         };
+        let fp_mode = cfg.fp_mode;
         Conn {
             setup: device::SetupServer::new(&code, &id, seed),
             verify: device::VerifyServer::new(&id, seed),
@@ -178,6 +219,9 @@ impl Conn {
             nonce: "5f2a9c".into(),
             authorized: false,
             events: None,
+            raw: hap::raw::Server::new(seed),
+            fp: fairplay::device::Sap::new(fp_mode),
+            fair: None,
         }
     }
 
@@ -185,6 +229,7 @@ impl Conn {
         let mut plain = Vec::new();
         let mut buf = vec![0u8; 65536];
         let mut sender_ports: (u16, u16) = (0, 0); // timing, control
+        let mut feedbacks = 0u32;
         loop {
             let n = match s.read(&mut buf).await {
                 Ok(0) | Err(_) => return,
@@ -203,6 +248,14 @@ impl Conn {
                     .unwrap()
                     .requests
                     .push(format!("{method} {target}"));
+                if (method.as_str(), target.as_str()) == ("POST", "/feedback") {
+                    feedbacks += 1;
+                    let mut l = self.log.lock().unwrap();
+                    if feedbacks == self.cfg.ends_at && l.ended < self.cfg.ends {
+                        l.ended += 1;
+                        return;
+                    }
+                }
                 let cseq = m.header("CSeq").unwrap_or("0").to_string();
                 let (code, headers, body, seal_after) = self
                     .answer(&m, &method, &target, &s, &mut sender_ports)
@@ -262,6 +315,21 @@ impl Conn {
                 if self.cfg.busy {
                     flags |= 1 << 17;
                 }
+                if self.cfg.old_way {
+                    // XGIMI's: AirTunes/220.68, an "AppleTV3,2" (features 0x527FFFF7,0x1E; 27 in its RAOP `ft`).
+                    let mut f: u64 = 0x1E_527F_FFF7;
+                    if self.cfg.raw_pairing {
+                        f |= 1 << 27;
+                    }
+                    return ok(plist::encode(&Plist::dict([
+                        ("statusFlags", flags.into()),
+                        ("name", "Projector".into()),
+                        ("model", "AppleTV3,2".into()),
+                        ("deviceID", "AA:BB:CC:00:11:22".into()),
+                        ("features", Plist::Int(f as i128)),
+                        ("sourceVersion", "220.68".into()),
+                    ])));
+                }
                 if self.cfg.tv {
                     let f: u64 = 1 | 1 << 1 | 1 << 7 | 1 << 9 | 1 << 48 | 1 << 49;
                     return ok(plist::encode(&Plist::dict([
@@ -297,6 +365,45 @@ impl Conn {
                 }
                 _ => (403, Vec::new(), Vec::new(), None),
             },
+            ("POST", "/pair-setup") if self.cfg.old_way => {
+                if !self.cfg.raw_pairing {
+                    return (404, Vec::new(), Vec::new(), None);
+                }
+                match self.raw.setup(&m.body) {
+                    Ok(b) => ok(b),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            ("POST", "/pair-verify") if self.cfg.old_way => {
+                assert_eq!(
+                    m.header("X-Apple-PD"),
+                    Some("1"),
+                    "a raw pair-verify without X-Apple-PD"
+                );
+                match self.raw.verify(&m.body) {
+                    Ok(b) => {
+                        if self.raw.secret.is_some() {
+                            self.log.lock().unwrap().raw_paired = true;
+                        }
+                        ok(b)
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            ("POST", "/fp-setup") if self.cfg.old_way => {
+                assert_eq!(
+                    m.header("X-Apple-ET"),
+                    Some("32"),
+                    "fp-setup without X-Apple-ET: 32"
+                );
+                let r = match m.body.len() {
+                    16 => self.fp.m2(&m.body),
+                    164 => self.fp.m4(&m.body),
+                    n => Err(format!("an fp-setup of {n} bytes")),
+                };
+                self.log.lock().unwrap().fp_setups += 1;
+                ok(r.unwrap_or_else(|e| panic!("{e}")))
+            }
             ("POST", "/pair-setup") => {
                 if self.cfg.pairing == Pairing::Refuse {
                     return (403, Vec::new(), Vec::new(), None);
@@ -329,7 +436,7 @@ impl Conn {
                     rtsp::transport_option(tr, "timing_port").unwrap(),
                     rtsp::transport_option(tr, "control_port").unwrap(),
                 );
-                let (data, control, timing) = self.media(peer, *ports, None).await;
+                let (data, control, timing) = self.media(peer, *ports, Key::Plain).await;
                 (
                     200,
                     vec![
@@ -348,10 +455,13 @@ impl Conn {
             }
             ("SETUP", _) => {
                 assert!(
-                    self.chan.is_some(),
-                    "SETUP before pairing sealed the connection"
+                    self.chan.is_some() != self.cfg.old_way,
+                    "SETUP on a sealed connection the old way, or before pairing sealed it"
                 );
                 let p = plist::decode(&m.body).expect("SETUP with a binary plist");
+                if self.cfg.old_way {
+                    self.fair_keys(&p);
+                }
                 self.log
                     .lock()
                     .unwrap()
@@ -384,21 +494,25 @@ impl Conn {
                 }
                 if let Some(streams) = p.get("streams") {
                     let st = &streams.as_array().unwrap()[0];
-                    for k in [
-                        "type",
-                        "ct",
-                        "shk",
-                        "spf",
-                        "sr",
-                        "controlPort",
-                        "audioFormat",
-                    ] {
+                    for k in ["type", "ct", "spf", "sr", "controlPort", "audioFormat"] {
                         assert!(st.get(k).is_some(), "a stream without {k}");
                     }
                     assert_eq!(st.get("type").and_then(Plist::as_u64), Some(96));
-                    let shk: [u8; 32] = match st.get("shk") {
-                        Some(Plist::Data(d)) => d.as_slice().try_into().unwrap(),
-                        _ => panic!("shk is no data"),
+                    let key = match (st.get("shk"), self.fair) {
+                        (Some(Plist::Data(d)), None) => {
+                            Key::Pairing(d.as_slice().try_into().unwrap())
+                        }
+                        (None, Some((k, iv))) => {
+                            // The old way: ALAC, keyed by the session's key.
+                            assert_eq!(st.get("ct").and_then(Plist::as_u64), Some(2));
+                            assert_eq!(
+                                st.get("audioFormat").and_then(Plist::as_u64),
+                                Some(0x40000)
+                            );
+                            Key::FairPlay(k, iv)
+                        }
+                        (Some(_), Some(_)) => panic!("shk on a plain connection, the old way"),
+                        _ => panic!("a stream without a key"),
                     };
                     ports.1 = st.get("controlPort").and_then(Plist::as_u64).unwrap() as u16;
                     if self.cfg.clock_first {
@@ -432,7 +546,7 @@ impl Conn {
                         let ev = self.events().await;
                         answer.push(("eventPort".to_string(), Plist::from(ev as u64)));
                     }
-                    let (data, control, _) = self.media(peer, *ports, Some(shk)).await;
+                    let (data, control, _) = self.media(peer, *ports, key).await;
                     answer.push((
                         "streams".into(),
                         Plist::Array(vec![Plist::dict([
@@ -445,6 +559,12 @@ impl Conn {
                 } else {
                     for k in ["deviceID", "sessionUUID", "timingPort", "timingProtocol"] {
                         assert!(p.get(k).is_some(), "a session SETUP without {k}");
+                    }
+                    if self.cfg.old_way {
+                        assert!(
+                            self.fair.is_some(),
+                            "the old way's session SETUP without ekey and eiv"
+                        );
                     }
                     if p.get("isScreenMirroringSession").and_then(Plist::as_bool) == Some(true) {
                         if self.cfg.media_first {
@@ -530,12 +650,37 @@ impl Conn {
         }
     }
 
+    /// The old way's keys at the root of the SETUP that makes the session: the key out of `ekey` (its HMAC checked),
+    /// hashed with the raw pairing's secret if there was one, as UxPlay's receiver does.
+    fn fair_keys(&mut self, p: &Plist) {
+        let (Some(ekey), Some(eiv)) = (
+            p.get("ekey").and_then(Plist::as_data),
+            p.get("eiv").and_then(Plist::as_data),
+        ) else {
+            return;
+        };
+        assert_eq!(
+            p.get("et").and_then(Plist::as_u64),
+            Some(32),
+            "ekey without et 32"
+        );
+        let raw = self.fp.unwrap(ekey).unwrap_or_else(|e| panic!("{e}"));
+        let key = fairplay::stream_key(&raw, self.raw.secret.as_deref());
+        let fair = (key, eiv.try_into().expect("eiv of 16 bytes"));
+        self.fair = Some(fair);
+        self.log.lock().unwrap().fair = Some(fair);
+    }
+
     /// The events port: once the sender connects, one event to answer (a TV asks for a keyframe with it), then
     /// those of `self.events`.
     async fn events(&mut self) -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
-        let (secret, log) = (self.secret.clone().unwrap(), self.log.clone());
+        let (secret, log) = (self.secret.clone(), self.log.clone());
+        assert!(
+            secret.is_some() != self.cfg.old_way,
+            "events sealed the old way, or plain after a pairing"
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Plist>();
         self.log.lock().unwrap().events = Some(tx.clone());
         self.events = Some(tx);
@@ -548,13 +693,17 @@ impl Conn {
             let Ok((mut s, _)) = l.accept().await else {
                 return;
             };
-            let mut ch = hap::Channel::events(&secret, true);
+            let mut ch = secret.map(|s| hap::Channel::events(&s, true));
+            let seal = |b: &[u8], ch: &mut Option<hap::Channel>| match ch {
+                Some(c) => c.seal(b),
+                None => b.to_vec(),
+            };
             let ev = rtsp::write(
                 "POST /command RTSP/1.0",
                 &[("CSeq".into(), "1".into())],
                 &first,
             );
-            let _ = s.write_all(&ch.seal(&ev)).await;
+            let _ = s.write_all(&seal(&ev, &mut ch)).await;
             let mut buf = vec![0u8; 4096];
             let mut plain = Vec::new();
             let mut cseq = 1;
@@ -565,7 +714,10 @@ impl Conn {
                         if n == 0 {
                             break;
                         }
-                        plain.extend(ch.open(&buf[..n]).unwrap());
+                        match &mut ch {
+                            Some(c) => plain.extend(c.open(&buf[..n]).unwrap()),
+                            None => plain.extend_from_slice(&buf[..n]),
+                        }
                         while let Ok(Some((m, used))) = rtsp::parse(&plain) {
                             plain.drain(..used);
                             if m.code() == 200 {
@@ -582,7 +734,7 @@ impl Conn {
                             &[("CSeq".into(), cseq.to_string()), ("Content-Type".into(), "application/x-apple-binary-plist".into())],
                             &body,
                         );
-                        if s.write_all(&ch.seal(&m)).await.is_err() {
+                        if s.write_all(&seal(&m, &mut ch)).await.is_err() {
                             break;
                         }
                     }
@@ -686,7 +838,12 @@ impl Conn {
         for k in ["streamConnectionID", "latencyMs", "timestampInfo"] {
             assert!(st.get(k).is_some(), "a picture SETUP without {k}");
         }
-        for k in ["shk", "shiv"] {
+        let keys: &[&str] = if self.fair.is_some() {
+            &["shiv"]
+        } else {
+            &["shk", "shiv"]
+        };
+        for k in keys {
             assert_eq!(
                 st.get(k).and_then(Plist::as_data).map(<[u8]>::len),
                 Some(16),
@@ -698,7 +855,17 @@ impl Conn {
             .and_then(Plist::as_bits)
             .unwrap();
         self.log.lock().unwrap().setup_video = Some(p.clone());
-        let key = super::screen::picture_key(self.secret.as_ref().unwrap(), id);
+        // The old way: no shk on the plain connection, eiv as shiv, one AES-CTR keystream of the session's key.
+        let mut ctr = self.fair.map(|(k, iv)| {
+            assert!(st.get("shk").is_none(), "shk on a plain connection");
+            assert_eq!(st.get("shiv").and_then(Plist::as_data), Some(&iv[..]));
+            let (key, iv) = fairplay::video_keys(&k, id);
+            fairplay::Ctr::new(&key, &iv)
+        });
+        let key = match &self.secret {
+            Some(s) if ctr.is_none() => super::screen::picture_key(s, id),
+            _ => [0; 32],
+        };
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let log = self.log.clone();
@@ -724,7 +891,14 @@ impl Conn {
                             l.bad_frames
                                 .push(format!("a frame header {:02x?}", &h[..16]));
                         }
-                        match hap::open(&key, n.to_le_bytes(), &h, &body) {
+                        let opened = match &mut ctr {
+                            Some(c) => {
+                                c.apply(&mut body);
+                                Ok(body)
+                            }
+                            None => hap::open(&key, n.to_le_bytes(), &h, &body),
+                        };
+                        match opened {
                             Ok(au) => l.frames.push((h, au)),
                             Err(e) => l.bad_frames.push(format!("frame {n}: {e}")),
                         }
@@ -756,7 +930,7 @@ impl Conn {
         &self,
         peer: SocketAddr,
         (their_timing, their_control): (u16, u16),
-        key: Option<[u8; 32]>,
+        key: Key,
     ) -> (u16, u16, u16) {
         let data = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let control = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -787,7 +961,7 @@ impl Conn {
                     let _ = ctl.send_to(&req, their_control).await;
                     continue;
                 }
-                take_audio(&log, p, key.as_ref());
+                take_audio(&log, p, key);
             }
         });
         let log = self.log.clone();
@@ -805,7 +979,7 @@ impl Conn {
                             .unwrap()
                             .resent
                             .push(u16::from_be_bytes([inner[2], inner[3]]));
-                        take_audio(&log, inner, key.as_ref());
+                        take_audio(&log, inner, key);
                     }
                     _ => {}
                 }
@@ -881,12 +1055,17 @@ impl Log {
     }
 }
 
-fn take_audio(log: &Mutex<Log>, p: &[u8], key: Option<&[u8; 32]>) {
+fn take_audio(log: &Mutex<Log>, p: &[u8], key: Key) {
     let seq = u16::from_be_bytes([p[2], p[3]]);
     let time = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
     let pcm = match key {
-        Some(k) => rtp::open_audio(p, k),
-        None => Ok(p[12..].to_vec()),
+        Key::Pairing(k) => rtp::open_audio(p, &k),
+        Key::Plain => Ok(p[12..].to_vec()),
+        Key::FairPlay(k, iv) => {
+            let mut b = p[12..].to_vec();
+            fairplay::cbc_decrypt(&k, &iv, &mut b);
+            Ok(b)
+        }
     };
     let mut l = log.lock().unwrap();
     if l.first_marker.is_none() {

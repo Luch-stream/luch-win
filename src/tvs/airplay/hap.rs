@@ -387,7 +387,6 @@ pub fn new_identity() -> (String, [u8; 32]) {
     (id, random::<32>())
 }
 
-#[cfg(test)]
 pub fn seed_public(seed: &[u8; 32]) -> [u8; 32] {
     Ed25519KeyPair::from_seed_unchecked(seed)
         .expect("an Ed25519 seed")
@@ -395,6 +394,166 @@ pub fn seed_public(seed: &[u8; 32]) -> [u8; 32] {
         .as_ref()
         .try_into()
         .expect("32 bytes")
+}
+
+// ---------- the raw pairing of Apple's older AirPlay ----------
+
+/// The pairing of Apple's older AirPlay (an Apple TV 3, a projector's receiver; feature 27), without HomeKit's TLV8 or
+/// a sealed connection after it (doubletake `pairing.go`, UxPlay `pairing.c`): pair-setup sends our Ed25519 key and
+/// gets the device's; pair-verify is an X25519 exchange whose signatures go under AES-128-CTR, its key and IV
+/// SHA-512("Pair-Verify-AES-Key" || secret) and SHA-512("Pair-Verify-AES-IV" || secret), first 16 bytes. The RTSP
+/// stays plain; the X25519 secret only keys the stream (fairplay.rs `stream_key`).
+pub mod raw {
+    use super::*;
+    use crate::tvs::airplay::fairplay::{sha512_16, Ctr};
+
+    fn cipher(shared: &[u8]) -> Ctr {
+        Ctr::new(
+            &sha512_16(&[b"Pair-Verify-AES-Key", shared]),
+            &sha512_16(&[b"Pair-Verify-AES-IV", shared]),
+        )
+    }
+
+    /// Our side of pair-verify: an X25519 key for this session, our Ed25519 seed.
+    pub struct Verify {
+        ours: agreement::EphemeralPrivateKey,
+        public: [u8; 32],
+        seed: [u8; 32],
+    }
+
+    impl Verify {
+        pub fn start(seed: [u8; 32]) -> Verify {
+            let ours =
+                agreement::EphemeralPrivateKey::generate(&agreement::X25519, &SystemRandom::new())
+                    .expect("an X25519 key");
+            let public = ours
+                .compute_public_key()
+                .expect("its public key")
+                .as_ref()
+                .try_into()
+                .expect("32 bytes");
+            Verify { ours, public, seed }
+        }
+
+        /// The first message (68 bytes): flags 1, our X25519 key, our Ed25519 key.
+        pub fn m1(&self) -> Vec<u8> {
+            [&[1, 0, 0, 0][..], &self.public, &seed_public(&self.seed)].concat()
+        }
+
+        /// From the device's answer (its X25519 key, its signature encrypted), checked against `their_key` (the
+        /// Ed25519 key its pair-setup gave): our proof (68 bytes) and the X25519 secret.
+        pub fn m3(self, m2: &[u8], their_key: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>), String> {
+            if m2.len() != 96 {
+                return Err(format!(
+                    "its pair-verify answer is {} bytes, not 96",
+                    m2.len()
+                ));
+            }
+            let theirs: [u8; 32] = m2[..32].try_into().unwrap();
+            let shared = agreement::agree_ephemeral(
+                self.ours,
+                &agreement::UnparsedPublicKey::new(&agreement::X25519, &theirs),
+                |s| s.to_vec(),
+            )
+            .map_err(|_| "the device sent a bad key")?;
+            let mut c = cipher(&shared);
+            let mut sig = m2[32..].to_vec();
+            c.apply(&mut sig);
+            signature::UnparsedPublicKey::new(&signature::ED25519, their_key)
+                .verify(&[&theirs[..], &self.public].concat(), &sig)
+                .map_err(|_| "the device's pair-verify signature does not match its key")?;
+            let kp = Ed25519KeyPair::from_seed_unchecked(&self.seed).expect("an Ed25519 seed");
+            let mut ours = kp
+                .sign(&[&self.public[..], &theirs].concat())
+                .as_ref()
+                .to_vec();
+            // The keystream goes on after the device's 64 bytes.
+            c.apply(&mut ours);
+            Ok(([&[0, 0, 0, 0][..], &ours].concat(), shared))
+        }
+    }
+
+    /// The device's side, for the fake receiver.
+    #[cfg(test)]
+    pub struct Server {
+        pub seed: [u8; 32],
+        /// The sender's Ed25519 key from pair-setup.
+        pub theirs: Option<[u8; 32]>,
+        state: Option<([u8; 32], [u8; 32], Vec<u8>)>, // (their X25519, ours, shared)
+        pub secret: Option<Vec<u8>>,
+    }
+
+    #[cfg(test)]
+    impl Server {
+        pub fn new(seed: [u8; 32]) -> Server {
+            Server {
+                seed,
+                theirs: None,
+                state: None,
+                secret: None,
+            }
+        }
+
+        /// pair-setup: their key in, ours out.
+        pub fn setup(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+            self.theirs = Some(
+                body.try_into()
+                    .map_err(|_| format!("a raw pair-setup of {} bytes", body.len()))?,
+            );
+            Ok(seed_public(&self.seed).to_vec())
+        }
+
+        /// pair-verify, both steps.
+        pub fn verify(&mut self, body: &[u8]) -> Result<Vec<u8>, String> {
+            if body.len() != 68 {
+                return Err(format!("a raw pair-verify of {} bytes", body.len()));
+            }
+            match body[0] {
+                1 => {
+                    if body[36..] != self.theirs.ok_or("pair-verify before pair-setup")? {
+                        return Err("pair-verify with another key than pair-setup's".into());
+                    }
+                    let theirs: [u8; 32] = body[4..36].try_into().unwrap();
+                    let ours = agreement::EphemeralPrivateKey::generate(
+                        &agreement::X25519,
+                        &SystemRandom::new(),
+                    )
+                    .unwrap();
+                    let public: [u8; 32] = ours
+                        .compute_public_key()
+                        .unwrap()
+                        .as_ref()
+                        .try_into()
+                        .unwrap();
+                    let shared = agreement::agree_ephemeral(
+                        ours,
+                        &agreement::UnparsedPublicKey::new(&agreement::X25519, &theirs),
+                        |s| s.to_vec(),
+                    )
+                    .unwrap();
+                    let kp = Ed25519KeyPair::from_seed_unchecked(&self.seed).unwrap();
+                    let mut sig = kp.sign(&[&public[..], &theirs].concat()).as_ref().to_vec();
+                    cipher(&shared).apply(&mut sig);
+                    self.state = Some((theirs, public, shared));
+                    Ok([&public[..], &sig].concat())
+                }
+                0 => {
+                    let (theirs, public, shared) =
+                        self.state.take().ok_or("no pair-verify going on")?;
+                    let mut c = cipher(&shared);
+                    c.apply(&mut [0u8; 64]);
+                    let mut sig = body[4..].to_vec();
+                    c.apply(&mut sig);
+                    signature::UnparsedPublicKey::new(&signature::ED25519, self.theirs.unwrap())
+                        .verify(&[&theirs[..], &public].concat(), &sig)
+                        .map_err(|_| "the sender's signature is wrong")?;
+                    self.secret = Some(shared);
+                    Ok(Vec::new())
+                }
+                f => Err(format!("pair-verify flags {f}")),
+            }
+        }
+    }
 }
 
 // ---------- the device's side, for the fake receiver ----------

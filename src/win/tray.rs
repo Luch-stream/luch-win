@@ -1857,6 +1857,9 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
                 sender_id: super::sender_id(),
                 host: super::host_name(),
                 dir: crate::pair::config_dir().map_err(|e| e.to_string())?,
+                cast_way: others_now()
+                    .into_iter()
+                    .find(|c| c.kind == crate::tvs::Kind::Cast && c.address == d.address),
             };
             let ui = Arc::new(TvUi {
                 name: d.name.clone(),

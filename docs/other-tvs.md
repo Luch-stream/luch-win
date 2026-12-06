@@ -68,7 +68,14 @@ too, and their links play there).
   takes). The sound is captured at 48 kHz and resampled to 44.1 kHz here (cubic interpolation: what it folds lies
   above 20 kHz).
 - A speaker (a HomePod, an AirPlay speaker, an AirPort) gets the sound alone.
-- Devices that mirror only with FairPlay (an Apple TV 3, a Roku) are told so in words. FairPlay is Apple's.
+- Devices that pair only the old way and announce FairPlay SAP (an Apple TV 3, a projector's AirPlay receiver such
+  as XGIMI's, UxPlay-like receivers) get the screen and sound the old way, keyed by FairPlay (`tvs/airplay/fairplay.rs`,
+  luchd's, ported from doubletake under LGPL-3.0-or-later): `/fp-setup`, the raw pairing where it has one, our AES key
+  wrapped in `ekey`, the picture under AES-CTR and the sound (ALAC, verbatim) under AES-CBC. luch-linux
+  docs/airplay.md, "FairPlay: the old way", has the protocol. One with a password, or without FairPlay in its `et`,
+  is told so in words.
+- A TV that ends the picture at once (an Android TV behind its screensaver) is woken through its Google Cast way, when
+  it has one, and shown the picture again once.
 - Over Wi-Fi the session plays further ahead, as luchd's does. Whether this PC's address is on Wi-Fi comes from
   the adapter's type (IF_TYPE_IEEE80211) instead of `/sys/class/net`.
 

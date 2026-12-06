@@ -109,6 +109,9 @@ pub struct Options {
     pub host: String,
     /// Where AirPlay pairings are kept (airplay.json).
     pub dir: PathBuf,
+    /// The same TV's Google Cast way, if it has one: an AirPlay picture it ends at once (an Android TV behind its
+    /// screensaver) is shown again after a Cast launch woke it (screen.rs `run_waking`).
+    pub cast_way: Option<Device>,
 }
 
 /// The largest picture any way is sent at: what every one of them takes.
@@ -515,7 +518,9 @@ where
                     .await
                     .ok_or_else(|| format!("no password was entered for {}", t.name))?;
                 match t.proto {
-                    ap::Proto::AirPlay2 => ap::pair_with_password(t, &pw).await,
+                    ap::Proto::AirPlay2 | ap::Proto::FairPlay => {
+                        ap::pair_with_password(t, &pw).await
+                    }
                     ap::Proto::Raop => {
                         airplay::save_password(&o.dir, id, &t.name, &pw)
                             .map_err(|e| e.to_string())?;
@@ -622,7 +627,30 @@ async fn airplay(
         let idr = signals.clone();
         let keyframe = move || idr.want_idr.store(true, Ordering::Relaxed);
         let pcm = o.sound.then_some(pcm_rx);
-        tokio::spawn(async move { s.run(frames, pcm, asks, keyframe, stats).await.to_string() })
+        let again = o.cast_way.clone().map(|cast| {
+            let (t, dir, id) = (t.clone(), o.dir.clone(), d.id.clone());
+            Arc::new(move || {
+                let (t, dir, id, cast) = (t.clone(), dir.clone(), id.clone(), cast.clone());
+                Box::pin(async move {
+                    crate::tvs::castv2::wake(&cast).await?;
+                    eprintln!(
+                        "[luch-win] {}: the TV ended AirPlay at once (asleep or a screensaver?); woke it through \
+                         Cast, trying again",
+                        t.name
+                    );
+                    ap::link(&t, &airplay::auth(&dir, &id))
+                        .await
+                        .map_err(|e| e.to_string())
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<ap::Link, String>> + Send>>
+            }) as airplay::screen::Again
+        });
+        let opt2 = opt.clone();
+        let t2 = t.clone();
+        tokio::spawn(async move {
+            airplay::screen::run_waking(s, &t2, &opt2, again, frames, pcm, asks, keyframe, stats)
+                .await
+                .to_string()
+        })
     };
     tokio::pin!(run);
     let end = tokio::select! {

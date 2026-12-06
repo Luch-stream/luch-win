@@ -2,13 +2,15 @@
 //! sound alone on an AirPlay speaker, HomePod or Mac (session.rs). Found over mDNS (`_airplay._tcp`, `_raop._tcp`)
 //! into the same list as the other TVs (tvs/).
 //!
-//! AirPlay 2 where the device pairs the HomeKit way (transient pairing, or a kept pairing after a code or a password),
-//! else AirPlay 1 (RAOP, sound only). Devices that mirror only with Apple's FairPlay (an Apple TV 3, Roku, AirServer)
-//! are told so in words: FairPlay is Apple's, and not ours to imitate.
+//! AirPlay 2 where the device pairs the HomeKit way (transient pairing, or a kept pairing after a code or a password);
+//! the old way, keyed by FairPlay (fairplay.rs), where it pairs only the old way and announces FairPlay SAP (an Apple
+//! TV 3, a projector's AirPlay receiver, UxPlay-like receivers): screen and sound; else AirPlay 1 (RAOP, sound only).
 //!
-//! luchd's `airplay/` (luch-linux docs/airplay.md has the protocol and its sources), without its links (play.rs),
-//! stills, in-step groups and GStreamer capture: the sound comes from WASAPI here (tvs/show.rs).
+//! luchd's `airplay/` (luch-linux docs/airplay.md has the protocol and its sources), without its GStreamer capture:
+//! the picture and the sound come from this PC's capture here (tvs/show.rs), a still's picture from WIC and Media
+//! Foundation (win/still.rs).
 
+mod fairplay;
 pub mod group;
 mod hap;
 mod md5;
@@ -19,6 +21,7 @@ mod rtsp;
 pub mod screen;
 pub mod session;
 mod srp;
+pub mod still;
 mod tlv;
 
 #[cfg(test)]
@@ -42,7 +45,9 @@ pub(crate) const F_VIDEO_V1: u32 = 0;
 pub(crate) const F_PHOTO: u32 = 1;
 pub(crate) const F_SCREEN: u32 = 7;
 pub(crate) const F_AUDIO: u32 = 9;
+pub(crate) const F_FAIRPLAY: u32 = 14;
 pub(crate) const F_THIRD_PARTY: u32 = 26;
+pub(crate) const F_LEGACY_PAIRING: u32 = 27;
 pub(crate) const F_COREUTILS_PAIRING: u32 = 38;
 pub(crate) const F_SYSTEM_PAIRING: u32 = 43;
 pub(crate) const F_HK_PAIRING: u32 = 46;
@@ -60,6 +65,12 @@ fn homekit(f: u64) -> bool {
     ]
     .iter()
     .any(|b| bit(f, *b))
+}
+
+/// A device of the old way: no HomeKit pairing, screen mirroring with FairPlay SAP (feature 14). Its sound goes the
+/// same way (session.rs `Proto::FairPlay`).
+fn old_way(f: u64) -> bool {
+    !homekit(f) && bit(f, F_FAIRPLAY) && bit(f, F_SCREEN)
 }
 
 /// A device of another maker than Apple (a TV's AirPlay SDK): it pairs with `X-Apple-HKP: 3` only.
@@ -111,8 +122,10 @@ pub struct Info {
 }
 
 impl Info {
-    /// How to play to it, and on which port: AirPlay 2 when it pairs the HomeKit way, else RAOP; None when it
-    /// plays no sound we can send (only FairPlay-encrypted RAOP).
+    /// How to play to it, and on which port: AirPlay 2 when it pairs the HomeKit way; the old way (FairPlay) when it
+    /// mirrors only so, on its `_raop._tcp` port (a projector's `_airplay._tcp` port is AirPlay 1's HTTP server, the
+    /// RTSP is on the other; an Apple TV 3 has one port for both); else RAOP; None when it plays no sound we can send
+    /// (only encrypted RAOP).
     pub fn way(&self) -> Option<(Proto, u16, &Announce)> {
         if let Some(a) = &self.ap2 {
             let f = a.features;
@@ -123,6 +136,10 @@ impl Info {
             {
                 return Some((Proto::AirPlay2, a.port, a));
             }
+        }
+        if self.old_way() {
+            let a = self.raop.as_ref().or(self.ap2.as_ref())?;
+            return Some((Proto::FairPlay, a.port, a));
         }
         let r = self.raop.as_ref()?;
         // Unencrypted, or the "no encryption" auth-setup of an AirPort; an empty list says nothing: try.
@@ -136,8 +153,12 @@ impl Info {
         let mut can = Vec::new();
         let f = self.ap2.as_ref().map_or(0, |a| a.features);
         let ap2 = self.ap2.is_some() && homekit(f);
-        if ap2 && bit(f, F_SCREEN) {
+        if (ap2 && bit(f, F_SCREEN)) || self.old_way() {
             can.push("mirror");
+        }
+        if self.old_way() {
+            // Its pictures are mirrored as stills (still.rs): its own photo way is AirPlay 1's web server.
+            can.push("photo");
         }
         if ap2 && (bit(f, F_VIDEO_V2) || bit(f, F_VIDEO_V1)) {
             can.extend(["media", "photo"]);
@@ -151,6 +172,9 @@ impl Info {
     /// Why its screen cannot be shown from here, in words; None when it can.
     pub fn no_screen(&self) -> Option<String> {
         // Without its `_airplay._tcp` announcement, `_raop._tcp`'s `ft` tells the same bits.
+        if self.old_way() {
+            return None;
+        }
         let Some(a) = self.ap2.as_ref().or(self.raop.as_ref()) else {
             return Some(AIRPLAY1_WORDS.into());
         };
@@ -194,6 +218,23 @@ impl Info {
         self.ap2.as_ref().map_or(0, |a| a.features)
     }
 
+    /// Those of both announcements: a projector says some only in `_raop._tcp`'s `ft` (27, its raw pairing).
+    pub fn all_features(&self) -> u64 {
+        self.ap2.as_ref().map_or(0, |a| a.features) | self.raop.as_ref().map_or(0, |a| a.features)
+    }
+
+    /// It mirrors (and plays) only the old way, keyed by FairPlay: no links or photos then (they need HomeKit).
+    /// Where its RAOP announcement says what it takes, FairPlay is among it (`et` 3: an AirPort's 0,1 is not), and no
+    /// password guards it (the old way's password is not done yet: such a device keeps RAOP for its sound).
+    pub fn old_way(&self) -> bool {
+        old_way(self.all_features())
+            && self
+                .raop
+                .as_ref()
+                .is_none_or(|r| r.et.contains(&3) && !r.password)
+            && self.ap2.as_ref().is_none_or(|a| !a.password)
+    }
+
     pub fn merge(&mut self, other: &Info) {
         if other.ap2.is_some() {
             self.ap2 = other.ap2.clone();
@@ -204,10 +245,10 @@ impl Info {
     }
 }
 
-/// What a device that mirrors only the old way is told: its pairing is the raw one, its picture and sound keyed by
-/// FairPlay.
-pub const FAIRPLAY_WORDS: &str = "it mirrors only with Apple's FairPlay encryption (an Apple TV 3, a Roku, an \
-AirPlay receiver app), which is Apple's own and which Luch does not do: its sound can still play here";
+/// What a device that mirrors only the old way, but not the way Luch does it (no FairPlay SAP, a password), is told.
+pub const FAIRPLAY_WORDS: &str =
+    "it mirrors only the old way (no HomeKit pairing), and Luch mirrors that way only \
+to a device that announces FairPlay SAP and asks for no password: its sound can still play here";
 
 /// What an AirPlay 1 speaker (no AirPlay 2 at all) is told.
 pub const AIRPLAY1_WORDS: &str = "it is an AirPlay 1 speaker: it plays sound only";
@@ -340,7 +381,11 @@ pub fn target(
         local: crate::tvs::local_of(d),
         proto,
         flags: a.flags,
-        features: info.features(),
+        features: if proto == Proto::FairPlay {
+            info.all_features()
+        } else {
+            info.features()
+        },
         home_only: info.ap2.as_ref().is_some_and(|a| a.home_only),
         password: a.password,
         auth_setup: proto == Proto::Raop && a.et.contains(&4) && d.model.starts_with("AirPort"),
@@ -630,11 +675,15 @@ mod discovery_tests {
                 panic!("not AirPlay")
             };
             assert!(info.ap2.is_some() && info.raop.is_some());
-            // Its sound goes by RAOP, its screen only by FairPlay.
-            assert_eq!(info.way().map(|w| (w.0, w.1)), Some((Proto::Raop, 7001)));
+            // Its screen and sound go the old way (FairPlay) to the RTSP of its `_raop._tcp` port (7000 is AirPlay
+            // 1's web server); its photos are mirrored as stills, links are not taken.
+            assert_eq!(
+                info.way().map(|w| (w.0, w.1)),
+                Some((Proto::FairPlay, 7001))
+            );
             assert_eq!(d.port, 7001);
-            assert_eq!(info.can(), ["audio", "volume"]);
-            assert_eq!(info.no_screen().as_deref(), Some(FAIRPLAY_WORDS));
+            assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
+            assert_eq!(info.no_screen(), None);
             assert!(Entry::from(d).screen, "a projector, not a speaker");
         }
     }
@@ -648,7 +697,7 @@ mod discovery_tests {
             panic!()
         };
         assert!(!info.speaker(&d.model));
-        assert_eq!(info.no_screen().as_deref(), Some(FAIRPLAY_WORDS));
+        assert_eq!(info.no_screen(), None);
         // An AirPort Express says nothing of video: a speaker.
         let old = txt(&[("et", "0,1"), ("am", "AirPort10,115")]);
         let d = from_raop("0011223344AA@Kitchen", "192.0.2.9", 5000, &old).unwrap();
@@ -656,6 +705,33 @@ mod discovery_tests {
             panic!()
         };
         assert!(info.speaker(""));
+    }
+
+    /// A projector with a third-party AirPlay 1 receiver beside its Luch receiver, as `dns-sd -L` shows it (the
+    /// address, MAC and key changed): `_airplay._tcp` without a `deviceid`, `_raop._tcp` named "<MAC with colons>@name"
+    /// on another port, mirroring only the old way (FairPlay SAP).
+    #[test]
+    fn a_projectors_airplay_receiver_mirrors_and_plays_the_old_way_on_its_raop_port() {
+        let (_, raop) = projector();
+        let d = from_raop(PROJECTOR_RAOP, "192.0.2.82", 7001, &raop).unwrap();
+        assert_eq!(d.id, "airplay:0200005e1022");
+        assert_eq!((d.name.as_str(), d.port), ("Projector", 7001));
+        let crate::tvs::Control::AirPlay(info) = &d.control else {
+            panic!("not AirPlay")
+        };
+        let (proto, port, a) = info.way().unwrap();
+        assert_eq!((proto, port, a.password), (Proto::FairPlay, 7001, false));
+        assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
+        assert_eq!(info.no_screen(), None);
+        // A password, or no FairPlay in its `et`: not the old way Luch does; its sound by RAOP.
+        let mut locked = raop.clone();
+        locked.insert("pw".into(), "true".into());
+        let d = from_raop(PROJECTOR_RAOP, "192.0.2.82", 7001, &locked).unwrap();
+        let crate::tvs::Control::AirPlay(info) = &d.control else {
+            panic!("not AirPlay")
+        };
+        assert!(!info.old_way());
+        assert_eq!(info.no_screen().as_deref(), Some(FAIRPLAY_WORDS));
     }
 
     #[test]
