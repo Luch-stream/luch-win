@@ -91,7 +91,10 @@ impl Stream {
     pub(crate) fn read_some(&self, buf: &mut [u8], slice: Duration) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => {
-                s.set_read_timeout(Some(slice))?;
+                // macOS refuses the timeout (EINVAL) on a socket its peer has already closed: that is its end.
+                if s.set_read_timeout(Some(slice)).is_err() {
+                    return Ok(0);
+                }
                 (&**s).read(buf)
             }
             Stream::Tls(t, peek) => {
@@ -100,7 +103,9 @@ impl Stream {
                     r => return r,
                 }
                 // The timeout is the socket's, shared by both handles: the locked read below has data waiting.
-                peek.set_read_timeout(Some(slice))?;
+                if peek.set_read_timeout(Some(slice)).is_err() {
+                    return Ok(0);
+                }
                 peek.peek(&mut [0u8; 1])?;
                 t.lock().unwrap().read(buf)
             }
