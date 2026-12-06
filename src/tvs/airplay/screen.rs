@@ -435,7 +435,9 @@ impl Packer {
                         pps = Some(n);
                         false
                     }
-                    9 => false,
+                    // Access unit delimiters, and SEI: XGIMI's receiver takes a picture as a key frame only when
+                    // its first unit is the IDR's.
+                    9 | 6 => false,
                     t => {
                         idr |= t == 5;
                         true
@@ -2118,6 +2120,25 @@ mod tests {
         assert!(Packer::new(Codec::H264, (8, 8))
             .pack(&[0, 0, 1, 0x41, 1])
             .is_none());
+    }
+
+    /// Media Foundation's encoders put SEI before the slices. XGIMI's receiver (APS) takes a picture whose first unit
+    /// is not the IDR's as no key frame, and its decoder shows nothing until a later one: SEI is left out, so the
+    /// IDR comes first (as from luchd's encoders).
+    #[test]
+    fn sei_is_left_out_so_an_idr_comes_first() {
+        let sps = [0x67, 0x4d, 0x00, 0x28, 0xac];
+        let pps = [0x68, 0xeb, 0xc3];
+        let mut au = vec![0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1];
+        au.extend_from_slice(&sps);
+        au.extend_from_slice(&[0, 0, 1]);
+        au.extend_from_slice(&pps);
+        au.extend_from_slice(&[0, 0, 1, 0x06, 0x05, 0x01, 0xaa, 0x80]);
+        au.extend_from_slice(&[0, 0, 1, 0x06, 0x01, 0x01, 0xbb, 0x80]);
+        au.extend_from_slice(&[0, 0, 1, 0x65, 0x88, 0x84]);
+        let p = Packer::new(Codec::H264, (1920, 1080)).pack(&au).unwrap();
+        assert!(p.idr);
+        assert_eq!(p.unit, vec![0, 0, 0, 3, 0x65, 0x88, 0x84]);
     }
 
     #[test]
