@@ -977,11 +977,17 @@ mod tests {
         assert_eq!(kind, "media");
         let playing = until(&states, |v| v["state"] == "playing");
         assert_eq!(playing["dur"], 10.0);
-        assert_eq!(
-            f.log.lock().unwrap().fetched[0].0,
-            206,
-            "the TV fetched it from us"
-        );
+        // The TV's own fetch of the file may come after it says it plays (the fake's, too).
+        let fetched = (0..300)
+            .find_map(|_| {
+                let got = f.log.lock().unwrap().fetched.first().map(|x| x.0);
+                got.or_else(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    None
+                })
+            })
+            .expect("the TV fetched nothing");
+        assert_eq!(fetched, 206, "the TV fetched it from us");
         p.cmd("airplay:row", json!({"do": "pause"}))
             .unwrap()
             .unwrap();
