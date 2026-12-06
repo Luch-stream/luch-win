@@ -670,6 +670,9 @@ an error naming them all.
 
 `LUCH_ENCODER=software` (in the environment of the tray or of `luch-win`) skips the hardware encoders and shows with
 Microsoft's software H.264 encoder alone, for testing a PC as one without a graphics driver would be.
+`LUCH_ENCODER=fail-first:PART`, also for a test, makes the encoder whose name has PART in it fail on the show's first
+picture, as a driver that refuses only then would: the show goes on in the next codec, with a new `start` to the
+receiver.
 
 **Which codec (`src/codec.rs`).** `--codec`/the *Codec* menu, if the receiver decodes it and this PC encodes it. Else
 only what the receiver decodes in hardware (`hw.video`) and this PC encodes in hardware; of those the fastest by the

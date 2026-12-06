@@ -38,6 +38,18 @@ pub fn forced_software(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim().eq_ignore_ascii_case("software"))
 }
 
+/// Whether `LUCH_ENCODER`'s value asks, for a test, that the encoder `name` fail on the show's first picture
+/// (`fail-first:PART`, PART in its name, any case): the refusal mid-show that sends the receiver a new `start` in
+/// the next codec, which otherwise needs a driver that does it.
+pub fn fails_first(value: Option<&str>, name: &str) -> bool {
+    let part = value
+        .map(str::trim)
+        .and_then(|v| v.strip_prefix("fail-first:"))
+        .map(|p| p.trim().to_lowercase())
+        .unwrap_or_default();
+    !part.is_empty() && name.to_lowercase().contains(&part)
+}
+
 /// The codecs to walk: those the receiver takes from this GPU's own encoders, best first (codec::ranked, H.264
 /// last), then any it takes only from another GPU's.
 pub fn codecs(own: Vec<Codec>, any: Vec<Codec>) -> Vec<Codec> {
@@ -224,6 +236,29 @@ mod tests {
             Codec::Hevc => vec!["NVIDIA HEVC".into(), "AMD HEVC".into()],
             Codec::Avc => vec!["NVIDIA H.264".into(), "AMD H.264".into()],
         }
+    }
+
+    #[test]
+    fn a_test_can_make_an_encoder_fail_on_the_first_picture() {
+        assert!(fails_first(
+            Some("fail-first:AV1"),
+            "NVIDIA AV1 Encoder MFT"
+        ));
+        assert!(fails_first(
+            Some(" fail-first:nvidia av1 "),
+            "NVIDIA AV1 Encoder MFT"
+        ));
+        assert!(!fails_first(
+            Some("fail-first:AV1"),
+            "NVIDIA HEVC Encoder MFT"
+        ));
+        assert!(
+            !fails_first(Some("fail-first:"), "NVIDIA AV1 Encoder MFT"),
+            "a part is needed"
+        );
+        assert!(!fails_first(Some("software"), "NVIDIA AV1 Encoder MFT"));
+        assert!(!fails_first(None, "NVIDIA AV1 Encoder MFT"));
+        assert!(!forced_software(Some("fail-first:AV1")));
     }
 
     #[test]

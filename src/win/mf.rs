@@ -606,6 +606,15 @@ impl Encoder for MfEncoder {
     }
 
     fn encode(&mut self, frame: &ID3D11Texture2D, idr: bool) -> Result<Packet, String> {
+        if !self.started
+            && ladder::fails_first(std::env::var(ladder::ENV).ok().as_deref(), &self.name)
+        {
+            return Err(format!(
+                "{}=fail-first: {} refused the first picture, for a test",
+                ladder::ENV,
+                self.name
+            ));
+        }
         let p = self.encode_from(Some(frame), idr)?;
         self.started = true;
         Ok(p)
