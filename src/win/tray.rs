@@ -103,13 +103,20 @@ const TV_WAY: usize = 10;
 /// A TV known but off now: ID_OFF + index * PER_OFF, Turn On and Forget.
 /// TVs without Luch (tvs/): a row each, its items from here.
 const ID_OTHER: usize = 12_000;
-const PER_OTHER: usize = 16;
+const PER_OTHER: usize = 20;
 const OTHER_SHOW: usize = 0;
 const OTHER_SOUND: usize = 1;
 const OTHER_FORGET: usize = 2;
 const OTHER_NATIVE: usize = 3;
+/// A file played there by the TV itself (tvs/media.rs), and while it plays: pause, stop, its volume.
+const OTHER_FILE: usize = 4;
+const OTHER_TOGGLE: usize = 5;
+const OTHER_STOP_PLAYING: usize = 6;
+const OTHER_LOUDER: usize = 7;
+const OTHER_QUIETER: usize = 8;
+const OTHER_MUTE: usize = 9;
 /// "Other ways…" of a row, by the way's place in it (as TV_WAY on a Luch row).
-const OTHER_WAY: usize = 8;
+const OTHER_WAY: usize = 12;
 const ID_OFF: usize = 6000;
 const PER_OFF: usize = 4;
 const OFF_WAKE: usize = 0;
@@ -1482,6 +1489,20 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
             if audio.is_some() {
                 add(sub, base + OTHER_SOUND, w.sound_only, false, true);
             }
+            // Files played by the TV itself, and what plays there now.
+            let media = crate::tvs::best_for(&g, "media");
+            if media.is_some() {
+                add(sub, base + OTHER_FILE, w.show_file, false, true);
+            }
+            if playing_other(&first.id) {
+                add(sub, base + OTHER_TOGGLE, tw.toggle, false, true);
+                add(sub, base + OTHER_STOP_PLAYING, tw.stop_playing, false, true);
+                if media.is_some_and(|e| e.can.contains(&"volume")) {
+                    add(sub, base + OTHER_LOUDER, w.louder, false, true);
+                    add(sub, base + OTHER_QUIETER, w.quieter, false, true);
+                    add(sub, base + OTHER_MUTE, w.mute, false, true);
+                }
+            }
             // Wi-Fi Direct is Windows' own: its Connect panel, honestly named, for a Miracast TV.
             if row.iter().any(|d| d.kind == crate::tvs::Kind::Miracast) {
                 add(sub, base + OTHER_NATIVE, tw.native, false, true);
@@ -1499,7 +1520,14 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
             other_ways(sub, base + OTHER_WAY, &ways, auto);
             let can: Vec<String> = crate::tvs::can(&g).iter().map(|c| c.to_string()).collect();
             let badges = crate::ways::row_note(auto, &can, crate::tvs::screen(&g), ru);
-            let label = format!("{}{}\t{badges}", if on { "● " } else { "" }, first.name);
+            let mark = if on {
+                "● "
+            } else if playing_other(&first.id) {
+                "▶ "
+            } else {
+                ""
+            };
+            let label = format!("{mark}{}\t{badges}", first.name);
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, auto);
         }
@@ -1527,6 +1555,21 @@ fn other_command(at: usize, rows: &[Vec<crate::tvs::Device>]) {
             }
         }
         OTHER_NATIVE => open_connect(&row[0].name),
+        OTHER_FILE => {
+            if let Some(d) = device(crate::tvs::best_for(&g, "media")) {
+                play_file_other(row[0].id.clone(), d);
+            }
+        }
+        OTHER_TOGGLE => other_ask(&row[0], serde_json::json!({"do": "toggle"})),
+        OTHER_STOP_PLAYING => {
+            if let Some(p) = player() {
+                let id = row[0].id.clone();
+                std::thread::spawn(move || p.stop(&id));
+            }
+        }
+        OTHER_LOUDER => other_ask(&row[0], serde_json::json!({"t": "volume", "step": 1})),
+        OTHER_QUIETER => other_ask(&row[0], serde_json::json!({"t": "volume", "step": -1})),
+        OTHER_MUTE => other_ask(&row[0], serde_json::json!({"t": "volume", "muted": true})),
         OTHER_FORGET => {
             if let Ok(dir) = crate::pair::config_dir() {
                 for d in row {
@@ -1544,6 +1587,104 @@ fn other_command(at: usize, rows: &[Vec<crate::tvs::Device>]) {
         }
         _ => {}
     }
+}
+
+/// What plays on the TVs without Luch from here (tvs/media.rs); links that need the page's headers fetched by
+/// WinHTTP. None when it could not be made (said once).
+fn player() -> Option<&'static crate::tvs::media::Player> {
+    static PLAYER: OnceLock<Option<crate::tvs::media::Player>> = OnceLock::new();
+    PLAYER
+        .get_or_init(|| {
+            let fetch: Arc<dyn crate::relay::Fetch> = match super::http::WinHttp::new() {
+                Ok(h) => Arc::new(h),
+                Err(_) => Arc::new(crate::relay::PlainHttp),
+            };
+            match crate::tvs::media::Player::new() {
+                Ok(p) => Some(p.with_fetch(fetch)),
+                Err(e) => {
+                    failed("tv", words().failed, "", &e);
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Whether something plays on the row `id` for us now.
+fn playing_other(id: &str) -> bool {
+    player().is_some_and(|p| p.playing().iter().any(|r| r == id))
+}
+
+/// A file (or several photos) picked here, played by the TV `d` of row `row` itself.
+fn play_file_other(row: String, d: crate::tvs::Device) {
+    let (w, tw) = (words(), crate::tvs::words::get(ru()));
+    let Some(files) = pick_files(
+        &format!("{} {}", w.show_file, d.name),
+        w.show_file,
+        "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav",
+    ) else {
+        return;
+    };
+    let Some(p) = player() else { return };
+    std::thread::spawn(move || {
+        let name = d.name.clone();
+        let tell = Arc::new(move |v: serde_json::Value| {
+            let tw = crate::tvs::words::get(ru());
+            match v["state"].as_str() {
+                Some("error") => note(
+                    words().failed,
+                    &format!("{name}: {}", v["detail"].as_str().unwrap_or("?")),
+                    true,
+                ),
+                Some("stopped") if v["reason"] == "ended" => note(
+                    "Luch",
+                    &crate::tvs::words::fill(tw.ended, &name, "", 0),
+                    false,
+                ),
+                _ => {}
+            }
+        });
+        match p.start(&row, &d, crate::tvs::media::What::Files(files), None, tell) {
+            Ok(_) => note(
+                "Luch",
+                &crate::tvs::words::fill(
+                    tw.plays,
+                    &d.name,
+                    &crate::ways::name(d.kind.way(), ru()),
+                    0,
+                ),
+                false,
+            ),
+            Err(e) => failed("tv", w.failed, &d.name, &e),
+        }
+    });
+}
+
+/// A command or a volume message to what plays on a row; the volume after it said.
+fn other_ask(d: &crate::tvs::Device, v: serde_json::Value) {
+    let Some(p) = player() else { return };
+    let (id, name) = (d.id.clone(), d.name.clone());
+    std::thread::spawn(move || {
+        let w = words();
+        let r = if v["t"] == "volume" {
+            p.volume(&id, v)
+        } else {
+            p.cmd(&id, v)
+        };
+        match r {
+            Some(Ok(v)) if v["level"].is_number() => {
+                let level = v["level"].as_u64().unwrap_or(0);
+                let muted = v["muted"].as_bool().unwrap_or(false);
+                note(
+                    &name,
+                    &format!("{}: {level}%{}", w.volume, if muted { w.muted } else { "" }),
+                    false,
+                )
+            }
+            Some(Err(e)) => note(w.failed, &format!("{name}: {e}"), true),
+            _ => {}
+        }
+    });
 }
 
 /// Windows' own Connect panel (Win+K), for a Miracast TV over Wi-Fi Direct: Windows does not let an app drive Wi-Fi

@@ -1,5 +1,6 @@
 //! What the tray says about TVs without Luch, in English and Russian as the rest of the tray (win/tray.rs): the
-//! steps of a session starting, the code or PIN asked, and Windows' own Connect for Miracast over Wi-Fi Direct.
+//! steps of a session starting, the code or PIN asked, Windows' own Connect for Miracast over Wi-Fi Direct, and what
+//! plays there from a file.
 //! `{way}`, `{tv}` and `{n}` are filled in by `fill`.
 
 pub struct Words {
@@ -14,6 +15,11 @@ pub struct Words {
     pub native: &'static str,
     pub native_note: &'static str,
     pub forget_pairing: &'static str,
+    /// What plays there (a file, photos, a link): its items and what is said.
+    pub toggle: &'static str,
+    pub stop_playing: &'static str,
+    pub plays: &'static str,
+    pub ended: &'static str,
 }
 
 pub const EN: Words = Words {
@@ -29,6 +35,10 @@ pub const EN: Words = Words {
     native_note: "A Miracast TV that is not on the network is reached over Wi-Fi Direct, which Windows keeps to its own \
                   Connect panel: pick {tv} there.",
     forget_pairing: "Forget AirPlay Pairing",
+    toggle: "Pause / Play",
+    stop_playing: "Stop Playing",
+    plays: "{tv} plays it over {way}.",
+    ended: "{tv} is done playing.",
 };
 
 pub const RU: Words = Words {
@@ -44,6 +54,10 @@ pub const RU: Words = Words {
     native_note: "Миракаст-ТВ не в сети доступен только по Wi-Fi Direct, а им Windows управляет сама в панели \
                   «Подключить»: выберите там {tv}.",
     forget_pairing: "Забыть сопряжение AirPlay",
+    toggle: "Пауза / продолжить",
+    stop_playing: "Остановить воспроизведение",
+    plays: "{tv} воспроизводит через {way}.",
+    ended: "{tv} закончил воспроизведение.",
 };
 
 pub fn get(ru: bool) -> &'static Words {
@@ -65,7 +79,7 @@ pub fn fill(text: &str, tv: &str, way: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn all(w: &Words) -> [&'static str; 11] {
+    fn all(w: &Words) -> [&'static str; 15] {
         [
             w.connecting,
             w.allow_on_tv,
@@ -78,6 +92,10 @@ mod tests {
             w.native,
             w.native_note,
             w.forget_pairing,
+            w.toggle,
+            w.stop_playing,
+            w.plays,
+            w.ended,
         ]
     }
 
@@ -98,6 +116,7 @@ mod tests {
             fill(EN.showing, "Living room TV", "Google Cast", 0),
             "The screen is on Living room TV over Google Cast."
         );
+        assert_eq!(fill(EN.plays, "Den", "DLNA", 0), "Den plays it over DLNA.");
         assert_eq!(
             fill(RU.code_prompt, "Living room TV", "", 4),
             "Введите 4-значный код, который показывает Living room TV:"
