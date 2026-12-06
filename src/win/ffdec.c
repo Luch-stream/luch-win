@@ -74,7 +74,8 @@ static void quiet(void *ptr, int level, const char *fmt, va_list vl) {
 void luch_dec_close(LuchDec *d);
 
 /* A decoder for `codec`: on the graphics card (`hw`, through `dev`, which must have video support) or on the
- * processor. NULL and the reason in `err` when it cannot open. */
+ * processor, its pictures copied into textures of `dev`, or with no `dev` kept in memory. NULL and the reason in
+ * `err` when it cannot open. */
 LuchDec *luch_dec_open(int codec, int hw, ID3D11Device *dev, char *err, int errlen) {
     const AVCodec *c;
     LuchDec *d;
@@ -102,13 +103,21 @@ LuchDec *luch_dec_open(int codec, int hw, ID3D11Device *dev, char *err, int errl
     d->frame = av_frame_alloc();
     d->nv12 = av_frame_alloc();
     d->pkt = av_packet_alloc();
-    d->device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
-    if (!d->avctx || !d->frame || !d->nv12 || !d->pkt || !d->device) {
+    /* No device: a device without the video interfaces FFmpeg's D3D11VA device needs (no graphics driver, WARP). The
+     * processor decodes and the pictures stay in memory (luch_frame_planes). */
+    if (dev)
+        d->device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+    if (!d->avctx || !d->frame || !d->nv12 || !d->pkt || (dev && !d->device)) {
         say(err, errlen, "out of memory", 0);
         luch_dec_close(d);
         return NULL;
     }
-    {
+    if (!dev && hw) {
+        say(err, errlen, "the graphics card's decoder needs a device", 0);
+        luch_dec_close(d);
+        return NULL;
+    }
+    if (dev) {
         /* The presenter's device: FFmpeg takes a reference and finds the context and video interfaces itself. */
         AVD3D11VADeviceContext *dc = ((AVHWDeviceContext *)d->device->data)->hwctx;
         ID3D11Device_AddRef(dev);
@@ -273,6 +282,26 @@ int luch_dec_receive(LuchDec *d, void **keep, ID3D11Texture2D **tex, unsigned *s
     }
     if (d->frame->format == AV_PIX_FMT_D3D11) {
         av_frame_move_ref(out, d->frame);
+    } else if (!d->device) {
+        /* Kept in memory: a reference to the NV12 copy (the next picture gets a buffer of its own while this one is
+         * held). */
+        r = to_nv12(d, d->frame, err, errlen);
+        av_frame_unref(d->frame);
+        if (r < 0) {
+            av_frame_free(&out);
+            return r;
+        }
+        if ((r = av_frame_ref(out, d->nv12)) < 0) {
+            say(err, errlen, "NV12 frame", r);
+            av_frame_free(&out);
+            return r;
+        }
+        *tex = NULL;
+        *slice = 0;
+        *w = out->width;
+        *h = out->height;
+        *keep = out;
+        return 1;
     } else {
         if ((r = to_nv12(d, d->frame, err, errlen)) < 0 ||
             (r = upload_pool(d, d->frame->width, d->frame->height, err, errlen)) < 0) {
@@ -294,6 +323,19 @@ int luch_dec_receive(LuchDec *d, void **keep, ID3D11Texture2D **tex, unsigned *s
     *h = out->height;
     *keep = out;
     return 1;
+}
+
+/* A picture kept in memory (a decoder opened without a device): its NV12 planes and their pitches. 0, or -1 for a
+ * picture in a texture. */
+int luch_frame_planes(void *keep, const unsigned char **y, int *ypitch, const unsigned char **uv, int *uvpitch) {
+    const AVFrame *f = keep;
+    if (f->format != AV_PIX_FMT_NV12 || !f->data[0] || !f->data[1])
+        return -1;
+    *y = f->data[0];
+    *ypitch = f->linesize[0];
+    *uv = f->data[1];
+    *uvpitch = f->linesize[1];
+    return 0;
 }
 
 void luch_frame_free(void *keep) {

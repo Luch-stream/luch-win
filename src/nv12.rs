@@ -3,6 +3,9 @@
 //! remote session: their device has no ID3D11VideoDevice). The same picture the video processor draws: BT.709,
 //! limited range (Y 16-235, Cb and Cr 16-240), the whole source over the whole frame, scaled bilinearly, each chroma
 //! sample the mean of its four pixels. Here, out of the Windows code, so that its tests run anywhere.
+//!
+//! And back, for the receiver's window on such a PC (win/view.rs): a decoded NV12 picture to BGRA, not scaled, put
+//! in the middle of a frame of the window's aspect (`cover`) that the swap chain stretches over the window.
 
 /// `LUCH_CONVERT=cpu`: the processor's converter even where the video processor works (testing a PC as one without
 /// a graphics driver would be).
@@ -235,6 +238,116 @@ impl ToNv12 {
     }
 }
 
+/// The frame a picture of `pic` is drawn into for a window of `window`: the window's aspect, as small as holds the
+/// picture whole (even sizes). The swap chain stretches it over the window, so the picture keeps its aspect with
+/// black around it.
+pub fn cover(pic: (u32, u32), window: (u32, u32)) -> (u32, u32) {
+    let even = |v: u64| ((v.max(2) + 1) & !1) as u32;
+    let (pw, ph) = (pic.0 as u64, pic.1 as u64);
+    let (ww, wh) = (window.0 as u64, window.1 as u64);
+    if ww == 0 || wh == 0 {
+        return (even(pw), even(ph));
+    }
+    if pw * wh >= ph * ww {
+        (even(pw), even((pw * wh).div_ceil(ww).max(ph)))
+    } else {
+        (even((ph * ww).div_ceil(wh).max(pw)), even(ph))
+    }
+}
+
+// Limited-range BT.709 back to full-range RGB: Y over 255/219, Cr into red and Cb into blue by 2(1-K)*255/224, green
+// the rest.
+const YR: i32 = q(255.0 / 219.0);
+const CR_R: i32 = q(2.0 * (1.0 - KR) / CS);
+const CB_B: i32 = q(2.0 * (1.0 - KB) / CS);
+const CB_G: i32 = q(KB / KG * 2.0 * (1.0 - KB) / CS);
+const CR_G: i32 = q(KR / KG * 2.0 * (1.0 - KR) / CS);
+const BACK: i32 = 1 << (COEF_BITS - 1);
+
+fn clamp8(v: i32) -> u8 {
+    ((v + BACK) >> COEF_BITS).clamp(0, 255) as u8
+}
+
+/// The NV12 picture of `pic` (a Y plane and an interleaved CbCr plane, each with its pitch) as BGRA (full-range RGB,
+/// alpha 255) into `out`, a frame of `frame` (at least the picture's size) whose rows are `pitch` bytes apart: the
+/// picture in its middle, the rest black. Large frames are drawn in bands, one thread each.
+pub fn to_bgra(
+    y: (&[u8], usize),
+    uv: (&[u8], usize),
+    pic: (u32, u32),
+    out: &mut [u8],
+    pitch: usize,
+    frame: (u32, u32),
+) {
+    assert!(
+        frame.0 >= pic.0 && frame.1 >= pic.1,
+        "a frame smaller than its picture"
+    );
+    assert!(
+        out.len() >= pitch * (frame.1 as usize - 1) + frame.0 as usize * 4,
+        "a frame buffer too small"
+    );
+    let fh = frame.1 as usize;
+    let threads = if frame.0 as usize * fh < ONE_THREAD {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    };
+    let per = fh.div_ceil(threads).max(1);
+    let out = &mut out[..pitch * (fh - 1) + frame.0 as usize * 4];
+    if threads == 1 {
+        bgra_rows(y, uv, pic, out, pitch, frame, 0);
+        return;
+    }
+    std::thread::scope(|s| {
+        for (k, band) in out.chunks_mut(per * pitch).enumerate() {
+            s.spawn(move || bgra_rows(y, uv, pic, band, pitch, frame, k * per));
+        }
+    });
+}
+
+/// Frame rows from `first` on, into `out`.
+fn bgra_rows(
+    (ys, yp): (&[u8], usize),
+    (uvs, uvp): (&[u8], usize),
+    (pw, ph): (u32, u32),
+    out: &mut [u8],
+    pitch: usize,
+    (fw, fh): (u32, u32),
+    first: usize,
+) {
+    let (pw, ph, fw, fh) = (pw as usize, ph as usize, fw as usize, fh as usize);
+    let (ox, oy) = ((fw - pw) / 2, (fh - ph) / 2);
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+    for (k, row) in out.chunks_mut(pitch).enumerate() {
+        let r = first + k;
+        let row = &mut row[..fw * 4];
+        if r < oy || r >= oy + ph {
+            row.chunks_exact_mut(4)
+                .for_each(|p| p.copy_from_slice(&BLACK));
+            continue;
+        }
+        let py = r - oy;
+        let (yrow, crow) = (&ys[py * yp..], &uvs[(py / 2) * uvp..]);
+        let (left, rest) = row.split_at_mut(ox * 4);
+        let (mid, right) = rest.split_at_mut(pw * 4);
+        left.chunks_exact_mut(4)
+            .for_each(|p| p.copy_from_slice(&BLACK));
+        right
+            .chunks_exact_mut(4)
+            .for_each(|p| p.copy_from_slice(&BLACK));
+        for (x, p) in mid.chunks_exact_mut(4).enumerate() {
+            let l = (yrow[x] as i32 - 16) * YR;
+            let cb = crow[x & !1] as i32 - 128;
+            let cr = crow[(x & !1) + 1] as i32 - 128;
+            p[0] = clamp8(l + CB_B * cb);
+            p[1] = clamp8(l - CB_G * cb - CR_G * cr);
+            p[2] = clamp8(l + CR_R * cr);
+            p[3] = 255;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +523,131 @@ mod tests {
         assert!(!forced_cpu(Some("gpu")));
         assert!(!forced_cpu(Some("")));
         assert!(!forced_cpu(None));
+    }
+
+    /// One colour through NV12 and back.
+    fn round_trip(rgb: [u8; 3]) -> [u8; 3] {
+        let pic = picture((2, 2), Order::Bgra, 0, |_, _| rgb);
+        let n = nv12((2, 2), (2, 2), &pic, Order::Bgra);
+        let mut out = vec![0u8; 2 * 2 * 4];
+        to_bgra((&n[..4], 2), (&n[4..], 2), (2, 2), &mut out, 8, (2, 2));
+        assert!(out.chunks(4).all(|p| p == &out[..4]), "{out:?}");
+        assert_eq!(out[3], 255);
+        [out[2], out[1], out[0]]
+    }
+
+    #[test]
+    fn nv12_comes_back_as_the_colours_it_was_made_of() {
+        assert_eq!(round_trip([0, 0, 0]), [0, 0, 0]);
+        assert_eq!(round_trip([255, 255, 255]), [255, 255, 255]);
+        for rgb in [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [128, 128, 128],
+            [200, 100, 50],
+            [10, 220, 180],
+        ] {
+            let back = round_trip(rgb);
+            for k in 0..3 {
+                assert!(
+                    (back[k] as i32 - rgb[k] as i32).abs() <= 2,
+                    "{rgb:?} came back as {back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn values_past_the_limited_range_are_clamped() {
+        // Cb and Cr 0 under Y 0 and Y 255: red and blue go below 0 under the dark pixel, green above 255 under the
+        // light one; none wraps around.
+        let y = [0u8, 255, 0, 255];
+        let uv = [0u8, 0];
+        let mut out = vec![7u8; 16];
+        to_bgra((&y, 2), (&uv, 2), (2, 2), &mut out, 8, (2, 2));
+        let (dark, light) = (&out[..4], &out[4..8]);
+        assert_eq!((dark[0], dark[2], dark[3]), (0, 0, 255), "{dark:?}");
+        assert!((76..=78).contains(&dark[1]), "{dark:?}");
+        assert_eq!(light[1], 255, "{light:?}");
+        assert!(
+            (7..=9).contains(&light[0]) && (48..=50).contains(&light[2]),
+            "{light:?}"
+        );
+    }
+
+    #[test]
+    fn the_picture_sits_in_the_middle_of_its_frame_black_around() {
+        // A 2x2 white picture in a 6x4 frame whose rows have 8 bytes of padding.
+        let y = [235u8; 4];
+        let uv = [128u8, 128];
+        let pitch = 6 * 4 + 8;
+        let mut out = vec![9u8; pitch * 4];
+        to_bgra((&y, 2), (&uv, 2), (2, 2), &mut out, pitch, (6, 4));
+        for row in 0..4 {
+            for x in 0..6 {
+                let px = &out[row * pitch + x * 4..row * pitch + x * 4 + 4];
+                let inside = (2..4).contains(&x) && (1..3).contains(&row);
+                let want = if inside {
+                    [255, 255, 255, 255]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(px, want, "({x}, {row})");
+            }
+            assert!(out[row * pitch + 24..row * pitch + pitch]
+                .iter()
+                .all(|&b| b == 9));
+        }
+    }
+
+    #[test]
+    fn a_large_picture_drawn_in_bands_is_drawn_whole() {
+        let (w, h) = (1920u32, 1080u32);
+        let pic = picture((w, h), Order::Bgra, 0, |x, y| {
+            [
+                (x / 8 % 256) as u8,
+                (y / 5 % 256) as u8,
+                ((x + y) / 12 % 256) as u8,
+            ]
+        });
+        let n = nv12((w, h), (w, h), &pic, Order::Bgra);
+        let (ys, uv) = n.split_at(1920 * 1080);
+        let frame = cover((w, h), (2560, 1600));
+        let pitch = frame.0 as usize * 4;
+        let mut out = vec![0u8; pitch * frame.1 as usize];
+        to_bgra((ys, 1920), (uv, 1920), (w, h), &mut out, pitch, frame);
+        // Every pixel of the picture within a few steps of what it was made of (its chroma shared by four).
+        let top = (frame.1 - h) as usize / 2;
+        for (yy, xx) in [(0usize, 0usize), (1, 1), (539, 960), (1079, 1919), (700, 3)] {
+            let o = (top + yy) * pitch + xx * 4;
+            let i = yy * pic.1 + xx * 4;
+            let (got, was) = (&out[o..o + 3], &pic.0[i..i + 3]);
+            let close = got
+                .iter()
+                .zip(was)
+                .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 3);
+            assert!(close, "({xx}, {yy}): {got:?} against {was:?}");
+        }
+        assert_eq!(&out[..4], &[0, 0, 0, 255], "black above the picture");
+        let mut whole = vec![0u8; out.len()];
+        bgra_rows((ys, 1920), (uv, 1920), (w, h), &mut whole, pitch, frame, 0);
+        assert!(out == whole, "the bands differ from the whole");
+    }
+
+    #[test]
+    fn the_frame_has_the_windows_aspect_and_holds_the_picture() {
+        assert_eq!(cover((1920, 1080), (3840, 2160)), (1920, 1080));
+        assert_eq!(cover((1920, 1080), (1280, 720)), (1920, 1080));
+        // A taller window: bars above and below.
+        assert_eq!(cover((1920, 1080), (1920, 1200)), (1920, 1200));
+        // A wider one: bars at the sides.
+        assert_eq!(cover((1920, 1080), (2560, 1080)), (2560, 1080));
+        // A portrait picture in a landscape window.
+        assert_eq!(cover((1080, 1920), (1920, 1080)), (3414, 1920));
+        // Odd sizes made even, a window of nothing kept at the picture's.
+        let (w, h) = cover((1279, 719), (1000, 333));
+        assert!(w % 2 == 0 && h % 2 == 0 && w >= 1279 && h >= 719, "{w}x{h}");
+        assert_eq!(cover((640, 360), (0, 0)), (640, 360));
     }
 }

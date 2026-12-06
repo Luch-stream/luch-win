@@ -1,7 +1,8 @@
 //! The picture of a session: a window of its own (full screen at first, as on a TV; F11, a double click or Esc
 //! switch), a flip-model swap chain, and the D3D11 video processor drawing the decoder's NV12 picture into it, scaled
 //! to fit with black bars, BT.709 limited range to full-range RGB. The same fixed-function block the sender converts
-//! with (convert.rs), the other way round: no shader code, every vendor has it.
+//! with (convert.rs), the other way round: no shader code, every vendor has it. A device without one (no graphics
+//! driver, WARP) has its pictures decoded into memory and drawn on the processor instead (`draw_in_memory`).
 //!
 //! The window has a thread of its own that only pumps its messages, so moving or resizing it never stops the
 //! stream; the video thread decodes and presents, and takes a new size from the window when it changes.
@@ -451,10 +452,17 @@ pub struct View {
     hwnd: HWND,
     thread: Option<std::thread::JoinHandle<()>>,
     dev: ID3D11Device,
-    vdev: ID3D11VideoDevice,
-    vctx: ID3D11VideoContext,
+    ctx: ID3D11DeviceContext,
+    /// The video processor's interfaces; None on a device without them (no graphics driver, WARP, or
+    /// LUCH_CONVERT=cpu): the decoder's pictures are then in memory and drawn on the processor (`draw_in_memory`).
+    video: Option<(ID3D11VideoDevice, ID3D11VideoContext)>,
     chain: IDXGISwapChain1,
+    /// The window's client size; the swap chain's buffers have it when the video processor draws.
     size: (u32, u32),
+    /// Drawn on the processor: the buffers' size (the window's aspect, holding the picture: nv12::cover) and the
+    /// frame drawn into them.
+    buffers: (u32, u32),
+    frame: Vec<u8>,
     blit: Option<Blit>,
     dec: Decoder,
     last: Option<Picture>,
@@ -533,8 +541,17 @@ impl View {
             let (dev, ctx) = super::decode::device().map_err(e("D3D11CreateDevice"))?;
             // SAFETY: COM calls on valid interfaces with valid descriptors; the window is ours.
             unsafe {
-                let vdev: ID3D11VideoDevice = dev.cast().map_err(e("ID3D11VideoDevice"))?;
-                let vctx: ID3D11VideoContext = ctx.cast().map_err(e("ID3D11VideoContext"))?;
+                let video = if super::decode::in_memory(&dev) {
+                    eprintln!(
+                        "[luch-win] no video processor on this device (or LUCH_CONVERT=cpu): the picture drawn on \
+                         the processor"
+                    );
+                    None
+                } else {
+                    let vdev: ID3D11VideoDevice = dev.cast().map_err(e("ID3D11VideoDevice"))?;
+                    let vctx: ID3D11VideoContext = ctx.cast().map_err(e("ID3D11VideoContext"))?;
+                    Some((vdev, vctx))
+                };
                 let factory: IDXGIFactory2 = dev
                     .cast::<IDXGIDevice>()
                     .and_then(|d| d.GetAdapter())
@@ -561,10 +578,12 @@ impl View {
                     hwnd,
                     thread: None,
                     dev,
-                    vdev,
-                    vctx,
+                    ctx,
+                    video,
                     chain,
                     size: (0, 0),
+                    buffers: (0, 0),
+                    frame: Vec::new(),
                     blit: None,
                     dec,
                     last: None,
@@ -593,6 +612,11 @@ impl View {
         let size = (((s >> 32) as u32).max(1), (s as u32).max(1));
         if size == self.size {
             return false;
+        }
+        if self.video.is_none() {
+            // The buffers follow the picture and the window's aspect, when it is drawn.
+            self.size = size;
+            return true;
         }
         if let Some(b) = &mut self.blit {
             b.out_view = None; // it holds the old buffer
@@ -637,11 +661,16 @@ impl View {
                 OutputHeight: output.1,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
+            let Some((vdev, vctx)) = self.video.as_ref() else {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_NOINTERFACE,
+                ));
+            };
             // SAFETY: COM calls on valid interfaces with valid descriptors.
             unsafe {
-                let venum = self.vdev.CreateVideoProcessorEnumerator(&content)?;
-                let vp = self.vdev.CreateVideoProcessor(&venum, 0)?;
-                if let Ok(v1) = self.vctx.cast::<ID3D11VideoContext1>() {
+                let venum = vdev.CreateVideoProcessorEnumerator(&content)?;
+                let vp = vdev.CreateVideoProcessor(&venum, 0)?;
+                if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
                     v1.VideoProcessorSetStreamColorSpace1(
                         &vp,
                         0,
@@ -652,9 +681,8 @@ impl View {
                         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     );
                 }
-                self.vctx
-                    .VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
-                self.vctx.VideoProcessorSetStreamFrameFormat(
+                vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+                vctx.VideoProcessorSetStreamFrameFormat(
                     &vp,
                     0,
                     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -669,14 +697,11 @@ impl View {
                         },
                     },
                 };
-                self.vctx
-                    .VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
+                vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
                 let (src, dst) = fit(input, output);
-                self.vctx
-                    .VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
-                self.vctx
-                    .VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
-                self.vctx.VideoProcessorSetOutputTargetRect(
+                vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
+                vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
+                vctx.VideoProcessorSetOutputTargetRect(
                     &vp,
                     true,
                     Some(&RECT {
@@ -708,9 +733,17 @@ impl View {
         let Some(p) = self.last.as_ref() else {
             return Ok(());
         };
-        let (texture, slice, input) = (p.texture.clone(), p.slice, (p.width, p.height));
-        let (vdev, chain) = (self.vdev.clone(), self.chain.clone());
-        let vctx = self.vctx.clone();
+        let Some((vdev, vctx)) = self.video.clone() else {
+            return self.draw_in_memory();
+        };
+        let (texture, slice, input) = (
+            p.texture
+                .clone()
+                .ok_or("a picture in memory, with a video processor")?,
+            p.slice,
+            (p.width, p.height),
+        );
+        let chain = self.chain.clone();
         let b = self.blit(input).map_err(e("video processor"))?;
         // SAFETY: COM calls on valid interfaces; the stream's view reference is dropped by hand below.
         unsafe {
@@ -759,6 +792,58 @@ impl View {
             r.map_err(e("VideoProcessorBlt"))?;
             // Sync interval 0: the newest picture goes to the compositor at once, none waits for a vblank here.
             chain
+                .Present(0, DXGI_PRESENT(0))
+                .ok()
+                .map_err(e("Present"))?;
+        }
+        Ok(())
+    }
+}
+
+impl View {
+    /// The last picture, in memory, drawn on the processor: BT.709 limited range to full-range BGRA, not scaled, in
+    /// the middle of a frame of the window's aspect (nv12::cover), which the swap chain stretches over the window
+    /// (DXGI_SCALING_STRETCH): the picture keeps its aspect, black around it, as the video processor draws it.
+    fn draw_in_memory(&mut self) -> Result<(), String> {
+        let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
+        let Some(p) = self.last.as_ref() else {
+            return Ok(());
+        };
+        let (y, uv) = p
+            .planes()
+            .ok_or("a picture in a texture, with no video processor to draw it")?;
+        let pic = (p.width, p.height);
+        let want = crate::nv12::cover(pic, self.size);
+        if want != self.buffers {
+            // SAFETY: no view of the buffers is held (this path makes none).
+            unsafe {
+                self.chain.ResizeBuffers(
+                    0,
+                    want.0,
+                    want.1,
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+            }
+            .map_err(e("ResizeBuffers"))?;
+            self.buffers = want;
+        }
+        let pitch = want.0 as usize * 4;
+        self.frame.resize(pitch * want.1 as usize, 0);
+        crate::nv12::to_bgra(y, uv, pic, &mut self.frame, pitch, want);
+        // SAFETY: COM calls on valid interfaces; the frame holds the buffer's whole size at `pitch`.
+        unsafe {
+            let back: ID3D11Texture2D = self.chain.GetBuffer(0).map_err(e("GetBuffer"))?;
+            self.ctx.UpdateSubresource(
+                &back,
+                0,
+                None,
+                self.frame.as_ptr() as *const _,
+                pitch as u32,
+                0,
+            );
+            // Sync interval 0, as the video processor's path.
+            self.chain
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .map_err(e("Present"))?;

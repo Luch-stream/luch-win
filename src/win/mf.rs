@@ -979,6 +979,84 @@ mod tests {
         eprintln!("WARP has a video device: {has_vp}; drawn on the processor: {on_cpu}");
     }
 
+    /// A BGRA picture of `size` on `dev` in one colour.
+    fn coloured(dev: &ID3D11Device, (w, h): (u32, u32), [r, g, b]: [u8; 3]) -> ID3D11Texture2D {
+        use windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA;
+        let px: Vec<u8> = [b, g, r, 255].repeat((w * h) as usize);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: px.as_ptr() as *const _,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        // SAFETY: a texture made on our device from a complete description and pixels that outlive the call.
+        unsafe { dev.CreateTexture2D(&desc, Some(&data), Some(&mut tex)) }.unwrap();
+        tex.unwrap()
+    }
+
+    /// The receiver on a PC with no graphics driver: a WARP device, whose decoder cannot use D3D11VA (FFmpeg's
+    /// D3D11VA device needs the video device it lacks). The stream is decoded on the processor into memory, and the
+    /// picture is what was sent: red, as BT.709 limited range has it, give or take the encoder's loss.
+    #[test]
+    fn on_a_device_without_a_video_processor_the_receiver_decodes_into_memory() {
+        let Some((dev, ctx)) = warp() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let (w, h) = (640u32, 360u32);
+        let s = LowLatency::new(w, h, 60, Codec::Avc);
+        let rungs = ladder::plan(
+            &[Codec::Avc],
+            |_| Vec::new(),
+            software_h264().is_ok(),
+            &ladder::Refusals::default(),
+            true,
+        );
+        let mut enc = MfEncoder::start(&rungs[0], &dev, &ctx, (w, h), &s, Vendor::Other)
+            .expect("the software encoder starts");
+        let red = coloured(&dev, (w, h), [255, 0, 0]);
+        let mut dec = super::super::decode::Decoder::new(&dev, "video/avc", w, h)
+            .expect("a decoder on a device without a video processor");
+        eprintln!("decoder: {}", dec.name());
+        let mut got = None;
+        for k in 0..5 {
+            let p = enc.encode(&red, k == 0).unwrap();
+            if let Some(pic) = dec.decode(&p.data, p.idr).unwrap() {
+                got = Some(pic);
+            }
+        }
+        let pic = got.expect("a decoded picture");
+        assert_eq!((pic.width, pic.height), (w, h));
+        assert!(
+            pic.texture.is_none(),
+            "a picture in memory, not in a texture"
+        );
+        let ((ys, yp), (uv, uvp)) = pic.planes().expect("the picture's planes");
+        let (y, cb, cr) = (ys[100 * yp + 100], uv[50 * uvp + 100], uv[50 * uvp + 101]);
+        eprintln!("Y {y} Cb {cb} Cr {cr}");
+        assert!(
+            (y as i32 - 63).abs() <= 4
+                && (cb as i32 - 102).abs() <= 4
+                && (cr as i32 - 240).abs() <= 4
+        );
+        drop(dec);
+        drop(enc);
+    }
+
     /// The graphics card's H.264 encoder, as a session uses it: its IDR's SPS says that pictures come out as they
     /// are decoded (written by the encoder, or by h264.rs). Skipped where there is no hardware encoder.
     #[test]

@@ -626,6 +626,11 @@ Profile 0), each checked for NV12 output and for the largest size it takes. Only
 `hw.video`; `decoders` also lists what the processor decodes (FFmpeg's H.264 and HEVC, dav1d for AV1, slice threads
 only; the picture is then copied into a texture of the decoder's kind). `luch-win diag` prints both, and
 `LUCH_DECODE=processor` keeps the card out (a driver whose decoder misbehaves). AV1 is `video/av01`, Android's name.
+A device without the video interfaces (no graphics driver, WARP: FFmpeg's D3D11VA device and the video processor
+both need `ID3D11VideoDevice`) decodes on the processor and keeps the picture in memory; the window then draws it on
+the processor too (BT.709 limited to full-range BGRA, not scaled, in the middle of a frame of the window's aspect that
+the swap chain stretches over the window, `nv12::cover`). `LUCH_CONVERT=cpu` takes that path on any PC, as it does on
+the sender.
 
 Measured on an RTX 4070 Ti (Windows 10 22H2), the same 1080p60 clips (20 Mbit/s) replayed from the Mac
 (`examples/replay.rs`), the receiver's `decode_ms` (the calls, the card working on behind them):

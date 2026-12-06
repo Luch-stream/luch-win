@@ -2,7 +2,9 @@
 //! into luch-win.exe (ffmpeg/build.sh, ffdec.c), drive the graphics card's own video decoder through D3D11VA on the
 //! presenter's device, so the picture comes out as a slice of a D3D11 texture array that view.rs draws without a copy.
 //! What the card cannot decode goes to the processor (FFmpeg's H.264 and HEVC, dav1d for AV1) and is copied into a
-//! texture of the same kind.
+//! texture of the same kind. A device with no video interfaces (no graphics driver, WARP) has neither the card's
+//! decoder nor FFmpeg's D3D11VA device: there the processor decodes and the picture stays in memory (`in_memory`),
+//! for view.rs to draw on the processor.
 //!
 //! What the card decodes is read from it (its D3D11 video decoder profiles), so the welcome's `hw.video` says exactly
 //! that. One access unit in, its picture out: no reordering delay (Luch streams have no B-frames), one decoder thread
@@ -53,6 +55,13 @@ extern "C" {
         err: *mut c_char,
         errlen: c_int,
     ) -> c_int;
+    fn luch_frame_planes(
+        keep: *mut c_void,
+        y: *mut *const u8,
+        ypitch: *mut c_int,
+        uv: *mut *const u8,
+        uvpitch: *mut c_int,
+    ) -> c_int;
     fn luch_frame_free(keep: *mut c_void);
     fn luch_dec_close(d: *mut LuchDec);
 }
@@ -83,7 +92,8 @@ unsafe impl Send for Keep {}
 
 /// A decoded picture: the texture (a slice of the decoder's array) and the frame that keeps it from being reused.
 pub struct Picture {
-    pub texture: ID3D11Texture2D,
+    /// None for a picture in memory (`planes`): a device without a video processor.
+    pub texture: Option<ID3D11Texture2D>,
     pub slice: u32,
     /// The part of the texture that is picture (decoders round 1080 up to 1088).
     pub width: u32,
@@ -173,23 +183,42 @@ pub fn device() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut ctx = None;
     // SAFETY: out-pointers to locals.
     unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
+        let make = |flags, dev: &mut _, ctx: &mut _| {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(dev),
+                None,
+                Some(ctx),
+            )
+        };
+        // A driver older than WDDM 1.2 refuses a device with video support: one without, drawn on the processor.
+        make(
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )?;
+            &mut dev,
+            &mut ctx,
+        )
+        .or_else(|_| make(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut dev, &mut ctx))?;
         let dev: ID3D11Device = dev.unwrap();
         let _ = dev
             .cast::<ID3D11Multithread>()?
             .SetMultithreadProtected(true);
         Ok((dev, ctx.unwrap()))
     }
+}
+
+/// Whether pictures decoded for `dev` stay in memory and are drawn on the processor: a device without the video
+/// interfaces (no graphics driver, WARP), on which neither FFmpeg's D3D11VA device nor the video processor can be made;
+/// or `LUCH_CONVERT=cpu`, to test that path on any PC.
+pub fn in_memory(dev: &ID3D11Device) -> bool {
+    crate::nv12::forced_cpu(std::env::var(crate::nv12::ENV).ok().as_deref())
+        || dev.cast::<ID3D11VideoDevice>().is_err()
+        // SAFETY: a valid device; its immediate context is an owned reference.
+        || unsafe { dev.GetImmediateContext() }.is_ok_and(|c| c.cast::<ID3D11VideoContext>().is_err())
 }
 
 /// What this PC decodes: on the card (the presenter's device), and the codecs the processor decodes when the card
@@ -209,6 +238,8 @@ fn text(buf: &[c_char]) -> String {
 pub struct Decoder {
     raw: *mut LuchDec,
     name: String,
+    /// Its pictures stay in memory: the device has no video processor to draw a texture with (`in_memory`).
+    memory: bool,
     /// Pictures held back already said.
     held_said: bool,
 }
@@ -222,8 +253,15 @@ impl Decoder {
         let codec = Codec::from_mime(mime).ok_or_else(|| format!("no decoder for {mime}"))?;
         // LUCH_DECODE=processor: never the card (a driver whose decoder misbehaves, or to try the processor's path).
         let forced = std::env::var("LUCH_DECODE").as_deref() == Ok("processor");
-        let on_card = !forced && hardware(dev).iter().any(|d| d.codec == codec);
+        let memory = in_memory(dev);
+        let on_card = !forced && !memory && hardware(dev).iter().any(|d| d.codec == codec);
         let mut why = Vec::new();
+        if memory {
+            why.push(
+                "no video processor on this device (or LUCH_CONVERT=cpu): pictures kept in memory"
+                    .to_string(),
+            );
+        }
         for hw in [true, false] {
             if hw && !on_card {
                 why.push(if forced {
@@ -239,7 +277,11 @@ impl Decoder {
                 luch_dec_open(
                     number(codec),
                     hw as c_int,
-                    dev.as_raw(),
+                    if memory {
+                        std::ptr::null_mut()
+                    } else {
+                        dev.as_raw()
+                    },
                     err.as_mut_ptr(),
                     err.len() as c_int,
                 )
@@ -258,6 +300,7 @@ impl Decoder {
             return Ok(Decoder {
                 raw,
                 name,
+                memory,
                 held_said: false,
             });
         }
@@ -340,10 +383,11 @@ impl Decoder {
                 1 => {
                     let keep = Keep(keep);
                     // SAFETY: the frame's texture, valid while `keep` lives; cloned, so the Picture holds its own
-                    // reference.
-                    let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&tex) }
-                        .cloned()
-                        .ok_or("a picture without a texture")?;
+                    // reference. None: a picture in memory (`planes`).
+                    let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&tex) }.cloned();
+                    if texture.is_none() && !self.memory {
+                        return Err("a picture without a texture".into());
+                    }
                     newest = Some(Picture {
                         texture,
                         slice,
@@ -354,6 +398,40 @@ impl Decoder {
                 }
                 _ => return Err(text(&err)),
             }
+        }
+    }
+}
+
+/// A plane of a picture in memory, and its pitch.
+pub type Plane<'a> = (&'a [u8], usize);
+
+impl Picture {
+    /// A picture in memory: its Y plane and its interleaved CbCr plane.
+    pub fn planes(&self) -> Option<(Plane<'_>, Plane<'_>)> {
+        if self.texture.is_some() {
+            return None;
+        }
+        let (mut y, mut uv) = (std::ptr::null(), std::ptr::null());
+        let (mut yp, mut uvp) = (0, 0);
+        // SAFETY: the frame `_keep` holds, alive as long as `self`; its planes are `height` and `height / 2` rows
+        // (rounded up) of their pitch, read no further than their last row's pixels.
+        unsafe {
+            if luch_frame_planes(self._keep.0, &mut y, &mut yp, &mut uv, &mut uvp) != 0
+                || yp <= 0
+                || uvp <= 0
+            {
+                return None;
+            }
+            let (yp, uvp) = (yp as usize, uvp as usize);
+            let (w, h) = (self.width as usize, self.height as usize);
+            let ch = h.div_ceil(2);
+            Some((
+                (std::slice::from_raw_parts(y, yp * (h - 1) + w), yp),
+                (
+                    std::slice::from_raw_parts(uv, uvp * (ch - 1) + w.div_ceil(2) * 2),
+                    uvp,
+                ),
+            ))
         }
     }
 }
