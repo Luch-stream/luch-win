@@ -639,7 +639,10 @@ fn receive(sock: UdpSocket, mut streams: Vec<Taken>, m: Arc<Mutex<Mirrored>>) {
     let mut last_feedback = Instant::now();
     while Arc::strong_count(&m) > 1 {
         let mut changed = false;
-        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+        // Whatever has come is read before the feedback is made: a packet waiting in this socket is not missing (a
+        // busy test machine can leave many here, and they would be NACKed and sent again).
+        let mut got = sock.recv_from(&mut buf).ok();
+        while let Some((n, from)) = got {
             let _ = sock.connect(from);
             m.lock().unwrap().from = Some(from);
             let b = &buf[..n];
@@ -656,6 +659,9 @@ fn receive(sock: UdpSocket, mut streams: Vec<Taken>, m: Arc<Mutex<Mirrored>>) {
                     changed |= take_packet(s, &p, &m);
                 }
             }
+            let _ = sock.set_nonblocking(true);
+            got = sock.recv_from(&mut buf).ok();
+            let _ = sock.set_nonblocking(false);
         }
         let mut mm = m.lock().unwrap();
         if std::mem::take(&mut mm.picture_lost) {

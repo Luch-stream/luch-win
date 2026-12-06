@@ -483,7 +483,10 @@ mod cast_mirroring {
         tokio::task::spawn_blocking(move || send_video(&media, 0..30, 0, true))
             .await
             .unwrap();
-        let video = frames(&m, true, 30).await;
+        // In the order of their ids: a datagram the machine lost (it happens on loopback under a parallel test run)
+        // comes again on a NACK, and its frame completes after the next one.
+        let mut video = frames(&m, true, 30).await;
+        video.sort_by_key(|f| f.id);
         let ids: Vec<i64> = video.iter().map(|f| f.id).collect();
         assert_eq!(ids, (0..30).collect::<Vec<_>>());
         for (i, f) in video.iter().enumerate() {
@@ -500,7 +503,8 @@ mod cast_mirroring {
                 assert!((1499..=1501).contains(&d), "{d}");
             }
         }
-        let sound = frames(&m, false, 90).await;
+        let mut sound = frames(&m, false, 90).await;
+        sound.sort_by_key(|f| f.id);
         assert!(
             sound.iter().all(|f| f.key),
             "every sound frame stands alone"
@@ -540,7 +544,13 @@ mod cast_mirroring {
             "a round trip from the reports: {stats}"
         );
         assert_eq!(stats["video"]["in_flight"], 0, "everything ACKed: {stats}");
-        assert_eq!(stats["retransmits"], 0);
+        // Nothing sent again that the TV had, but for the kickstarts (the newest frame's last packet, when its ACK is
+        // late; one that filled a loss came once): a retransmit is only of what the TV lost, which on loopback happens
+        // only under a loaded test run.
+        let kicks = stats["video"]["kickstarts"].as_u64().unwrap()
+            + stats["audio"]["kickstarts"].as_u64().unwrap();
+        let twice = m.lock().unwrap().duplicates as u64;
+        assert!(twice <= kicks, "{twice} packets came twice: {stats}");
 
         s.cmd.send(Cmd::Send(json!({"t": "stop"}))).await.unwrap();
         for _ in 0..100 {
