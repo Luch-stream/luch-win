@@ -1598,7 +1598,23 @@ async fn a_photo_the_tv_ends_at_once_is_shown_again_after_a_cast_launch_wakes_it
         .unwrap_or_else(|e| panic!("{e}"));
     let mut seen = Vec::new();
     wait_for(&mut states, "playing", &mut seen).await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // The photo in a second session, after the wake (a loaded test run may take a while).
+    let records = |l: &fake::Log| {
+        l.requests
+            .iter()
+            .filter(|r| r.starts_with("RECORD"))
+            .count()
+    };
+    for _ in 0..1000 {
+        if records(&f.log.lock().unwrap()) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    until(&f, "the photo's frames in the second session", |l| {
+        records(l) >= 2 && !l.frames.is_empty()
+    })
+    .await;
     assert_ne!(s.state()["state"], "stopped", "{seen:?}");
     {
         // Launched and stopped again: nothing of Cast stays on the TV.
@@ -1615,13 +1631,7 @@ async fn a_photo_the_tv_ends_at_once_is_shown_again_after_a_cast_launch_wakes_it
     {
         let l = f.log.lock().unwrap();
         assert_eq!(l.ended, 1);
-        let records = l
-            .requests
-            .iter()
-            .filter(|r| r.starts_with("RECORD"))
-            .count();
-        assert_eq!(records, 2, "the photo in a second session");
-        assert!(!l.frames.is_empty());
+        assert_eq!(records(&l), 2, "the photo in a second session");
     }
     s.ask(crate::tvs::Ask::Stop).await.unwrap();
     let end = wait_for(&mut states, "stopped", &mut seen).await;
