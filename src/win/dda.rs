@@ -50,11 +50,12 @@ pub fn find_output(index: u32) -> windows::core::Result<(IDXGIAdapter1, IDXGIOut
             }
             a += 1;
         }
+        // Not there: none in this session (another user has the screen), or not this many (monitor.rs).
+        Err(windows::core::Error::new(
+            DXGI_ERROR_ACCESS_LOST,
+            crate::monitor::missing(index, seen),
+        ))
     }
-    Err(windows::core::Error::new(
-        DXGI_ERROR_ACCESS_LOST,
-        "no such monitor",
-    ))
 }
 
 /// A D3D11 device for capture, conversion and encoding at once: one thread uses it, so no keyed mutex or second
@@ -469,4 +470,27 @@ pub fn outputs() -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    /// The first monitor as this session has it: found, or worded as monitor.rs says. Run in a session with no screen
+    /// (an SSH one, another user's at the console) it is the "not shown" one, which is no error report.
+    #[test]
+    fn the_first_monitor_or_why_not() {
+        print!("{}", super::diag());
+        match super::find_output(0) {
+            Ok((_, o, v)) => {
+                // SAFETY: a COM call on a valid output.
+                let d = unsafe { o.GetDesc() }.unwrap();
+                eprintln!("monitor 0 on {v:?}: {:?}", d.DesktopCoordinates);
+            }
+            Err(e) => {
+                let said = format!("monitor 0: {e}");
+                eprintln!("{said}");
+                assert!(said.contains(crate::monitor::NOT_SHOWN), "{said}");
+                assert!(crate::pair::persons_answer(&said));
+            }
+        }
+    }
 }

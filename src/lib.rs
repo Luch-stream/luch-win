@@ -29,6 +29,7 @@ pub mod link;
 pub mod logs;
 pub mod mdns;
 pub mod mft;
+pub mod monitor;
 pub mod nowplaying;
 #[cfg(any(windows, test))]
 pub mod opus;
