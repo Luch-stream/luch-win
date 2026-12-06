@@ -31,6 +31,7 @@ pub mod mdns;
 pub mod mft;
 pub mod monitor;
 pub mod nowplaying;
+pub mod nv12;
 #[cfg(any(windows, test))]
 pub mod opus;
 pub mod pace;

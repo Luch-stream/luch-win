@@ -17,7 +17,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 
-use super::convert::Converter;
+use super::convert::{Nv12, Nv12Input};
 use crate::codec::Codec;
 use crate::ladder;
 use crate::mft::Output;
@@ -29,7 +29,8 @@ pub struct MfEncoder {
     /// An asynchronous (hardware) MFT's events; None for a synchronous one (Microsoft's software encoder).
     events: Option<IMFMediaEventGenerator>,
     codec: ICodecAPI,
-    conv: Converter,
+    /// The encoder's NV12 picture, drawn on the GPU or, with no video processor, on the processor.
+    conv: Nv12Input,
     /// H.264: each IDR's SPS is made to say that pictures come out as they are decoded (h264.rs).
     avc: bool,
     /// Said once in the log whether this encoder's SPS needed it.
@@ -457,8 +458,7 @@ impl MfEncoder {
             } else {
                 Some(mft.cast().map_err(at("IMFMediaEventGenerator"))?)
             };
-            let conv = Converter::new(dev, ctx, capture, (s.width, s.height), s.fps)
-                .map_err(at("video processor"))?;
+            let conv = Nv12Input::new(dev, ctx, capture, (s.width, s.height), s.fps)?;
             let out_bytes =
                 sample_bytes(&mft, (s.width, s.height)).map_err(at("GetOutputStreamInfo"))?;
             Ok(MfEncoder {
@@ -603,8 +603,8 @@ impl Encoder for MfEncoder {
 
     fn new_input(&mut self, size: (u32, u32)) -> Result<(), String> {
         // Drawn over the whole frame, as at the start; the old capture's input views (and textures) let go.
-        self.conv = Converter::new(&self.dev, &self.ctx, size, self.size, self.fps)
-            .map_err(|e| format!("video processor for {}x{}: {e}", size.0, size.1))?;
+        self.conv = Nv12Input::new(&self.dev, &self.ctx, size, self.size, self.fps)
+            .map_err(|e| format!("converter for {}x{}: {e}", size.0, size.1))?;
         Ok(())
     }
 
@@ -639,7 +639,7 @@ impl MfEncoder {
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         if self.events.is_none() {
             if let Some(f) = frame {
-                self.conv.convert(f).map_err(e("VideoProcessorBlt"))?;
+                self.conv.convert(f).map_err(e("convert"))?;
             }
             return self.encode_sync(idr);
         }
@@ -654,7 +654,7 @@ impl MfEncoder {
             }
         }
         if let Some(f) = frame {
-            self.conv.convert(f).map_err(e("VideoProcessorBlt"))?;
+            self.conv.convert(f).map_err(e("convert"))?;
         }
         self.submit(idr).map_err(e("ProcessInput"))?;
         self.credits -= 1;
@@ -682,7 +682,7 @@ fn changed_too_often(n: u32) -> String {
 }
 
 impl MfEncoder {
-    /// The converted picture (`conv.nv12`) into the encoder, as the next frame.
+    /// The converted picture (`conv`) into the encoder, as the next frame.
     fn submit(&mut self, idr: bool) -> windows::core::Result<()> {
         // SAFETY: MF calls on valid interfaces; the sample holds its own reference to the texture.
         unsafe {
@@ -690,8 +690,21 @@ impl MfEncoder {
                 self.key_next = false;
                 let _ = set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
             }
-            // Microsoft's software encoder reads it with Lock, which copies the texture to memory.
-            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.conv.nv12, 0, false)?;
+            let buf = match self.conv.picture() {
+                // Microsoft's software encoder reads it with Lock, which copies the texture to memory.
+                Nv12::Texture(t) => MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, t, 0, false)?,
+                // Drawn on the processor: a buffer in memory, as the software encoder reads it anyway.
+                Nv12::Memory(m) => {
+                    let n = m.len() as u32;
+                    let buf = MFCreateMemoryBuffer(n)?;
+                    let mut ptr = std::ptr::null_mut();
+                    buf.Lock(&mut ptr, None, None)?;
+                    std::ptr::copy_nonoverlapping(m.as_ptr(), ptr, m.len());
+                    buf.Unlock()?;
+                    buf.SetCurrentLength(n)?;
+                    buf
+                }
+            };
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buf)?;
             sample.SetSampleTime(self.frame * self.frame_100ns)?;
@@ -829,15 +842,52 @@ mod tests {
         tex.unwrap()
     }
 
-    /// Microsoft's software H.264 encoder through the real ladder and pipeline, as LUCH_ENCODER=software (or a PC
-    /// with no hardware encoder) has it: started with its probe picture, then a few pictures of a show, the first an
-    /// IDR with its SPS and PPS, the others not. Fails where it is not registered (Windows N without its media pack).
-    #[test]
-    fn the_software_h264_encoder_gives_an_idr_with_its_parameter_sets() {
-        let Ok((dev, ctx)) = super::super::decode::device() else {
-            eprintln!("no D3D11 device: skipped");
-            return;
+    /// A D3D11 device on WARP, Windows' own software renderer: what GitHub's runners and a PC with no graphics
+    /// driver have. Its device has no video processor.
+    fn warp() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
         };
+        for flags in [
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        ] {
+            let (mut dev, mut ctx) = (None, None);
+            // SAFETY: out-pointers to locals.
+            let made = unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    HMODULE::default(),
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
+            if made.is_ok() {
+                let dev: ID3D11Device = dev.unwrap();
+                // SAFETY: a valid device.
+                let _ = unsafe {
+                    dev.cast::<ID3D11Multithread>()
+                        .map(|m| m.SetMultithreadProtected(true))
+                };
+                eprintln!("WARP device made with flags {:#x}", flags.0);
+                return Some((dev, ctx.unwrap()));
+            }
+        }
+        None
+    }
+
+    /// Microsoft's software H.264 encoder through the real ladder and pipeline, as LUCH_ENCODER=software (or a PC
+    /// with no hardware encoder) has it, on `dev`: started with its probe picture, then a few pictures of a show, the
+    /// first an IDR with its SPS and PPS, the others not. Returns whether its picture was drawn on the processor.
+    fn software_show(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, cpu: bool) -> bool {
         let (w, h) = (1280u32, 720u32);
         let s = LowLatency::new(w, h, 60, Codec::Avc);
         let rungs = ladder::plan(
@@ -848,19 +898,23 @@ mod tests {
             true,
         );
         assert_eq!(rungs.len(), 1, "registered: {rungs:?}");
-        let mut enc = MfEncoder::start(&rungs[0], &dev, &ctx, (1920, 1080), &s, Vendor::Other)
-            .expect("the software encoder starts");
+        super::super::convert::FORCE_CPU.with(|f| f.set(cpu));
+        let started = MfEncoder::start(&rungs[0], dev, ctx, (1920, 1080), &s, Vendor::Other);
+        super::super::convert::FORCE_CPU.with(|f| f.set(false));
+        let mut enc = started.expect("the software encoder starts");
         assert_eq!(enc.codec(), Codec::Avc);
         assert!(!enc.started(), "the probe's picture is not the show's");
-        let tex = picture(&dev, (1920, 1080));
+        let on_cpu = enc.conv.on_cpu();
+        let tex = picture(dev, (1920, 1080));
         let t0 = std::time::Instant::now();
         let idr = enc.encode(&tex, true).unwrap();
         assert!(enc.started());
         assert!(idr.idr);
         let types: Vec<u8> = nals(&idr.data).iter().map(|n| n[0] & 0x1f).collect();
         eprintln!(
-            "{}: IDR of {} bytes, NAL types {types:?}",
+            "{} (converted on the {}): IDR of {} bytes, NAL types {types:?}",
             enc.name(),
+            if on_cpu { "processor" } else { "GPU" },
             idr.data.len()
         );
         assert!(types.contains(&7), "an SPS: {types:?}");
@@ -879,8 +933,50 @@ mod tests {
         eprintln!("11 pictures in {:?}", t0.elapsed());
         let again = enc.encode(&tex, true).unwrap();
         assert!(again.idr, "a keyframe on request");
+        // A new capture size (a monitor's mode changed) keeps the same kind of converter.
+        enc.new_input((1280, 1024)).unwrap();
+        assert_eq!(enc.conv.on_cpu(), on_cpu);
+        let other = picture(dev, (1280, 1024));
+        assert!(!enc.encode(&other, false).unwrap().data.is_empty());
         // Released before Media Foundation is shut down (`_mf`): the other way round it crashed (0xC0000005).
         drop(enc);
+        on_cpu
+    }
+
+    /// The software encoder on the graphics card's device: the video processor draws its picture. Fails where it
+    /// is not registered (Windows N without its media pack).
+    #[test]
+    fn the_software_h264_encoder_gives_an_idr_with_its_parameter_sets() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        software_show(&dev, &ctx, false);
+    }
+
+    /// LUCH_CONVERT=cpu: the same show with its picture drawn on the processor.
+    #[test]
+    fn the_software_h264_encoder_takes_a_picture_drawn_on_the_processor() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        assert!(software_show(&dev, &ctx, true), "LUCH_CONVERT=cpu");
+    }
+
+    /// GitHub's runner, or a PC with no graphics driver: a WARP device, with no video processor. The show still
+    /// starts, drawn on the processor.
+    #[test]
+    fn on_a_device_without_a_video_processor_the_show_still_starts() {
+        let Some((dev, ctx)) = warp() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let has_vp = dev
+            .cast::<windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice>()
+            .is_ok();
+        let on_cpu = software_show(&dev, &ctx, false);
+        eprintln!("WARP has a video device: {has_vp}; drawn on the processor: {on_cpu}");
     }
 
     /// The graphics card's H.264 encoder, as a session uses it: its IDR's SPS says that pictures come out as they

@@ -412,7 +412,8 @@ behind `cfg(windows)`, so a Linux `cargo test` runs its platform-independent hal
 | `control` | blocking control channel: hello/welcome, start/ready, keyframe/stop/ping thread | yes, against a scripted receiver |
 | `settings` | per-vendor low-latency settings, VBV of one frame | yes |
 | `win::dda` | adapter/output pairing, device, `DuplicateOutput1`, acquire/copy, error mapping | `cargo check`/`clippy` for `x86_64-pc-windows-gnu`, links with mingw |
-| `win::convert` | D3D11 video processor BGRA to NV12 BT.709 limited, scaled | same |
+| `win::convert` | D3D11 video processor BGRA to NV12 BT.709 limited, scaled; without one, the same on the processor (`nv12`) | same |
+| `nv12` | BGRA/RGBA to NV12 BT.709 limited range, scaled bilinearly, in bands on several threads | yes, against BT.709's values |
 | `win::mf` | async hardware MFT, low-latency CODECAPI, IDR on request | same |
 | `win::audio` | WASAPI loopback, event-driven, MMCSS Pro Audio; lost samples (`DATA_DISCONTINUITY`, the device position skipping) reported | same |
 | `frames` | the captured sound in 5 ms frames, each with the QPC time of its first sample; gaps mended with silence between 3 ms fades, overlaps not sent twice | yes |
@@ -670,6 +671,12 @@ an error naming them all.
 
 `LUCH_ENCODER=software` (in the environment of the tray or of `luch-win`) skips the hardware encoders and shows with
 Microsoft's software H.264 encoder alone, for testing a PC as one without a graphics driver would be.
+`LUCH_CONVERT=cpu` draws the encoder's NV12 picture on the processor instead of the GPU's video processor. That is
+what a device without a video processor gets anyway (no graphics driver: "Microsoft Basic Display Adapter", a virtual
+machine, Windows' WARP renderer, GitHub's runners; their `ID3D11VideoDevice` is refused): the capture copied to a
+staging texture, read back, converted to BT.709 limited range and scaled (`src/nv12.rs`, bilinear, in bands on up to 8
+threads) and given to the encoder from memory, which Microsoft's software encoder reads anyway. The log says once which
+converter draws the picture; a refused video processor is also sent as a warning report.
 `LUCH_ENCODER=fail-first:PART`, also for a test, makes the encoder whose name has PART in it fail on the show's first
 picture, as a driver that refuses only then would: the show goes on in the next codec, with a new `start` to the
 receiver.
