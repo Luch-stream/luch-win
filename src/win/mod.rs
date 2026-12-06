@@ -703,7 +703,7 @@ fn refused_mid_show(
             name: e.name().to_string(),
             software: e.name() == crate::ladder::SOFTWARE_H264,
         });
-        let t = crate::ladder::told(&r, &format!("{vendor:?} GPU"), took.as_ref());
+        let t = crate::ladder::told(&r, &format!("{vendor:?}"), took.as_ref());
         eprintln!("[luch-win] {t}");
         crate::crash::warning("encoder", &t);
     }

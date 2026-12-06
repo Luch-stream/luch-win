@@ -84,7 +84,7 @@ const PROBE: &str = "first picture: ";
 /// Refusals new in this process, in the log and as non-fatal reports, with what took over (ladder.rs).
 fn tell(new: &[ladder::Refusal], vendor: Vendor, took: Option<&ladder::Rung>) {
     for r in new {
-        let t = ladder::told(r, &format!("{vendor:?} GPU"), took);
+        let t = ladder::told(r, &format!("{vendor:?}"), took);
         eprintln!("[luch-win] {t}");
         crate::crash::warning("encoder", &t);
     }

@@ -197,11 +197,11 @@ pub fn walk<E>(
     }
 }
 
-/// A refusal in the log and in its report: which encoder on which GPU, the codec, the failure (its HRESULT is in
-/// it), and what took over.
+/// A refusal in the log and in its report: which encoder, the codec, the GPU the screen comes from (`gpu`, the
+/// maker's name: an encoder may be another maker's), the failure (its HRESULT is in it), and what took over.
 pub fn told(r: &Refusal, gpu: &str, took_over: Option<&Rung>) -> String {
     format!(
-        "{} on {gpu} would not start: {}; {}",
+        "{} would not start (the screen from the {gpu} GPU): {}; {}",
         r.rung.label(),
         r.why,
         match took_over {
@@ -367,8 +367,17 @@ mod tests {
         let said = told(&w.new[0], "Nvidia", Some(&won));
         assert_eq!(
             said,
-            "HEVC with NVIDIA HEVC on Nvidia would not start: ProcessOutput: E_FAIL (0x80004005); \
-             H.264 with NVIDIA H.264 took over"
+            "HEVC with NVIDIA HEVC would not start (the screen from the Nvidia GPU): ProcessOutput: E_FAIL \
+             (0x80004005); H.264 with NVIDIA H.264 took over"
+        );
+        // Another maker's encoder is not said to be on the GPU the screen comes from (seen live: "HEVC with
+        // AMDh265Encoder on Nvidia GPU").
+        let said = told(&w.new[1], "Nvidia", Some(&won));
+        assert!(
+            said.starts_with(
+                "HEVC with AMD HEVC would not start (the screen from the Nvidia GPU): "
+            ),
+            "{said}"
         );
         // The next show of the process starts on the one that worked, nothing new to say.
         let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false);
