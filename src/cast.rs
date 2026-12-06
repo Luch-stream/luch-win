@@ -181,9 +181,29 @@ fn bytes(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some((first, last)))
 }
 
-type Files = Arc<Mutex<HashMap<String, (PathBuf, &'static str)>>>;
+/// `contentFeatures.dlna.org` for what plays (DLNA 7.4.1.3.17): byte seeks work (OP=01), streaming transfer, DLNA
+/// 1.5 (luchd's cast.rs).
+pub const DLNA_STREAM: &str =
+    "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+/// The same for a picture: no seeking, interactive transfer.
+pub const DLNA_PHOTO: &str =
+    "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
+
+/// One shared file: where it is, what it is, the headers sent with it (a DLNA TV's `CaptionInfo.sec`), and whether
+/// it is SubRip served as WebVTT (a Chromecast's page reads WebVTT only).
+#[derive(Clone)]
+struct Entry {
+    path: PathBuf,
+    mime: String,
+    headers: Vec<(String, String)>,
+    vtt: bool,
+}
+
+type Files = Arc<Mutex<HashMap<String, Entry>>>;
 
 /// The files of one cast over HTTP/1.1 with Range (a player seeks), each under a random token, to `client` only.
+/// TVs without Luch are answered as they ask (luchd's `cast::Server`): DLNA's content features and transfer mode, CORS
+/// for a Chromecast's page.
 pub struct FileServer {
     addr: SocketAddrV4,
     files: Files,
@@ -214,16 +234,77 @@ impl FileServer {
     }
 
     /// The link the receiver fetches `path` by.
-    pub fn share(&self, path: &Path, mime: &'static str) -> String {
+    pub fn share(&self, path: &Path, mime: &str) -> String {
         let t = token();
         let url = format!("http://{}/{t}/{}", self.addr, percent(&name(path)));
-        self.files
-            .lock()
-            .unwrap()
-            .insert(t, (path.to_path_buf(), mime));
+        self.files.lock().unwrap().insert(
+            t,
+            Entry {
+                path: path.to_path_buf(),
+                mime: mime.to_string(),
+                headers: Vec::new(),
+                vtt: false,
+            },
+        );
         url
     }
+
+    /// The token of one of our links.
+    fn token_of(&self, url: &str) -> Option<String> {
+        let rest = url.strip_prefix(&format!("http://{}/", self.addr))?;
+        Some(rest.split('/').next()?.to_string())
+    }
+
+    /// Adds a header to every answer for the shared link `url`.
+    pub fn add_header(&self, url: &str, name: &str, value: &str) {
+        let Some(t) = self.token_of(url) else { return };
+        if let Some(e) = self.files.lock().unwrap().get_mut(&t) {
+            e.headers.push((name.to_string(), value.to_string()));
+        }
+    }
+
+    /// Serves the shared SubRip file `url` as WebVTT from now on; false when it is no SubRip file of ours.
+    pub fn as_vtt(&self, url: &str) -> bool {
+        let Some(t) = self.token_of(url) else {
+            return false;
+        };
+        match self.files.lock().unwrap().get_mut(&t) {
+            Some(e) if extension(&e.path) == "srt" => {
+                e.vtt = true;
+                e.mime = "text/vtt".into();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The bytes of the shared file `url` (an AirPlay device is sent a photo's bytes, not its link).
+    pub fn read(&self, url: &str) -> io::Result<Vec<u8>> {
+        let e = self
+            .token_of(url)
+            .and_then(|t| self.files.lock().unwrap().get(&t).cloned())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not one of ours"))?;
+        std::fs::read(e.path)
+    }
 }
+
+/// SubRip as WebVTT: a header, and the decimal comma of the times made a point (luchd's `srt_to_vtt`).
+pub fn srt_to_vtt(srt: &str) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for line in srt.trim_start_matches('\u{feff}').lines() {
+        if line.contains("-->") {
+            out.push_str(&line.replace(',', "."));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// What a Chromecast's page may ask before fetching (everything here is behind a token and one client anyway).
+const CORS_PREFLIGHT: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
+Access-Control-Allow-Headers: Range, Content-Type, Origin, Accept\r\nAccess-Control-Max-Age: 600\r\n";
 
 fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -232,14 +313,23 @@ fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
     let mut request = String::new();
     rd.read_line(&mut request)?;
     let mut ranges = None;
+    // What a TV without Luch asks for besides: DLNA's features and transfer mode, CORS for a page.
+    let (mut dlna_features, mut transfer_mode, mut origin) = (false, None, false);
     loop {
         let mut line = String::new();
         if rd.read_line(&mut line)? == 0 || line.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("range") {
-                ranges = Some(v.trim().to_string());
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            if k == "range" {
+                ranges = Some(v.to_string());
+            } else if k == "getcontentfeatures.dlna.org" && v == "1" {
+                dlna_features = true;
+            } else if k == "transfermode.dlna.org" {
+                transfer_mode = Some(v.to_string());
+            } else if k == "origin" {
+                origin = true;
             }
         }
     }
@@ -250,24 +340,58 @@ fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
     let say = |wr: &mut TcpStream, status: &str, headers: &str| {
         wr.write_all(format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").as_bytes())
     };
-    let Some((file, mime)) = found.filter(|_| method == "GET" || method == "HEAD") else {
+    if method == "OPTIONS" && found.is_some() {
+        return say(&mut wr, "204 No Content", CORS_PREFLIGHT);
+    }
+    let Some(e) = found.filter(|_| method == "GET" || method == "HEAD") else {
         return say(&mut wr, "404 Not Found", "Content-Length: 0\r\n");
     };
-    let mut f = std::fs::File::open(&file)?;
-    let len = f.metadata()?.len();
-    let mime = if mime.is_empty() {
+    let mut extra = String::new();
+    for (k, v) in &e.headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if dlna_features {
+        let f = if e.mime.starts_with("image/") {
+            DLNA_PHOTO
+        } else {
+            DLNA_STREAM
+        };
+        extra.push_str(&format!("contentFeatures.dlna.org: {f}\r\n"));
+    }
+    if let Some(m) = transfer_mode {
+        extra.push_str(&format!("transferMode.dlna.org: {m}\r\n"));
+    }
+    if origin {
+        extra.push_str("Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n");
+    }
+    let mime = if e.mime.is_empty() {
         "application/octet-stream"
     } else {
-        mime
+        &e.mime
     };
-    let (status, first, count, extra) = match range(ranges.as_deref(), len) {
-        Part::Whole => ("200 OK", 0, len, String::new()),
-        Part::Bytes(a, b) => (
-            "206 Partial Content",
-            a,
-            b - a + 1,
-            format!("Content-Range: bytes {a}-{b}/{len}\r\n"),
-        ),
+    if e.vtt {
+        let vtt = srt_to_vtt(&String::from_utf8_lossy(&std::fs::read(&e.path)?));
+        say(
+            &mut wr,
+            "200 OK",
+            &format!(
+                "Content-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\n{extra}",
+                vtt.len()
+            ),
+        )?;
+        if method != "HEAD" {
+            wr.write_all(vtt.as_bytes())?;
+        }
+        return Ok(());
+    }
+    let mut f = std::fs::File::open(&e.path)?;
+    let len = f.metadata()?.len();
+    let (status, first, count) = match range(ranges.as_deref(), len) {
+        Part::Whole => ("200 OK", 0, len),
+        Part::Bytes(a, b) => {
+            extra.push_str(&format!("Content-Range: bytes {a}-{b}/{len}\r\n"));
+            ("206 Partial Content", a, b - a + 1)
+        }
         Part::Outside => {
             return say(
                 &mut wr,
@@ -574,6 +698,68 @@ mod tests {
         let token = url.split('/').nth(3).unwrap();
         let wrong = url.replace(token, &"0".repeat(32));
         assert!(get(&wrong, "").0.starts_with("HTTP/1.1 404"));
+    }
+
+    /// What TVs without Luch ask of the file server (luchd's cast.rs test of the same name): DLNA's content features,
+    /// CORS for a Chromecast's page (and its preflight), WebVTT made of SubRip, a header added for one link.
+    #[test]
+    fn tvs_get_dlna_features_cors_and_webvtt() {
+        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let url = srv.share(&temp("a.mp4", b"0123456789"), "video/mp4");
+        srv.add_header(&url, "CaptionInfo.sec", "http://127.0.0.1/s.srt");
+        let (head, body) = get(
+            &url,
+            "getcontentFeatures.dlna.org: 1\r\ntransferMode.dlna.org: Streaming\r\n",
+        );
+        assert!(
+            head.contains(&format!("contentFeatures.dlna.org: {DLNA_STREAM}\r\n")),
+            "{head}"
+        );
+        assert!(head.contains("transferMode.dlna.org: Streaming"), "{head}");
+        assert!(
+            head.contains("CaptionInfo.sec: http://127.0.0.1/s.srt"),
+            "{head}"
+        );
+        assert!(
+            !head.contains("Access-Control"),
+            "no CORS unless a page asks: {head}"
+        );
+        assert_eq!(body, b"0123456789");
+        let photo = srv.share(&temp("a.jpg", b"x"), "image/jpeg");
+        let (head, _) = get(&photo, "getcontentFeatures.dlna.org: 1\r\n");
+        assert!(head.contains(DLNA_PHOTO), "{head}");
+        let (head, _) = get(&url, "Origin: https://www.gstatic.com\r\n");
+        assert!(
+            head.contains("Access-Control-Allow-Origin: *\r\n"),
+            "{head}"
+        );
+        let rest = url.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').unwrap();
+        let mut s = TcpStream::connect(host).unwrap();
+        write!(s, "OPTIONS /{path} HTTP/1.0\r\nOrigin: https://www.gstatic.com\r\nAccess-Control-Request-Headers: range\r\n\r\n").unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap();
+        assert!(
+            all.starts_with("HTTP/1.1 204 ") && all.contains("Access-Control-Allow-Headers: Range"),
+            "{all}"
+        );
+
+        let srt = srv.share(
+            &temp(
+                "a.en.srt",
+                "\u{feff}1\r\n00:00:01,000 --> 00:00:02,500\r\nHello, world\r\n".as_bytes(),
+            ),
+            "application/x-subrip",
+        );
+        assert!(srv.as_vtt(&srt));
+        assert!(!srv.as_vtt(&url), "only a SubRip file");
+        assert!(!srv.as_vtt("http://127.0.0.1:1/nope/x.srt"));
+        let (head, body) = get(&srt, "");
+        assert!(head.contains("text/vtt"), "{head}");
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.500\nHello, world\n"
+        );
     }
 
     #[test]
