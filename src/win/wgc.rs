@@ -129,7 +129,8 @@ pub fn find(spec: &str) -> Result<isize, String> {
     let h = crate::cli::pick_window(&all, spec)?;
     // SAFETY: a plain check of a handle.
     if !unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool() {
-        return Err(format!("no window {spec}"));
+        // Closed between the pick and the start: as one closed during the show, nothing went wrong (pair.rs).
+        return Err(format!("no window {spec}: it was closed"));
     }
     Ok(h)
 }

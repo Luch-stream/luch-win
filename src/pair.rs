@@ -549,11 +549,16 @@ pub const REFUSED_ON_TV: &str = "refused on the TV";
 /// Another computer's show is on the TV and its person did not let this one take its place (PROTOCOL.md 4).
 pub const TV_BUSY: &str = "the TV is showing something else and did not let this in";
 
+/// Nothing listens on the TV's port: it is off, or Luch is not open on it (control.rs words a refused connection so).
+pub const NOT_ANSWERING: &str = "the TV does not answer: it is off, or Luch is not open on it";
+
 /// Whether a failure's text is what a person decided, here or at the TV, or a normal outcome of asking them: Deny,
 /// Back, Cancel in the code window, no answer in time, a TV busy with another question or another show, a ban after
-/// refusals. Those are told to the person and are not errors of the program: never sent as error reports.
+/// refusals. Or what the person's things are, not Luch's doing: an AirPlay device that cannot mirror a screen from
+/// here, a window closed before its show started (as one closed during it ends the show quietly), a TV that does
+/// not answer. Those are told to the person and are not errors of the program: never sent as error reports.
 pub fn persons_answer(message: &str) -> bool {
-    const ANSWERS: [&str; 11] = [
+    const ANSWERS: [&str; 18] = [
         " refused the connection",
         " was refused too often from here",
         " is already asking about another device",
@@ -565,6 +570,15 @@ pub fn persons_answer(message: &str) -> bool {
         NOBODY_ALLOWED,
         REFUSED_ON_TV,
         TV_BUSY,
+        crate::tvs::airplay::FAIRPLAY_WORDS,
+        crate::tvs::airplay::NO_MIRRORING_WORDS,
+        crate::tvs::airplay::AIRPLAY1_WORDS,
+        "no window ",
+        NOT_ANSWERING,
+        // A refused connection not worded by control.rs: Windows says it in the PC's language (WSAECONNREFUSED's
+        // code then), Linux and macOS in English.
+        "(os error 10061)",
+        "Connection refused",
     ];
     ANSWERS.iter().any(|a| message.contains(a))
 }
@@ -631,6 +645,26 @@ pub(crate) mod tests {
             "encoder: no hardware encoder".into(),
         ] {
             assert!(!persons_answer(&broken), "{broken}");
+        }
+    }
+
+    /// Outcomes that are not failures of the program, as GlitchTip got them: told to the person, never reported.
+    #[test]
+    fn what_is_no_failure_of_luch_is_not_reported() {
+        for said in [
+            // LUCH-3G: an AirPlay device whose screen cannot be mirrored from here.
+            format!("tv: Living Room: {}", crate::tvs::airplay::FAIRPLAY_WORDS),
+            "tv: Living Room: it takes no screen mirroring, only sound".into(),
+            "tv: Kitchen: it is an AirPlay 1 speaker: it plays sound only".into(),
+            // LUCH-I: the window picked was closed before the show started.
+            "session: no window 5637598".into(),
+            // LUCH-G: nothing listens on the TV's port (Luch not open on it, or the TV off).
+            "session: control channel: No connection could be made because the target machine actively refused it. \
+             (os error 10061)"
+                .into(),
+            "control channel: Connection refused (os error 111)".into(),
+        ] {
+            assert!(persons_answer(&said), "{said}");
         }
     }
 

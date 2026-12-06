@@ -149,11 +149,11 @@ impl Info {
     /// Why its screen cannot be shown from here, in words; None when it can.
     pub fn no_screen(&self) -> Option<String> {
         let Some(a) = self.ap2.as_ref() else {
-            return Some("it is an AirPlay 1 speaker: it plays sound only".into());
+            return Some(AIRPLAY1_WORDS.into());
         };
         let f = a.features;
         if !bit(f, F_SCREEN) {
-            return Some("it takes no screen mirroring, only sound".into());
+            return Some(NO_MIRRORING_WORDS.into());
         }
         if !homekit(f) {
             return Some(FAIRPLAY_WORDS.into());
@@ -193,6 +193,11 @@ impl Info {
 /// FairPlay.
 pub const FAIRPLAY_WORDS: &str = "it mirrors only with Apple's FairPlay encryption (an Apple TV 3, a Roku, an \
 AirPlay receiver app), which is Apple's own and which Luch does not do: its sound can still play here";
+
+/// What an AirPlay 1 speaker (no AirPlay 2 at all) is told.
+pub const AIRPLAY1_WORDS: &str = "it is an AirPlay 1 speaker: it plays sound only";
+/// What an AirPlay 2 device without screen mirroring is told.
+pub const NO_MIRRORING_WORDS: &str = "it takes no screen mirroring, only sound";
 
 /// Whether it has feature `b`.
 pub fn has(f: u64, b: u32) -> bool {

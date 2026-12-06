@@ -391,7 +391,13 @@ fn tcp(to: SocketAddrV4, local: Option<Ipv4Addr>) -> io::Result<TcpStream> {
     if let Some(ip) = local_for(*to.ip(), local) {
         s.bind(&SocketAddrV4::new(ip, 0).into())?;
     }
-    s.connect_timeout(&to.into(), ANSWER)?;
+    s.connect_timeout(&to.into(), ANSWER).map_err(|e| {
+        if e.kind() == io::ErrorKind::ConnectionRefused {
+            io::Error::new(e.kind(), format!("{} ({e})", pair::NOT_ANSWERING))
+        } else {
+            e
+        }
+    })?;
     s.set_tcp_nodelay(true)?;
     Ok(s.into())
 }
@@ -820,6 +826,26 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    /// LUCH-G: nothing listens on the TV's port (Luch not open on it). The person is told the TV does not answer,
+    /// and it is no error report.
+    #[test]
+    fn a_refused_connection_is_the_tv_not_answering() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        drop(l);
+        let e = match Channel::open(to, None, "id", "PC", &["mirror"]) {
+            Err(e) => e,
+            Ok(_) => panic!("connected to a closed port"),
+        };
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+        let said = format!("control channel: {e}");
+        assert!(said.contains("does not answer"), "{said}");
+        assert!(crate::pair::persons_answer(&said), "{said}");
+    }
 
     /// A receiver that speaks just enough of the protocol: `on_start` is what it says to `start`.
     fn receiver(on_start: Vec<Value>) -> (SocketAddrV4, std::thread::JoinHandle<Vec<Value>>) {
