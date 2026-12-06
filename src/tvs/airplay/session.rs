@@ -690,8 +690,18 @@ impl Session {
             return Err(code_fail(r.code(), "SETUP"));
         }
         let tr = r.header("Transport").unwrap_or("").to_string();
+        if tr.is_empty() {
+            // XGIMI's AirPlay server (AirTunes/220.68, "AppleTV3,2") answers an AirPlay 1 SETUP with 200 and nothing:
+            // it wants AirPlay 2's plist SETUP with an AES key wrapped in FairPlay (ekey, eiv), which only Apple's
+            // senders make.
+            return Err(Fail::Refused(
+                "it takes AirPlay sound only with Apple's FairPlay encryption, which Luch cannot do: \
+                 use its Google Cast or DLNA way"
+                    .into(),
+            ));
+        }
         let data = rtsp::transport_option(&tr, "server_port")
-            .ok_or_else(|| Fail::Other("SETUP: no server port".into()))?;
+            .ok_or_else(|| Fail::Other(format!("SETUP: no server port in Transport \"{tr}\"")))?;
         let ctl = rtsp::transport_option(&tr, "control_port").unwrap_or(0);
         self.rtsp_session = r
             .header("Session")
