@@ -68,6 +68,8 @@ pub struct Config {
     pub clock_first: bool,
     /// The old way: FairPlay, no HomeKit (with `tv`, a projector's AirPlay receiver).
     pub old_way: bool,
+    /// Its screen's size in `/info` (1280x720): a small one keeps a test's stills cheap.
+    pub screen: (u32, u32),
     /// RAOP's SETUP answered 200 with no Transport, as XGIMI's AirPlay server does (it wants FairPlay).
     pub no_transport: bool,
     /// The old way with the raw pairing (feature 27); without it, the key from `ekey` is used as it is.
@@ -93,6 +95,7 @@ impl Default for Config {
             clock_first: false,
             old_way: false,
             no_transport: false,
+            screen: (1280, 720),
             raw_pairing: true,
             fp_mode: 3,
             ends: 0,
@@ -371,8 +374,8 @@ impl Conn {
                         (
                             "displays",
                             Plist::Array(vec![Plist::dict([
-                                ("widthPixels", 1280u64.into()),
-                                ("heightPixels", 720u64.into()),
+                                ("widthPixels", (self.cfg.screen.0 as u64).into()),
+                                ("heightPixels", (self.cfg.screen.1 as u64).into()),
                                 ("widthPixelsMax", 3840u64.into()),
                                 ("heightPixelsMax", 2160u64.into()),
                                 ("maxFPS", 60u64.into()),

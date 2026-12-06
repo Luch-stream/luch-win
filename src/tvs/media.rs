@@ -1188,12 +1188,14 @@ mod tests {
             Ok(still::I420::filled(w, h, (bytes[2], 128, 128)))
         }));
         let rt = fakes();
+        // A TV without `/photo`: its photo is mirrored as a still. (The old way's FairPlay setup is slow in a debug
+        // build, and whether the TV ended the picture "at once", screen.rs AT_ONCE, must not hang on how busy the
+        // machine is.)
         let f = rt.block_on(fake::Fake::start(fake::Config {
             tv: true,
-            old_way: true,
-            raw_pairing: true,
             lose: None,
             ends: 1,
+            screen: (320, 180),
             ..Default::default()
         }));
         let cast = rt.block_on(crate::tvs::fake_cast::FakeCast::start(10.0));
@@ -1204,24 +1206,25 @@ mod tests {
             b"ca=4101".to_vec(),
         ]);
         let cast_way = crate::tvs::mdns::device("127.0.0.1", cast.port, &txt).unwrap();
+        let bits = [0u32, 1, 7, 9, 48, 49].iter().fold(0u64, |a, b| a | 1 << b);
         let d = crate::tvs::Device {
             id: "airplay:0200005e1022".into(),
             kind: crate::tvs::Kind::AirPlay,
             name: "Projector".into(),
-            model: "AppleTV3,2".into(),
+            model: "AppleTV14,1".into(),
             address: f.addr.ip(),
             port: f.addr.port(),
             local: Some(f.addr.ip()),
             control: crate::tvs::Control::AirPlay(airplay::Info {
-                ap2: None,
-                raop: Some(airplay::Announce {
+                ap2: Some(airplay::Announce {
                     port: f.addr.port(),
-                    features: 0x1E_527F_FFF7 | 1 << 27,
-                    flags: 0x4,
+                    features: bits,
+                    flags: 0,
                     password: false,
-                    et: vec![0, 3, 5],
+                    et: Vec::new(),
                     home_only: false,
                 }),
+                raop: None,
             }),
         };
         let dir = std::env::temp_dir().join(format!("luch-media-ap-{}", crate::cast::token()));
