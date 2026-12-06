@@ -8,8 +8,8 @@
 //! macroblock `I_PCM`, the samples as they are (ITU-T H.264 7.3.5, 7.4.5): exact and taken by every H.264 decoder in
 //! principle, but 384 bytes a macroblock, about 3 MB at 1080p, more than an Android receiver's decoder takes (XGIMI's
 //! `BufferOverflowException`, 2026-12-04). A picture is encoded once, as two IDRs with different `idr_pic_id`s that
-//! take turns: it goes again when the device asks for a keyframe and every 10 s, and two IDRs in a row must not share
-//! an id. The mirroring session (screen.rs) carries it with heartbeats between. Turning to another photo
+//! take turns: it goes three times in a row (XGIMI's decoder shows a picture once two more have come), again when the
+//! device asks for a keyframe and every 10 s, and two IDRs in a row must not share an id. The mirroring session (screen.rs) carries it with heartbeats between. Turning to another photo
 //! (`media_cmd` `{"do":"photo_index","index":n}`, `next`, `prev`) encodes and sends that one.
 
 use std::{
@@ -667,6 +667,9 @@ pub fn render() -> Option<Render> {
     RENDER.get().cloned()
 }
 
+/// How many times in a row a picture goes each time it is sent.
+const BURST: usize = 3;
+
 /// Every how long the picture goes again (a device that lost it, a decoder that wants one now and then).
 const AGAIN: Duration = Duration::from_secs(10);
 
@@ -742,14 +745,21 @@ pub async fn show(
         // Which of the picture's two IDRs goes next: they take turns, also across pictures (every pair has the same
         // two ids, the coder's, so the one after the other always differs from the one sent before).
         let mut idr = 0usize;
+        // Each time a few in a row: XGIMI's decoder (OMX.MS.AVC) shows a picture only once two more have come
+        // after it, and a still otherwise waits there for the next turn or the 10 s again.
         let send = async |img: &[Vec<u8>; 2], idr: &mut usize| {
-            *idr = 1 - *idr;
-            let _ = frames
-                .send(Frame {
-                    data: img[*idr].clone(),
-                    at: Instant::now(),
-                })
-                .await;
+            for k in 0..BURST {
+                if k > 0 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                *idr = 1 - *idr;
+                let _ = frames
+                    .send(Frame {
+                        data: img[*idr].clone(),
+                        at: Instant::now(),
+                    })
+                    .await;
+            }
         };
         send(&img, &mut idr).await;
         let mut again = tokio::time::interval(AGAIN);

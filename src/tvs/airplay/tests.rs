@@ -1214,7 +1214,16 @@ async fn a_photo_on_a_tv_without_photo_is_mirrored_as_a_still_and_turns() {
                 .unwrap()[0]
         })
         .collect();
-    // Again when the TV asks for a keyframe (the fake does so at once): the same picture.
+    // Each turn goes three times over (XGIMI's decoder shows a picture once two more have come after it), and again
+    // when the TV asks for a keyframe (the fake does so at once): the same picture.
+    let mut runs: Vec<(u8, usize)> = Vec::new();
+    for g in &greys {
+        match runs.last_mut() {
+            Some((last, n)) if last == g => *n += 1,
+            _ => runs.push((*g, 1)),
+        }
+    }
+    assert!(runs.iter().all(|(_, n)| *n >= 3), "{runs:?}");
     let mut greys = greys;
     greys.dedup();
     assert_eq!(greys, [60, 100, 140, 100]);
