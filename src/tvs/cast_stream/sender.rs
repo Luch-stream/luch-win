@@ -1,6 +1,7 @@
 //! One Cast Streaming stream on its way out (Open Screen's `SenderImpl`, cut to what a mirroring sender needs): each
 //! frame gets the next frame id, is encrypted and sent at once, and stays in a bounded ring until the receiver ACKs it.
-//! What the receiver NACKs is sent again (not before a round trip since its last send: the NACK may predate it); when
+//! What the receiver NACKs is sent again (not before a round trip since its last send, counted from when it went on the
+//! wire: the NACK may predate it); when
 //! it seems not to know of the newest frame, its last packet is sent again (a "kickstart"). A frame that would put too
 //! much in flight (more than 120 frame ids, or more media than the playout delay can wait for) is dropped, and the
 //! picture then waits for a key frame, which is asked for at once. Sender Reports go out every 500 ms, and the
@@ -131,7 +132,12 @@ pub struct Stream {
 struct Out {
     packets: Vec<Vec<u8>>,
     ask_key: bool,
+    /// A new frame among them: its packets count as sent once they are on the wire.
+    fresh: Option<i64>,
 }
+
+/// A frame's packets not yet on the wire are "sent" this far ahead: a NACK for them waits.
+const NOT_YET: Duration = Duration::from_secs(3600);
 
 impl Stream {
     pub fn new(
@@ -246,6 +252,15 @@ impl Stream {
             // A lost datagram comes back through the receiver's NACK.
             let _ = self.sock.send(p);
         }
+        if let Some(id) = out.fresh {
+            let now = Instant::now();
+            let mut st = self.st.lock().unwrap();
+            if let Some(s) = st.in_flight.iter_mut().find(|s| s.id == id) {
+                for t in s.sent.iter_mut().filter(|t| t.is_some_and(|t| t > now)) {
+                    *t = Some(now);
+                }
+            }
+        }
     }
 
     pub fn stats(&self) -> Value {
@@ -350,11 +365,12 @@ impl State {
         for p in 0..n {
             out.packets.push(self.wire.packet(cfg, &frame, p as u16));
         }
+        out.fresh = Some(id);
         self.in_flight.push_back(Slot {
             frame,
             id,
             at,
-            sent: vec![Some(now); n],
+            sent: vec![Some(now + NOT_YET); n],
             first_sent: now,
             duration: Duration::ZERO,
         });
@@ -502,7 +518,7 @@ impl State {
                 .max(self.rtt.unwrap_or_default() * 2);
             if let Some(s) = self.in_flight.iter_mut().find(|s| s.id == newest) {
                 let last = s.sent.len() - 1;
-                if s.sent[last].is_some_and(|t| now - t >= wait) {
+                if s.sent[last].is_some_and(|t| now.saturating_duration_since(t) >= wait) {
                     s.sent[last] = Some(now);
                     out.packets
                         .push(self.wire.packet(cfg, &s.frame, last as u16));
@@ -570,5 +586,68 @@ mod sound_time_tests {
                 assert_eq!(w[1].wrapping_sub(w[0]), 1024, "from {start}");
             }
         }
+    }
+}
+
+/// A NACK that comes while a frame is still on its way out (the sending thread held up between taking the frame and
+/// putting its packets on the wire, as on a busy machine) does not send it again: its round trip counts from the
+/// send, not from when the frame was taken.
+#[cfg(test)]
+mod nack_tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_not_yet_on_the_wire_is_not_sent_again_on_a_nack() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let s = Stream::new(
+            Config {
+                ssrc: 1,
+                payload_type: 96,
+                clock: 90_000,
+                video: true,
+                key: [0; 16],
+                mask: [0; 16],
+                delay_ms: 400,
+            },
+            sock,
+            0,
+            Box::new(|| {}),
+        );
+        let t0 = Instant::now();
+        let nack = |at: Instant| {
+            let items = [rtcp::Item::Feedback {
+                sender: 1,
+                checkpoint: 0xff,
+                delay_ms: 400,
+                nacks: vec![rtcp::Nack {
+                    frame: 0,
+                    packet: rtcp::ALL_PACKETS,
+                    more: 0,
+                }],
+                acks: vec![],
+            }];
+            s.st.lock()
+                .unwrap()
+                .feedback(&s.cfg, &items, at)
+                .packets
+                .len()
+        };
+        let out =
+            s.st.lock()
+                .unwrap()
+                .enqueue(&s.cfg, &[7; 3000], true, 1_000_000, t0);
+        // Held up: the NACK comes 50 ms on, before the packets went.
+        assert_eq!(
+            nack(t0 + Duration::from_millis(50)),
+            0,
+            "sent again before it went"
+        );
+        s.put(out);
+        let sent = Instant::now();
+        assert_eq!(
+            nack(sent + Duration::from_millis(50)),
+            3,
+            "lost after it went: sent again"
+        );
     }
 }
