@@ -559,7 +559,7 @@ pub const NOT_ANSWERING: &str = "the TV does not answer: it is off, or Luch is n
 /// not answer, a Windows session whose screen another user has. Those are told to the person and are not errors of
 /// the program: never sent as error reports.
 pub fn persons_answer(message: &str) -> bool {
-    const ANSWERS: [&str; 22] = [
+    const ANSWERS: [&str; 25] = [
         " refused the connection",
         " was refused too often from here",
         " is already asking about another device",
@@ -574,6 +574,9 @@ pub fn persons_answer(message: &str) -> bool {
         crate::tvs::airplay::FAIRPLAY_WORDS,
         crate::tvs::airplay::NO_MIRRORING_WORDS,
         crate::tvs::airplay::AIRPLAY1_WORDS,
+        crate::tvs::airplay::session::REFUSED_WORDS,
+        crate::tvs::airplay::session::HOME_ONLY_WORDS,
+        "it is busy playing for another device",
         "no window ",
         NOT_ANSWERING,
         crate::monitor::NOT_SHOWN,
@@ -668,6 +671,21 @@ pub(crate) mod tests {
              (os error 10061)"
                 .into(),
             "control channel: Connection refused (os error 111)".into(),
+        ] {
+            assert!(persons_answer(&said), "{said}");
+        }
+    }
+
+    /// An AirPlay receiver set to let only its own user or home in (a Mac's AirPlay Receiver at "Current User", a
+    /// TV or speaker limited to its Home), or busy playing for another device: its owner's setting, told with how to
+    /// change it, not Luch's failure. Seen live from Windows to a Mac's AirPlay Receiver.
+    #[test]
+    fn an_airplay_receiver_that_lets_only_its_own_in_is_not_reported() {
+        use crate::tvs::airplay::session::{HOME_ONLY_WORDS, REFUSED_WORDS};
+        for said in [
+            format!("tv: Anton's MacBook Pro: {REFUSED_WORDS}"),
+            format!("tv: Living Room: {HOME_ONLY_WORDS}"),
+            "tv: Living Room: it is busy playing for another device".to_string(),
         ] {
             assert!(persons_answer(&said), "{said}");
         }
