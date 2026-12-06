@@ -263,6 +263,11 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
 /// The TVs without Luch on the LANs, and the addresses of the Luch receivers (whose other ways are theirs), asked at
 /// once.
 fn found() -> (Vec<crate::tvs::Device>, Vec<std::net::IpAddr>) {
+    found_in(std::time::Duration::from_millis(2500))
+}
+
+/// What answers within `wait`: a projector's AirPlay responder can take a few seconds.
+fn found_in(wait: std::time::Duration) -> (Vec<crate::tvs::Device>, Vec<std::net::IpAddr>) {
     let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
     let luch = std::thread::spawn(|| {
         sys::find_receivers(false)
@@ -270,7 +275,7 @@ fn found() -> (Vec<crate::tvs::Device>, Vec<std::net::IpAddr>) {
             .map(|(f, _)| std::net::IpAddr::V4(*f.to.ip()))
             .collect::<Vec<_>>()
     });
-    let devices = crate::tvs::find(&lans, std::time::Duration::from_millis(2500));
+    let devices = crate::tvs::find(&lans, wait);
     (devices, luch.join().unwrap_or_default())
 }
 
@@ -298,9 +303,21 @@ unsafe extern "system" fn on_ctrl_c(_: u32) -> windows::core::BOOL {
 pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     init();
-    let (devices, luch) = found();
+    let (mut devices, luch) = found();
     let way = p.way.as_deref().and_then(crate::tvs::Kind::parse);
-    let (row, d) = crate::tvs::media::pick(&devices, &luch, &p.tv, way)?;
+    let (row, d) = match crate::tvs::media::pick(&devices, &luch, &p.tv, way) {
+        Ok(r) => r,
+        // Not heard yet (the way asked, or the TV): listened to longer once.
+        Err(_) => {
+            let (more, _) = found_in(std::time::Duration::from_secs(8));
+            for m in more {
+                if !devices.iter().any(|d| d.id == m.id) {
+                    devices.push(m);
+                }
+            }
+            crate::tvs::media::pick(&devices, &luch, &p.tv, way)?
+        }
+    };
     let what = crate::tvs::media::what(&p.items)?;
     let player = crate::tvs::media::Player::new()?
         .with_fetch(Arc::new(super::http::WinHttp::new()?))
