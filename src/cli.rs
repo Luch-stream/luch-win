@@ -33,6 +33,8 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win tvs             the TVs without Luch on this network (Google Cast, AirPlay, DLNA, Miracast)
        luch-win play TV FILE...|LINK [--interval S] [--way cast|dlna|airplay]   a video, a sound, photos or a
                                 link played by a TV without Luch itself (its name, id or address), until it ends
+       luch-win playing [TV] pause|play|toggle|seek S|next|prev|stop|state|volume 0..100|louder|quieter|mute|unmute
+                                tell a running play what to do (its TV when several play)
        luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
                                 presenter view in the browser here: next slide, notes, timer, laser, ink, black
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
@@ -74,6 +76,53 @@ pub struct Play {
     pub interval: Option<u32>,
     /// The way to take ("cast", "dlna", "airplay"); its best for links otherwise.
     pub way: Option<String>,
+}
+
+/// `playing [TV] ACTION [VALUE]`.
+fn playing(args: &[String]) -> Result<Command, String> {
+    use serde_json::json;
+    const ACTIONS: [&str; 13] = [
+        "pause", "play", "toggle", "seek", "next", "prev", "stop", "state", "volume", "louder",
+        "quieter", "mute", "unmute",
+    ];
+    let (tv, rest) = match args.first() {
+        Some(a) if !ACTIONS.contains(&a.as_str()) => (Some(a.clone()), &args[1..]),
+        _ => (None, args),
+    };
+    let what = rest
+        .first()
+        .ok_or(format!("playing: what? {}\n{USAGE}", ACTIONS.join(", ")))?;
+    let value = || rest.get(1).ok_or(format!("{what} needs a value"));
+    let ask = match what.as_str() {
+        "seek" => {
+            let s: f64 = value()?.parse().map_err(|_| "seek: seconds")?;
+            json!({"do": "seek", "pos": s})
+        }
+        "volume" => {
+            let v: u8 = value()?
+                .parse()
+                .ok()
+                .filter(|v| *v <= 100)
+                .ok_or("volume: 0 to 100")?;
+            json!({"t": "volume", "level": v})
+        }
+        "louder" => json!({"t": "volume", "step": 1}),
+        "quieter" => json!({"t": "volume", "step": -1}),
+        "mute" => json!({"t": "volume", "muted": true}),
+        "unmute" => json!({"t": "volume", "muted": false}),
+        a if ACTIONS.contains(&a) => json!({ "do": a }),
+        a => return Err(format!("playing: {a}? {}", ACTIONS.join(", "))),
+    };
+    if rest.len()
+        > if ["seek", "volume"].contains(&what.as_str()) {
+            2
+        } else {
+            1
+        }
+    {
+        return Err(format!("playing {what}: too much"));
+    }
+    Ok(Command::Playing { tv, ask })
 }
 
 fn play(args: impl IntoIterator<Item = String>) -> Result<Play, String> {
@@ -256,6 +305,12 @@ pub enum Command {
     Tvs,
     /// Files or a link played by a TV without Luch itself, until it ends (tvs/media.rs).
     Play(Play),
+    /// A running `play` told what to do (its TV's name or id when several play): a `media_cmd` (`{"do":...}`) or a
+    /// `volume` message.
+    Playing {
+        tv: Option<String>,
+        ask: serde_json::Value,
+    },
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -418,6 +473,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
         Some("other") => other(args.into_iter().skip(1)).map(Command::Other),
         Some("tvs") if args.len() == 1 => Ok(Command::Tvs),
         Some("play") => play(args.into_iter().skip(1)).map(Command::Play),
+        Some("playing") => playing(&args[1..]),
         Some("reports") => {
             let (mut log, mut keep_names) = (false, false);
             for a in &args[1..] {
@@ -888,6 +944,40 @@ mod tests {
     }
 
     /// A double click (no arguments) and Windows starting it at sign-in are the tray; `list` and `diag` stand alone.
+    /// What a running `play` is told from another console (luchctl's pause, seek, stop, volume).
+    #[test]
+    fn a_running_play_is_told_what_to_do() {
+        use serde_json::json;
+        let p = |a: &str| match command(args(a)).unwrap() {
+            Command::Playing { tv, ask } => (tv, ask),
+            c => panic!("{c:?}"),
+        };
+        assert_eq!(p("playing pause"), (None, json!({"do": "pause"})));
+        assert_eq!(
+            p("playing Den seek 90"),
+            (Some("Den".into()), json!({"do": "seek", "pos": 90.0}))
+        );
+        assert_eq!(p("playing stop"), (None, json!({"do": "stop"})));
+        assert_eq!(p("playing state"), (None, json!({"do": "state"})));
+        assert_eq!(p("playing next"), (None, json!({"do": "next"})));
+        assert_eq!(
+            p("playing volume 3"),
+            (None, json!({"t": "volume", "level": 3}))
+        );
+        assert_eq!(
+            p("playing Den louder"),
+            (Some("Den".into()), json!({"t": "volume", "step": 1}))
+        );
+        assert_eq!(
+            p("playing mute"),
+            (None, json!({"t": "volume", "muted": true}))
+        );
+        assert!(command(args("playing")).is_err());
+        assert!(command(args("playing seek")).is_err());
+        assert!(command(args("playing volume 200")).is_err());
+        assert!(command(args("playing Den dance")).is_err());
+    }
+
     /// TVs without Luch (luchctl's `devices` and `cast` to such a row): listed, and a file or link played by one.
     #[test]
     fn tvs_without_luch() {

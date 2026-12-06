@@ -29,6 +29,7 @@ pub mod dlna;
 pub mod http;
 pub mod mdns;
 pub mod media;
+pub mod remote;
 pub mod show;
 pub mod ssdp;
 pub mod wfd;

@@ -131,6 +131,9 @@ fn main() {
         Command::Tvs => luch_win::win::tvs::list_command(),
         #[cfg(windows)]
         Command::Play(p) => luch_win::win::tvs::play_command(&p),
+        Command::Playing { tv, ask } => luch_win::tvs::remote::dir()
+            .and_then(|dir| luch_win::tvs::remote::tell(&dir, tv.as_deref(), &ask))
+            .map(|v| println!("{v}")),
         #[cfg(windows)]
         Command::Diag => {
             luch_win::win::sys::dpi_aware();

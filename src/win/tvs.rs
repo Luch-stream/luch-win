@@ -318,8 +318,31 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     let _ =
         unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl_c), true) };
     let kind = player.start(&row, &d, what, p.interval.map(f64::from), tell)?;
+    let player = Arc::new(player);
+    // `luch-win playing` from another console.
+    let _served = {
+        let (player, id) = (player.clone(), row.clone());
+        let row = id.clone();
+        let on: crate::tvs::remote::On = Arc::new(move |ask: serde_json::Value| {
+            let none = || "it is no longer playing".to_string();
+            if ask["t"] == "volume" {
+                return player.volume(&row, ask).ok_or_else(none)?;
+            }
+            match ask["do"].as_str() {
+                Some("stop") => player.stop(&row).ok_or_else(none)?,
+                Some("state") => player.state(&row).ok_or_else(none),
+                _ => player.cmd(&row, ask).ok_or_else(none)?,
+            }
+        });
+        crate::tvs::remote::dir()
+            .and_then(|dir| {
+                crate::tvs::remote::serve(&dir, &id, &d.name, on).map_err(|e| e.to_string())
+            })
+            .map_err(|e| eprintln!("[luch-win] `luch-win playing` will not reach this play: {e}"))
+            .ok()
+    };
     eprintln!(
-        "{} plays the {kind} over {}; Ctrl-C stops it",
+        "{} plays the {kind} over {}; Ctrl-C stops it, `luch-win playing` tells it what to do",
         d.name,
         crate::ways::name(d.kind.way(), false)
     );
