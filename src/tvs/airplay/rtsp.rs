@@ -259,11 +259,16 @@ pub fn digest_challenge(h: &str) -> Option<(String, String)> {
     Some((field("realm")?, field("nonce")?))
 }
 
-/// The options of a `Transport` header: `server_port=6000;control_port=6001;...`.
+/// The options of a `Transport` header: `server_port=6000;control_port=6001;...`. A range (`6000-6001`, as some
+/// AirPlay 1 clones answer) gives its first port.
 pub fn transport_option(t: &str, key: &str) -> Option<u16> {
     t.split(';').find_map(|o| {
         let (k, v) = o.split_once('=')?;
-        (k.trim() == key).then(|| v.trim().parse().ok())?
+        let v = v.trim();
+        let first = v.split_once('-').map_or(v, |(a, _)| a);
+        k.trim()
+            .eq_ignore_ascii_case(key)
+            .then(|| first.trim().parse().ok())?
     })
 }
 
@@ -298,6 +303,10 @@ mod tests {
         assert_eq!(transport_option(t, "server_port"), Some(6000));
         assert_eq!(transport_option(t, "timing_port"), Some(6002));
         assert_eq!(transport_option(t, "interleaved"), None);
+        assert_eq!(
+            transport_option("RTP/AVP/UDP;unicast;Server_Port=6000-6001", "server_port"),
+            Some(6000)
+        );
         assert_eq!(
             digest_challenge(r#"Digest realm="raop", nonce="9b4a3e""#),
             Some(("raop".into(), "9b4a3e".into()))
