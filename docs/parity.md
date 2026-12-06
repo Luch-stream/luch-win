@@ -106,6 +106,8 @@ vendored from a8a7e338 and has since had luchd's media and group code ported. �
 | AirPlay: a photo (`PUT /photo`) | ✅ | ✅ | one JPEG at a time |
 | AirPlay: photos mirrored as stills (a device without `/photo`, an album, one keyed by FairPlay) | ✅ | ✅ | the photo decoded by WIC, turned upright by its EXIF, fitted, and encoded as one IDR by Microsoft's software H.264 encoder (luchd: GStreamer and FFmpeg); I_PCM when that fails or with `LUCH_STILLS=pcm` |
 | AirPlay: the old way keyed by FairPlay (Apple TV 3, projectors' receivers such as XGIMI's) | ✅ | ✅ | luchd's fairplay.rs (pure Rust, from doubletake, LGPL-3.0-or-later), with its fake receiver and tests (luchd af200b7d) |
+| AirPlay: videos and links to a device of the old way (XGIMI's) | — | ✅ | AirPlay 1's `/play` (a binary plist) on its `_airplay._tcp` port (7000), unpaired; XGIMI's `/playback-info` says only `readyToPlay` 0, so the state, position, pause and seek are told from what was asked, and its end is not seen. Shown live on a MoGo 4, 2026-12-06 (luchd offers no links there) |
+| AirPlay pictures woken through the TV's Cast way before they start | ✅ (87d891b3) | ✅ | stills and the screen; a still goes three times in a row (XGIMI's decoder shows a picture once two more have come); SEI left out so the IDR leads (XGIMI's receiver takes only such a picture as a key frame) |
 | AirPlay: a TV that ends the picture at once woken through its Cast way and shown it again | ✅ | ✅ | luchd 86f854e9, 7297da89 |
 | AirPlay: the TV's timing requests answered during the setup (LG) | ✅ | ✅ | luchd d5c9a427, 93cfc1c5 |
 | AirPlay: RAOP `Transport` with a port range; an `_airplay._tcp` announcement without `deviceid`; a TV heard by RAOP alone keeps its screen | ✅ | ✅ | luchd cde8df1f, cdb3e5f3, 3e72fbc9 |

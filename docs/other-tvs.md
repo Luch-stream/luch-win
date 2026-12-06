@@ -39,7 +39,11 @@ by WinHTTP. Every state comes back as Luch's `media_state`.
   `PUT /photo`. The TV's `unhandledURL` requests are fetched for it, from the media's own places only. An album, a
   device without `/photo` and one keyed by FairPlay get the photos mirrored as stills (`tvs/airplay/still.rs`, as
   luchd's): the photo decoded by WIC, turned upright by its EXIF and fitted, encoded as one IDR by Microsoft's
-  software H.264 encoder (`win/still.rs`), sent twice and kept up between turns.
+  software H.264 encoder (`win/still.rs`), sent three times in a row and kept up between turns; a TV with Google
+  Cast too is woken through it first, and again if it ends the picture at once (XGIMI under its screensaver).
+  A device of the old way (XGIMI's projectors) plays videos and links by AirPlay 1's `/play` on its `_airplay._tcp`
+  port, unpaired; it tells nothing of what it plays, so the state and position are those asked, and its end is not
+  seen (the row plays until stopped).
 - **A PDF** goes as pictures of its pages (Windows.Data.Pdf, 1920 px wide, made as they are about to be shown: the
   one asked and the next), an album to DLNA and Cast, stills to AirPlay.
 
