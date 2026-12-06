@@ -284,7 +284,7 @@ pub struct Host<W: Write + Send + 'static> {
     /// Who types the code of a TV not paired yet (Windows: a window); nobody by default, and such a TV is not cast to.
     pairing: Box<dyn Fn() -> Box<dyn PairUi> + Send + Sync>,
     /// The TVs without Luch on the network (tvs/): Google Cast, AirPlay, DLNA; none by default.
-    others: Box<dyn Fn() -> Vec<crate::tvs::Device> + Send + Sync>,
+    others: Arc<dyn Fn() -> Vec<crate::tvs::Device> + Send + Sync>,
     /// Each such row by its id, as last listed: the way its links take.
     known_others: Mutex<HashMap<String, crate::tvs::Device>>,
     /// What plays on them, made with the first cast to one.
@@ -308,7 +308,7 @@ impl<W: Write + Send + 'static> Host<W> {
             known: Mutex::new(HashMap::new()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pairing: Box::new(|| Box::new(crate::control::Nobody)),
-            others: Box::new(Vec::new),
+            others: Arc::new(Vec::new),
             known_others: Mutex::new(HashMap::new()),
             player: std::sync::OnceLock::new(),
         }
@@ -320,7 +320,7 @@ impl<W: Write + Send + 'static> Host<W> {
         mut self,
         find: impl Fn() -> Vec<crate::tvs::Device> + Send + Sync + 'static,
     ) -> Self {
-        self.others = Box::new(find);
+        self.others = Arc::new(find);
         self
     }
 
@@ -352,7 +352,12 @@ impl<W: Write + Send + 'static> Host<W> {
         self.player
             .get_or_init(|| {
                 crate::tvs::media::Player::new().map(|p| {
-                    let p = p.with_fetch(self.fetch.clone());
+                    let others = self.others.clone();
+                    let p = p
+                        .with_fetch(self.fetch.clone())
+                        .with_cast_way(Arc::new(move |d| {
+                            crate::tvs::media::cast_way_in(&others(), d)
+                        }));
                     // AirPlay devices with the pairings kept where their screen was shown.
                     match crate::pair::config_dir() {
                         Ok(dir) => p.with_airplay(dir, self.me.0.clone(), self.me.1.clone()),

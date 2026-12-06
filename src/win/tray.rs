@@ -1662,7 +1662,12 @@ fn player() -> Option<&'static crate::tvs::media::Player> {
             };
             match crate::tvs::media::Player::new() {
                 Ok(p) => {
-                    let p = p.with_fetch(fetch).with_pages(super::pdf::pages_of());
+                    let p = p
+                        .with_fetch(fetch)
+                        .with_pages(super::pdf::pages_of())
+                        .with_cast_way(Arc::new(|d| {
+                            crate::tvs::media::cast_way_in(&others_now(), d)
+                        }));
                     Some(match crate::pair::config_dir() {
                         Ok(dir) => p.with_airplay(dir, super::sender_id(), super::host_name()),
                         Err(_) => p,

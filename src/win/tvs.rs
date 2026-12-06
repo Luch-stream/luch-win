@@ -304,7 +304,11 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     let what = crate::tvs::media::what(&p.items)?;
     let player = crate::tvs::media::Player::new()?
         .with_fetch(Arc::new(super::http::WinHttp::new()?))
-        .with_pages(super::pdf::pages_of());
+        .with_pages(super::pdf::pages_of())
+        .with_cast_way({
+            let devices = devices.clone();
+            Arc::new(move |d| crate::tvs::media::cast_way_in(&devices, d))
+        });
     let player = match crate::pair::config_dir() {
         Ok(dir) => player.with_airplay(dir, super::sender_id(), super::host_name()),
         Err(_) => player,

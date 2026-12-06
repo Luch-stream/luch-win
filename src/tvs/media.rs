@@ -108,6 +108,19 @@ pub struct Player {
     airplay: Option<AirPlayUs>,
     /// How a PDF's pages become pictures; None: a PDF is refused.
     pages: Option<PagesOf>,
+    /// The Google Cast way to the same TV as an AirPlay device, to wake it (`castv2::wake`) for AirPlay pictures.
+    cast_way: Option<CastWay>,
+}
+
+/// The Google Cast way to the TV an AirPlay device is on, if it has one.
+pub type CastWay = Arc<dyn Fn(&Device) -> Option<Device> + Send + Sync>;
+
+/// The Google Cast way among `devices` to the TV `d` is on.
+pub fn cast_way_in(devices: &[Device], d: &Device) -> Option<Device> {
+    devices
+        .iter()
+        .find(|c| c.kind == super::Kind::Cast && c.address == d.address)
+        .cloned()
 }
 
 #[derive(Clone)]
@@ -135,7 +148,15 @@ impl Player {
             fetch: Arc::new(relay::PlainHttp),
             airplay: None,
             pages: None,
+            cast_way: None,
         })
+    }
+
+    /// AirPlay pictures woken through the same TV's Google Cast way (`ways` finds it): an XGIMI under its
+    /// screensaver ends them at once.
+    pub fn with_cast_way(mut self, ways: CastWay) -> Player {
+        self.cast_way = Some(ways);
+        self
     }
 
     /// PDFs too, as pictures of their pages made by `pages`.
@@ -245,14 +266,15 @@ impl Player {
                     // Several, or a device of the old way (no `/photo` by its pairing): mirrored as stills.
                     stills: album.is_some() || info.old_way(),
                 });
-                Some((info.clone(), us, photos, self.fetch.clone()))
+                let cast = self.cast_way.as_ref().and_then(|f| f(d));
+                Some((info.clone(), us, photos, self.fetch.clone(), cast))
             }
             _ => None,
         };
         let (session, states) = self.rt.block_on(async move {
             let (s, st) = match (album, airplay) {
-                (_, Some((info, us, photos, http))) => {
-                    airplay_play(&d2, &info, &us, m, photos, http).await?
+                (_, Some((info, us, photos, http, cast))) => {
+                    airplay_play(&d2, &info, &us, m, photos, http, cast).await?
                 }
                 (Some(a), None) => super::show_photos(&d2, a).await?,
                 (None, None) => super::play(&d2, m).await?,
@@ -422,6 +444,7 @@ async fn airplay_play(
     m: Media,
     photos: Option<Photos>,
     http: Arc<dyn relay::Fetch>,
+    cast: Option<Device>,
 ) -> Result<(Session, tokio::sync::mpsc::UnboundedReceiver<Value>), String> {
     use super::airplay::{self, play, session::Fail, still};
     let t = airplay::target(d, info, &us.sender_id, &us.host)
@@ -442,9 +465,23 @@ async fn airplay_play(
             .await
             .map_err(said)
     };
+    // A picture the TV ends at once (asleep, its screensaver): woken through its Cast way and linked to again.
+    let again: Option<airplay::screen::Again> = cast.clone().map(|c| {
+        let (t, auth, name) = (t.clone(), airplay::auth(&us.dir, &d.id), d.name.clone());
+        Arc::new(move || {
+            let (t, auth, c, name) = (t.clone(), auth.clone(), c.clone(), name.clone());
+            Box::pin(async move {
+                castv2::wake(&c).await?;
+                eprintln!("[luch-win] {name}: the TV ended the picture at once; woke it through Cast, again");
+                airplay::session::link(&t, &auth)
+                    .await
+                    .map_err(|e| e.to_string())
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+        }) as airplay::screen::Again
+    });
     let stills = |p: &Photos, link: airplay::session::Link| {
         let (load, count, index) = (p.load.clone(), p.count, p.index);
-        let t = t.clone();
+        let (t, again) = (t.clone(), again.clone());
         async move {
             let render = still::render().ok_or(
                 "photos are mirrored as stills only where this PC decodes pictures (Windows)",
@@ -452,13 +489,28 @@ async fn airplay_play(
             let coder = tokio::task::spawn_blocking(still::Coder::best)
                 .await
                 .map_err(|e| e.to_string())?;
-            still::show(&t, link, count, index, load, render, coder, None)
+            still::show(&t, link, count, index, load, render, coder, again)
                 .await
                 .map_err(|e| e.to_string())
         }
     };
+    // Woken before the pictures start (luchd 87d891b3): a screensaver ends them at once, and a Cast status cannot
+    // tell it is up.
+    let wake_first = || async {
+        if let Some(c) = &cast {
+            if let Err(e) = castv2::wake(c).await {
+                eprintln!(
+                    "[luch-win] {}: could not wake it through Cast ({e}); AirPlay anyway",
+                    d.name
+                );
+            }
+        }
+    };
     match photos {
-        Some(p) if p.stills => stills(&p, link().await?).await,
+        Some(p) if p.stills => {
+            wake_first().await;
+            stills(&p, link().await?).await
+        }
         Some(p) => {
             // One photo: as it is (`PUT /photo`, a JPEG); one it cannot take that way is mirrored as a still.
             let bytes = (p.load)(p.index).await?;
@@ -466,6 +518,7 @@ async fn airplay_play(
             match play::play(&t, &d.id, link().await?, m, &http, jpeg).await {
                 Err(Fail::Other(w)) if w == play::NO_PHOTO => {
                     eprintln!("[luch-win] {}: {w}: mirroring the photo", d.name);
+                    wake_first().await;
                     stills(&p, link().await?).await
                 }
                 r => r.map_err(said),
@@ -1117,6 +1170,101 @@ mod tests {
         frames(2);
         p.stop("airplay:row").unwrap().unwrap();
         until(&states, |v| v["state"] == "stopped");
+    }
+
+    /// An XGIMI under its screensaver ends an AirPlay picture at once: one that has Google Cast too is woken through
+    /// it before the stills start (luchd 87d891b3), and again when it ends them all the same (86f854e9).
+    #[test]
+    fn stills_on_a_tv_with_cast_too_wake_it_first_and_again() {
+        use crate::tvs::airplay::{self, fake, still};
+        still::set_render(Arc::new(|bytes: Vec<u8>, (w, h): (u32, u32)| {
+            Ok(still::I420::filled(w, h, (bytes[2], 128, 128)))
+        }));
+        let rt = fakes();
+        let f = rt.block_on(fake::Fake::start(fake::Config {
+            tv: true,
+            old_way: true,
+            raw_pairing: true,
+            lose: None,
+            ends: 1,
+            ..Default::default()
+        }));
+        let cast = rt.block_on(crate::tvs::fake_cast::FakeCast::start(10.0));
+        let txt = crate::tvs::txt_map(&[
+            b"id=1c4f3a2b9d8e7f60a1b2c3d4e5f60718".to_vec(),
+            b"md=XGIMI MoGo 4".to_vec(),
+            b"fn=Projector".to_vec(),
+            b"ca=4101".to_vec(),
+        ]);
+        let cast_way = crate::tvs::mdns::device("127.0.0.1", cast.port, &txt).unwrap();
+        let d = crate::tvs::Device {
+            id: "airplay:0200005e1022".into(),
+            kind: crate::tvs::Kind::AirPlay,
+            name: "Projector".into(),
+            model: "AppleTV3,2".into(),
+            address: f.addr.ip(),
+            port: f.addr.port(),
+            local: Some(f.addr.ip()),
+            control: crate::tvs::Control::AirPlay(airplay::Info {
+                ap2: None,
+                raop: Some(airplay::Announce {
+                    port: f.addr.port(),
+                    features: 0x1E_527F_FFF7 | 1 << 27,
+                    flags: 0x4,
+                    password: false,
+                    et: vec![0, 3, 5],
+                    home_only: false,
+                }),
+            }),
+        };
+        let dir = std::env::temp_dir().join(format!("luch-media-ap-{}", crate::cast::token()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a2 = asked.clone();
+        let p = Player::new()
+            .unwrap()
+            .with_airplay(dir, "sender-1".into(), "This PC".into())
+            .with_cast_way(Arc::new(move |d: &Device| {
+                a2.lock().unwrap().push(d.id.clone());
+                Some(cast_way.clone())
+            }));
+        let (tell, states) = heard();
+        p.start(
+            "airplay:row",
+            &d,
+            What::Files(vec![temp("a.jpg", &[0xff, 0xd8, 60, 0xff, 0xd9])]),
+            None,
+            tell,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        until(&states, |v| v["state"] == "playing");
+        assert_eq!(*asked.lock().unwrap(), ["airplay:0200005e1022"]);
+        let records = || {
+            f.log
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .filter(|r| r.starts_with("RECORD"))
+                .count()
+        };
+        for _ in 0..1500 {
+            if records() >= 2 && !f.log.lock().unwrap().frames.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(records(), 2, "shown again after it ended");
+        let launches = cast
+            .tv
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|l| *l == "receiver LAUNCH")
+            .count();
+        assert_eq!(launches, 2, "woken before, and when it ended the picture");
+        assert_ne!(p.state("airplay:row").unwrap()["state"], "stopped");
+        p.stop("airplay:row").unwrap().unwrap();
     }
 
     /// A PDF to a TV without Luch: its pages as pictures (`with_pages`, Windows.Data.Pdf on Windows), made as they
