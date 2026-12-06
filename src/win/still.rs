@@ -204,6 +204,12 @@ mod tests {
         for t in [7, 8, 5] {
             assert!(types.contains(&t), "NAL types {types:?}");
         }
+        // Shown at once: the SPS says nothing is held back for reordering (an XGIMI's decoder otherwise keeps it).
+        let sps = crate::tvs::airplay::screen::nal_units(&au)
+            .into_iter()
+            .find_map(crate::h264::read_sps)
+            .expect("an SPS");
+        assert_eq!(sps.restriction.map(|r| r.0), Some(0), "{sps:?}");
         let c = still::Coder::System {
             name: "mf",
             encode: Arc::new(encode),
