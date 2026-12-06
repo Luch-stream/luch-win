@@ -23,11 +23,12 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 names replaced unless --keep-names)
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc|av1] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound] [--sound-format auto|opus|pcm]
-       luch-win group IP[=video|audio|both] IP[=ROLE]... [--music] [--mode watch|interactive] [--calibrate] [--here] [mirror options]
+       luch-win group IP[=video|audio|both] IP[=ROLE]... [--airplay NAME|ID]... [--music] [--mode watch|interactive] [--calibrate] [--here] [mirror options]
                                 several TVs at once, in step (the first shows the picture and its sound; the
                                 others are its speakers unless given a role; --music: this PC's sound on all;
                                 --calibrate: once playing, each one's sound delay measured with the microphone;
-                                --here: this PC's own speakers in step too, one TV is then enough)
+                                --here: this PC's own speakers in step too, one TV is then enough; --airplay:
+                                an AirPlay speaker or TV, by its name or id as `tvs` lists it, plays the sound)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win tvs             the TVs without Luch on this network (Google Cast, AirPlay, DLNA, Miracast)
        luch-win play TV FILE...|LINK [--interval S] [--way cast|dlna|airplay]   a video, a sound, photos or a
@@ -491,6 +492,8 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     pub members: Vec<(SocketAddrV4, crate::sync::Role)>,
+    /// AirPlay speakers (`--airplay`, a name or an id as `tvs` lists them): the sound, in step.
+    pub airplay: Vec<String>,
     pub mode: crate::sync::Mode,
     /// `--music`: this PC's sound on every member, no picture.
     pub sound_only: bool,
@@ -517,13 +520,14 @@ const VALUED: [&str; 9] = [
 fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
     use crate::sync::{Mode, Role};
     let (mut members, mut rest, mut mode, mut music) = (Vec::new(), Vec::new(), None, false);
-    let (mut calibrate, mut here) = (false, false);
+    let (mut calibrate, mut here, mut airplay) = (false, false, Vec::new());
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--music" => music = true,
             "--calibrate" => calibrate = true,
             "--here" => here = true,
+            "--airplay" => airplay.push(it.next().ok_or("--airplay needs a name or an id")?),
             "--mode" => {
                 let m = it.next().ok_or("--mode needs a value")?;
                 mode = Some(
@@ -555,7 +559,7 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
             }
         }
     }
-    if members.len() < if here { 1 } else { 2 } {
+    if members.len() + airplay.len() < if here { 1 } else { 2 } {
         return Err(format!(
             "a group is two TVs or more (or one and --here)\n{USAGE}"
         ));
@@ -565,7 +569,15 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
             m.1 = Role::Audio;
         }
     }
-    let mut o = vec!["--to".to_string(), members[0].0.to_string()];
+    // Speakers alone play the sound only.
+    let music = music || members.is_empty();
+    // The options' address is unused by a group (each member has its own).
+    let mut o = vec![
+        "--to".to_string(),
+        members
+            .first()
+            .map_or("127.0.0.1".to_string(), |m| m.0.to_string()),
+    ];
     o.extend(rest);
     let mode = mode.unwrap_or(if members.iter().any(|m| m.1 == Role::Video) {
         Mode::Interactive
@@ -574,6 +586,7 @@ fn group(args: impl IntoIterator<Item = String>) -> Result<Group, String> {
     });
     Ok(Group {
         members,
+        airplay,
         mode,
         sound_only: music,
         calibrate,
@@ -1083,6 +1096,28 @@ mod tests {
         };
         assert!(g.here && g.members.len() == 1);
         assert!(command(args("group 192.168.1.20 192.168.1.21=loud")).is_err());
+        // AirPlay speakers by name or id, with a TV or by themselves.
+        let Command::Group(g) = command(args(
+            "group 192.168.1.20 --airplay Kitchen --airplay airplay:aabbcc",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(g.airplay, ["Kitchen", "airplay:aabbcc"]);
+        assert_eq!(g.members.len(), 1);
+        let Command::Group(g) = command(args("group --airplay Kitchen --airplay Den")).unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            g.members.is_empty() && g.sound_only,
+            "speakers alone: the sound only"
+        );
+        assert!(
+            command(args("group --airplay Kitchen")).is_err(),
+            "one is no group"
+        );
+        assert!(command(args("group --here --airplay Kitchen")).is_ok());
     }
 
     #[test]

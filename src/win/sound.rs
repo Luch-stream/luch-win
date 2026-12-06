@@ -49,18 +49,25 @@ pub fn send(
         qos,
         base_us,
         None,
+        None,
         stop,
     )
 }
 
+/// The group's sound as it is captured, for members that take it unencoded (AirPlay speakers): each block of 48 kHz
+/// float stereo with its moment on the QPC clock (µs).
+pub type Tap = Arc<dyn Fn(&[f32], u64) + Send + Sync>;
+
 /// `send` to every receiver in `sinks`: one capture and one encoder, each frame to all of them. With `here`, the
-/// apps' sound is taken by process loopback instead and this PC's speakers play it in step (speakers.rs).
+/// apps' sound is taken by process loopback instead and this PC's speakers play it in step (speakers.rs). With
+/// `tap`, every block goes there too before it is encoded.
 pub fn send_many<D: Datagram + Send + 'static>(
     codec: &'static str,
     sinks: Sinks<D>,
     qos: Option<super::sys::Qos>,
     base_us: u64,
     here: Option<Arc<super::speakers::Here>>,
+    tap: Option<Tap>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, String> {
     // PCM goes as it is: no encoder, and no codec-config packet (PROTOCOL.md 4).
@@ -81,6 +88,9 @@ pub fn send_many<D: Datagram + Send + 'static>(
         let mut out = [0u8; 1500];
         let mut framer = Framer::new(CHANNELS as usize, AUDIO_FRAME_MS);
         let mut send = |frame: &[f32], at_us: u64| {
+            if let Some(t) = &tap {
+                t(frame, at_us);
+            }
             let frame = match &mut enc {
                 Some(e) => e.encode(frame, &mut out).map(|n| &out[..n]),
                 None => {

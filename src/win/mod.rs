@@ -94,6 +94,20 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
             role: *role,
         })
         .collect();
+    // The AirPlay speakers named, found on the LANs.
+    let airplay = if g.airplay.is_empty() {
+        Vec::new()
+    } else {
+        let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
+        let found = crate::tvs::find(&lans, std::time::Duration::from_millis(2500));
+        g.airplay
+            .iter()
+            .map(|who| {
+                crate::tvs::media::pick(&found, &[], who, Some(crate::tvs::Kind::AirPlay))
+                    .map(|(_, d)| d)
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
     // What a crash left turned down for this PC's speakers is put back first.
     speakers::watch_left();
     let signals = Arc::new(Signals::default());
@@ -108,6 +122,7 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
     }
     group::run(
         &members,
+        &airplay,
         g.mode,
         g.sound_only,
         g.here,

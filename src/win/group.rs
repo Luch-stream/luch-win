@@ -7,6 +7,9 @@
 //! A member that leaves (its Back, its screen closed) is dropped and the others play on; the last one out ends the
 //! group, as does Stop, which stops every member.
 //!
+//! AirPlay devices are members too, as speakers (tvs/airplay/group.rs): the group's sound before its encoder goes to
+//! each with the moment it plays at, pts + D plus its own offset; they ask D for at least their buffer.
+//!
 //! With `here`, this PC's own speakers are a member too (speakers.rs): the apps' sound is played here at the same
 //! pts + D, calibrated with the others; the picture on this PC's own screen stays ahead, it is the source.
 
@@ -57,6 +60,7 @@ pub type Say = Arc<dyn Fn(&str) + Send + Sync>;
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     members: &[Member],
+    airplay: &[crate::tvs::Device],
     mode: Mode,
     sound_only: bool,
     here: bool,
@@ -116,10 +120,34 @@ pub fn run(
             Err(e) => left_out.push(format!("{}: {e}", m.target.name)),
         }
     }
+    // The AirPlay speakers, each through its pairing kept from when it played this PC's sound (or a transient one).
+    let da = Arc::new(AtomicU16::new(0));
+    let speakers = crate::tvs::airplay::group::Speakers::new(da.clone())?;
+    let dir = crate::pair::config_dir().map_err(|e| e.to_string())?;
+    for d in airplay {
+        let crate::tvs::Control::AirPlay(info) = &d.control else {
+            left_out.push(format!("{}: not an AirPlay device", d.name));
+            continue;
+        };
+        let Some(t) = crate::tvs::airplay::target(d, info, &id, &host) else {
+            left_out.push(format!("{}: plays no sound we can send", d.name));
+            continue;
+        };
+        let auth = crate::tvs::airplay::auth(&dir, &d.id);
+        use crate::tvs::airplay::session::Fail;
+        match speakers.open(&d.id, &t, &auth, 0.0) {
+            Ok(()) => eprintln!("[luch-win] group: {} plays the sound over AirPlay", d.name),
+            Err(Fail::Code(_) | Fail::Password | Fail::Unpaired(_)) => left_out.push(format!(
+                "{}: wants to be paired first: play this PC's sound on it alone once",
+                d.name
+            )),
+            Err(e) => left_out.push(format!("{}: {e}", d.name)),
+        }
+    }
     for why in &left_out {
         eprintln!("[luch-win] left out of the group: {why}");
     }
-    if chans.is_empty() {
+    if chans.is_empty() && speakers.members().is_empty() {
         return Err(format!("no TV of the group plays: {}", left_out.join("; ")));
     }
 
@@ -179,7 +207,7 @@ pub fn run(
     // The group's identity, and D for each kind, shared by every member's stream of that kind.
     let gid = uuid::Uuid::new_v4().to_string();
     let timeline = uuid::Uuid::new_v4().as_u128() as u32;
-    let (dv, da) = (Arc::new(AtomicU16::new(0)), Arc::new(AtomicU16::new(0)));
+    let dv = Arc::new(AtomicU16::new(0));
     let clock = Arc::new(sys::Qpc::new());
     let base = clock.now_us();
     let now: sync::Now = {
@@ -331,7 +359,7 @@ pub fn run(
             probe,
         });
     }
-    if playing.is_empty() {
+    if playing.is_empty() && speakers.members().is_empty() {
         return Err("no TV of the group answered its start".into());
     }
 
@@ -347,7 +375,18 @@ pub fn run(
     };
     let player = here.as_ref().map(|h| h.start());
     let sound_stop = Arc::new(AtomicBool::new(false));
-    let sound = if audio_sinks.lock().unwrap().is_empty() && here.is_none() {
+    let tap: Option<sound::Tap> = (!speakers.members().is_empty()).then(|| {
+        let (speakers, clock) = (speakers.clone(), clock.clone());
+        Arc::new(move |pcm: &[f32], at_us: u64| {
+            // The block's moment on the monotonic clock, from the QPC read now.
+            let ago = clock.now_us().saturating_sub(at_us);
+            let at = Instant::now()
+                .checked_sub(Duration::from_micros(ago))
+                .unwrap_or_else(Instant::now);
+            speakers.feed(pcm, at);
+        }) as sound::Tap
+    });
+    let sound = if audio_sinks.lock().unwrap().is_empty() && here.is_none() && tap.is_none() {
         None
     } else {
         match sound::send_many(
@@ -356,6 +395,7 @@ pub fn run(
             None,
             base,
             here.clone(),
+            tap,
             sound_stop.clone(),
         ) {
             Ok(t) => Some(t),
@@ -369,12 +409,13 @@ pub fn run(
     // The members' keyframe requests and departures, and D once a second, on a thread of their own.
     let playing = Arc::new(Mutex::new(playing));
     let watcher = {
-        let (playing, signals, video_sinks, audio_sinks, here) = (
+        let (playing, signals, video_sinks, audio_sinks, here, speakers) = (
             playing.clone(),
             signals.clone(),
             video_sinks.clone(),
             audio_sinks.clone(),
             here.clone(),
+            speakers.clone(),
         );
         let (dv, da) = (dv.clone(), da.clone());
         std::thread::spawn(move || {
@@ -395,7 +436,10 @@ pub fn run(
                         eprintln!("[luch-win] group: {} left", p.name);
                     }
                 }
-                if !all.iter().any(|p| p.present) {
+                for (_, why) in speakers.gone() {
+                    eprintln!("[luch-win] group: an AirPlay speaker left ({why})");
+                }
+                if !all.iter().any(|p| p.present) && speakers.members().is_empty() {
                     eprintln!("[luch-win] group: the last TV left");
                     signals.stop.store(true, Ordering::Relaxed);
                     break;
@@ -420,6 +464,7 @@ pub fn run(
                     .filter_map(|(_, r)| r.need_ms)
                     .collect();
                 need.extend(here.as_ref().and_then(|h| h.need_ms()));
+                need.extend(speakers.need_ms());
                 let (v, a) = policy.update(started.elapsed().as_secs_f64(), &video_pts, &need);
                 dv.store(sync::header_units(v), Ordering::Relaxed);
                 da.store(sync::header_units(a), Ordering::Relaxed);
@@ -542,6 +587,7 @@ pub fn run(
     for t in clocks {
         let _ = t.join();
     }
+    speakers.stop_all();
     // Stop on all: every member still playing is told.
     for p in playing.lock().unwrap().iter().filter(|p| p.present) {
         let _ = p.ctl.write_line(&json!({"t": "stop"}));

@@ -1247,11 +1247,33 @@ fn session_options(tv: &Tv, window: Option<isize>) -> Options {
     }
 }
 
-/// Play on Several TVs: the window asks which TVs and how, then one session plays to all of them in step.
+/// The AirPlay devices that play sound, one per TV without Luch (not those at a Luch receiver's address in `luch`):
+/// speakers of a group.
+fn airplay_speakers(luch: &[std::net::IpAddr]) -> Vec<crate::tvs::Device> {
+    crate::tvs::rows(luch, &others_now())
+        .1
+        .into_iter()
+        .filter_map(|row| {
+            row.into_iter().find(|d| {
+                d.kind == crate::tvs::Kind::AirPlay
+                    && crate::tvs::Entry::from(d).can.contains(&"audio")
+            })
+        })
+        .collect()
+}
+
+/// Play on Several TVs: the window asks which TVs and how, then one session plays to all of them in step. AirPlay
+/// speakers and TVs are listed after the Luch receivers and play the sound.
 fn start_group(list: Vec<Tv>) {
     std::thread::spawn(move || {
         let w = words();
-        let names: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
+        let luch: Vec<std::net::IpAddr> = list
+            .iter()
+            .map(|t| std::net::IpAddr::V4(*t.to.ip()))
+            .collect();
+        let airplay = airplay_speakers(&luch);
+        let mut names: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
+        names.extend(airplay.iter().map(|d| format!("{} (AirPlay)", d.name)));
         let here_before = shared().lock().unwrap().group_here;
         let Some((preset, ticked, picture, here)) =
             super::group_dialog::ask(&w.group, &names, here_before)
@@ -1262,9 +1284,38 @@ fn start_group(list: Vec<Tv>) {
             shared().lock().unwrap().group_here = here;
             save_settings();
         }
-        let keys: Vec<String> = ticked.iter().map(|i| i.to_string()).collect();
-        let picture = picture.map(|p| p.to_string());
-        let plan = match crate::sync::plan(preset, &keys, picture.as_deref(), here) {
+        let keys: Vec<String> = ticked
+            .iter()
+            .filter(|i| **i < list.len())
+            .map(|i| i.to_string())
+            .collect();
+        let speakers: Vec<crate::tvs::Device> = ticked
+            .iter()
+            .filter_map(|i| {
+                i.checked_sub(list.len())
+                    .and_then(|k| airplay.get(k))
+                    .cloned()
+            })
+            .collect();
+        let picture = picture.filter(|p| *p < list.len()).map(|p| p.to_string());
+        let plan = if keys.is_empty() && speakers.len() >= if here { 1 } else { 2 } {
+            // AirPlay speakers alone: the sound.
+            Ok(crate::sync::Plan {
+                members: Vec::new(),
+                mode: crate::sync::Mode::Watching,
+                sound_only: true,
+            })
+        } else if keys.is_empty() {
+            Err(String::new())
+        } else {
+            crate::sync::plan(
+                preset,
+                &keys,
+                picture.as_deref(),
+                here || !speakers.is_empty(),
+            )
+        };
+        let plan = match plan {
             Ok(p) => p,
             Err(_) => {
                 note(w.group.title, w.tick_two, true);
@@ -1287,14 +1338,23 @@ fn start_group(list: Vec<Tv>) {
                 })
             })
             .collect();
-        let Some(lead) = members.first().map(|m| m.target.clone()) else {
-            return;
+        let lead = match (members.first(), speakers.first()) {
+            (Some(m), _) => m.target.clone(),
+            // Speakers alone: no receiver leads (the options' address is unused by a group).
+            (None, Some(d)) => crate::control::Target {
+                to: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+                tls_port: 0,
+                id: d.id.clone(),
+                name: d.name.clone(),
+            },
+            (None, None) => return,
         };
         stop_session();
         let signals = Arc::new(Signals::default());
         let name = members
             .iter()
             .map(|m| m.target.name.as_str())
+            .chain(speakers.iter().map(|d| d.name.as_str()))
             .collect::<Vec<_>>()
             .join(" + ");
         shared().lock().unwrap().session = Some(Session {
@@ -1319,6 +1379,7 @@ fn start_group(list: Vec<Tv>) {
         );
         let r = super::group::run(
             &members,
+            &speakers,
             plan.mode,
             plan.sound_only,
             here,
@@ -2021,7 +2082,13 @@ fn show_menu() {
         }
         add(menu, ID_SEARCH, w.search, false, true);
         add(menu, ID_ADD, w.add_tv, false, true);
-        add(menu, ID_GROUP, w.several, false, list.len() >= 2);
+        // Two TVs, or a TV and an AirPlay speaker, or two of those.
+        let luch: Vec<std::net::IpAddr> = list
+            .iter()
+            .map(|t| std::net::IpAddr::V4(*t.to.ip()))
+            .collect();
+        let several = list.len() + airplay_speakers(&luch).len() >= 2;
+        add(menu, ID_GROUP, w.several, false, several);
         separator(menu);
         let (output, codec) = {
             let s = shared().lock().unwrap();
