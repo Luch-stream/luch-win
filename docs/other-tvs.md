@@ -36,11 +36,19 @@ by WinHTTP. Every state comes back as Luch's `media_state`.
   RenderingControl for the volume.
 - **AirPlay**: by the play queue (AirPlay "video v2") or `/play` on older devices, through the pairing made when its
   screen or sound was first played here (one that wants its code is told to be paired that way first); a photo by
-  `PUT /photo`. The TV's `unhandledURL` requests are fetched for it, from the media's own places only. Albums and
-  photos mirrored as stills (luchd) are not here yet.
+  `PUT /photo`. The TV's `unhandledURL` requests are fetched for it, from the media's own places only. An album, a
+  device without `/photo` and one keyed by FairPlay get the photos mirrored as stills (`tvs/airplay/still.rs`, as
+  luchd's): the photo decoded by WIC, turned upright by its EXIF and fitted, encoded as one IDR by Microsoft's
+  software H.264 encoder (`win/still.rs`), sent twice and kept up between turns.
+- **A PDF** goes as pictures of its pages (Windows.Data.Pdf, 1920 px wide, made as they are about to be shown: the
+  one asked and the next), an album to DLNA and Cast, stills to AirPlay.
+
+The command line's `luch-win playing [TV] pause|play|toggle|seek S|next|prev|stop|state|volume 0..100|louder|quieter|mute|unmute`
+tells a running `luch-win play` what to do from another console: the play answers on 127.0.0.1 under a token kept
+in `playing\` in this user's Luch folder, one file per TV.
 
 Where: the tray (a row's *Show File…*, then *Pause / Play*, *Stop Playing* and its volume while it plays), the
-command line (`luch-win tvs`, `luch-win play TV FILE...|LINK`), and the browser extension (its list has these rows
+command line (`luch-win tvs`, `luch-win play TV FILE...|LINK`, `luch-win playing ...`), and the browser extension (its list has these rows
 too, and their links play there).
 
 ## Google Cast (Cast Streaming)

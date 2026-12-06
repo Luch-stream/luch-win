@@ -104,15 +104,15 @@ vendored from a8a7e338 and has since had luchd's media and group code ported. �
 | Google Cast: sound alone through the mirroring receiver when the TV lacks the audio one (XGIMI) | ✅ | ✅ | luchd 6d5ce98f |
 | AirPlay: play a link (the play queue, `/play`), its state and commands | ✅ | ✅ | over the pairing kept from its screen or sound; `unhandledURL` fetched through `relay::Fetch` (WinHTTP) |
 | AirPlay: a photo (`PUT /photo`) | ✅ | ✅ | one JPEG at a time |
-| AirPlay: photos mirrored as stills (a device without `/photo`, an album) | ✅ | — | needs a JPEG decoded and one H.264 IDR encoded from it (luchd: GStreamer and FFmpeg); here it would be WIC and Media Foundation's encoder: not done yet |
+| AirPlay: photos mirrored as stills (a device without `/photo`, an album, one keyed by FairPlay) | ✅ | ✅ | the photo decoded by WIC, turned upright by its EXIF, fitted, and encoded as one IDR by Microsoft's software H.264 encoder (luchd: GStreamer and FFmpeg); I_PCM when that fails or with `LUCH_STILLS=pcm` |
 | AirPlay: the old way keyed by FairPlay (Apple TV 3, projectors' receivers such as XGIMI's) | ✅ | ✅ | luchd's fairplay.rs (pure Rust, from doubletake, LGPL-3.0-or-later), with its fake receiver and tests (luchd af200b7d) |
 | AirPlay: a TV that ends the picture at once woken through its Cast way and shown it again | ✅ | ✅ | luchd 86f854e9, 7297da89 |
 | AirPlay: the TV's timing requests answered during the setup (LG) | ✅ | ✅ | luchd d5c9a427, 93cfc1c5 |
 | AirPlay: RAOP `Transport` with a port range; an `_airplay._tcp` announcement without `deviceid`; a TV heard by RAOP alone keeps its screen | ✅ | ✅ | luchd cde8df1f, cdb3e5f3, 3e72fbc9 |
 | AirPlay speakers in step with a group (PROTOCOL.md 4k) | ✅ | ✅ | `tvs/airplay/group.rs`: the group's sound before its encoder, each block at pts + D and its own offset; D at least 300 ms. The tray's Play on Several TVs and `group --airplay` |
-| A presentation on a TV without Luch (pages as pictures) | ✅ | — | possible (Windows.Data.Pdf draws the pages here already), but on AirPlay it needs the stills above; not done yet |
+| A presentation on a TV without Luch (pages as pictures) | ✅ | ✅ | a PDF from the tray's Show File…, `play` or the browser: its pages drawn by Windows.Data.Pdf at 1920 px as they are about to be shown (the one asked and the next), an album to DLNA and Cast, stills to AirPlay |
 | A second screen at the TV's size | ✅ | — | no: needs an indirect display driver (see above) |
 | Miracast over Wi-Fi Direct | ✅ (wpa_supplicant P2P) | ◐ Windows' Connect | no: Windows lets no app be a Wi-Fi Direct Miracast source (docs/other-tvs.md) |
 | The browser extension's links on Cast, AirPlay and DLNA TVs | ✅ (luchctl native host lists every row) | ✅ | the native host lists these rows too and plays their links |
-| Command line: list, play, control and stop on TVs without Luch | ✅ (`luchctl devices`, `cast`, `pause`...) | ◐ | `luch-win tvs` lists them; `luch-win play` plays until it ends or Ctrl-C; no separate pause/seek commands (one process per play) |
+| Command line: list, play, control and stop on TVs without Luch | ✅ (`luchctl devices`, `cast`, `pause`...) | ✅ | `luch-win tvs` lists them; `luch-win play` plays until it ends or Ctrl-C; `luch-win playing [TV] pause|seek S|next|stop|volume N|...` tells a running play from another console (127.0.0.1, a token in a file of this user's) |
 | Tray: files, pause, stop and volume of a TV without Luch | ✅ | ✅ | *Show File…*, then *Pause / Play*, *Stop Playing*, louder, quieter, mute while it plays |
