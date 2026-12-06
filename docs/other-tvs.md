@@ -48,7 +48,8 @@ tells a running `luch-win play` what to do from another console: the play answer
 in `playing\` in this user's Luch folder, one file per TV.
 
 Where: the tray (a row's *Show File…*, then *Pause / Play*, *Stop Playing* and its volume while it plays), the
-command line (`luch-win tvs`, `luch-win play TV FILE...|LINK`, `luch-win playing ...`), and the browser extension (its list has these rows
+command line (`luch-win tvs`, `luch-win play TV FILE...|LINK`, `luch-win playing ...`; a TV that has Luch too is
+listed with `luch` first among its ways and plays by its other ways, as its submenu in the tray has them), and the browser extension (its list has these rows
 too, and their links play there).
 
 ## Google Cast (Cast Streaming)

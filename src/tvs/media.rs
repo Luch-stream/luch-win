@@ -526,8 +526,11 @@ fn loader(
 
 /// The rows of the TVs without Luch among `devices` (those at a Luch receiver's address in `luch` are that
 /// receiver's), each a list of its ways, best first.
+/// The TVs without Luch, then the other ways of those with Luch (the tray has them in their submenus).
 fn rows_of(devices: &[Device], luch: &[IpAddr]) -> Vec<Vec<Device>> {
-    super::rows(luch, devices).1
+    let (with_luch, mut rows) = super::rows(luch, devices);
+    rows.extend(with_luch.into_iter().filter(|r| !r.is_empty()));
+    rows
 }
 
 /// The row `tv` names (its name, any of its ways' ids, or its address; names without regard to case) and the device
@@ -588,7 +591,12 @@ pub fn listing(devices: &[Device], luch: &[IpAddr]) -> Vec<String> {
             let g = super::Group {
                 ways: row.iter().map(super::Entry::from).collect(),
             };
-            let ways: Vec<&str> = row.iter().map(|d| d.kind.as_str()).collect();
+            let ways: Vec<&str> = luch
+                .contains(&row[0].address)
+                .then_some("luch")
+                .into_iter()
+                .chain(row.iter().map(|d| d.kind.as_str()))
+                .collect();
             format!(
                 "{}\t{}\t{}\t{}\t{}",
                 row[0].name,
@@ -903,6 +911,31 @@ mod tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(
             lines[0].starts_with("Den\t192.0.2.5\tcast:2\tcast, dlna"),
+            "{lines:?}"
+        );
+    }
+
+    /// A TV that has Luch too keeps its other ways for the command line, as its submenu in the tray has them: it is
+    /// listed with Luch first among its ways, and `play` reaches it by its name, id or address.
+    #[test]
+    fn a_tv_with_luch_is_played_on_by_its_other_ways_when_named() {
+        use crate::tvs::Kind;
+        let all = [
+            device(Kind::Dlna, "dlna:1", "Den", "192.0.2.5"),
+            device(Kind::Cast, "cast:2", "Den", "192.0.2.5"),
+            device(Kind::Dlna, "dlna:4", "Office", "192.0.2.7"),
+        ];
+        let luch = ["192.0.2.5".parse().unwrap()];
+        let (row, d) = pick(&all, &luch, "192.0.2.5", Some(Kind::Dlna)).unwrap();
+        assert_eq!((row.as_str(), d.id.as_str()), ("cast:2", "dlna:1"));
+        assert_eq!(pick(&all, &luch, "Den", None).unwrap().1.id, "cast:2");
+        assert_eq!(pick(&all, &luch, "Office", None).unwrap().1.id, "dlna:4");
+        let lines = listing(&all, &luch);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Den\t192.0.2.5\tcast:2\tluch, cast, dlna")),
             "{lines:?}"
         );
     }

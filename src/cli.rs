@@ -32,7 +32,8 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
        luch-win tvs             the TVs without Luch on this network (Google Cast, AirPlay, DLNA, Miracast)
        luch-win play TV FILE...|LINK [--interval S] [--way cast|dlna|airplay]   a video, a sound, photos or a
-                                link played by a TV without Luch itself (its name, id or address), until it ends
+                                link played by a TV without Luch itself (its name, id or address), until it ends;
+                                a TV with Luch too by its other ways
        luch-win playing [TV] pause|play|toggle|seek S|next|prev|stop|state|volume 0..100|louder|quieter|mute|unmute
                                 tell a running play what to do (its TV when several play)
        luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
