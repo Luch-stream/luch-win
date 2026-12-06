@@ -95,11 +95,11 @@ const H264_CONSTRAINED_BASELINE: u32 = 256;
 const H264_BASELINE: u32 = 66;
 
 /// MF_MT_FRAME_SIZE and MF_MT_FRAME_RATE pack two u32 into one u64, high first.
-fn pack(hi: u32, lo: u32) -> u64 {
+pub(super) fn pack(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-fn set(codec: &ICodecAPI, api: &GUID, v: VARIANT) -> windows::core::Result<()> {
+pub(super) fn set(codec: &ICodecAPI, api: &GUID, v: VARIANT) -> windows::core::Result<()> {
     // SAFETY: valid GUID and VARIANT for the call.
     unsafe { codec.SetValue(api, &v) }
 }
@@ -190,7 +190,7 @@ fn hardware_mfts(
 /// Microsoft's software H.264 encoder (CLSID_MSH264EncoderMFT), registered with every Windows that has Media
 /// Foundation: the last resort when no graphics driver encodes. Low-latency mode, CBR and no B-frames are set on it
 /// as on the hardware ones (`open`'s knobs).
-fn software_h264() -> windows::core::Result<IMFActivate> {
+pub(super) fn software_h264() -> windows::core::Result<IMFActivate> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
@@ -585,7 +585,10 @@ enum Took {
 }
 
 /// How large an output sample to make for this MFT, or None when it makes its own (mft.rs).
-fn sample_bytes(mft: &IMFTransform, size: (u32, u32)) -> windows::core::Result<Option<u32>> {
+pub(super) fn sample_bytes(
+    mft: &IMFTransform,
+    size: (u32, u32),
+) -> windows::core::Result<Option<u32>> {
     // SAFETY: plain call on a valid MFT.
     let info = unsafe { mft.GetOutputStreamInfo(0) }?;
     Ok(crate::mft::sample_bytes(info.dwFlags, info.cbSize, size))

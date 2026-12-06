@@ -136,6 +136,8 @@ pub fn uninstall() -> Result<(), String> {
 /// The host, until the browser lets go: stdin and stdout are the browser's pipes. A link passed on through this PC is
 /// fetched with WinHTTP (http.rs): the system's proxy and certificates, as the browser has them.
 pub fn host() -> Result<(), String> {
+    // TVs without Luch: what their ways need of Windows (the stills' decoder and encoder among them).
+    super::tvs::init();
     let me = (super::sender_id(), super::host_name());
     let find = || {
         super::sys::find_receivers(false)

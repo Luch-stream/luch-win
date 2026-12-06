@@ -17,6 +17,7 @@ use crate::tvs::show::{Au, Encode, OnAu, OnPcm, Source};
 pub fn init() {
     super::aac::register();
     crate::tvs::set_wireless(sys::is_wifi);
+    super::still::init();
 }
 
 pub struct WinSource {
@@ -296,6 +297,7 @@ unsafe extern "system" fn on_ctrl_c(_: u32) -> windows::core::BOOL {
 /// `luch-win play TV ITEM...`: the TV plays it itself, its states said here, until it ends there or Ctrl-C stops it.
 pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    init();
     let (devices, luch) = found();
     let way = p.way.as_deref().and_then(crate::tvs::Kind::parse);
     let (row, d) = crate::tvs::media::pick(&devices, &luch, &p.tv, way)?;

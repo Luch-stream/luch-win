@@ -26,6 +26,7 @@ pub mod receive;
 pub mod shell;
 pub mod sound;
 pub mod speakers;
+pub mod still;
 pub mod sys;
 pub mod tray;
 pub mod tvs;
