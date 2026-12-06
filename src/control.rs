@@ -391,15 +391,27 @@ fn tcp(to: SocketAddrV4, local: Option<Ipv4Addr>) -> io::Result<TcpStream> {
     if let Some(ip) = local_for(*to.ip(), local) {
         s.bind(&SocketAddrV4::new(ip, 0).into())?;
     }
-    s.connect_timeout(&to.into(), ANSWER).map_err(|e| {
-        if e.kind() == io::ErrorKind::ConnectionRefused {
-            io::Error::new(e.kind(), format!("{} ({e})", pair::NOT_ANSWERING))
-        } else {
-            e
-        }
-    })?;
+    s.connect_timeout(&to.into(), ANSWER)
+        .map_err(not_answering)?;
     s.set_tcp_nodelay(true)?;
     Ok(s.into())
+}
+
+/// A connection the TV did not take, worded as the TV not answering (pair::NOT_ANSWERING), the system's text kept:
+/// refused (nothing listens on its port), timed out or no way to it (it is off, or gone from the network).
+fn not_answering(e: io::Error) -> io::Error {
+    use io::ErrorKind::*;
+    let kind = matches!(
+        e.kind(),
+        ConnectionRefused | TimedOut | HostUnreachable | NetworkUnreachable
+    );
+    // Windows' WSAETIMEDOUT, WSAEHOSTUNREACH, WSAENETUNREACH and WSAECONNREFUSED, whatever kind they map to.
+    let code = matches!(e.raw_os_error(), Some(10060 | 10065 | 10051 | 10061));
+    if kind || code {
+        io::Error::new(e.kind(), format!("{} ({e})", pair::NOT_ANSWERING))
+    } else {
+        e
+    }
 }
 
 struct Pairing<'a> {
@@ -845,6 +857,42 @@ mod tests {
         let said = format!("control channel: {e}");
         assert!(said.contains("does not answer"), "{said}");
         assert!(crate::pair::persons_answer(&said), "{said}");
+    }
+
+    /// LUCH-?: a TV that is off or gone answers nothing: the connection times out, or the network says the host or
+    /// the network cannot be reached. Worded as the TV not answering, and no error report; Windows says these in the
+    /// PC's language, so its codes count too (WSAETIMEDOUT, WSAEHOSTUNREACH, WSAENETUNREACH).
+    #[test]
+    fn a_connection_that_times_out_or_finds_no_way_is_the_tv_not_answering() {
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::ConnectionRefused,
+        ] {
+            let said = format!("control channel: {}", not_answering(io::Error::from(kind)));
+            assert!(said.contains(pair::NOT_ANSWERING), "{kind:?}: {said}");
+            assert!(crate::pair::persons_answer(&said), "{said}");
+        }
+        for code in [10060, 10065, 10051, 10061] {
+            let e = not_answering(io::Error::from_raw_os_error(code));
+            assert!(e.to_string().contains(pair::NOT_ANSWERING), "{code}: {e}");
+            // Worded elsewhere (another connection than control.rs's): known by its code.
+            let raw = format!("cast: {}", io::Error::from_raw_os_error(code));
+            if cfg!(windows) {
+                assert!(crate::pair::persons_answer(&raw), "{raw}");
+            }
+            assert!(
+                crate::pair::persons_answer(&format!("x: Ошибка (os error {code})")),
+                "{code}"
+            );
+        }
+        // Anything else is left as it is, and reported.
+        let e = not_answering(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!e.to_string().contains(pair::NOT_ANSWERING));
+        assert!(!crate::pair::persons_answer(&format!(
+            "control channel: {e}"
+        )));
     }
 
     /// A receiver that speaks just enough of the protocol: `on_start` is what it says to `start`.

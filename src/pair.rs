@@ -558,7 +558,7 @@ pub const NOT_ANSWERING: &str = "the TV does not answer: it is off, or Luch is n
 /// here, a window closed before its show started (as one closed during it ends the show quietly), a TV that does
 /// not answer. Those are told to the person and are not errors of the program: never sent as error reports.
 pub fn persons_answer(message: &str) -> bool {
-    const ANSWERS: [&str; 18] = [
+    const ANSWERS: [&str; 21] = [
         " refused the connection",
         " was refused too often from here",
         " is already asking about another device",
@@ -575,9 +575,12 @@ pub fn persons_answer(message: &str) -> bool {
         crate::tvs::airplay::AIRPLAY1_WORDS,
         "no window ",
         NOT_ANSWERING,
-        // A refused connection not worded by control.rs: Windows says it in the PC's language (WSAECONNREFUSED's
-        // code then), Linux and macOS in English.
+        // A connection the TV did not take, not worded by control.rs: Windows says it in the PC's language (by its
+        // code then: WSAECONNREFUSED, WSAETIMEDOUT, WSAEHOSTUNREACH, WSAENETUNREACH), Linux and macOS in English.
         "(os error 10061)",
+        "(os error 10060)",
+        "(os error 10065)",
+        "(os error 10051)",
         "Connection refused",
     ];
     ANSWERS.iter().any(|a| message.contains(a))
