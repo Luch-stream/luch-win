@@ -524,9 +524,16 @@ async fn airplay_play(
                 r => r.map_err(said),
             }
         }
-        None => play::play(&t, &d.id, link().await?, m, &http, None)
-            .await
-            .map_err(said),
+        None => {
+            // The old way (FairPlay) has its videos by AirPlay 1's `/play` on its `_airplay._tcp` port, unpaired.
+            let link = match info.ap2.as_ref().filter(|_| info.old_way()) {
+                Some(a) => airplay::session::web_link(&t, a.port).await.map_err(said)?,
+                None => link().await?,
+            };
+            play::play(&t, &d.id, link, m, &http, None)
+                .await
+                .map_err(said)
+        }
     }
 }
 
@@ -1247,7 +1254,8 @@ mod tests {
                 .filter(|r| r.starts_with("RECORD"))
                 .count()
         };
-        for _ in 0..1500 {
+        // Two wakes (a launch and 2 s each) and a session the fake ends at its first feedback: some seconds.
+        for _ in 0..3000 {
             if records() >= 2 && !f.log.lock().unwrap().frames.is_empty() {
                 break;
             }
@@ -1265,6 +1273,108 @@ mod tests {
         assert_eq!(launches, 2, "woken before, and when it ended the picture");
         assert_ne!(p.state("airplay:row").unwrap()["state"], "stopped");
         p.stop("airplay:row").unwrap().unwrap();
+    }
+
+    /// An XGIMI's AirPlay (the old way, keyed by FairPlay) plays a video by AirPlay 1's `/play` on its `_airplay._tcp`
+    /// port, with no pairing; its `/playback-info` says nothing (`readyToPlay` 0 throughout, 2026-12-06), so what it
+    /// plays is told from what it was asked, and it plays until stopped.
+    #[test]
+    fn an_old_way_airplay_tv_plays_a_video_by_play_on_its_airplay_port() {
+        use crate::tvs::airplay::{self, fake};
+        let rt = fakes();
+        let f = rt.block_on(fake::Fake::start(fake::Config {
+            tv: true,
+            old_way: true,
+            raw_pairing: true,
+            lose: None,
+            ..Default::default()
+        }));
+        // Its RAOP port elsewhere (nothing answers there): the video must not go that way.
+        let raop = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ft: u64 = 0x1E_527F_FFF7 | 1 << 27;
+        let announce = |port: u16| airplay::Announce {
+            port,
+            features: ft,
+            flags: 0x44,
+            password: false,
+            et: vec![0, 3, 5],
+            home_only: false,
+        };
+        let d = crate::tvs::Device {
+            id: "airplay:040ccddf422c".into(),
+            kind: crate::tvs::Kind::AirPlay,
+            name: "Projector".into(),
+            model: "AppleTV3,2".into(),
+            address: f.addr.ip(),
+            port: raop.local_addr().unwrap().port(),
+            local: Some(f.addr.ip()),
+            control: crate::tvs::Control::AirPlay(airplay::Info {
+                ap2: Some(announce(f.addr.port())),
+                raop: Some(announce(raop.local_addr().unwrap().port())),
+            }),
+        };
+        let g = crate::tvs::Group {
+            ways: vec![crate::tvs::Entry::from(&d)],
+        };
+        assert!(g.ways[0].can.contains(&"media"), "{:?}", g.ways[0].can);
+        let dir = std::env::temp_dir().join(format!("luch-media-ap-{}", crate::cast::token()));
+        let p = Player::new()
+            .unwrap()
+            .with_airplay(dir, "sender-1".into(), "This PC".into());
+        let film = temp("Film.mp4", b"\x00\x00\x00\x18ftypmp42 and the rest");
+        let (tell, states) = heard();
+        let kind = p
+            .start("airplay:row", &d, What::Files(vec![film]), None, tell)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kind, "media");
+        until(&states, |v| v["state"] == "playing");
+        {
+            let l = f.log.lock().unwrap();
+            assert!(
+                l.requests.iter().any(|r| r == "POST /play"),
+                "{:?}",
+                l.requests
+            );
+            assert!(
+                !l.requests
+                    .iter()
+                    .any(|r| r.contains("pair") || r.contains("fp-setup")),
+                "{:?}",
+                l.requests
+            );
+            assert!(
+                l.played.as_deref().unwrap_or("").ends_with("/Film.mp4"),
+                "{:?}",
+                l.played
+            );
+        }
+        p.cmd("airplay:row", json!({"do": "pause"}))
+            .unwrap()
+            .unwrap();
+        until(&states, |v| v["state"] == "paused");
+        p.cmd("airplay:row", json!({"do": "seek", "pos": 20.0}))
+            .unwrap()
+            .unwrap();
+        until(&states, |v| {
+            v["pos"].as_f64().is_some_and(|x| (19.5..21.0).contains(&x))
+        });
+        p.cmd("airplay:row", json!({"do": "play"}))
+            .unwrap()
+            .unwrap();
+        until(&states, |v| v["state"] == "playing");
+        // Its silence is not taken for an end.
+        std::thread::sleep(Duration::from_secs(7));
+        assert_eq!(p.state("airplay:row").unwrap()["state"], "playing");
+        p.stop("airplay:row").unwrap().unwrap();
+        until(&states, |v| v["state"] == "stopped");
+        let l = f.log.lock().unwrap();
+        for r in [
+            "POST /rate?value=0.000000",
+            "POST /scrub?position=20.000000",
+            "POST /stop",
+        ] {
+            assert!(l.requests.iter().any(|x| x == r), "{r}: {:?}", l.requests);
+        }
     }
 
     /// A PDF to a TV without Luch: its pages as pictures (`with_pages`, Windows.Data.Pdf on Windows), made as they

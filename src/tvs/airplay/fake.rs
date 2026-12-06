@@ -125,6 +125,8 @@ pub struct Log {
     pub volumes: Vec<String>,
     pub event_answered: bool,
     pub teardown: bool,
+    /// The old way's AirPlay 1 video: the link `POST /play` named.
+    pub played: Option<String>,
     pub bad_packets: u32,
     /// The picture's SETUP, and what came on its connection: codec packets (header, payload), frames opened
     /// (header, access unit), heartbeats, headers that were wrong and frames that did not open.
@@ -307,6 +309,29 @@ impl Conn {
         let ok = |body: Vec<u8>| (200, Vec::new(), body, None);
         let peer = s.peer_addr().unwrap();
         match (method, target) {
+            // XGIMI's AirPlay 1 video (APS, 2026-12-06): `/play` with a binary plist, plays; `/playback-info` says
+            // only `readyToPlay` 0 throughout, as an XML plist.
+            ("POST", "/play") if self.cfg.old_way => {
+                let p = plist::decode(&m.body).ok();
+                self.log.lock().unwrap().played = p
+                    .as_ref()
+                    .and_then(|p| p.get("Content-Location"))
+                    .and_then(Plist::as_str)
+                    .map(String::from);
+                ok(Vec::new())
+            }
+            ("GET", "/playback-info") if self.cfg.old_way => {
+                ok(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<plist version=\"1.0\">\n<dict>\n<key>readyToPlay</key>\n<integer>0</integer>\n<key>uuid</key>\n\
+<string>(null)</string>\n</dict>\n</plist>\n"
+                    .to_vec())
+            }
+            ("POST", t)
+                if self.cfg.old_way
+                    && (t.starts_with("/rate") || t.starts_with("/scrub") || t == "/stop") =>
+            {
+                ok(Vec::new())
+            }
             ("GET", "/info") => {
                 let mut flags = 0u64;
                 match &self.cfg.pairing {

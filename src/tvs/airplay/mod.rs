@@ -162,6 +162,9 @@ impl Info {
         }
         if ap2 && (bit(f, F_VIDEO_V2) || bit(f, F_VIDEO_V1)) {
             can.extend(["media", "photo"]);
+        } else if self.old_way() && self.ap2.is_some() && bit(f, F_VIDEO_V1) {
+            // AirPlay 1's `/play` on its `_airplay._tcp` port (play.rs), unpaired.
+            can.push("media");
         }
         if self.way().is_some() {
             can.extend(["audio", "volume"]);
@@ -676,13 +679,13 @@ mod discovery_tests {
             };
             assert!(info.ap2.is_some() && info.raop.is_some());
             // Its screen and sound go the old way (FairPlay) to the RTSP of its `_raop._tcp` port (7000 is AirPlay
-            // 1's web server); its photos are mirrored as stills, links are not taken.
+            // 1's web server); its photos are mirrored as stills, links go to 7000's `/play`.
             assert_eq!(
                 info.way().map(|w| (w.0, w.1)),
                 Some((Proto::FairPlay, 7001))
             );
             assert_eq!(d.port, 7001);
-            assert_eq!(info.can(), ["mirror", "photo", "audio", "volume"]);
+            assert_eq!(info.can(), ["mirror", "photo", "media", "audio", "volume"]);
             assert_eq!(info.no_screen(), None);
             assert!(Entry::from(d).screen, "a projector, not a speaker");
         }

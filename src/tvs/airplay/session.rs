@@ -435,6 +435,20 @@ impl Link {
     }
 }
 
+/// A plain connection to an old way's `_airplay._tcp` `port` (AirPlay 1's web server: `/play`, `/photo`), unpaired:
+/// XGIMI's takes its videos there, not on its RAOP port.
+pub async fn web_link(t: &Target, port: u16) -> Result<Link, Fail> {
+    let mut web = t.clone();
+    web.addr.set_port(port);
+    Ok(Link {
+        rtsp: connect(&web).await?,
+        secret: Vec::new(),
+        info: Plist::Dict(Vec::new()),
+        how: "plain",
+        fair: None,
+    })
+}
+
 /// Connects to an AirPlay 2 device and pairs as it asks: a kept pairing (pair-verify), else transient pairing, else
 /// it asks for its code or its password (`Fail::Code`, `Fail::Password`).
 pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
