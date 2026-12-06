@@ -1,6 +1,7 @@
-# TVs without Luch: Google Cast, AirPlay, Miracast
+# TVs without Luch: Google Cast, AirPlay, DLNA, Miracast
 
-The tray lists TVs that do not run Luch next to the Luch ones, and shows this PC's screen and sound on them. The
+The tray lists TVs that do not run Luch next to the Luch ones, shows this PC's screen and sound on them, and has
+them play files, photos and links themselves. The
 code is luchd's (luch-linux `luchd/src/tv/` and `luchd/src/airplay/`), vendored into `src/tvs/` from luch-linux
 commit `a8a7e3388582da635ff8802cd2d745faf4c37ef1` and kept as close to it as Windows allows, so a fix there can be
 carried here. luch-linux `docs/other-tvs.md`, `airplay.md`, `miracast.md` and `wifi-direct.md` describe the
@@ -15,10 +16,32 @@ asked is used, and *Other ways…* lets the person pick another:
 |---|---|
 | Show the screen | Luch, Google Cast, Miracast, AirPlay |
 | This PC's sound alone | Luch, Google Cast, AirPlay |
+| A file, photos or a link | Luch, Google Cast, AirPlay, DLNA |
 
 Rows come in the same order: Luch receivers first, then TVs whose best way is Cast, then Miracast, then AirPlay,
 then speakers (AirPlay devices with no screen). A way found at a Luch receiver's address is one of that row's
-*Other ways…*. DLNA is not here: it plays files, and this program has its own way to show files on Luch.
+*Other ways…*. A DLNA renderer has no screen to mirror: its row plays files, photos and links only.
+
+## Files, photos and links (`src/tvs/media.rs`)
+
+The TV fetches the file itself, as luchd has it do: this PC serves it (cast.rs `FileServer`, to that TV's address
+only, with DLNA's `contentFeatures.dlna.org` and `transferMode.dlna.org`, CORS for a Chromecast's page, SubRip
+served as WebVTT). A link that needs the page's headers (cookies, a referrer) goes through the relay here, fetched
+by WinHTTP. Every state comes back as Luch's `media_state`.
+
+- **Google Cast**: the Default Media Receiver (`CC1AD845`): LOAD, PLAY, PAUSE, SEEK, rate, subtitles; photos one
+  LOAD each, an album turned by this PC, a slideshow by a timer.
+- **DLNA**: found with SSDP (`urn:schemas-upnp-org:device:MediaRenderer:1`) sent out of every LAN address; its
+  description read; AVTransport (`SetAVTransportURI` with DIDL-Lite, Play, Pause, Seek, Stop, state polled) and
+  RenderingControl for the volume.
+- **AirPlay**: by the play queue (AirPlay "video v2") or `/play` on older devices, through the pairing made when its
+  screen or sound was first played here (one that wants its code is told to be paired that way first); a photo by
+  `PUT /photo`. The TV's `unhandledURL` requests are fetched for it, from the media's own places only. Albums and
+  photos mirrored as stills (luchd) are not here yet.
+
+Where: the tray (a row's *Show File…*, then *Pause / Play*, *Stop Playing* and its volume while it plays), the
+command line (`luch-win tvs`, `luch-win play TV FILE...|LINK`), and the browser extension (its list has these rows
+too, and their links play there).
 
 ## Google Cast (Cast Streaming)
 

@@ -86,31 +86,31 @@ the request go over it), which is a change to the protocol and to luch-android f
 for the channel, which is out of proportion. The `direct` request also works over TLS on the LAN, but a sender that
 has the LAN has no need of it.
 
-## TVs without Luch: what luchd does that this program does not yet
+## TVs without Luch: what luchd does, next to this program
 
 luchd (luch-linux `luchd/src/tv/`, `luchd/src/airplay/`, luch-linux main 16b4dfa2) next to `src/tvs/` here, which was
-vendored from a8a7e338. ✅ here too · ◐ partly · — not here. "Port" says whether Windows can do it and how.
+vendored from a8a7e338 and has since had luchd's media and group code ported. ✅ here too · ◐ partly · — not here.
 
-| Feature | luchd | Windows | Port |
+| Feature | luchd | Windows | Notes |
 |---|---|---|---|
-| Find DLNA renderers (SSDP `MediaRenderer:1`, out of every LAN interface) | ✅ | — | yes: plain UDP, the LAN addresses this program already lists |
-| DLNA: play a link or a file (SetAVTransportURI, Play, state polled, seek, pause, end) | ✅ | — | yes: SOAP over plain HTTP from the LAN address |
-| DLNA: photos, an album, a slideshow | ✅ | — | yes |
-| DLNA: volume (RenderingControl) | ✅ | — | yes |
+| Find DLNA renderers (SSDP `MediaRenderer:1`, out of every LAN interface) | ✅ | ✅ | plain UDP from each LAN address (`tvs/ssdp.rs`) |
+| DLNA: play a link or a file (SetAVTransportURI, Play, state polled, seek, pause, end) | ✅ | ✅ | SOAP over a small HTTP client bound to the LAN address (`tvs/http.rs`) |
+| DLNA: photos, an album, a slideshow | ✅ | ✅ | |
+| DLNA: volume (RenderingControl) | ✅ | ✅ | |
 | DLNA: the screen | — (not built in luchd either: a live MPEG-TS "video" is 2-5 s late) | — | nothing to port |
-| Google Cast: play a link or a file (Default Media Receiver: LOAD, PLAY, PAUSE, SEEK, rate, subtitles) | ✅ | — | yes: the CASTV2 code here already launches apps |
-| Google Cast: photos, an album, a slideshow | ✅ | — | yes |
+| Google Cast: play a link or a file (Default Media Receiver: LOAD, PLAY, PAUSE, SEEK, rate, subtitles) | ✅ | ✅ | |
+| Google Cast: photos, an album, a slideshow | ✅ | ✅ | |
 | Google Cast: the screen and sound (Cast Streaming) | ✅ | ✅ | |
-| Google Cast: sound alone through the mirroring receiver when the TV lacks the audio one (XGIMI) | ✅ | — | yes (luchd 6d5ce98f) |
-| AirPlay: play a link (the play queue, `/play`), its state and commands | ✅ | — | yes: over the pairing this program already makes; the TV's `unhandledURL` fetches through the relay's fetcher (WinHTTP) |
-| AirPlay: a photo (`PUT /photo`) | ✅ | — | yes |
-| AirPlay: photos mirrored as stills (a device without `/photo`, an album) | ✅ | — | needs a JPEG decoded and one H.264 IDR encoded from it (luchd: GStreamer and FFmpeg); here Media Foundation's encoder and WIC: not done yet |
-| AirPlay: the old way keyed by FairPlay (Apple TV 3, projectors' receivers such as XGIMI's) | ✅ | — | the code is pure Rust (luchd's fairplay.rs, from doubletake); this program's docs said FairPlay is not ours to do: left for a decision |
-| AirPlay: RAOP `Transport` with a port range; an `_airplay._tcp` announcement without `deviceid`; a TV heard by RAOP alone keeps its screen | ✅ | — | yes (luchd cde8df1f, cdb3e5f3, 3e72fbc9) |
-| AirPlay speakers in step with a group (PROTOCOL.md 4k) | ✅ | — | yes: the group here already makes one D; each AirPlay member gets the sound with its NTP time |
-| A presentation on a TV without Luch (pages as pictures) | ✅ | — | yes in principle (Windows.Data.Pdf draws the pages here already); after the photos |
+| Google Cast: sound alone through the mirroring receiver when the TV lacks the audio one (XGIMI) | ✅ | ✅ | luchd 6d5ce98f |
+| AirPlay: play a link (the play queue, `/play`), its state and commands | ✅ | ✅ | over the pairing kept from its screen or sound; `unhandledURL` fetched through `relay::Fetch` (WinHTTP) |
+| AirPlay: a photo (`PUT /photo`) | ✅ | ✅ | one JPEG at a time |
+| AirPlay: photos mirrored as stills (a device without `/photo`, an album) | ✅ | — | needs a JPEG decoded and one H.264 IDR encoded from it (luchd: GStreamer and FFmpeg); here it would be WIC and Media Foundation's encoder: not done yet |
+| AirPlay: the old way keyed by FairPlay (Apple TV 3, projectors' receivers such as XGIMI's) | ✅ | — | luchd's fairplay.rs is pure Rust (from doubletake, LGPL); this program's docs said FairPlay is not ours to do: left for a decision. A receiver that answers SETUP with no Transport is now told it wants FairPlay (luchd c23f3cb1) |
+| AirPlay: RAOP `Transport` with a port range; an `_airplay._tcp` announcement without `deviceid`; a TV heard by RAOP alone keeps its screen | ✅ | ✅ | luchd cde8df1f, cdb3e5f3, 3e72fbc9 |
+| AirPlay speakers in step with a group (PROTOCOL.md 4k) | ✅ | ✅ | `tvs/airplay/group.rs`: the group's sound before its encoder, each block at pts + D and its own offset; D at least 300 ms. The tray's Play on Several TVs and `group --airplay` |
+| A presentation on a TV without Luch (pages as pictures) | ✅ | — | possible (Windows.Data.Pdf draws the pages here already), but on AirPlay it needs the stills above; not done yet |
 | A second screen at the TV's size | ✅ | — | no: needs an indirect display driver (see above) |
 | Miracast over Wi-Fi Direct | ✅ (wpa_supplicant P2P) | ◐ Windows' Connect | no: Windows lets no app be a Wi-Fi Direct Miracast source (docs/other-tvs.md) |
-| The browser extension's links on Cast, AirPlay and DLNA TVs | ✅ (luchctl native host lists every row) | — | yes: the native host here lists Luch receivers only |
-| Command line: list, play, control and stop on TVs without Luch | ✅ (`luchctl devices`, `cast`, `pause`...) | — | yes |
-| Tray: volume of a TV without Luch | ✅ (SetVolume on any row) | — | yes |
+| The browser extension's links on Cast, AirPlay and DLNA TVs | ✅ (luchctl native host lists every row) | ✅ | the native host lists these rows too and plays their links |
+| Command line: list, play, control and stop on TVs without Luch | ✅ (`luchctl devices`, `cast`, `pause`...) | ◐ | `luch-win tvs` lists them; `luch-win play` plays until it ends or Ctrl-C; no separate pause/seek commands (one process per play) |
+| Tray: files, pause, stop and volume of a TV without Luch | ✅ | ✅ | *Show File…*, then *Pause / Play*, *Stop Playing*, louder, quieter, mute while it plays |

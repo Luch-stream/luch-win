@@ -1,6 +1,7 @@
-//! TVs without the Luch app, mirrored from this PC: Google Cast (Cast Streaming), AirPlay (screen mirroring by the
-//! HomeKit pairing, and the sound alone to speakers) and Miracast (MS-MICE on the LAN). docs/other-tvs.md says how
-//! each is reached and why it is ranked where it is.
+//! TVs without the Luch app: Google Cast (Cast Streaming, and the Default Media Receiver for files and links),
+//! AirPlay (screen mirroring by the HomeKit pairing, the sound alone to speakers, links and photos by the play queue,
+//! speakers in a group's step), DLNA renderers (files, links, photos, found over SSDP) and Miracast (MS-MICE on the
+//! LAN). docs/other-tvs.md says how each is reached and why it is ranked where it is.
 //!
 //! The protocol code is luchd's (luch-linux `luchd/src/tv/` and `luchd/src/airplay/`, GPL-3.0-or-later like this
 //! program), vendored from luch-linux commit a8a7e3388582da635ff8802cd2d745faf4c37ef1 and kept as close to it as
@@ -8,12 +9,17 @@
 //!
 //! - the picture: encoded access units from this PC's own capture and Media Foundation encoder (`show::Picture`);
 //! - the sound: PCM from WASAPI loopback (`show::Sound`), AAC from Media Foundation's encoder (`show::Aac`);
-//! - finding the TVs: this program's own mDNS question (crate::mdns, `mdns` here) instead of Avahi;
+//! - finding the TVs: this program's own mDNS question (crate::mdns, `mdns` here) instead of Avahi, and SSDP sent
+//!   out of each LAN address (`ssdp`);
+//! - HTTP to a TV (DLNA's SOAP, descriptions): a small client bound to the LAN address (`http`) instead of reqwest;
+//!   a link fetched for a TV goes through `relay::Fetch` (WinHTTP on Windows);
 //! - binding to the TV's network: the LAN address the TV was found from (`Device::local`), as every socket of this
 //!   program to a receiver is bound (tx.rs `open_udp`), instead of SO_BINDTODEVICE.
 //!
-//! Left out from luchd: DLNA, Cast and AirPlay playing links, in-step groups of AirPlay speakers, Wi-Fi Direct (a
-//! Miracast TV that is not on the LAN goes through Windows' own Connect, see docs/other-tvs.md).
+//! Since ported from luch-linux main 16b4dfa2: DLNA, Cast and AirPlay playing files and links (`media`), AirPlay
+//! speakers in a group (`airplay::group`). Left out from luchd: AirPlay photos mirrored as stills and albums,
+//! FairPlay's old way, presentations as pictures, Wi-Fi Direct (a Miracast TV that is not on the LAN goes through
+//! Windows' own Connect, see docs/other-tvs.md); docs/parity.md says why.
 
 pub mod airplay;
 pub mod album;
