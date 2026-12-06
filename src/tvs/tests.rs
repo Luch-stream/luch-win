@@ -835,6 +835,20 @@ mod cast_mirroring {
         assert_eq!(m.lock().unwrap().from.unwrap().ip(), six);
     }
 
+    /// Some Google TVs (an XGIMI's mediashell) lack the audio mirroring app: sound only goes through the video
+    /// mirroring one.
+    #[tokio::test]
+    async fn sound_only_without_the_audio_app_goes_through_the_mirroring_one() {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().lacks = vec![AUDIO_APP];
+        let s = cast_stream::start(&cast_txt(fake.port), want(vec![], true))
+            .await
+            .unwrap();
+        assert_eq!(s.codec, None);
+        assert!(s.media.video.is_none() && s.media.audio.is_some());
+        assert_eq!(fake.tv.lock().unwrap().app_id, MIRRORING_APP);
+    }
+
     /// Sound only launches the audio mirroring app and offers Opus alone; a TV that takes nothing offered says no,
     /// and its app is closed again.
     #[tokio::test]

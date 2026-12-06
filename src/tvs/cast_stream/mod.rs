@@ -175,13 +175,26 @@ fn fit(w: u32, h: u32, max: Option<(u32, u32)>) -> (u32, u32) {
 /// Launches the mirroring receiver on `d`, offers `want` and opens the streams the TV takes.
 pub async fn start(d: &Device, want: Want) -> Result<Started, String> {
     let sound_only = want.codecs.is_empty();
-    let app = if sound_only { AUDIO_APP } else { MIRRORING_APP };
+    let mut app = if sound_only { AUDIO_APP } else { MIRRORING_APP };
+    let web = || json!({"supportedAppTypes": ["WEB"]});
+    let launched = match castv2::launch(d, app, web()).await {
+        // Some Google TVs (an XGIMI's mediashell) lack the audio receiver: the mirroring one takes sound alone too.
+        Err(e) if app == AUDIO_APP && e.contains("NOT_FOUND") => {
+            eprintln!(
+                "[luch-win] {}: no Cast audio receiver ({e}); sound through the mirroring one",
+                d.name
+            );
+            app = MIRRORING_APP;
+            castv2::launch(d, app, web()).await
+        }
+        r => r,
+    };
     let Launched {
         mut ch,
         app_session,
         transport,
         volume,
-    } = castv2::launch(d, app, json!({"supportedAppTypes": ["WEB"]})).await?;
+    } = launched?;
     match negotiate(&mut ch, &transport, d, &want).await {
         Ok((media, chosen, events)) => {
             let (cmd, cmd_rx) = mpsc::channel(16);
