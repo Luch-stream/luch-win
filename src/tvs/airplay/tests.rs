@@ -1,6 +1,7 @@
 //! A whole session against the fake receiver: pairing each way a device asks for it, the sound that arrives, the
 //! syncs, the clock, a lost packet sent again, the volume, the end.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
@@ -804,4 +805,247 @@ async fn a_speaker_that_asks_the_time_during_the_setup_gets_it() {
     if let Err(e) = Session::start(&target(f.addr, Proto::AirPlay2), &Auth::None, &o).await {
         panic!("{e}");
     }
+}
+
+// ---------- videos and photos by link (play.rs) ----------
+
+/// Our file server, for the fake TV on this computer.
+fn files() -> crate::cast::FileServer {
+    let lo = std::net::Ipv4Addr::LOCALHOST;
+    crate::cast::FileServer::start(lo, lo).unwrap()
+}
+
+#[tokio::test]
+async fn a_link_plays_through_the_play_queue_and_its_state_comes_back() {
+    use crate::tvs as tv;
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let srv = files();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("film.mp4");
+    std::fs::write(&file, b"\x00\x00\x00\x18ftypmp42 and the rest").unwrap();
+    let url = srv.share(&file, "video/mp4");
+    let m = tv::Media {
+        url: url.clone(),
+        mime: "video/mp4".into(),
+        start: 0.0,
+        ours: true,
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let http: super::play::Http = Arc::new(crate::relay::PlainHttp);
+    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut seen = Vec::new();
+    let playing = wait_for(&mut states, "playing", &mut seen).await;
+    assert_eq!(playing["dur"], 10.0, "{seen:?}");
+    // Pause, seek and play as media commands; the TV's answers to playbackInfo give the position.
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "pause"})))
+        .await
+        .unwrap();
+    wait_for(&mut states, "paused", &mut seen).await;
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "seek", "pos": 4.0})))
+        .await
+        .unwrap();
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "play"})))
+        .await
+        .unwrap();
+    let again = wait_for(&mut states, "playing", &mut seen).await;
+    assert!(again["pos"].as_f64().unwrap() >= 1.0, "{again}");
+    s.ask(tv::Ask::Stop).await.unwrap();
+    let end = wait_for(&mut states, "stopped", &mut seen).await;
+    assert_eq!(end["reason"], "sender");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let l = f.log.lock().unwrap();
+    let kinds: Vec<&str> = l
+        .commands
+        .iter()
+        .filter_map(|c| c.get("type").and_then(|t| t.as_str()))
+        .collect();
+    assert_eq!(
+        kinds[..3],
+        ["insertPlayQueueItem", "setProperty", "setRate"],
+        "{kinds:?}"
+    );
+    for k in ["seek", "stop", "playbackInfo"] {
+        assert!(kinds.contains(&k), "no {k}: {kinds:?}");
+    }
+    let item = l.commands[0].get("item").unwrap();
+    assert_eq!(item.get("mediaType").and_then(|v| v.as_str()), Some("file"));
+    // The TV fetched our file itself, with a range, as a real one probes it.
+    assert_eq!(l.fetched, vec![(206, b"\x00\x00".to_vec())]);
+    assert!(l
+        .requests
+        .iter()
+        .any(|r| r == "TEARDOWN *" || r.starts_with("TEARDOWN")));
+}
+
+async fn wait_for(
+    states: &mut mpsc::UnboundedReceiver<serde_json::Value>,
+    want: &str,
+    seen: &mut Vec<serde_json::Value>,
+) -> serde_json::Value {
+    loop {
+        let v = tokio::time::timeout(Duration::from_secs(5), states.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no {want} in {seen:?}"))
+            .unwrap();
+        seen.push(v.clone());
+        if v["state"] == want {
+            return v;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_hls_streams_tracks_are_told_and_chosen_a_files_are_not() {
+    use crate::tvs as tv;
+    let master = "#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"a_en.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Русский\",LANGUAGE=\"ru\",URI=\"a_ru.m3u8\"\n\
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English CC\",LANGUAGE=\"en\",URI=\"s_en.m3u8\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"a\",SUBTITLES=\"s\"\nv.m3u8\n";
+    let r = super::play::renditions(master);
+    assert_eq!(r.len(), 3);
+    assert_eq!(
+        (r[1].id(), r[1].name.as_str(), r[1].lang.as_str()),
+        ("a1".to_string(), "Русский", "ru")
+    );
+    assert_eq!(r[2].id(), "s0");
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let srv = files();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("index.m3u8"), master).unwrap();
+    let url = srv.share(&dir.join("index.m3u8"), "application/vnd.apple.mpegurl");
+    let m = tv::Media {
+        url: url.clone(),
+        mime: "application/vnd.apple.mpegurl".into(),
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let http: super::play::Http = Arc::new(crate::relay::PlainHttp);
+    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut seen = Vec::new();
+    let playing = wait_for(&mut states, "playing", &mut seen).await;
+    assert_eq!(playing["tracks"]["audio"][1]["id"], "a1", "{playing}");
+    assert_eq!(playing["tracks"]["sub"][0]["label"], "English CC");
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "sub", "id": "s0"})))
+        .await
+        .unwrap();
+    s.ask(tv::Ask::Cmd(serde_json::json!({"do": "audio", "id": "a1"})))
+        .await
+        .unwrap();
+    assert!(s
+        .ask(tv::Ask::Cmd(serde_json::json!({"do": "sub", "id": "s9"})))
+        .await
+        .is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        s.state()["sel"],
+        serde_json::json!({"sub": "s0", "audio": "a1"})
+    );
+    s.ask(tv::Ask::Stop).await.unwrap();
+    {
+        let l = f.log.lock().unwrap();
+        let chosen: Vec<&super::plist::Plist> = l
+            .commands
+            .iter()
+            .filter(|c| c.get("property").and_then(|p| p.as_str()) == Some("selectedMediaArray"))
+            .collect();
+        assert_eq!(chosen.len(), 2);
+        let last = chosen[1].get("value").and_then(|v| v.as_array()).unwrap();
+        let kinds: Vec<&str> = last
+            .iter()
+            .map(|o| {
+                o.get("MediaSelectionOptionsMediaType")
+                    .and_then(|v| v.as_str())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(kinds, ["soun", "sbtl"], "both choices stay named");
+        assert_eq!(
+            last[0]
+                .get("MediaSelectionOptionsName")
+                .and_then(|v| v.as_str()),
+            Some("Русский")
+        );
+    }
+
+    // An MP4 file: no tracks told, and choosing one says why not.
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    std::fs::write(dir.join("film.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+    let url = srv.share(&dir.join("film.mp4"), "video/mp4");
+    let m = tv::Media {
+        url: url.clone(),
+        mime: "video/mp4".into(),
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (s, mut states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let playing = wait_for(&mut states, "playing", &mut Vec::new()).await;
+    assert!(playing.get("tracks").is_none(), "{playing}");
+    let e = s
+        .ask(tv::Ask::Cmd(serde_json::json!({"do": "sub", "id": "s0"})))
+        .await
+        .unwrap_err();
+    assert_eq!(e, super::play::NO_TRACKS);
+    s.ask(tv::Ask::Stop).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tv_that_stops_the_video_says_why() {
+    use crate::tvs as tv;
+    let f = Fake::start(tv()).await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let srv = files();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("film.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+    let url = srv.share(&dir.join("film.mp4"), "video/mp4");
+    let m = tv::Media {
+        url: url.clone(),
+        mime: "video/mp4".into(),
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (_s, mut states) = super::play::play(
+        &t,
+        "airplay:aabbcc001122",
+        link,
+        m,
+        &(Arc::new(crate::relay::PlainHttp) as super::play::Http),
+        None,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    wait_for(&mut states, "playing", &mut Vec::new()).await;
+    // Someone takes the TV over from another phone: it stops ours, saying so.
+    f.event(super::plist::Plist::dict([
+        ("type", "playbackState".into()),
+        ("name", "stopped".into()),
+        ("reason", "a new session took the device".into()),
+    ]));
+    let end = wait_for(&mut states, "stopped", &mut Vec::new()).await;
+    assert_eq!(end["reason"], "receiver");
+    assert_eq!(
+        end["detail"],
+        "the TV stopped it (a new session took the device)"
+    );
 }

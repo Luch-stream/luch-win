@@ -11,6 +11,7 @@
 
 mod hap;
 mod md5;
+pub mod play;
 mod plist;
 mod rtp;
 mod rtsp;

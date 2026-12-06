@@ -125,6 +125,13 @@ pub struct Fake {
 }
 
 impl Fake {
+    /// Sends `e` on the last events connection, as the device would.
+    pub fn event(&self, e: Plist) {
+        if let Some(tx) = &self.log.lock().unwrap().events {
+            let _ = tx.send(e);
+        }
+    }
+
     pub async fn start(cfg: Config) -> Fake {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -619,14 +626,27 @@ impl Conn {
                     .and_then(Plist::as_str)
                     .unwrap()
                     .to_string();
-                // Links are not played from Windows: the link is only noted.
-                self.log.lock().unwrap().fetched.push((0, url.into_bytes()));
-                if let Some(tx) = &self.events {
-                    let _ = tx.send(Plist::dict([
-                        ("type", "playbackState".into()),
-                        ("name", "loading".into()),
-                    ]));
-                }
+                let (log, events) = (self.log.clone(), self.events.clone());
+                tokio::spawn(async move {
+                    let r = crate::tvs::http::request(
+                        "GET",
+                        &url,
+                        &[("Range", "bytes=0-1")],
+                        &[],
+                        None,
+                        Duration::from_secs(5),
+                        1 << 20,
+                    )
+                    .await
+                    .unwrap();
+                    log.lock().unwrap().fetched.push((r.status, r.body));
+                    if let Some(tx) = events {
+                        let _ = tx.send(Plist::dict([
+                            ("type", "playbackState".into()),
+                            ("name", "loading".into()),
+                        ]));
+                    }
+                });
             }
             Some("setRate") => {
                 let rate = c.get("rate").and_then(Plist::as_f64).unwrap();
