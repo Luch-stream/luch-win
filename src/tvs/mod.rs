@@ -16,6 +16,7 @@
 //! Miracast TV that is not on the LAN goes through Windows' own Connect, see docs/other-tvs.md).
 
 pub mod airplay;
+pub mod album;
 pub mod cast_stream;
 pub mod castv2;
 pub mod mdns;
@@ -381,6 +382,68 @@ pub fn rows(luch: &[IpAddr], devices: &[Device]) -> (Vec<Vec<Device>>, Vec<Vec<D
     (with_luch, others)
 }
 
+// ---------- what to play ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sub {
+    pub url: String,
+    pub mime: String,
+    pub lang: String,
+}
+
+/// One thing for a TV to play or show, from the message `cast::build` makes for a Luch receiver.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Media {
+    pub url: String,
+    pub mime: String,
+    pub title: String,
+    pub start: f64,
+    pub paused: bool,
+    pub poster: Option<String>,
+    pub subs: Vec<Sub>,
+    /// A picture rather than something that plays.
+    pub photo: bool,
+    /// Served by luchd (a local file or relayed), so byte ranges work; otherwise the TV fetches a site itself.
+    pub ours: bool,
+}
+
+impl Media {
+    /// The first (best) source of a `media` message, or the picture of a `photo` one to show first (all of them:
+    /// `album::from_message`). A document is shown as pictures of its pages (main.rs `slides_to_tv`); the TV's apps
+    /// are Luch's alone.
+    pub fn from_message(m: &Value) -> Result<Media, String> {
+        let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        match m["t"].as_str() {
+            Some("media") => Ok(Media {
+                url: s(&m["src"][0]["url"]),
+                mime: s(&m["src"][0]["mime"]),
+                title: s(&m["title"]),
+                start: m["start"].as_f64().unwrap_or(0.0),
+                paused: m["paused"].as_bool().unwrap_or(false),
+                poster: m["poster"].as_str().map(String::from),
+                subs: m["subs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|x| Sub {
+                        url: s(&x["url"]),
+                        mime: s(&x["mime"]),
+                        lang: s(&x["lang"]),
+                    })
+                    .collect(),
+                photo: false,
+                ours: m["via"] == "sender",
+            }),
+            Some("photo") => album::from_message(m).map(|a| a.items[a.index].clone()),
+            Some("doc") => Err("a document goes to this TV as pictures of its pages".into()),
+            Some("open_app") => {
+                Err("this TV cannot open YouTube from here: only a Luch receiver can".into())
+            }
+            _ => Err("nothing this TV can play".into()),
+        }
+    }
+}
+
 // ---------- a session ----------
 
 /// What a session is asked: a `media_cmd` (without "t"), a Luch `volume` message, to end (the TV stops), or to
@@ -393,9 +456,9 @@ pub enum Ask {
     Leave,
 }
 
-type Reply = oneshot::Sender<Result<Value, String>>;
+pub(crate) type Reply = oneshot::Sender<Result<Value, String>>;
 
-/// A TV showing something for us. Its task ends with a `stopped` state.
+/// A TV playing something for us. Its task reports `media_state`s and ends with a `stopped` one.
 #[derive(Clone)]
 pub struct Session {
     asks: mpsc::Sender<(Ask, Reply)>,
@@ -419,8 +482,18 @@ impl Session {
         self.state.borrow().clone()
     }
 
+    /// Its states as they change.
+    pub fn watch(&self) -> watch::Receiver<Value> {
+        self.state.clone()
+    }
+
     pub fn ended(&self) -> bool {
         self.asks.is_closed()
+    }
+
+    /// Whether both handles are the one session.
+    pub fn same(&self, other: &Session) -> bool {
+        self.asks.same_channel(&other.asks)
     }
 }
 
@@ -444,28 +517,129 @@ pub fn session() -> (Session, Ends, mpsc::UnboundedReceiver<Value>) {
             tell: Teller {
                 watch: wtx,
                 out: stx,
+                last: json!({}),
                 last_sent: None,
+                asked: None,
+                force: false,
+                extra: serde_json::Map::new(),
             },
         },
         srx,
     )
 }
 
-/// Tells how a session ended, as luchd's `Teller` does for a mirror.
+/// Tells states as Luch receivers do (PROTOCOL.md 4b): on every change of state or rate, on a jump of the position
+/// (a seek), and every 5 s while playing; `by` says whether our ask or the TV's own remote caused it.
 pub struct Teller {
     watch: watch::Sender<Value>,
     out: mpsc::UnboundedSender<Value>,
+    last: Value,
     last_sent: Option<Instant>,
+    asked: Option<Instant>,
+    force: bool,
+    /// Told with every state from now on: `tracks` and `sel`, a photo's `photo_index` and `photos`.
+    extra: serde_json::Map<String, Value>,
 }
 
 impl Teller {
-    /// The end: `reason` "sender" (stopped here), "receiver" (stopped on the TV), "replaced" (something else plays
-    /// there now) or "gone" (the TV went away).
+    /// Adds `k` to every state told from now on (Null removes it); the next state is told even if the same.
+    pub fn with(&mut self, k: &str, v: Value) {
+        if v.is_null() {
+            self.extra.remove(k);
+        } else {
+            self.extra.insert(k.to_string(), v);
+        }
+        self.force = true;
+    }
+
+    /// Tells the last state again now, with what `with` added since (a choice made that the TV does not echo).
+    pub fn again(&mut self) {
+        let Some(state) = self.last["state"].as_str().map(String::from) else {
+            return;
+        };
+        if state == "stopped" {
+            return;
+        }
+        self.force = true;
+        let (pos, dur, rate) = (
+            self.last["pos"].as_f64().unwrap_or(0.0),
+            self.last["dur"].as_f64(),
+            self.last["rate"].as_f64().unwrap_or(0.0),
+        );
+        self.tell(&state, pos, dur, rate);
+    }
+
+    /// We just asked the TV something: the next state is told even if it looks the same (a short seek, "do":
+    /// "state"), and what follows is "by" the sender.
+    pub fn asked(&mut self) {
+        self.asked = Some(Instant::now());
+        self.force = true;
+    }
+
+    /// The TV's state now: "loading", "playing", "paused", "ended" or "error", where it is and how long it is.
+    pub fn tell(&mut self, state: &str, pos: f64, dur: Option<f64>, rate: f64) {
+        let pos = (pos * 10.0).round() / 10.0;
+        let since = self.last_sent.map(|t| t.elapsed().as_secs_f64());
+        let was = self.last["state"].as_str().unwrap_or("");
+        let expected = match (was, since) {
+            ("playing", Some(s)) => {
+                self.last["pos"].as_f64().unwrap_or(0.0)
+                    + s * self.last["rate"].as_f64().unwrap_or(1.0)
+            }
+            _ => self.last["pos"].as_f64().unwrap_or(0.0),
+        };
+        let changed = was != state
+            || self.last["rate"].as_f64() != Some(rate)
+            || (pos - expected).abs() > 2.5
+            || self.last["dur"].as_f64() != dur;
+        let due = self.force || (state == "playing" && since.is_none_or(|s| s >= 5.0));
+        if !changed && !due {
+            return;
+        }
+        let by = if self
+            .asked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            "sender"
+        } else {
+            "receiver"
+        };
+        let mut v = json!({"t": "media_state", "state": state, "pos": pos, "dur": dur, "rate": rate,
+                       "live": dur.is_none() && !matches!(state, "loading" | "error"), "by": by});
+        for (k, x) in &self.extra {
+            v[k] = x.clone();
+        }
+        self.send(v);
+    }
+
+    /// The end: `reason` "ended" (played to the end), "sender" (StopCast), "receiver" (stopped on the TV),
+    /// "replaced" (something else plays there now) or "gone" (the TV went away).
     pub fn stopped(&mut self, reason: &str) {
         self.send(json!({"t": "media_state", "state": "stopped", "reason": reason}));
     }
 
+    /// The end, with what the TV said of it in words (`detail`), when it said anything.
+    pub fn stopped_because(&mut self, reason: &str, detail: &str) {
+        if detail.is_empty() {
+            return self.stopped(reason);
+        }
+        self.send(
+            json!({"t": "media_state", "state": "stopped", "reason": reason, "detail": detail}),
+        );
+    }
+
+    /// Tells a state as it is: a session in front of another passes that one's states on (album.rs).
+    pub fn pass(&mut self, v: Value) {
+        self.send(v);
+    }
+
+    pub fn error(&mut self, detail: &str) {
+        self.send(json!({"t": "media_state", "state": "error", "detail": detail}));
+    }
+
     fn send(&mut self, v: Value) {
+        self.force = false;
+        self.last = v.clone();
         self.last_sent = Some(Instant::now());
         let _ = self.watch.send(v.clone());
         let _ = self.out.send(v);

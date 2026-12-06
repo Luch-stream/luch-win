@@ -33,6 +33,82 @@ fn entry(kind: Kind, id: &str, address: &str) -> Entry {
     }
 }
 
+/// What a TV without Luch is given comes from the message a Luch receiver would get: this PC's files
+/// (`cast::message`), a page's link (`browser::media_message`).
+#[test]
+fn what_a_tv_is_given_comes_from_the_luch_message() {
+    let dir = std::env::temp_dir().join(format!("luch-tv-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v = dir.join("Holiday 2026.mp4");
+    std::fs::write(&v, b"mp4").unwrap();
+    let msg = crate::cast::message(&[v.clone()], |p, _| {
+        format!("http://127.0.0.1/t/{}", p.display())
+    })
+    .unwrap();
+    let m = Media::from_message(&msg).unwrap();
+    assert_eq!(m.mime, "video/mp4");
+    assert_eq!(m.title, "Holiday 2026");
+    assert!(m.ours && !m.photo);
+    let link = crate::browser::media_message(
+        "https://cdn.example/a.mp4",
+        &json!({"title": "Clip", "start": 12.0, "subs": ["https://cdn.example/a.en.vtt"]}),
+    )
+    .unwrap();
+    let m = Media::from_message(&link).unwrap();
+    assert_eq!(
+        (m.url.as_str(), m.title.as_str(), m.start),
+        ("https://cdn.example/a.mp4", "Clip", 12.0)
+    );
+    assert!(!m.ours && !m.photo);
+    assert_eq!(m.subs.len(), 1);
+    let p = dir.join("a.jpg");
+    std::fs::write(&p, b"jpeg").unwrap();
+    let photo = crate::cast::message(&[p], |_, _| "http://127.0.0.1/t/a.jpg".into()).unwrap();
+    assert!(Media::from_message(&photo).unwrap().photo);
+    let yt = json!({"t": "open_app", "app": "youtube", "id": "x"});
+    assert!(Media::from_message(&yt).is_err());
+    assert!(Media::from_message(&json!({"t": "doc"})).is_err());
+}
+
+#[test]
+fn states_are_told_on_change_not_on_every_poll() {
+    let (_s, mut ends, mut rx) = session();
+    ends.tell.tell("loading", 0.0, None, 1.0);
+    ends.tell.tell("playing", 0.0, Some(60.0), 1.0);
+    ends.tell.tell("playing", 0.3, Some(60.0), 1.0); // just time going on
+    ends.tell.tell("playing", 30.0, Some(60.0), 1.0); // a seek on the TV
+    ends.tell.asked();
+    ends.tell.tell("paused", 30.0, Some(60.0), 1.0);
+    ends.tell.asked();
+    ends.tell.tell("paused", 30.0, Some(60.0), 1.0);
+    ends.tell.stopped("receiver");
+    let got: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let short: Vec<(String, f64, String)> = got
+        .iter()
+        .map(|v| {
+            (
+                v["state"].as_str().unwrap().into(),
+                v["pos"].as_f64().unwrap_or(-1.0),
+                v["by"].as_str().unwrap_or("").into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        short,
+        [
+            ("loading".into(), 0.0, "receiver".into()),
+            ("playing".into(), 0.0, "receiver".into()),
+            ("playing".into(), 30.0, "receiver".into()),
+            ("paused".into(), 30.0, "sender".into()),
+            ("paused".into(), 30.0, "sender".into()),
+            ("stopped".into(), -1.0, "".into()),
+        ]
+    );
+    assert_eq!(got[1]["dur"], 60.0);
+    assert_eq!(got[0]["live"], false);
+    assert_eq!(got[5]["reason"], "receiver");
+}
+
 #[test]
 fn one_row_per_tv_with_the_best_way_first() {
     let groups = group([
