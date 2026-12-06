@@ -19,6 +19,7 @@ use windows::Win32::System::Variant::VARIANT;
 
 use super::convert::Converter;
 use crate::codec::Codec;
+use crate::ladder;
 use crate::mft::Output;
 use crate::pipeline::{Encoder, Packet};
 use crate::settings::{LowLatency, Vendor};
@@ -51,7 +52,42 @@ pub struct MfEncoder {
     frame: i64,
     frame_100ns: i64,
     name: String,
+    /// The codec it makes, and whether a picture of the show has come out of it yet.
+    codec_of: Codec,
+    started: bool,
     _manager: Option<IMFDXGIDeviceManager>,
+    /// Last: Media Foundation is shut down after every one of its objects above is released.
+    _mf: Option<Mf>,
+}
+
+/// One MFStartup, shut down when dropped.
+struct Mf;
+
+impl Mf {
+    fn start() -> Result<Mf, String> {
+        // SAFETY: MFStartup has no pointers.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| format!("MFStartup: {e}"))?;
+        Ok(Mf)
+    }
+}
+
+impl Drop for Mf {
+    fn drop(&mut self) {
+        // SAFETY: balances the MFStartup of `start`.
+        let _ = unsafe { MFShutdown() };
+    }
+}
+
+/// How a failure of the probe's picture begins (`MfEncoder::start`).
+const PROBE: &str = "first picture: ";
+
+/// Refusals new in this process, in the log and as non-fatal reports, with what took over (ladder.rs).
+fn tell(new: &[ladder::Refusal], vendor: Vendor, took: Option<&ladder::Rung>) {
+    for r in new {
+        let t = ladder::told(r, &format!("{vendor:?} GPU"), took);
+        eprintln!("[luch-win] {t}");
+        crate::crash::warning("encoder", &t);
+    }
 }
 
 /// eAVEncH264VProfile values for MF_MT_MPEG2_PROFILE.
@@ -188,8 +224,8 @@ fn software_h264() -> windows::core::Result<IMFActivate> {
 }
 
 impl MfEncoder {
-    /// The first of the GPU's own hardware encoders that sets up, then any other, then for H.264 Microsoft's
-    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D); each failure is named.
+    /// An encoder of `s.codec`: the GPU's own hardware encoders, then any other GPU's, then for H.264 Microsoft's
+    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D). `first_of` with one codec.
     pub fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
@@ -197,52 +233,133 @@ impl MfEncoder {
         s: &LowLatency,
         vendor: Vendor,
     ) -> Result<Self, String> {
-        // SAFETY: MFStartup has no pointers.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| format!("MFStartup: {e}"))?;
-        let subtype = subtype(s.codec);
-        let mut why = Vec::new();
-        let hardware = match hardware_mfts(subtype, vendor) {
-            Ok(l) => l.into_iter().map(|(a, name, _)| (a, name)).collect(),
-            Err(e) => {
-                why.push(e.message());
-                Vec::new()
-            }
-        };
-        let ladder = crate::mft::ladder(hardware, s.codec, || match software_h264() {
-            Ok(a) => Some((a, "Microsoft H.264 encoder (software)".to_string())),
-            Err(e) => {
-                why.push(format!("software H.264: {e}"));
-                None
-            }
-        });
-        for ((activate, name), software) in ladder {
-            match Self::open(
-                &activate,
-                name.clone(),
-                subtype,
-                dev,
-                ctx,
-                capture,
-                s,
+        Self::first_of(dev, ctx, capture, s, vendor, &[s.codec])
+    }
+
+    /// The first encoder of the ladder (ladder.rs) that starts: `codecs` best first, each on every hardware encoder
+    /// that makes it, and Microsoft's software H.264 encoder only when none of them did. Starting is set up at the
+    /// session's size and one picture encoded (`probe`), so that an encoder that would fail on the first picture is
+    /// passed over before the receiver is told the codec. `codec()` says which one it is. Each refusal new in this
+    /// process is said in the log and reported (non-fatal), with what took over; none started: an error naming
+    /// every refusal.
+    pub fn first_of(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        capture: (u32, u32),
+        s: &LowLatency,
+        vendor: Vendor,
+        codecs: &[Codec],
+    ) -> Result<Self, String> {
+        let force = ladder::forced_software(std::env::var(ladder::ENV).ok().as_deref());
+        let software = software_h264().is_ok();
+        let walked = {
+            let mut refused = ladder::refusals().lock().unwrap_or_else(|p| p.into_inner());
+            let rungs = ladder::plan(
+                codecs,
+                |c| {
+                    hardware_mfts(subtype(c), vendor)
+                        .map(|l| l.into_iter().map(|(_, name, _)| name).collect())
+                        .unwrap_or_default()
+                },
                 software,
-            ) {
-                Ok(enc) => {
-                    if software {
-                        eprintln!(
-                            "[luch-win] no hardware encoder ({}): H.264 on the processor, with {name}",
-                            why.join("; ")
-                        );
-                    }
-                    return Ok(enc);
-                }
-                Err(e) => {
-                    // SAFETY: valid activate; frees the MFT it made.
-                    let _ = unsafe { activate.ShutdownObject() };
-                    why.push(format!("{name}: {e}"))
-                }
+                &refused,
+                force,
+            );
+            ladder::walk(rungs, &mut refused, |r| {
+                Self::start(r, dev, ctx, capture, s, vendor)
+            })
+        };
+        let took = walked.started.as_ref().ok().map(|(_, r)| r.clone());
+        tell(&walked.new, vendor, took.as_ref());
+        let (enc, rung) = walked.started?;
+        if force {
+            eprintln!(
+                "[luch-win] {}=software: H.264 on the processor, no hardware encoder tried",
+                ladder::ENV
+            );
+        } else if rung.software {
+            eprintln!(
+                "[luch-win] no hardware encoder started: H.264 on the processor, with {}",
+                rung.name
+            );
+        }
+        Ok(enc)
+    }
+
+    /// One rung: its MFT set up at the session's size, and one picture through it.
+    fn start(
+        rung: &ladder::Rung,
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        capture: (u32, u32),
+        s: &LowLatency,
+        vendor: Vendor,
+    ) -> Result<Self, String> {
+        let sub = subtype(rung.codec);
+        let activate = if rung.software {
+            software_h264().map_err(|e| format!("{e}"))?
+        } else {
+            hardware_mfts(sub, vendor)
+                .map_err(|e| format!("{e}"))?
+                .into_iter()
+                .find(|(_, name, _)| *name == rung.name)
+                .map(|(a, _, _)| a)
+                .ok_or("no longer registered")?
+        };
+        let s = LowLatency {
+            codec: rung.codec,
+            ..*s
+        };
+        // Each encoder made holds its own MFStartup (`_mf`); a failed one's is shut down after its MFT is.
+        let mf = Mf::start()?;
+        let r = Self::open(
+            &activate,
+            rung.name.clone(),
+            sub,
+            dev,
+            ctx,
+            capture,
+            &s,
+            rung.software,
+        )
+        .and_then(|mut enc| {
+            enc.probe()?;
+            Ok(enc)
+        });
+        match r {
+            Ok(mut enc) => {
+                enc._mf = Some(mf);
+                Ok(enc)
+            }
+            Err(e) => {
+                // SAFETY: valid activate; frees the MFT it made (released above), before Media Foundation goes.
+                let _ = unsafe { activate.ShutdownObject() };
+                drop(mf);
+                Err(e)
             }
         }
-        Err(why.join("; "))
+    }
+
+    /// The codec this encoder makes.
+    pub fn codec(&self) -> Codec {
+        self.codec_of
+    }
+
+    /// Whether a picture of the show has come out of it (`encode`; the probe's does not count): until then a
+    /// failure is its refusal, and the next rung may take over (ladder::first_picture_refusal).
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// One picture through the encoder (the NV12 input as it is, black), before the show: its first ProcessOutput
+    /// at the session's size. Its packet is not sent; the show's first picture is a keyframe again.
+    fn probe(&mut self) -> Result<(), String> {
+        let p = self.encode_nv12(true).map_err(|e| format!("{PROBE}{e}"))?;
+        if p.data.is_empty() {
+            return Err(format!("{PROBE}an empty packet"));
+        }
+        self.key_next = true;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -363,7 +480,10 @@ impl MfEncoder {
                 frame: 0,
                 frame_100ns: 10_000_000 / s.fps.max(1) as i64,
                 name,
+                codec_of: s.codec,
+                started: false,
                 _manager: manager,
+                _mf: None,
             })
         }
     }
@@ -486,9 +606,29 @@ impl Encoder for MfEncoder {
     }
 
     fn encode(&mut self, frame: &ID3D11Texture2D, idr: bool) -> Result<Packet, String> {
+        let p = self.encode_from(Some(frame), idr)?;
+        self.started = true;
+        Ok(p)
+    }
+}
+
+impl MfEncoder {
+    /// The NV12 input as it is into the encoder (the probe's picture).
+    fn encode_nv12(&mut self, idr: bool) -> Result<Packet, String> {
+        self.encode_from(None, idr)
+    }
+
+    /// `frame` converted into the NV12 input (None: that input as it is), then encoded.
+    fn encode_from(
+        &mut self,
+        frame: Option<&ID3D11Texture2D>,
+        idr: bool,
+    ) -> Result<Packet, String> {
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         if self.events.is_none() {
-            self.conv.convert(frame).map_err(e("VideoProcessorBlt"))?;
+            if let Some(f) = frame {
+                self.conv.convert(f).map_err(e("VideoProcessorBlt"))?;
+            }
             return self.encode_sync(idr);
         }
         while self.credits == 0 {
@@ -501,7 +641,9 @@ impl Encoder for MfEncoder {
                 _ => {}
             }
         }
-        self.conv.convert(frame).map_err(e("VideoProcessorBlt"))?;
+        if let Some(f) = frame {
+            self.conv.convert(f).map_err(e("VideoProcessorBlt"))?;
+        }
         self.submit(idr).map_err(e("ProcessInput"))?;
         self.credits -= 1;
         let mut changes = 0;
@@ -612,10 +754,9 @@ const SYNC_INPUTS: u32 = 4;
 
 impl Drop for MfEncoder {
     fn drop(&mut self) {
-        // SAFETY: valid MFT; shutdown after the last use.
+        // SAFETY: valid MFT, after its last use (Media Foundation is shut down by `_mf`, after the fields).
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            let _ = MFShutdown();
         }
     }
 }
@@ -654,23 +795,8 @@ mod tests {
             .collect()
     }
 
-    /// The graphics card's H.264 encoder, as a session uses it: its IDR's SPS says that pictures come out as they
-    /// are decoded (written by the encoder, or by h264.rs). Skipped where there is no hardware encoder.
-    #[test]
-    fn an_h264_idr_says_its_pictures_come_out_at_once() {
-        let Ok((dev, ctx)) = super::super::decode::device() else {
-            eprintln!("no D3D11 device: skipped");
-            return;
-        };
-        let (w, h) = (640u32, 368u32);
-        let s = LowLatency::new(w, h, 60, Codec::Avc);
-        let mut enc = match MfEncoder::new(&dev, &ctx, (w, h), &s, Vendor::Other) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("no hardware H.264 encoder ({e}): skipped");
-                return;
-            }
-        };
+    /// A BGRA picture of `size` on `dev`, as a capture gives.
+    fn picture(dev: &ID3D11Device, (w, h): (u32, u32)) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -688,7 +814,81 @@ mod tests {
         let mut tex = None;
         // SAFETY: a texture made on our device from a complete description.
         unsafe { dev.CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
-        let tex = tex.unwrap();
+        tex.unwrap()
+    }
+
+    /// Microsoft's software H.264 encoder through the real ladder and pipeline, as LUCH_ENCODER=software (or a PC
+    /// with no hardware encoder) has it: started with its probe picture, then a few pictures of a show, the first an
+    /// IDR with its SPS and PPS, the others not. Fails where it is not registered (Windows N without its media pack).
+    #[test]
+    fn the_software_h264_encoder_gives_an_idr_with_its_parameter_sets() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        let (w, h) = (1280u32, 720u32);
+        let s = LowLatency::new(w, h, 60, Codec::Avc);
+        let rungs = ladder::plan(
+            &[Codec::Hevc, Codec::Avc],
+            |_| vec!["a hardware encoder".to_string()],
+            software_h264().is_ok(),
+            &ladder::Refusals::default(),
+            true,
+        );
+        assert_eq!(rungs.len(), 1, "registered: {rungs:?}");
+        let mut enc = MfEncoder::start(&rungs[0], &dev, &ctx, (1920, 1080), &s, Vendor::Other)
+            .expect("the software encoder starts");
+        assert_eq!(enc.codec(), Codec::Avc);
+        assert!(!enc.started(), "the probe's picture is not the show's");
+        let tex = picture(&dev, (1920, 1080));
+        let t0 = std::time::Instant::now();
+        let idr = enc.encode(&tex, true).unwrap();
+        assert!(enc.started());
+        assert!(idr.idr);
+        let types: Vec<u8> = nals(&idr.data).iter().map(|n| n[0] & 0x1f).collect();
+        eprintln!(
+            "{}: IDR of {} bytes, NAL types {types:?}",
+            enc.name(),
+            idr.data.len()
+        );
+        assert!(types.contains(&7), "an SPS: {types:?}");
+        assert!(types.contains(&8), "a PPS: {types:?}");
+        assert!(types.contains(&5), "an IDR slice: {types:?}");
+        let sps = nals(&idr.data)
+            .into_iter()
+            .find_map(crate::h264::read_sps)
+            .expect("an SPS that reads");
+        eprintln!("its SPS: {sps:?}");
+        for _ in 0..10 {
+            let p = enc.encode(&tex, false).unwrap();
+            assert!(!p.idr);
+            assert!(!p.data.is_empty());
+        }
+        eprintln!("11 pictures in {:?}", t0.elapsed());
+        let again = enc.encode(&tex, true).unwrap();
+        assert!(again.idr, "a keyframe on request");
+        // Released before Media Foundation is shut down (`_mf`): the other way round it crashed (0xC0000005).
+        drop(enc);
+    }
+
+    /// The graphics card's H.264 encoder, as a session uses it: its IDR's SPS says that pictures come out as they
+    /// are decoded (written by the encoder, or by h264.rs). Skipped where there is no hardware encoder.
+    #[test]
+    fn an_h264_idr_says_its_pictures_come_out_at_once() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        let (w, h) = (640u32, 368u32);
+        let s = LowLatency::new(w, h, 60, Codec::Avc);
+        let mut enc = match MfEncoder::new(&dev, &ctx, (w, h), &s, Vendor::Other) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("no hardware H.264 encoder ({e}): skipped");
+                return;
+            }
+        };
+        let tex = picture(&dev, (w, h));
         let idr = enc.encode(&tex, true).unwrap();
         assert!(idr.idr);
         let sps = nals(&idr.data)

@@ -656,6 +656,21 @@ moving window, 1080p60 at 20 Mbit/s:
 With Media Foundation doing AV1 at the same latency, NVENC and AMF directly are not needed for it; they stay the
 plan for the knobs MFTs lack (section 4).
 
+**The encoder ladder (`src/ladder.rs`, `MfEncoder::first_of`).** An encoder may refuse at the start of a show: it does
+not activate, takes no media type at the session's size, no D3D manager, or gives no first picture. The show then
+goes down a ladder until one starts: the codec chosen for the receiver on every hardware MFT that makes it (the
+capturing GPU's own first, then another GPU's: a PC with an NVIDIA card and the processor's AMD or Intel graphics
+tries both), then the receiver's other codecs (AV1, HEVC, H.264) the same way, and only when no hardware encoder
+started, Microsoft's software H.264 encoder. Each rung is set up at the session's size and given one picture before
+the receiver is told the codec, so a refusal costs no `start`; an encoder that still fails on the show's first
+picture is passed over the same way, with a new `start` on the same connection when the codec changes. A refused
+(MFT, codec) is not tried again for the rest of the process; each refusal is said once in the log and sent as a
+warning report (the MFT, the codec, the HRESULT, what took over). Only when every rung failed does the show end, with
+an error naming them all.
+
+`LUCH_ENCODER=software` (in the environment of the tray or of `luch-win`) skips the hardware encoders and shows with
+Microsoft's software H.264 encoder alone, for testing a PC as one without a graphics driver would be.
+
 **Which codec (`src/codec.rs`).** `--codec`/the *Codec* menu, if the receiver decodes it and this PC encodes it. Else
 only what the receiver decodes in hardware (`hw.video`) and this PC encodes in hardware; of those the fastest by the
 receiver's `bench`, decode times within 1 ms counting as the same, then AV1, HEVC, H.264. A receiver that says

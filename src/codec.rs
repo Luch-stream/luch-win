@@ -122,19 +122,30 @@ pub fn choose(welcome: &Value, chosen: &str, encoders: &[Codec]) -> Codec {
 
 /// One codec for several receivers (a group's one picture): the best of the first one's that every other takes.
 pub fn choose_common(welcomes: &[&Value], chosen: &str, encoders: &[Codec]) -> Codec {
+    common_ranked(welcomes, chosen, encoders)[0]
+}
+
+/// Every codec all the receivers take, in the first one's order (ladder.rs walks it); H.264 at least.
+pub fn common_ranked(welcomes: &[&Value], chosen: &str, encoders: &[Codec]) -> Vec<Codec> {
     let lists: Vec<Vec<Codec>> = welcomes
         .iter()
         .map(|w| ranked(w, chosen, encoders))
         .collect();
-    lists
+    let common: Vec<Codec> = lists
         .first()
-        .and_then(|first| {
+        .map(|first| {
             first
                 .iter()
                 .copied()
-                .find(|c| lists.iter().all(|l| l.contains(c)))
+                .filter(|c| lists.iter().all(|l| l.contains(c)))
+                .collect()
         })
-        .unwrap_or(Codec::Avc)
+        .unwrap_or_default();
+    if common.is_empty() {
+        vec![Codec::Avc]
+    } else {
+        common
+    }
 }
 
 /// A hardware decoder this PC's receiver found (the graphics card's D3D11 video decoder profiles).
@@ -270,6 +281,24 @@ mod tests {
         assert_eq!(choose_common(&[&no_av1, &new], "", &ALL), Codec::Hevc);
         assert_eq!(choose_common(&[&new, &old], "", &ALL), Codec::Avc);
         assert_eq!(choose_common(&[], "", &ALL), Codec::Avc);
+    }
+
+    /// The ladder of a group's picture (ladder.rs): the codecs every TV takes, best first, H.264 last.
+    #[test]
+    fn a_group_ladders_down_what_every_receiver_takes() {
+        let new = tv(&["video/avc", "video/hevc", "video/av01"], Value::Null);
+        let no_av1 = tv(&["video/avc", "video/hevc"], Value::Null);
+        let old = json!({"decoders": ["video/avc"]});
+        assert_eq!(
+            common_ranked(&[&new, &new], "", &ALL),
+            [Codec::Av1, Codec::Hevc, Codec::Avc]
+        );
+        assert_eq!(
+            common_ranked(&[&new, &no_av1], "", &ALL),
+            [Codec::Hevc, Codec::Avc]
+        );
+        assert_eq!(common_ranked(&[&new, &old], "", &ALL), [Codec::Avc]);
+        assert_eq!(common_ranked(&[], "", &ALL), [Codec::Avc]);
     }
 
     #[test]

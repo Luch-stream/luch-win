@@ -61,20 +61,6 @@ pub fn sample_bytes(flags: u32, cb_size: u32, size: (u32, u32)) -> Option<u32> {
     }
 }
 
-/// The encoders tried, in order, and whether each is software: the hardware ones, then for H.264 Microsoft's software
-/// encoder (`software`, asked for only then), so that a PC with no hardware encoder still shows (LUCH-2D).
-pub fn ladder<T>(
-    hardware: Vec<T>,
-    codec: crate::codec::Codec,
-    software: impl FnOnce() -> Option<T>,
-) -> Vec<(T, bool)> {
-    let mut out: Vec<(T, bool)> = hardware.into_iter().map(|h| (h, false)).collect();
-    if codec == crate::codec::Codec::Avc {
-        out.extend(software().map(|s| (s, true)));
-    }
-    out
-}
-
 /// Format changes in a row, with no picture between, after which the encoder is taken as broken.
 pub const MAX_CHANGES: u32 = 4;
 
@@ -109,33 +95,6 @@ mod tests {
         assert_eq!(pick_type(&["h264"], &"h264"), Some(0));
         assert_eq!(pick_type(&["hevc"], &"h264"), None);
         assert_eq!(pick_type::<&str>(&[], &"h264"), None);
-    }
-
-    #[test]
-    fn with_no_hardware_encoder_h264_is_encoded_in_software() {
-        use crate::codec::Codec;
-        // LUCH-2D: "no hardware encoder (0xC00D5212)" on a PC with none.
-        assert_eq!(
-            ladder(vec![], Codec::Avc, || Some("ms")),
-            vec![("ms", true)]
-        );
-        // Hardware first, the software one last.
-        assert_eq!(
-            ladder(vec!["nvidia", "intel"], Codec::Avc, || Some("ms")),
-            vec![("nvidia", false), ("intel", false), ("ms", true)]
-        );
-        // Not registered (Windows N without its media pack): the hardware ones alone.
-        assert_eq!(
-            ladder(vec!["amd"], Codec::Avc, || None),
-            vec![("amd", false)]
-        );
-        // HEVC and AV1 only in hardware: the software one is not even looked for.
-        for c in [Codec::Hevc, Codec::Av1] {
-            assert_eq!(
-                ladder(vec![], c, || -> Option<&str> { panic!("looked for") }),
-                vec![]
-            );
-        }
     }
 
     #[test]

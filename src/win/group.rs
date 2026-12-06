@@ -133,8 +133,15 @@ pub fn run(
     let mut enc = None;
     let mut video = None;
     if let (Some(pic), Some(screen), false) = (&pic, screen, video_tvs.is_empty()) {
-        let chosen = crate::codec::choose_common(&video_tvs, &o.codec, &mf::encoders(pic.vendor));
-        let codec = chosen.mime();
+        // Then what they take only from another GPU's encoders; the first whose encoder starts (ladder.rs).
+        let codecs = crate::ladder::codecs(
+            crate::codec::common_ranked(&video_tvs, &o.codec, &mf::encoders(pic.vendor)),
+            crate::codec::common_ranked(
+                &video_tvs,
+                &o.codec,
+                &mf::encoders(crate::settings::Vendor::Other),
+            ),
+        );
         let (w, h) = video_tvs
             .iter()
             .map(|wel| match (&o.size, o.quality) {
@@ -148,10 +155,11 @@ pub fn run(
         } else {
             (w, h)
         };
-        let mut settings = LowLatency::new(w, h, session::FPS, chosen);
+        let mut settings = LowLatency::new(w, h, session::FPS, codecs[0]);
         settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-        let e = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
+        let e = mf::MfEncoder::first_of(&pic.dev, &pic.ctx, screen, &settings, pic.vendor, &codecs)
             .map_err(|e| format!("encoder: {e}"))?;
+        let codec = e.codec().mime();
         eprintln!(
             "[luch-win] group: {}x{} -> {w}x{h} {codec} {} kbit/s with {}",
             screen.0,

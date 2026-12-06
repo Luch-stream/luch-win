@@ -758,8 +758,9 @@ fn tag(s: &str) -> String {
 pub fn event(r: &Value, event_id: &str) -> Value {
     let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
     let (kind, component) = (s("kind"), s("component"));
-    // A panic, or (luch-win) a fatal exception; an error the program lived through.
-    let fatal = kind != "error";
+    // A panic, or (luch-win) a fatal exception; an error the program lived through; a warning (something failed and
+    // another way took over: the person noticed nothing).
+    let fatal = kind != "error" && kind != "warning";
     let mut frames: Vec<Value> = r["frames"]
         .as_array()
         .into_iter()
@@ -810,7 +811,7 @@ pub fn event(r: &Value, event_id: &str) -> Value {
     let mut ev = json!({
         "event_id": event_id,
         "timestamp": r["time"].as_u64().unwrap_or(0),
-        "level": if fatal { "fatal" } else { "error" },
+        "level": if fatal { "fatal" } else if kind == "warning" { "warning" } else { "error" },
         "platform": "native",
         "logger": "luch.crash",
         "release": format!("{}@{}", s("prog"), s("version")),
@@ -1294,6 +1295,25 @@ pub fn error(component: &str, message: &str) {
     report(app, "error", component, message, None, Vec::new(), &thread);
 }
 
+/// Something failed and another way took over, so the person noticed nothing (an encoder that refused, another
+/// that started): sent like `error`, at the level of a warning.
+pub fn warning(component: &str, message: &str) {
+    let Some(app) = APP.get() else { return };
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    report(
+        app,
+        "warning",
+        component,
+        message,
+        None,
+        Vec::new(),
+        &thread,
+    );
+}
+
 fn report(
     app: &App,
     kind: &'static str,
@@ -1751,6 +1771,27 @@ mod tests {
         assert_eq!(x["mechanism"]["handled"], true);
         assert!(x.get("stacktrace").is_none());
         assert!(e.get("extra").is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// An encoder that refused and another took over (ladder.rs): the show went on, so it is a warning, not an error.
+    #[test]
+    fn a_warning_is_neither_fatal_nor_an_error() {
+        let d = temp("warning");
+        let a = app(&d);
+        let r = Record {
+            kind: "warning",
+            component: "encoder".into(),
+            message: "HEVC with NVIDIA HEVC Encoder MFT on Nvidia would not start".into(),
+            location: None,
+            frames: vec![],
+            thread: "main".into(),
+        };
+        let e = event(&spool_json(&a, &r, 5), "0123456789abcdef0123456789abcdef");
+        assert_eq!(e["level"], "warning");
+        let x = &e["exception"]["values"][0];
+        assert_eq!(x["type"], "encoder");
+        assert_eq!(x["mechanism"]["handled"], true);
         let _ = std::fs::remove_dir_all(d);
     }
 
