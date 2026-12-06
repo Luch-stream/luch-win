@@ -89,17 +89,27 @@ pub fn device(
     let mut ctx = None;
     // SAFETY: out-pointers to locals; the adapter is valid.
     unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
+        let make = |flags, dev: &mut _, ctx: &mut _| {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(dev),
+                None,
+                Some(ctx),
+            )
+        };
+        // A driver older than WDDM 1.2 refuses a device with video support: one without, its picture converted on
+        // the processor (convert.rs) and encoded by Microsoft's software encoder.
+        make(
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut dev),
-            None,
-            Some(&mut ctx),
-        )?;
+            &mut dev,
+            &mut ctx,
+        )
+        .or_else(|_| make(D3D11_CREATE_DEVICE_BGRA_SUPPORT, &mut dev, &mut ctx))?;
         let dev: ID3D11Device = dev.unwrap();
         // Media Foundation calls the device from its own threads.
         let _ = dev
