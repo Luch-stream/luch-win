@@ -675,6 +675,22 @@ impl Teller {
     }
 }
 
+/// Every TV without Luch on the LANs of `lans` within `wait`: mDNS (Google Cast, AirPlay, Miracast) and SSDP (DLNA
+/// renderers) asked at once.
+pub fn find(lans: &[std::net::Ipv4Addr], wait: Duration) -> Vec<Device> {
+    let l = lans.to_vec();
+    let renderers = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|rt| rt.block_on(ssdp::renderers(ssdp::Target::default(), &l, wait)))
+            .unwrap_or_default()
+    });
+    let mut all = mdns::browse(lans, wait).unwrap_or_default();
+    all.extend(renderers.join().unwrap_or_default());
+    all
+}
+
 /// Starts playing `m` on `d`; returns once the TV has taken it, with the session and its states.
 pub async fn play(
     d: &Device,

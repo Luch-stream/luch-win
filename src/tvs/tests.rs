@@ -1270,3 +1270,24 @@ async fn a_chromecast_turns_through_an_album() {
     s.ask(Ask::Stop).await.unwrap();
     assert_eq!(until(&mut rx, is("stopped")).await["reason"], "sender");
 }
+
+/// The renderers on the LANs, described: what the tray, the command line and the browser's host list.
+#[tokio::test]
+async fn renderers_are_found_and_described() {
+    let fake = FakeRenderer::start(60.0).await;
+    let found = ssdp::renderers(
+        ssdp::Target {
+            to: ssdp::GROUP.into(),
+            ttl: 0,
+        },
+        &[std::net::Ipv4Addr::LOCALHOST],
+        Duration::from_millis(1200),
+    )
+    .await;
+    let d = found
+        .iter()
+        .find(|d| d.id == format!("dlna:{}", fake.udn.trim_start_matches("uuid:")))
+        .unwrap_or_else(|| panic!("not found: {found:?}"));
+    assert_eq!(d.name, "Living room TV");
+    assert!(d.local.is_some(), "{d:?}");
+}

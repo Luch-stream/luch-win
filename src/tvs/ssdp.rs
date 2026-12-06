@@ -133,6 +133,32 @@ pub async fn describe(location: &str, local: Option<IpAddr>) -> Result<Option<De
     }))
 }
 
+/// Every renderer that answers a search out of `lans` within `wait`, described (luchd's `search_renderers`, one
+/// round). One that cannot be described is left out and said in the log.
+pub async fn renderers(target: Target, lans: &[Ipv4Addr], wait: Duration) -> Vec<Device> {
+    let answers = match search(target, lans, wait).await {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[luch-win] SSDP search failed: {e}");
+            return Vec::new();
+        }
+    };
+    // All described at once: a TV that is slow to answer holds up only itself.
+    let handles: Vec<_> = answers
+        .into_iter()
+        .map(|a| tokio::spawn(async move { (describe(&a.location, a.local).await, a.location) }))
+        .collect();
+    let mut out: Vec<Device> = Vec::new();
+    for h in handles {
+        match h.await {
+            Ok((Ok(Some(d)), _)) if !out.iter().any(|o| o.id == d.id) => out.push(d),
+            Ok((Err(e), location)) => eprintln!("[luch-win] renderer {location}: {e}"),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The device a description makes, its control URLs made absolute (against URLBase, else the LOCATION).
 pub fn device(location: &str, desc: &str) -> Option<Device> {
     let base = xml::text(desc, "URLBase")

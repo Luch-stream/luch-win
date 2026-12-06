@@ -151,7 +151,14 @@ pub fn host() -> Result<(), String> {
     let fetch = Arc::new(super::http::WinHttp::new()?);
     let h = Arc::new(
         browser::Host::new(std::io::stdout(), me, find, fetch)
-            .with_pairing(|| Box::new(super::code::WindowUi::default())),
+            .with_pairing(|| Box::new(super::code::WindowUi::default()))
+            .with_others(|| {
+                let lans: Vec<std::net::Ipv4Addr> = super::sys::lan_addresses()
+                    .into_iter()
+                    .map(|l| l.0)
+                    .collect();
+                crate::tvs::find(&lans, std::time::Duration::from_millis(2000))
+            }),
     );
     h.run(&mut std::io::stdin().lock());
     Ok(())

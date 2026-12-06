@@ -283,6 +283,12 @@ pub struct Host<W: Write + Send + 'static> {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     /// Who types the code of a TV not paired yet (Windows: a window); nobody by default, and such a TV is not cast to.
     pairing: Box<dyn Fn() -> Box<dyn PairUi> + Send + Sync>,
+    /// The TVs without Luch on the network (tvs/): Google Cast, AirPlay, DLNA; none by default.
+    others: Box<dyn Fn() -> Vec<crate::tvs::Device> + Send + Sync>,
+    /// Each such row by its id, as last listed: the way its links take.
+    known_others: Mutex<HashMap<String, crate::tvs::Device>>,
+    /// What plays on them, made with the first cast to one.
+    player: std::sync::OnceLock<Result<crate::tvs::media::Player, String>>,
 }
 
 impl<W: Write + Send + 'static> Host<W> {
@@ -302,7 +308,87 @@ impl<W: Write + Send + 'static> Host<W> {
             known: Mutex::new(HashMap::new()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pairing: Box::new(|| Box::new(crate::control::Nobody)),
+            others: Box::new(Vec::new),
+            known_others: Mutex::new(HashMap::new()),
+            player: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The TVs without Luch are found by `find` and listed after the Luch ones, each row by its best way for links
+    /// (tvs::RANKING, as luchd lists them).
+    pub fn with_others(
+        mut self,
+        find: impl Fn() -> Vec<crate::tvs::Device> + Send + Sync + 'static,
+    ) -> Self {
+        self.others = Box::new(find);
+        self
+    }
+
+    /// The rows of the TVs without Luch (those at a Luch receiver's address are that receiver's), each with the
+    /// device its links go to.
+    fn other_rows(&self, luch: &[std::net::IpAddr]) -> Vec<(String, crate::tvs::Device)> {
+        let devices = (self.others)();
+        let (_, rows) = crate::tvs::rows(luch, &devices);
+        let mut out = Vec::new();
+        for row in rows {
+            let g = crate::tvs::Group {
+                ways: row.iter().map(crate::tvs::Entry::from).collect(),
+            };
+            let Some(way) = crate::tvs::best_for(&g, "media") else {
+                continue;
+            };
+            if let Some(d) = row.iter().find(|d| d.id == way.id) {
+                out.push((row[0].id.clone(), d.clone()));
+            }
+        }
+        let mut k = self.known_others.lock().unwrap();
+        for (id, d) in &out {
+            k.insert(id.clone(), d.clone());
+        }
+        out
+    }
+
+    fn player(&self) -> Result<&crate::tvs::media::Player, String> {
+        self.player
+            .get_or_init(|| {
+                crate::tvs::media::Player::new().map(|p| p.with_fetch(self.fetch.clone()))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// The player, when something plays on row `id` for us.
+    fn playing_other(&self, id: &str) -> Option<&crate::tvs::media::Player> {
+        self.player
+            .get()
+            .and_then(|p| p.as_ref().ok())
+            .filter(|p| p.state(id).is_some())
+    }
+
+    /// A link on a TV without Luch: through its own way, fetched by it, by this PC or by the browser as asked.
+    fn cast_other(
+        &self,
+        id: &str,
+        d: crate::tvs::Device,
+        msg: Value,
+        fetch: Option<Arc<dyn crate::relay::Fetch>>,
+    ) -> Result<Value, String> {
+        let (out, receiver) = (self.out.clone(), id.to_string());
+        let tell = Arc::new(move |v: Value| {
+            let mut state = v;
+            if let Some(o) = state.as_object_mut() {
+                o.remove("t");
+            }
+            let _ = Self::say(
+                &out,
+                &json!({"event": "state", "receiver": receiver, "state": state}),
+            );
+        });
+        let what = crate::tvs::media::What::Link { msg, fetch };
+        self.player()?
+            .start(id, &d, what, None, tell)
+            .map(|k| json!(k))
+            .map_err(|e| format!("{}: {e}", d.name))
     }
 
     /// A TV not paired yet is paired with the code typed through what `ui` makes, once per cast.
@@ -368,7 +454,11 @@ impl<W: Write + Send + 'static> Host<W> {
                             })
                         })
                         .collect();
-                    list.iter()
+                    let luch: Vec<std::net::IpAddr> =
+                        list.iter().map(|t| (*t.to.ip()).into()).collect();
+                    let others = s.spawn(move || self.other_rows(&luch));
+                    let mut rows: Vec<Value> = list
+                        .iter()
                         .zip(handles)
                         .map(|(t, h)| {
                             let w = h.join().unwrap_or(Value::Null);
@@ -381,7 +471,13 @@ impl<W: Write + Send + 'static> Host<W> {
                                 "mirroring": false, "media": media, "kind": "luch",
                                 "media_types": w["media_types"].clone()})
                         })
-                        .collect()
+                        .collect();
+                    for (id, d) in others.join().unwrap_or_default() {
+                        rows.push(json!({"id": id, "name": d.name, "model": d.model,
+                            "connected": self.playing_other(&id).is_some(), "mirroring": false,
+                            "media": true, "kind": d.kind.as_str(), "media_types": Value::Null}));
+                    }
+                    rows
                 });
                 Ok(Value::Array(rows))
             }
@@ -395,18 +491,41 @@ impl<W: Write + Send + 'static> Host<W> {
                     .ok_or("nothing to cast")?
                     .to_string();
                 let msg = media_message(&url, &req["options"])?;
-                let target = self.target(req)?;
                 let fetch: Option<Arc<dyn crate::relay::Fetch>> =
                     match req["options"]["via"].as_str() {
                         Some("sender") => Some(self.fetch.clone()),
                         Some("browser") => Some(Arc::new(self.browser.clone())),
                         _ => None,
                     };
+                let id = req["receiver"].as_str().ok_or("no receiver")?;
+                let mut other = self.known_others.lock().unwrap().get(id).cloned();
+                // A row of a TV without Luch not listed by this host yet (the browser kept it from before).
+                if other.is_none()
+                    && ["dlna:", "cast:", "airplay:"]
+                        .iter()
+                        .any(|p| id.starts_with(p))
+                {
+                    other = self
+                        .other_rows(&[])
+                        .into_iter()
+                        .find(|(r, _)| r == id)
+                        .map(|(_, d)| d);
+                }
+                if let Some(d) = other {
+                    return self.cast_other(id, d, msg, fetch);
+                }
+                let target = self.target(req)?;
                 self.cast(target, msg, fetch)
             }
             "cmd" => {
                 if !req["cmd"].is_object() {
                     return Err("no cmd".into());
+                }
+                let id = req["receiver"].as_str().unwrap_or("");
+                if let Some(p) = self.playing_other(id) {
+                    p.cmd(id, req["cmd"].clone())
+                        .unwrap_or_else(|| Err("nothing is cast to that TV".into()))?;
+                    return Ok(json!(true));
                 }
                 let mut m = req["cmd"].clone();
                 m["t"] = json!("media_cmd");
@@ -416,6 +535,13 @@ impl<W: Write + Send + 'static> Host<W> {
                 Ok(json!(true))
             }
             "state" => {
+                let id = req["receiver"].as_str().unwrap_or("");
+                if let Some(mut v) = self.playing_other(id).and_then(|p| p.state(id)) {
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("t");
+                    }
+                    return Ok(v);
+                }
                 let wr = self.session_writer(req)?;
                 let _ = wr.write_line(&json!({"t": "media_cmd", "do": "state"}));
                 let id = req["receiver"].as_str().unwrap_or("");
@@ -435,6 +561,10 @@ impl<W: Write + Send + 'static> Host<W> {
             }
             "stop" => {
                 let id = req["receiver"].as_str().ok_or("no receiver")?;
+                if let Some(p) = self.playing_other(id) {
+                    p.stop(id);
+                    return Ok(json!(true));
+                }
                 if let Some(mut s) = self.sessions.lock().unwrap().remove(id) {
                     s.stopped = true;
                     let _ = s.wr.write_line(&json!({"t": "stop"}));
@@ -910,5 +1040,89 @@ mod tests {
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
         rx.join().unwrap();
+    }
+
+    /// A TV without Luch (luchd lists every row): listed by its best way for links, played, driven and stopped there,
+    /// its states told as events.
+    #[test]
+    fn a_tv_without_luch_plays_the_link_too() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (fake, d) = rt.block_on(async {
+            let fake = crate::tvs::fake_dlna::FakeRenderer::start(600.0).await;
+            let d = crate::tvs::ssdp::describe(&fake.location, None)
+                .await
+                .unwrap()
+                .unwrap();
+            (fake, d)
+        });
+        // The page's video, which the TV fetches itself.
+        let video = crate::cast::FileServer::start(
+            std::net::Ipv4Addr::LOCALHOST,
+            std::net::Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("luch-host-{}", crate::cast::token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v.mp4"), [5u8; 100]).unwrap();
+        let url = video.share(&dir.join("v.mp4"), "video/mp4");
+        let out = Out::default();
+        let found = d.clone();
+        let host = Host::new(
+            out.clone(),
+            ("pc".into(), "PC".into()),
+            Vec::new,
+            Arc::new(crate::relay::PlainHttp),
+        )
+        .with_others(move || vec![found.clone()]);
+        let list = host.handle(&json!({"op": "receivers"})).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["id"], d.id);
+        assert_eq!(list[0]["name"], "Living room TV");
+        assert_eq!(list[0]["kind"], "dlna");
+        assert_eq!(list[0]["media"], true);
+        let cast = json!({"op": "cast", "receiver": d.id, "items": [url],
+            "options": {"title": "Clip", "via": "direct"}});
+        assert_eq!(host.handle(&cast).unwrap(), "media");
+        assert_eq!(fake.av.lock().unwrap().uri, url);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while host
+            .handle(&json!({"op": "state", "receiver": d.id}))
+            .unwrap()["state"]
+            != "playing"
+        {
+            assert!(std::time::Instant::now() < deadline, "never playing");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let state = host
+            .handle(&json!({"op": "state", "receiver": d.id}))
+            .unwrap();
+        assert!(state.get("t").is_none(), "{state}");
+        assert_eq!(
+            host.handle(&json!({"op": "cmd", "receiver": d.id, "cmd": {"do": "pause"}}))
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            host.handle(&json!({"op": "stop", "receiver": d.id}))
+                .unwrap(),
+            true
+        );
+        assert!(host
+            .handle(&json!({"op": "cmd", "receiver": d.id, "cmd": {"do": "play"}}))
+            .is_err());
+        std::thread::sleep(Duration::from_millis(300));
+        let bytes = out.0.lock().unwrap().clone();
+        let mut r = io::Cursor::new(bytes);
+        let mut events = Vec::new();
+        while let Ok(Some(v)) = read_frame(&mut r) {
+            assert_eq!(v["receiver"], d.id);
+            events.push(v["state"]["state"].as_str().unwrap_or("").to_string());
+        }
+        assert!(events.contains(&"playing".to_string()), "{events:?}");
+        assert_eq!(
+            events.last().map(String::as_str),
+            Some("stopped"),
+            "{events:?}"
+        );
     }
 }
