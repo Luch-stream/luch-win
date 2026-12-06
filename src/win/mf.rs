@@ -5,6 +5,9 @@
 //!
 //! Hardware MFTs are asynchronous: they say when they want input (METransformNeedInput) and when output is ready
 //! (METransformHaveOutput). One picture in, its packet out, before the next goes in: one frame in flight.
+//!
+//! With no hardware encoder at all (a virtual machine, a PC without its graphics driver) H.264 is encoded on the
+//! processor by Microsoft's own encoder, synchronous, in the same low-latency settings: slower, but the show starts.
 
 use std::mem::ManuallyDrop;
 
@@ -22,7 +25,8 @@ use crate::settings::{LowLatency, Vendor};
 
 pub struct MfEncoder {
     mft: IMFTransform,
-    events: IMFMediaEventGenerator,
+    /// An asynchronous (hardware) MFT's events; None for a synchronous one (Microsoft's software encoder).
+    events: Option<IMFMediaEventGenerator>,
     codec: ICodecAPI,
     conv: Converter,
     /// H.264: each IDR's SPS is made to say that pictures come out as they are decoded (h264.rs).
@@ -47,7 +51,7 @@ pub struct MfEncoder {
     frame: i64,
     frame_100ns: i64,
     name: String,
-    _manager: IMFDXGIDeviceManager,
+    _manager: Option<IMFDXGIDeviceManager>,
 }
 
 /// eAVEncH264VProfile values for MF_MT_MPEG2_PROFILE.
@@ -147,8 +151,45 @@ fn hardware_mfts(
     }
 }
 
+/// Microsoft's software H.264 encoder (CLSID_MSH264EncoderMFT), registered with every Windows that has Media
+/// Foundation: the last resort when no graphics driver encodes. Low-latency mode, CBR and no B-frames are set on it
+/// as on the hardware ones (`open`'s knobs).
+fn software_h264() -> windows::core::Result<IMFActivate> {
+    let input = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_H264,
+    };
+    let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut n = 0u32;
+    // SAFETY: MFTEnumEx fills a CoTaskMem array of n activates; each is taken out and the array freed.
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_SYNCMFT,
+            Some(&input),
+            Some(&output),
+            &mut list,
+            &mut n,
+        )?;
+        let all: Vec<Option<IMFActivate>> =
+            (0..n as usize).map(|i| (*list.add(i)).take()).collect();
+        CoTaskMemFree(Some(list as *const _));
+        all.into_iter()
+            .flatten()
+            .find(|a| {
+                a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok() == Some(CLSID_MSH264EncoderMFT)
+            })
+            .ok_or_else(|| windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "not registered"))
+    }
+}
+
 impl MfEncoder {
-    /// The first of the GPU's own hardware encoders that sets up, then any other; each failure is named.
+    /// The first of the GPU's own hardware encoders that sets up, then any other, then for H.264 Microsoft's
+    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D); each failure is named.
     pub fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
@@ -160,9 +201,40 @@ impl MfEncoder {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| format!("MFStartup: {e}"))?;
         let subtype = subtype(s.codec);
         let mut why = Vec::new();
-        for (activate, name, _) in hardware_mfts(subtype, vendor).map_err(|e| format!("{e}"))? {
-            match Self::open(&activate, name.clone(), subtype, dev, ctx, capture, s) {
-                Ok(enc) => return Ok(enc),
+        let hardware = match hardware_mfts(subtype, vendor) {
+            Ok(l) => l.into_iter().map(|(a, name, _)| (a, name)).collect(),
+            Err(e) => {
+                why.push(e.message());
+                Vec::new()
+            }
+        };
+        let ladder = crate::mft::ladder(hardware, s.codec, || match software_h264() {
+            Ok(a) => Some((a, "Microsoft H.264 encoder (software)".to_string())),
+            Err(e) => {
+                why.push(format!("software H.264: {e}"));
+                None
+            }
+        });
+        for ((activate, name), software) in ladder {
+            match Self::open(
+                &activate,
+                name.clone(),
+                subtype,
+                dev,
+                ctx,
+                capture,
+                s,
+                software,
+            ) {
+                Ok(enc) => {
+                    if software {
+                        eprintln!(
+                            "[luch-win] no hardware encoder ({}): H.264 on the processor, with {name}",
+                            why.join("; ")
+                        );
+                    }
+                    return Ok(enc);
+                }
                 Err(e) => {
                     // SAFETY: valid activate; frees the MFT it made.
                     let _ = unsafe { activate.ShutdownObject() };
@@ -173,6 +245,7 @@ impl MfEncoder {
         Err(why.join("; "))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open(
         activate: &IMFActivate,
         name: String,
@@ -181,24 +254,32 @@ impl MfEncoder {
         ctx: &ID3D11DeviceContext,
         capture: (u32, u32),
         s: &LowLatency,
+        software: bool,
     ) -> Result<Self, String> {
         let at = |step: &'static str| move |e: windows::core::Error| format!("{step}: {e}");
         // SAFETY: COM and MF calls on valid interfaces; attribute GUIDs are constants.
         unsafe {
             let mft: IMFTransform = activate.ActivateObject().map_err(at("ActivateObject"))?;
-            // Hardware MFTs refuse every call until the caller says it handles their events itself.
-            mft.GetAttributes()
-                .and_then(|a| a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1))
-                .map_err(at("MF_TRANSFORM_ASYNC_UNLOCK"))?;
+            // The software encoder is synchronous and reads the picture from memory (the DXGI buffer's Lock copies
+            // it there): no events, no device.
+            let manager = if software {
+                None
+            } else {
+                // Hardware MFTs refuse every call until the caller says it handles their events itself.
+                mft.GetAttributes()
+                    .and_then(|a| a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1))
+                    .map_err(at("MF_TRANSFORM_ASYNC_UNLOCK"))?;
 
-            let mut token = 0u32;
-            let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)
-                .map_err(at("MFCreateDXGIDeviceManager"))?;
-            let manager: IMFDXGIDeviceManager = manager.unwrap();
-            manager.ResetDevice(dev, token).map_err(at("ResetDevice"))?;
-            mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-                .map_err(at("MFT_MESSAGE_SET_D3D_MANAGER"))?;
+                let mut token = 0u32;
+                let mut manager = None;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)
+                    .map_err(at("MFCreateDXGIDeviceManager"))?;
+                let manager: IMFDXGIDeviceManager = manager.unwrap();
+                manager.ResetDevice(dev, token).map_err(at("ResetDevice"))?;
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                    .map_err(at("MFT_MESSAGE_SET_D3D_MANAGER"))?;
+                Some(manager)
+            };
 
             // The encoder's knobs, before the media types (NVIDIA's MFT takes the rate control only then) and again
             // after (others only then); a driver that refuses one still encodes, with a little larger frames.
@@ -254,8 +335,11 @@ impl MfEncoder {
                 .map_err(at("BEGIN_STREAMING"))?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(at("START_OF_STREAM"))?;
-            let events: IMFMediaEventGenerator =
-                mft.cast().map_err(at("IMFMediaEventGenerator"))?;
+            let events: Option<IMFMediaEventGenerator> = if software {
+                None
+            } else {
+                Some(mft.cast().map_err(at("IMFMediaEventGenerator"))?)
+            };
             let conv = Converter::new(dev, ctx, capture, (s.width, s.height), s.fps)
                 .map_err(at("video processor"))?;
             let out_bytes =
@@ -289,6 +373,8 @@ impl MfEncoder {
         // SAFETY: blocking GetEvent on a valid generator.
         unsafe {
             self.events
+                .as_ref()
+                .ok_or_else(|| windows::core::Error::from(MF_E_UNEXPECTED))?
                 .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?
                 .GetType()
         }
@@ -401,6 +487,10 @@ impl Encoder for MfEncoder {
 
     fn encode(&mut self, frame: &ID3D11Texture2D, idr: bool) -> Result<Packet, String> {
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
+        if self.events.is_none() {
+            self.conv.convert(frame).map_err(e("VideoProcessorBlt"))?;
+            return self.encode_sync(idr);
+        }
         while self.credits == 0 {
             match self.event().map_err(e("GetEvent"))? as i32 {
                 t if t == METransformNeedInput.0 => self.credits += 1,
@@ -412,75 +502,113 @@ impl Encoder for MfEncoder {
             }
         }
         self.conv.convert(frame).map_err(e("VideoProcessorBlt"))?;
-        // SAFETY: MF calls on valid interfaces; the sample holds its own reference to the texture.
-        unsafe {
-            if idr || self.key_next {
-                self.key_next = false;
-                let _ = set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
-            }
-            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.conv.nv12, 0, false)
-                .map_err(e("MFCreateDXGISurfaceBuffer"))?;
-            let sample = MFCreateSample().map_err(e("MFCreateSample"))?;
-            sample.AddBuffer(&buf).map_err(e("AddBuffer"))?;
-            sample
-                .SetSampleTime(self.frame * self.frame_100ns)
-                .map_err(e("SetSampleTime"))?;
-            sample
-                .SetSampleDuration(self.frame_100ns)
-                .map_err(e("SetSampleDuration"))?;
-            self.frame += 1;
-            self.mft
-                .ProcessInput(0, &sample, 0)
-                .map_err(e("ProcessInput"))?;
-        }
+        self.submit(idr).map_err(e("ProcessInput"))?;
         self.credits -= 1;
         let mut changes = 0;
         loop {
             match self.event().map_err(e("GetEvent"))? as i32 {
                 t if t == METransformNeedInput.0 => self.credits += 1,
                 t if t == METransformHaveOutput.0 => {
-                    let mut p = match self.take_output().map_err(e("ProcessOutput"))? {
-                        Took::Packet(p) => p,
+                    match self.take_output().map_err(e("ProcessOutput"))? {
+                        Took::Packet(p) => return Ok(self.finish(p, idr)),
                         // The format was set again: the picture comes with the next METransformHaveOutput.
-                        Took::Changed if changes < crate::mft::MAX_CHANGES => {
-                            changes += 1;
-                            continue;
-                        }
-                        Took::Changed => {
-                            return Err(format!(
-                                "ProcessOutput: the output format changed {changes} times without a picture"
-                            ))
-                        }
-                        Took::Nothing => continue,
-                    };
-                    p.idr |= idr;
-                    // Media Foundation's encoders need not write the VUI's bitstream restriction (no reordering):
-                    // a decoder not told so holds pictures back until its buffer is full.
-                    if self.avc && p.idr {
-                        let fixed = crate::h264::low_delay_access_unit(&p.data);
-                        if !self.told {
-                            self.told = true;
-                            eprintln!(
-                                "[luch-win] {}: its SPS {}",
-                                self.name,
-                                if fixed.is_some() {
-                                    "lacked the bitstream restriction: written in"
-                                } else {
-                                    "says pictures come out at once"
-                                }
-                            );
-                        }
-                        if let Some(au) = fixed {
-                            p.data = au;
-                        }
+                        Took::Changed if changes < crate::mft::MAX_CHANGES => changes += 1,
+                        Took::Changed => return Err(changed_too_often(changes)),
+                        Took::Nothing => {}
                     }
-                    return Ok(p);
                 }
                 _ => {}
             }
         }
     }
 }
+
+fn changed_too_often(n: u32) -> String {
+    format!("ProcessOutput: the output format changed {n} times without a picture")
+}
+
+impl MfEncoder {
+    /// The converted picture (`conv.nv12`) into the encoder, as the next frame.
+    fn submit(&mut self, idr: bool) -> windows::core::Result<()> {
+        // SAFETY: MF calls on valid interfaces; the sample holds its own reference to the texture.
+        unsafe {
+            if idr || self.key_next {
+                self.key_next = false;
+                let _ = set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
+            }
+            // Microsoft's software encoder reads it with Lock, which copies the texture to memory.
+            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.conv.nv12, 0, false)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            sample.SetSampleTime(self.frame * self.frame_100ns)?;
+            sample.SetSampleDuration(self.frame_100ns)?;
+            self.frame += 1;
+            self.mft.ProcessInput(0, &sample, 0)
+        }
+    }
+
+    /// A synchronous MFT (Microsoft's software H.264 encoder): the picture in, its packet asked for at once. In
+    /// low-latency mode each picture comes out before the next goes in; one that does not is given the same picture
+    /// again rather than waiting a frame.
+    fn encode_sync(&mut self, idr: bool) -> Result<Packet, String> {
+        let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
+        let mut changes = 0;
+        for _ in 0..SYNC_INPUTS {
+            match self.submit(idr) {
+                Err(err) if err.code() == MF_E_NOTACCEPTING => {
+                    // It holds output not yet asked for: older pictures, no longer wanted.
+                    for _ in 0..SYNC_INPUTS * 2 {
+                        if let Took::Nothing = self.take_output().map_err(e("ProcessOutput"))? {
+                            break;
+                        }
+                    }
+                    self.submit(idr).map_err(e("ProcessInput"))?;
+                }
+                r => r.map_err(e("ProcessInput"))?,
+            }
+            loop {
+                match self.take_output().map_err(e("ProcessOutput"))? {
+                    Took::Packet(p) => return Ok(self.finish(p, idr)),
+                    Took::Changed if changes < crate::mft::MAX_CHANGES => changes += 1,
+                    Took::Changed => return Err(changed_too_often(changes)),
+                    Took::Nothing => break,
+                }
+            }
+        }
+        Err(format!(
+            "ProcessOutput: no picture out of {SYNC_INPUTS} given in"
+        ))
+    }
+
+    /// The packet as sent: a keyframe if one was asked for, its SPS saying that pictures come out at once.
+    fn finish(&mut self, mut p: Packet, idr: bool) -> Packet {
+        p.idr |= idr;
+        // Media Foundation's encoders need not write the VUI's bitstream restriction (no reordering): a decoder not
+        // told so holds pictures back until its buffer is full.
+        if self.avc && p.idr {
+            let fixed = crate::h264::low_delay_access_unit(&p.data);
+            if !self.told {
+                self.told = true;
+                eprintln!(
+                    "[luch-win] {}: its SPS {}",
+                    self.name,
+                    if fixed.is_some() {
+                        "lacked the bitstream restriction: written in"
+                    } else {
+                        "says pictures come out at once"
+                    }
+                );
+            }
+            if let Some(au) = fixed {
+                p.data = au;
+            }
+        }
+        p
+    }
+}
+
+/// The same picture given to a synchronous encoder that wants more before it gives one out.
+const SYNC_INPUTS: u32 = 4;
 
 impl Drop for MfEncoder {
     fn drop(&mut self) {
