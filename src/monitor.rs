@@ -23,6 +23,12 @@ pub fn missing(index: u32, attached: u32) -> &'static str {
     }
 }
 
+/// Whether to wake the monitor's display now: the capture has had no picture at all yet (DDA gives none while the
+/// display is asleep, and setting ES_DISPLAY_REQUIRED does not wake one already off), and it was not woken already.
+pub fn wake_display(has_picture: bool, woken: bool) -> bool {
+    !has_picture && !woken
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,6 +40,18 @@ mod tests {
         assert_eq!(missing(1, 0), NOT_SHOWN);
         let said = format!("monitor 0: {} (0x887A0026)", missing(0, 0));
         assert!(crate::pair::persons_answer(&said), "{said}");
+    }
+
+    /// Seen on the test PC: its monitor asleep, "DuplicateOutput1: ok, but no picture (0x887A0027)" and a show to the
+    /// TV stayed black, as nothing on the desktop changed.
+    #[test]
+    fn a_display_asleep_at_the_start_is_woken_once() {
+        assert!(wake_display(false, false));
+        assert!(!wake_display(false, true), "once");
+        assert!(
+            !wake_display(true, false),
+            "a still screen that gave its picture is left alone"
+        );
     }
 
     #[test]

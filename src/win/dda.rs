@@ -58,6 +58,26 @@ pub fn find_output(index: u32) -> windows::core::Result<(IDXGIAdapter1, IDXGIOut
     }
 }
 
+/// The display woken as a person's input would: a pointer move of nothing. A display asleep gives DDA no picture at
+/// all, so a show started then stayed black until something on the screen changed.
+fn wake() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_MOVE,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: one complete INPUT of the size given.
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    eprintln!("[luch-win] no picture from the monitor yet: its display woken ({sent} input)");
+}
+
 /// A D3D11 device for capture, conversion and encoding at once: one thread uses it, so no keyed mutex or second
 /// device is needed (Sunshine uses two devices and a keyed mutex because its capture and encode threads differ,
 /// display_vram.cpp:1968-2006). Video support for the video processor and the encoder; GPU thread priority 7, the
@@ -105,6 +125,8 @@ pub struct Dda {
     /// The last desktop picture without the pointer: a move of the pointer alone is drawn over it again.
     clean: Option<ID3D11Texture2D>,
     has_picture: bool,
+    /// The display was woken once for the first picture (monitor.rs, `wake_display`).
+    woken: bool,
     /// Where this monitor is on the desktop, for the pointer's position; None when the pointer cannot be drawn (a
     /// format GDI cannot draw into).
     origin: Option<(i32, i32)>,
@@ -189,6 +211,7 @@ impl Dda {
             held: false,
             clean: if gdi { Some(make(&tex)?) } else { None },
             has_picture: false,
+            woken: false,
             origin: rect.filter(|_| gdi).map(|r| (r.left, r.top)),
         })
     }
@@ -215,7 +238,13 @@ impl Capture for Dda {
                 .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res)
             {
                 Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Err(CaptureError::Timeout),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if crate::monitor::wake_display(self.has_picture, self.woken) {
+                        self.woken = true;
+                        wake();
+                    }
+                    return Err(CaptureError::Timeout);
+                }
                 Err(e)
                     if e.code() == DXGI_ERROR_ACCESS_LOST
                         || e.code() == DXGI_ERROR_ACCESS_DENIED =>
