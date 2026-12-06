@@ -1012,7 +1012,7 @@ impl Ctr {
 pub fn cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) {
     let aes = Aes128::new(GenericArray::from_slice(key));
     let mut chain = *iv;
-    for block in data.chunks_exact_mut(16) {
+    for block in data.as_chunks_mut::<16>().0 {
         for (b, c) in block.iter_mut().zip(&chain) {
             *b ^= c;
         }
@@ -1026,8 +1026,8 @@ pub fn cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) {
 pub fn cbc_decrypt(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) {
     let aes = Aes128::new(GenericArray::from_slice(key));
     let mut chain = *iv;
-    for block in data.chunks_exact_mut(16) {
-        let next: [u8; 16] = (*block).try_into().unwrap();
+    for block in data.as_chunks_mut::<16>().0 {
+        let next: [u8; 16] = *block;
         aes.decrypt_block(GenericArray::from_mut_slice(block));
         for (b, c) in block.iter_mut().zip(&chain) {
             *b ^= c;
