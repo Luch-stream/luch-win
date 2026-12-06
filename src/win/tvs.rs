@@ -302,8 +302,9 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     let way = p.way.as_deref().and_then(crate::tvs::Kind::parse);
     let (row, d) = crate::tvs::media::pick(&devices, &luch, &p.tv, way)?;
     let what = crate::tvs::media::what(&p.items)?;
-    let player =
-        crate::tvs::media::Player::new()?.with_fetch(Arc::new(super::http::WinHttp::new()?));
+    let player = crate::tvs::media::Player::new()?
+        .with_fetch(Arc::new(super::http::WinHttp::new()?))
+        .with_pages(super::pdf::pages_of());
     let player = match crate::pair::config_dir() {
         Ok(dir) => player.with_airplay(dir, super::sender_id(), super::host_name()),
         Err(_) => player,

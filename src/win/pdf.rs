@@ -112,3 +112,23 @@ impl Pdf {
         Ok(bytes)
     }
 }
+
+/// A PDF's pages for a TV without Luch (tvs/media.rs): pictures of the slides, made here.
+impl crate::tvs::media::Pages for Pdf {
+    fn count(&self) -> usize {
+        self.pages() as usize
+    }
+
+    fn picture(&self, n: usize, width: u32) -> Result<Vec<u8>, String> {
+        self.png(n as u64, width)
+            .ok_or_else(|| format!("page {} could not be drawn", n + 1))
+    }
+}
+
+/// Opens a PDF for `Player::with_pages`.
+pub fn pages_of() -> crate::tvs::media::PagesOf {
+    std::sync::Arc::new(|path: &Path| {
+        Pdf::open(path)
+            .map(|p| std::sync::Arc::new(p) as std::sync::Arc<dyn crate::tvs::media::Pages>)
+    })
+}

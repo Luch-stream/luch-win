@@ -8,12 +8,12 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::{album, castv2, dlna, Ask, Control, Device, Media, Session};
 use crate::{cast::FileServer, relay};
@@ -28,9 +28,67 @@ pub enum What {
     },
 }
 
+/// A document's pages as pictures (PNG), made by the system (Windows.Data.Pdf: win/pdf.rs).
+pub trait Pages: Send + Sync {
+    fn count(&self) -> usize;
+    /// Page `n` (from 0) `width` pixels wide, as a PNG.
+    fn picture(&self, n: usize, width: u32) -> Result<Vec<u8>, String>;
+}
+
+/// Opens a PDF's pages.
+pub type PagesOf = Arc<dyn Fn(&Path) -> Result<Arc<dyn Pages>, String> + Send + Sync>;
+
+/// How wide a slide is made for a TV: 1080p's width.
+pub const SLIDE_WIDTH: u32 = 1920;
+
+/// A presentation's pictures, written as they are about to be shown (the one asked and the next) into a folder of
+/// their own, served from there; the folder goes with the session.
+struct Deck {
+    pages: Arc<dyn Pages>,
+    dir: PathBuf,
+}
+
+impl Deck {
+    fn path(&self, n: usize) -> PathBuf {
+        self.dir.join(format!("slide-{}.png", n + 1))
+    }
+
+    /// Page `n` made if it is not yet.
+    fn make(&self, n: usize) -> Result<(), String> {
+        let path = self.path(n);
+        if n >= self.pages.count() || path.exists() {
+            return Ok(());
+        }
+        let png = self.pages.picture(n, SLIDE_WIDTH)?;
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, png).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    /// Page `n` made now, the next one after it in the background.
+    async fn ready(self: Arc<Self>, n: usize) -> Result<(), String> {
+        let d = self.clone();
+        tokio::task::spawn_blocking(move || d.make(n))
+            .await
+            .map_err(|e| e.to_string())??;
+        tokio::task::spawn_blocking(move || {
+            let _ = self.make(n + 1);
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Deck {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Where the TV fetches from on this PC; kept as long as its session (a relay stops serving when dropped).
 enum Serves {
     Files(FileServer),
+    /// A presentation's pictures, and the server of them.
+    Slides(FileServer, Arc<Deck>),
     Relay(#[allow(dead_code)] relay::Relay),
     Nothing,
 }
@@ -48,6 +106,8 @@ pub struct Player {
     fetch: Arc<dyn relay::Fetch>,
     /// Who we are to AirPlay devices and where their pairings are kept; None: AirPlay is not tried.
     airplay: Option<AirPlayUs>,
+    /// How a PDF's pages become pictures; None: a PDF is refused.
+    pages: Option<PagesOf>,
 }
 
 #[derive(Clone)]
@@ -74,7 +134,14 @@ impl Player {
             sessions: Arc::default(),
             fetch: Arc::new(relay::PlainHttp),
             airplay: None,
+            pages: None,
         })
+    }
+
+    /// PDFs too, as pictures of their pages made by `pages`.
+    pub fn with_pages(mut self, pages: PagesOf) -> Player {
+        self.pages = Some(pages);
+        self
     }
 
     /// AirPlay devices too: their pairings (airplay.json in `dir`, made when their screen or sound was first
@@ -120,7 +187,16 @@ impl Player {
             Some(IpAddr::V4(a)) => a,
             _ => return Err(format!("{}: no way to it from this PC", d.name)),
         };
-        let (msg, serves) = message(what, me, tv, &self.fetch)?;
+        let (msg, serves) = message(what, me, tv, &self.fetch, self.pages.as_ref())?;
+        let deck = match &serves {
+            Serves::Slides(_, deck) => Some(deck.clone()),
+            _ => None,
+        };
+        // The first slide made before the TV asks for it (a broken PDF is said now).
+        if let Some(deck) = &deck {
+            let at = msg["index"].as_u64().unwrap_or(0) as usize;
+            self.rt.block_on(deck.clone().ready(at))?;
+        }
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = Media::from_message(&msg)?;
         if let Serves::Files(srv) = &serves {
@@ -134,9 +210,13 @@ impl Player {
             m.subs
                 .retain(|s| s.mime.contains("vtt") || s.url.to_ascii_lowercase().contains(".vtt"));
         }
-        let album = album::from_message(&msg)
+        let mut album = album::from_message(&msg)
             .ok()
             .filter(|a| a.items.len() > 1 || interval.is_some());
+        if let (Some(a), Some(deck)) = (&mut album, &deck) {
+            let deck = deck.clone();
+            a.prepare = Some(Arc::new(move |n| Box::pin(deck.clone().ready(n))));
+        }
         let d2 = d.clone();
         let serves = Arc::new(serves);
         let airplay = match &d.control {
@@ -154,7 +234,12 @@ impl Player {
                     })
                     .unwrap_or_default();
                 let photos = (kind == "photo").then(|| Photos {
-                    load: loader(serves.clone(), self.fetch.clone(), urls.clone()),
+                    load: loader(
+                        serves.clone(),
+                        self.fetch.clone(),
+                        urls.clone(),
+                        deck.clone(),
+                    ),
                     count: urls.len().max(1),
                     index: msg["index"].as_u64().unwrap_or(0) as usize,
                     // Several, or a device of the old way (no `/photo` by its pairing): mirrored as stills.
@@ -208,7 +293,11 @@ impl Player {
             }
             drop(serves);
         });
-        Ok(msg["t"].as_str().unwrap_or("media").to_string())
+        Ok(if deck.is_some() {
+            "doc".to_string()
+        } else {
+            msg["t"].as_str().unwrap_or("media").to_string()
+        })
     }
 
     fn session(&self, row: &str) -> Option<Session> {
@@ -265,17 +354,41 @@ fn message(
     me: Ipv4Addr,
     tv: Ipv4Addr,
     default: &Arc<dyn relay::Fetch>,
+    pages: Option<&PagesOf>,
 ) -> Result<(Value, Serves), String> {
     match what {
         What::Files(files) => {
             let srv = FileServer::start(me, tv).map_err(|e| format!("cannot serve files: {e}"))?;
             let msg = crate::cast::message(&files, |p, m| srv.share(p, m))?;
             if msg["t"] == "doc" {
-                return Err(
-                    "a PDF goes to a TV without Luch as pictures of its pages, which this program does not make yet: \
-                     show it on a Luch TV, or mirror the screen"
-                        .into(),
-                );
+                let pdf = files
+                    .iter()
+                    .find(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+                    .ok_or("no PDF")?;
+                let pages = pages.ok_or(
+                    "a PDF goes to a TV without Luch as pictures of its pages, which this PC cannot make: \
+                     show it on a Luch TV, or mirror the screen",
+                )?(pdf)?;
+                let count = pages.count();
+                if count == 0 {
+                    return Err("the PDF has no pages".into());
+                }
+                let dir =
+                    std::env::temp_dir().join(format!("luch-slides-{}", crate::cast::token()));
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let deck = Arc::new(Deck { pages, dir });
+                let name = pdf
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let items: Vec<Value> = (0..count)
+                    .map(|n| {
+                        json!({"url": srv.share(&deck.path(n), "image/png"), "mime": "image/png",
+                               "name": format!("{name} {}/{count}", n + 1)})
+                    })
+                    .collect();
+                let msg = json!({"t": "photo", "items": items, "index": 0});
+                return Ok((msg, Serves::Slides(srv, deck)));
             }
             Ok((msg, Serves::Files(srv)))
         }
@@ -377,14 +490,21 @@ fn loader(
     serves: Arc<Serves>,
     fetch: Arc<dyn relay::Fetch>,
     urls: Vec<String>,
+    deck: Option<Arc<Deck>>,
 ) -> super::airplay::still::Load {
     let urls = Arc::new(urls);
     Arc::new(move |n| {
-        let (serves, fetch, urls) = (serves.clone(), fetch.clone(), urls.clone());
+        let (serves, fetch, urls, deck) =
+            (serves.clone(), fetch.clone(), urls.clone(), deck.clone());
         Box::pin(async move {
+            if let Some(deck) = deck {
+                deck.ready(n).await?;
+            }
             let url = urls.get(n).cloned().ok_or("no such photo")?;
             tokio::task::spawn_blocking(move || match &*serves {
-                Serves::Files(srv) => srv.read(&url).map_err(|e| format!("the photo: {e}")),
+                Serves::Files(srv) | Serves::Slides(srv, _) => {
+                    srv.read(&url).map_err(|e| format!("the photo: {e}"))
+                }
                 _ => {
                     use std::io::Read;
                     let r = fetch
@@ -958,5 +1078,56 @@ mod tests {
         frames(2);
         p.stop("airplay:row").unwrap().unwrap();
         until(&states, |v| v["state"] == "stopped");
+    }
+
+    /// A PDF to a TV without Luch: its pages as pictures (`with_pages`, Windows.Data.Pdf on Windows), made as they
+    /// are about to be shown, an album the TV turns through.
+    #[test]
+    fn a_presentation_goes_as_pictures_of_its_pages() {
+        struct Deck(std::sync::Mutex<Vec<usize>>);
+        impl Pages for Deck {
+            fn count(&self) -> usize {
+                3
+            }
+            fn picture(&self, n: usize, width: u32) -> Result<Vec<u8>, String> {
+                assert_eq!(width, SLIDE_WIDTH);
+                self.0.lock().unwrap().push(n);
+                Ok(format!("\u{89}PNG page {n}").into_bytes())
+            }
+        }
+        let made = Arc::new(Deck(Default::default()));
+        let m2 = made.clone();
+        let rt = fakes();
+        let (fake, d) = dlna(&rt, 600.0);
+        let p = Player::new()
+            .unwrap()
+            .with_pages(Arc::new(move |path: &std::path::Path| {
+                assert!(path.ends_with("deck.pdf"));
+                Ok(m2.clone() as Arc<dyn Pages>)
+            }));
+        let (tell, states) = heard();
+        let kind = p
+            .start(
+                "dlna:row",
+                &d,
+                What::Files(vec![temp("deck.pdf", b"%PDF-1.7")]),
+                None,
+                tell,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kind, "doc");
+        let first = until(&states, |v| v["state"] == "playing");
+        assert_eq!(first["photos"], 3, "{first}");
+        assert!(fake.av.lock().unwrap().uri.ends_with("/slide-1.png"));
+        p.cmd("dlna:row", json!({"do": "next"})).unwrap().unwrap();
+        until(&states, |v| v["photo_index"] == 1);
+        assert!(fake.av.lock().unwrap().uri.ends_with("/slide-2.png"));
+        let made = made.0.lock().unwrap().clone();
+        assert!(made.contains(&0) && made.contains(&1), "{made:?}");
+        assert!(
+            !made.contains(&2) || made.len() <= 4,
+            "made as they come: {made:?}"
+        );
+        p.stop("dlna:row");
     }
 }

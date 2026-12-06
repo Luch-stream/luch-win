@@ -1662,7 +1662,7 @@ fn player() -> Option<&'static crate::tvs::media::Player> {
             };
             match crate::tvs::media::Player::new() {
                 Ok(p) => {
-                    let p = p.with_fetch(fetch);
+                    let p = p.with_fetch(fetch).with_pages(super::pdf::pages_of());
                     Some(match crate::pair::config_dir() {
                         Ok(dir) => p.with_airplay(dir, super::sender_id(), super::host_name()),
                         Err(_) => p,
@@ -1688,7 +1688,7 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
     let Some(files) = pick_files(
         &format!("{} {}", w.show_file, d.name),
         w.show_file,
-        "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav",
+        "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.pdf;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav",
     ) else {
         return;
     };
