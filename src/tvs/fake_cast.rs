@@ -2,7 +2,8 @@
 //! CastMessages, virtual connections that must be opened before anything goes through them, a heartbeat that drops
 //! a silent sender, the platform's `receiver` namespace (LAUNCH, STOP, GET_STATUS, SET_VOLUME) and the Default Media
 //! Receiver's `media` namespace (LOAD, PLAY, PAUSE, SEEK, SET_PLAYBACK_RATE, EDIT_TRACKS_INFO, GET_STATUS) with
-//! mediaSessionId checks (luchd's fake fetches the links; this program plays none, so this one takes them as given).
+//! mediaSessionId checks. It fetches what it is given like the receiver's page does: the video as a <video> would,
+//! text tracks with an Origin, refused without CORS.
 //!
 //! It also runs the mirroring receiver (apps `0F5096E8` and `85CDB22F`) as Open Screen's receiver does: it answers an
 //! OFFER on the webrtc namespace with the streams it takes, then reads RTP on its UDP port, puts frames together,
@@ -30,13 +31,10 @@ use tokio_rustls::{
 use super::{
     cast_stream::{crypto::FrameCipher, offer::NS_WEBRTC, rtcp, rtp, AUDIO_APP, MIRRORING_APP},
     castv2::{
-        read_frame, write_frame, Message, NS_CONNECTION, NS_HEARTBEAT, NS_RECEIVER, PLATFORM,
+        read_frame, write_frame, Message, DEFAULT_MEDIA_RECEIVER, NS_CONNECTION, NS_HEARTBEAT,
+        NS_MEDIA, NS_RECEIVER, PLATFORM,
     },
 };
-
-/// The Default Media Receiver: Windows plays no links, but the fake still answers it as a real TV does.
-const DEFAULT_MEDIA_RECEIVER: &str = "CC1AD845";
-const NS_MEDIA: &str = "urn:x-cast:com.google.cast.media";
 
 #[derive(Debug, Default)]
 pub struct Tv {
@@ -45,6 +43,8 @@ pub struct Tv {
     pub app_id: String,
     /// The last LAUNCH as it came.
     pub launched: Value,
+    /// Apps this TV does not have (LAUNCH_ERROR NOT_FOUND), as some Google TVs lack the audio mirroring one.
+    pub lacks: Vec<&'static str>,
     /// What the mirroring receiver takes (Cast codec names) and the limits its ANSWER gives.
     pub takes: Vec<&'static str>,
     pub constraints: Value,
@@ -70,13 +70,17 @@ pub struct Tv {
     /// What came in: "namespace type".
     pub log: Vec<String>,
     pub pings_from_sender: u32,
+    /// Every LOAD's contentId, in order.
+    pub loads: Vec<String>,
+    /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
+    still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
     push: Option<Value>,
 }
 
 impl Tv {
     fn advance(&mut self) {
-        if self.state == "PLAYING" {
+        if self.state == "PLAYING" && !self.still {
             if let Some(s) = self.since {
                 self.pos += s.elapsed().as_secs_f64() * self.rate;
                 self.since = Some(Instant::now());
@@ -177,6 +181,15 @@ impl FakeCast {
             }
         });
         FakeCast { port, tv }
+    }
+
+    /// The TV's remote: pause.
+    pub fn press_pause(&self) {
+        let mut t = self.tv.lock().unwrap();
+        t.advance();
+        t.state = "PAUSED";
+        t.since = None;
+        t.push = Some(t.media_status(0));
     }
 
     /// What the mirroring receiver got so far.
@@ -299,7 +312,8 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
                 "GET_STATUS" => {}
                 "LAUNCH"
                     if [DEFAULT_MEDIA_RECEIVER, MIRRORING_APP, AUDIO_APP]
-                        .contains(&v["appId"].as_str().unwrap_or("")) =>
+                        .contains(&v["appId"].as_str().unwrap_or(""))
+                        && !t.lacks.contains(&v["appId"].as_str().unwrap_or("")) =>
                 {
                     t.app = Some(uuid::Uuid::new_v4().to_string());
                     t.app_id = v["appId"].as_str().unwrap_or("").to_string();
@@ -352,17 +366,67 @@ async fn handle(m: Message, open: &mut HashSet<(String, String)>, tv: &Mutex<Tv>
     }
 }
 
-#[allow(clippy::unused_async)]
 async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
     if ty == "LOAD" {
         let url = v["media"]["contentId"].as_str()?.to_string();
         let ok_stream =
             ["BUFFERED", "LIVE", "NONE"].contains(&v["media"]["streamType"].as_str().unwrap_or(""));
-        if !ok_stream || v["media"]["contentType"].as_str().is_none() {
+        // The page's <video> asks for the start of the file.
+        let video = super::http::request(
+            "GET",
+            &url,
+            &[("Range", "bytes=0-")],
+            &[],
+            None,
+            Duration::from_secs(5),
+            64 << 20,
+        )
+        .await;
+        let fetched = video.as_ref().is_ok_and(|r| r.ok());
+        if !ok_stream || !fetched || v["media"]["contentType"].as_str().is_none() {
             return Some(json!({"type": "LOAD_FAILED", "requestId": id}));
         }
-        let tracks = Vec::new();
+        let mut tracks = Vec::new();
+        for t in v["media"]["tracks"].as_array().into_iter().flatten() {
+            let r = super::http::request(
+                "GET",
+                t["trackContentId"].as_str().unwrap_or(""),
+                &[("Origin", "https://www.gstatic.com")],
+                &[],
+                None,
+                Duration::from_secs(5),
+                1 << 20,
+            )
+            .await
+            .ok();
+            let cors = r
+                .as_ref()
+                .is_some_and(|r| r.header("access-control-allow-origin").is_some());
+            let ctype = r
+                .as_ref()
+                .and_then(|r| r.header("content-type").map(String::from))
+                .unwrap_or_default();
+            let body = r.map(|r| r.text()).unwrap_or_default();
+            // The page parses WebVTT only; a track without CORS is refused by the browser.
+            tracks.push((
+                if body.starts_with("WEBVTT") {
+                    ctype
+                } else {
+                    "not WebVTT".into()
+                },
+                cors,
+            ));
+        }
         let mut t = tv.lock().unwrap();
+        // As the receiver does: what was loaded before is told as interrupted first.
+        if t.media_session != 0 && t.state != "IDLE" {
+            let mut was = t.media_status(0);
+            was["status"][0]["playerState"] = json!("IDLE");
+            was["status"][0]["idleReason"] = json!("INTERRUPTED");
+            t.push = Some(was);
+        }
+        t.loads.push(url.clone());
+        t.still = v["media"]["streamType"] == "NONE";
         t.tracks = tracks;
         t.media_session += 1;
         t.content = url;

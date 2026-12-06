@@ -1092,3 +1092,167 @@ async fn a_dlna_tv_turns_through_an_album() {
     fake.av.lock().unwrap().uri = "http://192.0.2.9/other.mp4".into();
     assert_eq!(until(&mut rx, is("stopped")).await["reason"], "replaced");
 }
+
+#[tokio::test]
+async fn a_chromecast_plays_with_subtitles_and_obeys() {
+    let fake = FakeCast::start(30.0).await;
+    let d = cast_txt(fake.port);
+    let srv = files();
+    let mut m = video_and_subs(&srv);
+    castv2::prepare(&srv, &mut m);
+    assert_eq!(
+        m.subs[0].mime, "text/vtt",
+        "SubRip is served as WebVTT to a Chromecast"
+    );
+    let (s, mut rx) = play(&d, m).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    {
+        let tv = fake.tv.lock().unwrap();
+        let log = tv.log.join(", ");
+        assert!(
+            log.starts_with("connection CONNECT, receiver LAUNCH, connection CONNECT, media LOAD"),
+            "{log}"
+        );
+        assert_eq!(
+            tv.tracks,
+            [("text/vtt; charset=utf-8".to_string(), true)],
+            "WebVTT with CORS"
+        );
+        assert_eq!(tv.active_tracks, [1]);
+    }
+    let cmd = |c: Value| s.ask(Ask::Cmd(c));
+    cmd(json!({"do": "pause"})).await.unwrap();
+    assert_eq!(until(&mut rx, is("paused")).await["by"], "sender");
+    cmd(json!({"do": "seek", "pos": 1})).await.unwrap();
+    until(&mut rx, |v| v["state"] == "paused" && v["pos"] == 1.0).await;
+    cmd(json!({"do": "sub", "id": null})).await.unwrap();
+    assert!(fake.tv.lock().unwrap().active_tracks.is_empty());
+    cmd(json!({"do": "rate", "rate": 2.0})).await.unwrap();
+    until(&mut rx, |v| v["rate"] == 2.0).await;
+    assert!(cmd(json!({"do": "audio", "id": "a1"})).await.is_err());
+    let vol = |v: Value| s.ask(Ask::Volume(v));
+    assert_eq!(
+        vol(json!({"t": "volume", "level": 40})).await.unwrap(),
+        json!({"level": 40, "muted": false})
+    );
+    assert_eq!(
+        vol(json!({"t": "volume", "step": 1})).await.unwrap(),
+        json!({"level": 45, "muted": false})
+    );
+    assert!((fake.tv.lock().unwrap().volume - 0.45).abs() < 1e-9);
+    cmd(json!({"do": "play"})).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    // Paused with the TV's remote: told as the receiver's doing.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    fake.press_pause();
+    assert_eq!(until(&mut rx, is("paused")).await["by"], "receiver");
+    cmd(json!({"do": "seek", "pos": 28})).await.unwrap();
+    cmd(json!({"do": "play"})).await.unwrap();
+    until(&mut rx, is("ended")).await;
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "ended");
+}
+
+#[tokio::test]
+async fn a_chromecast_session_ends_when_stopped_or_taken_over() {
+    let fake = FakeCast::start(600.0).await;
+    let d = cast_txt(fake.port);
+    let srv = files();
+    let m = Media::from_message(&build(&srv, &[temp("a.mp4", &[1u8; 1000])])).unwrap();
+    let (s, mut rx) = play(&d, m.clone()).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    s.ask(Ask::Stop).await.unwrap();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "sender");
+    assert!(
+        fake.tv.lock().unwrap().app.is_none(),
+        "our app is closed on the TV"
+    );
+
+    let (_s, mut rx) = play(&d, m).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    fake.take_over();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "replaced");
+}
+
+#[tokio::test]
+async fn a_chromecast_refuses_what_it_cannot_fetch() {
+    let fake = FakeCast::start(60.0).await;
+    let d = cast_txt(fake.port);
+    let m = Media {
+        url: "http://127.0.0.1:9/nothing.mp4".into(),
+        mime: "video/mp4".into(),
+        ..Default::default()
+    };
+    let e = play(&d, m).await.err().unwrap();
+    assert!(e.contains("LOAD_FAILED"), "{e}");
+}
+
+/// A Cast receiver drops a sender that stays silent; a session that lasts longer than its timeout must keep
+/// sending PINGs and answering the TV's.
+#[tokio::test]
+async fn a_chromecast_session_keeps_its_heartbeat() {
+    let fake = FakeCast::start(600.0).await;
+    let d = cast_txt(fake.port);
+    let srv = files();
+    let m = Media::from_message(&build(&srv, &[temp("a.mp4", &[1u8; 1000])])).unwrap();
+    let (s, mut rx) = play(&d, m).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert!(fake.tv.lock().unwrap().pings_from_sender >= 2);
+    assert_eq!(s.state()["state"], "playing");
+    s.ask(Ask::Cmd(json!({"do": "state"}))).await.unwrap();
+    assert!(rx.try_recv().is_ok() || until(&mut rx, is("playing")).await["state"] == "playing");
+}
+
+#[tokio::test]
+async fn a_chromecast_turns_through_an_album() {
+    let fake = FakeCast::start(30.0).await;
+    let d = cast_txt(fake.port);
+    let srv = files();
+    let (a, readied) = album_of(&srv, 3);
+    let urls: Vec<String> = a.items.iter().map(|m| m.url.clone()).collect();
+    let black = a.blank.clone().unwrap().url;
+    let (s, mut rx) = show_photos(&d, a).await.unwrap();
+    let v = until(&mut rx, is("playing")).await;
+    assert_eq!(
+        (v["photo_index"].as_u64(), v["photos"].as_u64()),
+        (Some(0), Some(3))
+    );
+    let cmd = |c: Value| s.ask(Ask::Cmd(c));
+    // Each turn is one LOAD of a picture (streamType NONE); the picture interrupted before it ends nothing.
+    for (c, want) in [
+        (json!({"do": "next"}), 1),
+        (json!({"do": "photo_index", "index": 2}), 2),
+        (json!({"do": "prev"}), 1),
+    ] {
+        cmd(c).await.unwrap();
+        until(&mut rx, |v| v["photo_index"] == want).await;
+    }
+    // Next on the last picture, or the one shown, loads nothing.
+    cmd(json!({"do": "photo_index", "index": 1})).await.unwrap();
+    assert_eq!(
+        fake.tv.lock().unwrap().loads,
+        [&urls[0], &urls[1], &urls[2], &urls[1]].map(String::clone)
+    );
+    // Black, and back to the same picture.
+    cmd(json!({"do": "blank", "on": true})).await.unwrap();
+    until(&mut rx, |v| v["blank"] == true).await;
+    cmd(json!({"do": "blank", "on": false})).await.unwrap();
+    until(&mut rx, |v| v["blank"].is_null() && v["photo_index"] == 1).await;
+    {
+        let tv = fake.tv.lock().unwrap();
+        assert_eq!(tv.loads[4..], [black, urls[1].clone()]);
+        assert!(tv.loads.iter().all(|u| !u.is_empty()));
+        assert!(
+            tv.log.iter().filter(|l| *l == "receiver LAUNCH").count() == 1,
+            "one launch"
+        );
+    }
+    assert_eq!(*readied.lock().unwrap(), [0, 1, 2, 1, 1]);
+    assert!(cmd(json!({"do": "photo_index", "index": 3})).await.is_err());
+    assert!(cmd(json!({"do": "seek", "pos": 3})).await.is_err());
+    // Stays while shown (no time passes on a picture), ends on Stop.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!s.ended());
+    s.ask(Ask::Stop).await.unwrap();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "sender");
+}

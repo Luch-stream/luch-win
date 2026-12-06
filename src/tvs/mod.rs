@@ -143,7 +143,9 @@ impl Kind {
             Kind::Luch => &[
                 "mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate", "audio",
             ],
-            Kind::Cast => &["mirror", "volume", "audio"],
+            Kind::Cast => &[
+                "mirror", "media", "photo", "volume", "subs", "rate", "audio",
+            ],
             Kind::Miracast => &["mirror"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
             Kind::AirPlay => &["mirror", "audio", "volume"],
@@ -679,7 +681,7 @@ pub async fn play(
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     match &d.control {
         Control::Dlna { .. } => dlna::play(d, m).await,
-        Control::Cast => Err(format!("{}: links on Google Cast are not here yet", d.name)),
+        Control::Cast => castv2::play(d, m).await,
         Control::AirPlay(_) => Err(format!(
             "{}: an AirPlay device plays links through its pairing",
             d.name
@@ -698,10 +700,7 @@ pub async fn show_photos(
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     match &d.control {
         Control::Dlna { .. } => dlna::show_photos(d, a).await,
-        Control::Cast => Err(format!(
-            "{}: photos on Google Cast are not here yet",
-            d.name
-        )),
+        Control::Cast => castv2::show_photos(d, a).await,
         Control::AirPlay(_) => Err(format!(
             "{}: an AirPlay device shows pictures through its pairing",
             d.name

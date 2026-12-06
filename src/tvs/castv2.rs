@@ -1,13 +1,13 @@
 //! Google Cast (CASTV2) to a Chromecast or a Google TV: TLS on port 8009, each message a 4-byte big-endian length
 //! and a protobuf `CastMessage` (cast_channel.proto) carrying JSON in a namespace. A sender opens a virtual
 //! connection (`connection` CONNECT) to the platform (`receiver-0`), keeps it alive (`heartbeat` PING/PONG),
-//! launches an app (`receiver` LAUNCH: here the mirroring receivers, cast_stream/) and connects to its
-//! `transportId`. luchd's `castv2.rs` without playing links (the Default Media Receiver's LOAD).
+//! launches the Default Media Receiver (`receiver` LAUNCH CC1AD845), connects to the app's `transportId` and drives
+//! it over `media` (LOAD, PLAY, PAUSE, SEEK, MEDIA_STATUS).
 //!
 //! The TV's certificate is not checked against Google's device CA: that needs the `deviceauth` challenge, which only
 //! matters against a fake Chromecast on one's own network, and the TV fetches only links made for it anyway.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::{
@@ -26,15 +26,24 @@ use tokio_rustls::{
     },
 };
 
-use super::Device;
+use super::{
+    album::{Album, Turn},
+    session, Ask, Device, Ends, Media, Reply, Session,
+};
+use crate::cast;
 
 pub const NS_CONNECTION: &str = "urn:x-cast:com.google.cast.tp.connection";
 pub const NS_HEARTBEAT: &str = "urn:x-cast:com.google.cast.tp.heartbeat";
 pub const NS_RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
+pub const NS_MEDIA: &str = "urn:x-cast:com.google.cast.media";
 pub const PLATFORM: &str = "receiver-0";
+pub const DEFAULT_MEDIA_RECEIVER: &str = "CC1AD845";
 const SENDER: &str = "sender-luch";
 /// The most a message may be (the receiver's own limit).
 pub const MAX_MESSAGE: usize = 64 * 1024;
+const PING_EVERY: Duration = Duration::from_secs(5);
+/// Silence for this long means the TV is gone (a receiver closes after about the same).
+const DEAD_AFTER: Duration = Duration::from_secs(15);
 
 // ---------- the wire ----------
 
@@ -456,7 +465,60 @@ impl Channel {
     }
 }
 
-// ---------- launching ----------
+// ---------- playing ----------
+
+/// What `prepare` must do first for a Chromecast: its page reads only WebVTT, so SubRip files are served as such,
+/// and subtitles it cannot read are left out.
+pub fn prepare(srv: &cast::FileServer, m: &mut Media) {
+    m.subs.retain_mut(|s| {
+        if s.mime.contains("vtt") {
+            return true;
+        }
+        if srv.as_vtt(&s.url) {
+            s.mime = "text/vtt".into();
+            return true;
+        }
+        false
+    });
+}
+
+/// The LOAD for `m` in app session `session`.
+pub fn load(m: &Media, session: &str) -> Value {
+    let mime = if m.mime.is_empty() {
+        if m.photo {
+            "image/jpeg"
+        } else {
+            "video/mp4"
+        }
+    } else {
+        &m.mime
+    };
+    let mut metadata = json!({"metadataType": if m.photo { 4 } else { 0 }, "title": m.title});
+    if let Some(p) = &m.poster {
+        metadata["images"] = json!([{"url": p}]);
+    }
+    let tracks: Vec<Value> = m
+        .subs
+        .iter()
+        .enumerate()
+        .map(|(n, s)| {
+            json!({"trackId": n + 1, "type": "TEXT", "subtype": "SUBTITLES", "trackContentId": s.url,
+                   "trackContentType": "text/vtt", "language": s.lang,
+                   "name": if s.lang.is_empty() { format!("Subtitles {}", n + 1) } else { s.lang.clone() }})
+        })
+        .collect();
+    let mut media = json!({"contentId": m.url, "contentUrl": m.url, "contentType": mime,
+                           "streamType": if m.photo { "NONE" } else { "BUFFERED" }, "metadata": metadata});
+    if !tracks.is_empty() {
+        media["tracks"] = json!(tracks);
+    }
+    let mut v = json!({"type": "LOAD", "sessionId": session, "media": media, "autoplay": !m.paused,
+                       "currentTime": m.start});
+    if !m.subs.is_empty() {
+        v["activeTrackIds"] = json!([1]);
+    }
+    v
+}
 
 /// App `app` in a RECEIVER_STATUS: its (sessionId, transportId).
 pub(super) fn app_in(status: &Value, app: &str) -> Option<(String, String)> {
@@ -526,6 +588,377 @@ pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launc
         transport,
         volume,
     })
+}
+
+/// Wakes the TV: the Default Media Receiver launched and stopped again, so nothing of it stays on the screen. An
+/// Android TV's screensaver goes with the launch (and ends AirPlay pictures at once while it shows: screen.rs
+/// `run_waking`).
+pub async fn wake(d: &Device) -> Result<(), String> {
+    let mut l = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    l.ch.close_app(&l.app_session, &l.transport).await;
+    // An XGIMI takes the next AirPlay picture into no window while the Cast app is still closing.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    Ok(())
+}
+
+/// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
+pub async fn play(
+    d: &Device,
+    m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let Launched {
+        mut ch,
+        app_session,
+        transport,
+        volume,
+    } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    let io = |e: io::Error| e.to_string();
+    let id = ch
+        .request(&transport, NS_MEDIA, load(&m, &app_session))
+        .await
+        .map_err(io)?;
+    let first = ch.answer(id, Duration::from_secs(30)).await?;
+    if first["type"] != "MEDIA_STATUS" {
+        return Err(format!(
+            "the Chromecast could not play it: {}",
+            first["reason"]
+                .as_str()
+                .or(first["type"].as_str())
+                .unwrap_or("?")
+        ));
+    }
+    let (s, mut ends, states) = session();
+    let mut p = Player {
+        ch,
+        transport,
+        app_session,
+        media_session: None,
+        dur: None,
+        rate: 1.0,
+        last: (String::new(), 0.0, Instant::now()),
+        volume,
+        pending: HashMap::new(),
+        album: None,
+        turning: HashMap::new(),
+    };
+    match p.status(&first, &mut ends.tell) {
+        // Over before it began (a picture shown and done, an error): the session ends with this.
+        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::No => {
+            tokio::spawn(p.run(ends));
+        }
+    }
+    Ok((s, states))
+}
+
+/// Launches the Default Media Receiver on `d` and shows the album's pictures there, one LOAD each (album.rs); returns
+/// once the first is shown. The receiver fetches each picture as it comes: a turn takes a LOAD and a fetch.
+pub async fn show_photos(
+    d: &Device,
+    a: Album,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let first = Turn::To(a.index);
+    a.ready(first).await?;
+    let Launched {
+        mut ch,
+        app_session,
+        transport,
+        volume,
+    } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
+    let id = ch
+        .request(&transport, NS_MEDIA, load(a.shows(first), &app_session))
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = ch.answer(id, Duration::from_secs(30)).await?;
+    if answer["type"] != "MEDIA_STATUS" {
+        ch.close_app(&app_session, &transport).await;
+        return Err(format!(
+            "the Chromecast could not show it: {}",
+            answer["reason"]
+                .as_str()
+                .or(answer["type"].as_str())
+                .unwrap_or("?")
+        ));
+    }
+    let (s, mut ends, states) = session();
+    a.tell(&mut ends.tell);
+    ends.tell.asked();
+    let mut p = Player {
+        ch,
+        transport,
+        app_session,
+        media_session: None,
+        dur: None,
+        rate: 0.0,
+        last: (String::new(), 0.0, Instant::now()),
+        volume,
+        pending: HashMap::new(),
+        album: Some(a),
+        turning: HashMap::new(),
+    };
+    match p.status(&answer, &mut ends.tell) {
+        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::No => {
+            tokio::spawn(p.run(ends));
+        }
+    }
+    Ok((s, states))
+}
+
+struct Player {
+    ch: Channel,
+    transport: String,
+    app_session: String,
+    media_session: Option<u64>,
+    dur: Option<f64>,
+    rate: f64,
+    /// The last state, position and when.
+    last: (String, f64, Instant),
+    volume: Value,
+    pending: HashMap<u64, Reply>,
+    /// Pictures shown one at a time (album.rs): each turn is a LOAD of its own.
+    album: Option<Album>,
+    /// The turn each LOAD in flight makes, by its request id.
+    turning: HashMap<u64, Turn>,
+}
+
+/// How a MEDIA_STATUS ends a session, if it does.
+enum Ending {
+    No,
+    Yes(&'static str),
+}
+
+impl Player {
+    /// Tells a MEDIA_STATUS as a media_state.
+    fn status(&mut self, v: &Value, tell: &mut super::Teller) -> Ending {
+        if self.album.is_some() {
+            return self.picture_status(v, tell);
+        }
+        let Some(s) = v["status"].as_array().and_then(|a| a.first()) else {
+            // Nothing loaded any more: stopped on the TV (or by another phone).
+            return if self.media_session.is_some() {
+                Ending::Yes("receiver")
+            } else {
+                Ending::No
+            };
+        };
+        if let Some(id) = s["mediaSessionId"].as_u64() {
+            self.media_session = Some(id);
+        }
+        if let Some(d) = s["media"]["duration"].as_f64() {
+            self.dur = Some(d).filter(|d| d.is_finite() && *d > 0.0);
+        }
+        if s["media"]["streamType"] == "LIVE" {
+            self.dur = None;
+        }
+        if let Some(r) = s["playbackRate"].as_f64() {
+            self.rate = r;
+        }
+        let pos = s["currentTime"].as_f64().unwrap_or(self.last.1);
+        let state = match s["playerState"].as_str().unwrap_or("") {
+            "PLAYING" => "playing",
+            "PAUSED" => "paused",
+            "BUFFERING" | "LOADING" => "loading",
+            "IDLE" => match s["idleReason"].as_str() {
+                Some("FINISHED") => {
+                    tell.tell("ended", self.dur.unwrap_or(pos), self.dur, self.rate);
+                    return Ending::Yes("ended");
+                }
+                Some("ERROR") => {
+                    tell.error("the Chromecast could not play it");
+                    return Ending::Yes("receiver");
+                }
+                Some("INTERRUPTED") => return Ending::Yes("replaced"),
+                Some(_) => return Ending::Yes("receiver"),
+                None => "loading",
+            },
+            _ => return Ending::No,
+        };
+        self.last = (state.to_string(), pos, Instant::now());
+        tell.tell(state, pos, self.dur, self.rate);
+        Ending::No
+    }
+
+    /// A MEDIA_STATUS while pictures are shown: the receiver goes IDLE between them (INTERRUPTED by the next LOAD,
+    /// FINISHED or nothing loaded for a moment), which ends nothing; only a stop on the TV (CANCELLED) does, or the
+    /// app gone (RECEIVER_STATUS).
+    fn picture_status(&mut self, v: &Value, tell: &mut super::Teller) -> Ending {
+        if let Some(s) = v["status"].as_array().and_then(|a| a.first()) {
+            if s["playerState"] == "IDLE" && s["idleReason"] == "CANCELLED" {
+                return Ending::Yes("receiver");
+            }
+            // The picture before, interrupted by this one's LOAD, keeps its own id.
+            if let Some(id) = s["mediaSessionId"]
+                .as_u64()
+                .filter(|_| s["playerState"] != "IDLE")
+            {
+                self.media_session = Some(id);
+            }
+        }
+        tell.tell("playing", 0.0, None, 0.0);
+        Ending::No
+    }
+
+    /// A turn of the album: its LOAD sent, or why not.
+    async fn turn(&mut self, t: Turn) -> Result<Option<u64>, String> {
+        let a = self.album.as_ref().ok_or("no pictures here")?;
+        if a.same(t) {
+            return Ok(None);
+        }
+        a.ready(t).await?;
+        let req = load(a.shows(t), &self.app_session);
+        let id = self
+            .ch
+            .request(&self.transport, NS_MEDIA, req)
+            .await
+            .map_err(|_| "the Chromecast went away".to_string())?;
+        self.turning.insert(id, t);
+        Ok(Some(id))
+    }
+
+    fn pos_now(&self) -> f64 {
+        let (state, pos, at) = &self.last;
+        if state == "playing" {
+            pos + at.elapsed().as_secs_f64() * self.rate
+        } else {
+            *pos
+        }
+    }
+
+    /// A media_cmd as the media namespace's request; Err when Cast has no such thing.
+    fn media_request(&self, c: &Value) -> Result<Value, String> {
+        let id = self.media_session.ok_or("nothing loaded yet")?;
+        let mut v = match c["do"].as_str().unwrap_or("") {
+            "play" => json!({"type": "PLAY"}),
+            "pause" => json!({"type": "PAUSE"}),
+            "toggle" if self.last.0 == "playing" => json!({"type": "PAUSE"}),
+            "toggle" => json!({"type": "PLAY"}),
+            "seek" => {
+                json!({"type": "SEEK", "currentTime": c["pos"].as_f64().ok_or("seek needs pos")?.max(0.0)})
+            }
+            "skip" => json!({"type": "SEEK",
+                             "currentTime": (self.pos_now() + c["by"].as_f64().ok_or("skip needs by")?).max(0.0)}),
+            "rate" => {
+                json!({"type": "SET_PLAYBACK_RATE", "playbackRate": c["rate"].as_f64().ok_or("rate needs rate")?})
+            }
+            "sub" => {
+                let ids: Vec<u64> = c["id"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix('s'))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map(|n| vec![n + 1])
+                    .unwrap_or_default();
+                json!({"type": "EDIT_TRACKS_INFO", "activeTrackIds": ids})
+            }
+            "audio" => return Err("choose sound tracks with the TV's remote".into()),
+            "state" => json!({"type": "GET_STATUS"}),
+            d => return Err(format!("unknown media command {d}")),
+        };
+        v["mediaSessionId"] = json!(id);
+        Ok(v)
+    }
+
+    async fn run(mut self, mut ends: Ends) {
+        let mut ping = tokio::time::interval(PING_EVERY);
+        let why = loop {
+            tokio::select! {
+                a = ends.asks.recv() => {
+                    let Some((a, reply)) = a else { break "replaced" };
+                    let req = match &a {
+                        Ask::Leave => {
+                            let _ = reply.send(Ok(json!({})));
+                            break "replaced";
+                        }
+                        Ask::Stop => {
+                            self.ch.close_app(&self.app_session, &self.transport).await;
+                            let _ = reply.send(Ok(json!({})));
+                            break "sender";
+                        }
+                        Ask::Cmd(c) => {
+                            ends.tell.asked();
+                            match self.album.as_ref().and_then(|a| a.turn(c)) {
+                                Some(Err(e)) => {
+                                    let _ = reply.send(Err(e));
+                                    continue;
+                                }
+                                Some(Ok(t)) => {
+                                    match self.turn(t).await {
+                                        Ok(Some(id)) => { self.pending.insert(id, reply); }
+                                        Ok(None) => {
+                                            if let Some(a) = &self.album { a.tell(&mut ends.tell); }
+                                            ends.tell.tell("playing", 0.0, None, 0.0);
+                                            let _ = reply.send(Ok(json!({})));
+                                        }
+                                        Err(e) => {
+                                            let gone = e.contains("went away");
+                                            let _ = reply.send(Err(e));
+                                            if gone { break "gone"; }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                None if self.album.is_some() && c["do"] != "state" => {
+                                    Err("pictures turn with next, prev and photo_index".to_string())
+                                }
+                                None => self.media_request(c).map(|r| (self.transport.clone(), NS_MEDIA, r)),
+                            }
+                        }
+                        Ask::Volume(v) => Ok((PLATFORM.to_string(), NS_RECEIVER, volume_request(&self.volume, v))),
+                    };
+                    match req {
+                        Err(e) => { let _ = reply.send(Err(e)); }
+                        Ok((to, ns, r)) => match self.ch.request(&to, ns, r).await {
+                            Ok(id) => { self.pending.insert(id, reply); }
+                            Err(_) => { let _ = reply.send(Err("the Chromecast went away".into())); break "gone"; }
+                        },
+                    }
+                }
+                _ = ping.tick() => {
+                    if self.ch.last_in.elapsed() > DEAD_AFTER { break "gone"; }
+                    if self.ch.send(PLATFORM, NS_HEARTBEAT, &json!({"type": "PING"})).await.is_err() { break "gone"; }
+                    // A Chromecast tells MEDIA_STATUS only when something changes: while it plays, where it is now
+                    // is told from the last status (the Teller sends it every 5 s), or the sender sees the start.
+                    if self.last.0 == "playing" {
+                        ends.tell.tell("playing", self.pos_now(), self.dur, self.rate);
+                    }
+                }
+                m = self.ch.next() => {
+                    let Ok(m) = m else { break "gone" };
+                    let v = m.body();
+                    let answer = v["requestId"].as_u64().filter(|id| *id != 0).and_then(|id| self.pending.remove(&id));
+                    let ty = v["type"].as_str().unwrap_or("");
+                    match ty {
+                        "MEDIA_STATUS" => {
+                            let turned = v["requestId"].as_u64().and_then(|id| self.turning.remove(&id));
+                            if let (Some(t), Some(a)) = (turned, self.album.as_mut()) {
+                                a.turned(t);
+                                a.tell(&mut ends.tell);
+                            }
+                            if let Some(r) = answer { let _ = r.send(Ok(json!({}))); }
+                            if let Ending::Yes(why) = self.status(&v, &mut ends.tell) { break why; }
+                        }
+                        "RECEIVER_STATUS" => {
+                            if v["status"]["volume"].is_object() { self.volume = v["status"]["volume"].clone(); }
+                            if let Some(r) = answer { let _ = r.send(Ok(volume_now(&self.volume))); }
+                            // Another app took the TV, or ours was closed there.
+                            if app_in(&v, DEFAULT_MEDIA_RECEIVER).is_none_or(|(s, _)| s != self.app_session) { break "replaced"; }
+                        }
+                        "CLOSE" if m.namespace == NS_CONNECTION => break "receiver",
+                        _ => {
+                            if let Some(id) = v["requestId"].as_u64() { self.turning.remove(&id); }
+                            if let Some(r) = answer {
+                                let _ = r.send(Err(v["reason"].as_str().unwrap_or(ty).to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for (_, r) in self.pending.drain() {
+            let _ = r.send(Err("the Chromecast is no longer playing".into()));
+        }
+        ends.tell.stopped(why);
+    }
 }
 
 /// A Luch volume message as SET_VOLUME (level 0..1 on Cast, 0..100 for us), from the TV's `volume` now.
@@ -675,5 +1108,30 @@ mod tests {
         };
         assert_eq!(Message::decode(&bin.encode()).unwrap(), bin);
         assert!(Message::decode(&[0x12, 50, b'x']).is_err());
+    }
+
+    #[test]
+    fn a_load_names_the_media_and_its_subtitles() {
+        let m = Media {
+            url: "http://192.168.1.20:47810/t/a.mp4".into(),
+            mime: "video/mp4".into(),
+            title: "Holiday".into(),
+            start: 12.0,
+            subs: vec![super::super::Sub {
+                url: "http://192.168.1.20:47810/u/a.en.srt".into(),
+                mime: "text/vtt".into(),
+                lang: "en".into(),
+            }],
+            ..Default::default()
+        };
+        let l = load(&m, "s-1");
+        assert_eq!(l["type"], "LOAD");
+        assert_eq!(l["sessionId"], "s-1");
+        assert_eq!(l["media"]["contentId"], m.url);
+        assert_eq!(l["media"]["streamType"], "BUFFERED");
+        assert_eq!(l["media"]["tracks"][0]["trackContentType"], "text/vtt");
+        assert_eq!(l["activeTrackIds"], json!([1]));
+        assert_eq!(l["currentTime"], 12.0);
+        assert_eq!(l["autoplay"], true);
     }
 }
