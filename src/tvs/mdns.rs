@@ -69,6 +69,34 @@ pub fn devices(
     for s in heard {
         let Some(mut d) = of(s) else { continue };
         d.local = local_for(s.address).map(Into::into);
+        // An AirPlay announcement without a device id is the device at its address: the one named by its MAC takes
+        // it in, keeping the `_airplay._tcp` instance's name (`_raop._tcp`'s has the MAC before it).
+        if d.kind == super::Kind::AirPlay {
+            let by_address = |out: &[Device], id_known: bool| {
+                out.iter().position(|o| {
+                    o.kind == super::Kind::AirPlay
+                        && o.address == d.address
+                        && airplay::at(&o.id).is_some() != id_known
+                })
+            };
+            if airplay::at(&d.id).is_some() {
+                if let Some(i) = by_address(&out, true) {
+                    d.id = out[i].id.clone();
+                    out[i].name = d.name.clone();
+                }
+            } else if let Some(i) = by_address(&out, false) {
+                let had = out.remove(i);
+                if let (Control::AirPlay(old), Control::AirPlay(new)) =
+                    (had.control, &mut d.control)
+                {
+                    let mut info = old;
+                    info.merge(new);
+                    *new = info;
+                    d.port = new.way().map_or(d.port, |(_, p, _)| p);
+                }
+                d.name = had.name;
+            }
+        }
         match out.iter_mut().find(|x| x.id == d.id) {
             Some(x) => {
                 if let (Control::AirPlay(had), Control::AirPlay(new)) = (&mut x.control, &d.control)
