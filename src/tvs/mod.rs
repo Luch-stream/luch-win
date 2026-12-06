@@ -22,6 +22,7 @@ pub mod castv2;
 pub mod dlna;
 pub mod http;
 pub mod mdns;
+pub mod media;
 pub mod show;
 pub mod ssdp;
 pub mod wfd;
