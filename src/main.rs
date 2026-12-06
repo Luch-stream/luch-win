@@ -80,6 +80,8 @@ fn main() {
         #[cfg(windows)]
         Command::Present(c) => luch_win::win::present_command(&c),
         #[cfg(windows)]
+        Command::Other(c) => luch_win::win::tvs::other_command(&c),
+        #[cfg(windows)]
         Command::Windows => {
             luch_win::win::sys::dpi_aware();
             for (h, title) in luch_win::win::wgc::windows() {

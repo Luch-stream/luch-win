@@ -196,12 +196,69 @@ pub enum Command {
     /// Started by a group that turned the apps down for this PC's speakers (speakers.rs): waits for that process to
     /// end and puts back what it left turned down. Not for people.
     SpeakersGuard(u32),
+    /// A TV without Luch (Google Cast, AirPlay, Miracast on the LAN) shown from the command line, as its row in the
+    /// tray's menu does: for testing, not listed in the usage (docs/other-tvs.md).
+    Other(Other),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
         msg: serde_json::Value,
         answer: &'static str,
     },
+}
+
+/// `other WHO [--way cast|airplay|miracast] [--seconds N] [--sound-only] [mirror options]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Other {
+    /// A part of its name, its address or its id, as `luch-win other` lists them.
+    pub who: String,
+    /// The way, if not the best one for it (tvs::RANKING).
+    pub way: Option<String>,
+    /// Stopped after this long; 0: until the TV or Ctrl-C ends it.
+    pub seconds: u64,
+    pub sound_only: bool,
+    /// `--no-sound`, `--bitrate`, `--output`, `--window` as for mirroring.
+    pub options: Options,
+}
+
+fn other(args: impl IntoIterator<Item = String>) -> Result<Other, String> {
+    let (mut who, mut way, mut seconds, mut sound_only, mut rest) =
+        (String::new(), None, 0, false, Vec::new());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--way" => {
+                let w = it.next().ok_or("--way needs a value")?;
+                if !["cast", "airplay", "miracast"].contains(&w.as_str()) {
+                    return Err(format!("--way is cast, airplay or miracast, not {w}"));
+                }
+                way = Some(w);
+            }
+            "--seconds" => {
+                let v = it.next().ok_or("--seconds needs a value")?;
+                seconds = v
+                    .parse()
+                    .map_err(|_| format!("--seconds: not a number: {v}"))?;
+            }
+            "--sound-only" => sound_only = true,
+            o if o.starts_with("--") => {
+                rest.push(a.clone());
+                if VALUED.contains(&o) {
+                    rest.push(it.next().ok_or(format!("{o} needs a value"))?);
+                }
+            }
+            _ if who.is_empty() => who = a,
+            _ => return Err(format!("one TV at a time, not also {a}")),
+        }
+    }
+    rest.extend(["--to".to_string(), "0.0.0.0:0".to_string()]);
+    Ok(Other {
+        who,
+        way,
+        seconds,
+        sound_only,
+        options: parse(rest)?,
+    })
 }
 
 pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -301,6 +358,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             .map(Command::SpeakersGuard)
             .map_err(|_| "speakers-guard PID".to_string()),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
+        Some("other") => other(args.into_iter().skip(1)).map(Command::Other),
         Some("reports") => {
             let (mut log, mut keep_names) = (false, false);
             for a in &args[1..] {
@@ -736,6 +794,26 @@ mod tests {
             command(args("uninstall-shell --if-this-copy")).unwrap(),
             Command::UninstallShellIfMine
         );
+    }
+
+    /// `other`: a TV without Luch from the command line (for testing the ways live).
+    #[test]
+    fn another_way_from_the_command_line() {
+        let Command::Other(o) =
+            command(args("other Horizon --way cast --seconds 40 --no-sound")).unwrap()
+        else {
+            panic!("not other")
+        };
+        assert_eq!(o.who, "Horizon");
+        assert_eq!(o.way.as_deref(), Some("cast"));
+        assert_eq!(o.seconds, 40);
+        assert!(!o.sound_only && !o.options.sound);
+        let Command::Other(o) = command(args("other")).unwrap() else {
+            panic!("not other")
+        };
+        assert!(o.who.is_empty() && o.way.is_none() && o.seconds == 0 && o.options.sound);
+        assert!(command(args("other x --way dlna")).is_err());
+        assert!(command(args("other x y")).is_err());
     }
 
     /// A double click (no arguments) and Windows starting it at sign-in are the tray; `list` and `diag` stand alone.

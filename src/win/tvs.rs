@@ -148,3 +148,104 @@ impl Source for WinSource {
             .map_err(|e| e.to_string())
     }
 }
+
+/// What a session from the command line (`luch-win other`) says: its steps in the console, a code asked for read
+/// from the console (none when there is no console: the session then gives up, as a person closing the window).
+struct ConsoleUi;
+
+impl crate::tvs::show::Ui for ConsoleUi {
+    fn step(&self, s: crate::tvs::show::Step) {
+        eprintln!("[luch-win] {s:?}");
+    }
+
+    fn code(&self, c: crate::tvs::show::Code) -> Option<String> {
+        eprintln!("[luch-win] the TV asks for {c:?}: type it and Enter");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).ok()?;
+        Some(line.trim().to_string()).filter(|l| !l.is_empty())
+    }
+}
+
+/// `luch-win other`: the TVs without Luch heard on the LAN, or a show to one of them (by a part of its name, its
+/// address or its id, on `--way` or its best way) for `--seconds`, as the tray's menu starts it. For testing.
+pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
+    use crate::tvs::{best_for, Entry, Group};
+    init();
+    let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
+    let all = crate::tvs::mdns::browse(&lans, std::time::Duration::from_millis(3000))
+        .map_err(|e| format!("mDNS: {e}"))?;
+    let who = c.who.to_lowercase();
+    let row: Vec<crate::tvs::Device> = all
+        .iter()
+        .filter(|d| {
+            who.is_empty()
+                || d.name.to_lowercase().contains(&who)
+                || d.address.to_string() == who
+                || d.id.to_lowercase() == who
+        })
+        .cloned()
+        .collect();
+    if c.who.is_empty() || row.is_empty() {
+        for d in &all {
+            let e = Entry::from(d);
+            println!(
+                "{}\t{}\t{}:{}\t{}\t{}\t{:?}",
+                e.kind.as_str(),
+                d.name,
+                d.address,
+                d.port,
+                d.model,
+                d.id,
+                e.can
+            );
+        }
+        return if c.who.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("no TV without Luch is {}", c.who))
+        };
+    }
+    let g = Group {
+        ways: row.iter().map(Entry::from).collect(),
+    };
+    let pick = match &c.way {
+        Some(w) => g.ways.iter().find(|e| e.kind.as_str() == w.as_str()),
+        None => best_for(&g, if c.sound_only { "audio" } else { "mirror" }),
+    }
+    .ok_or(format!("{} has no such way", c.who))?;
+    let d = row
+        .iter()
+        .find(|d| d.id == pick.id)
+        .cloned()
+        .ok_or("gone")?;
+    eprintln!(
+        "[luch-win] {} by {} at {}:{}",
+        d.name,
+        d.kind.as_str(),
+        d.address,
+        d.port
+    );
+    let signals = Arc::new(Signals::default());
+    if c.seconds > 0 {
+        let (sig, secs) = (signals.clone(), c.seconds);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            eprintln!("[luch-win] {secs} s: stopped here");
+            sig.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    let o = &c.options;
+    let src = Arc::new(WinSource::new(o)?);
+    let opts = crate::tvs::show::Options {
+        sound: o.sound,
+        sound_only: c.sound_only,
+        kbps: o.kbps,
+        sender_id: super::sender_id(),
+        host: super::host_name(),
+        dir: crate::pair::config_dir().map_err(|e| e.to_string())?,
+    };
+    let t0 = std::time::Instant::now();
+    let r = crate::tvs::show::run(&d, &opts, src, Arc::new(ConsoleUi), signals)?;
+    println!("ended after {:.1} s: {r}", t0.elapsed().as_secs_f64());
+    Ok(())
+}
