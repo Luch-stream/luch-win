@@ -85,3 +85,32 @@ What it would take: either a transport Windows has on the receiver's side, a GAT
 the request go over it), which is a change to the protocol and to luch-android first; or a signed kernel-mode driver
 for the channel, which is out of proportion. The `direct` request also works over TLS on the LAN, but a sender that
 has the LAN has no need of it.
+
+## TVs without Luch: what luchd does that this program does not yet
+
+luchd (luch-linux `luchd/src/tv/`, `luchd/src/airplay/`, luch-linux main 16b4dfa2) next to `src/tvs/` here, which was
+vendored from a8a7e338. ✅ here too · ◐ partly · — not here. "Port" says whether Windows can do it and how.
+
+| Feature | luchd | Windows | Port |
+|---|---|---|---|
+| Find DLNA renderers (SSDP `MediaRenderer:1`, out of every LAN interface) | ✅ | — | yes: plain UDP, the LAN addresses this program already lists |
+| DLNA: play a link or a file (SetAVTransportURI, Play, state polled, seek, pause, end) | ✅ | — | yes: SOAP over plain HTTP from the LAN address |
+| DLNA: photos, an album, a slideshow | ✅ | — | yes |
+| DLNA: volume (RenderingControl) | ✅ | — | yes |
+| DLNA: the screen | — (not built in luchd either: a live MPEG-TS "video" is 2-5 s late) | — | nothing to port |
+| Google Cast: play a link or a file (Default Media Receiver: LOAD, PLAY, PAUSE, SEEK, rate, subtitles) | ✅ | — | yes: the CASTV2 code here already launches apps |
+| Google Cast: photos, an album, a slideshow | ✅ | — | yes |
+| Google Cast: the screen and sound (Cast Streaming) | ✅ | ✅ | |
+| Google Cast: sound alone through the mirroring receiver when the TV lacks the audio one (XGIMI) | ✅ | — | yes (luchd 6d5ce98f) |
+| AirPlay: play a link (the play queue, `/play`), its state and commands | ✅ | — | yes: over the pairing this program already makes; the TV's `unhandledURL` fetches through the relay's fetcher (WinHTTP) |
+| AirPlay: a photo (`PUT /photo`) | ✅ | — | yes |
+| AirPlay: photos mirrored as stills (a device without `/photo`, an album) | ✅ | — | needs a JPEG decoded and one H.264 IDR encoded from it (luchd: GStreamer and FFmpeg); here Media Foundation's encoder and WIC: not done yet |
+| AirPlay: the old way keyed by FairPlay (Apple TV 3, projectors' receivers such as XGIMI's) | ✅ | — | the code is pure Rust (luchd's fairplay.rs, from doubletake); this program's docs said FairPlay is not ours to do: left for a decision |
+| AirPlay: RAOP `Transport` with a port range; an `_airplay._tcp` announcement without `deviceid`; a TV heard by RAOP alone keeps its screen | ✅ | — | yes (luchd cde8df1f, cdb3e5f3, 3e72fbc9) |
+| AirPlay speakers in step with a group (PROTOCOL.md 4k) | ✅ | — | yes: the group here already makes one D; each AirPlay member gets the sound with its NTP time |
+| A presentation on a TV without Luch (pages as pictures) | ✅ | — | yes in principle (Windows.Data.Pdf draws the pages here already); after the photos |
+| A second screen at the TV's size | ✅ | — | no: needs an indirect display driver (see above) |
+| Miracast over Wi-Fi Direct | ✅ (wpa_supplicant P2P) | ◐ Windows' Connect | no: Windows lets no app be a Wi-Fi Direct Miracast source (docs/other-tvs.md) |
+| The browser extension's links on Cast, AirPlay and DLNA TVs | ✅ (luchctl native host lists every row) | — | yes: the native host here lists Luch receivers only |
+| Command line: list, play, control and stop on TVs without Luch | ✅ (`luchctl devices`, `cast`, `pause`...) | — | yes |
+| Tray: volume of a TV without Luch | ✅ (SetVolume on any row) | — | yes |
