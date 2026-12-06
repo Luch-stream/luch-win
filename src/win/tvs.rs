@@ -172,8 +172,7 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
     use crate::tvs::{best_for, Entry, Group};
     init();
     let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
-    let all = crate::tvs::mdns::browse(&lans, std::time::Duration::from_millis(3000))
-        .map_err(|e| format!("mDNS: {e}"))?;
+    let all = crate::tvs::find(&lans, std::time::Duration::from_millis(3000));
     let who = c.who.to_lowercase();
     let row: Vec<crate::tvs::Device> = all
         .iter()
@@ -186,10 +185,14 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
         .cloned()
         .collect();
     if c.who.is_empty() || row.is_empty() {
+        // The same list as `luch-win tvs`, one line per TV, then each way of each.
+        for l in crate::tvs::media::listing(&all, &[]) {
+            println!("{l}");
+        }
         for d in &all {
             let e = Entry::from(d);
             println!(
-                "{}\t{}\t{}:{}\t{}\t{}\t{:?}",
+                "  {}\t{}\t{}:{}\t{}\t{}\t{:?}",
                 e.kind.as_str(),
                 d.name,
                 d.address,
@@ -243,12 +246,17 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
         sender_id: super::sender_id(),
         host: super::host_name(),
         dir: crate::pair::config_dir().map_err(|e| e.to_string())?,
+        cast_way: all
+            .iter()
+            .find(|x| x.kind == crate::tvs::Kind::Cast && x.address == d.address)
+            .cloned(),
     };
     let t0 = std::time::Instant::now();
     let r = crate::tvs::show::run(&d, &opts, src, Arc::new(ConsoleUi), signals)?;
     println!("ended after {:.1} s: {r}", t0.elapsed().as_secs_f64());
     Ok(())
 }
+
 // ---------- the command line: `tvs` and `play` ----------
 
 /// The TVs without Luch on the LANs, and the addresses of the Luch receivers (whose other ways are theirs), asked at

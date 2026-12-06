@@ -113,7 +113,8 @@ Apple TV and fake Miracast sink, with a made-up H.264 stream and a tone. They do
 encoders (H.264 baseline, AAC), WASAPI at the TV's rate, Windows' notifications and code window, or real TVs.
 
 For trying them on a real PC there is a command not listed in the usage: `luch-win other` lists the TVs without
-Luch heard on the LAN (way, name, address, model, id, what each way does), and `luch-win other NAME|ADDRESS|ID
+Luch heard on the LAN (the `luch-win tvs` list, a line per TV, then each of its ways: name, address, model, id, what
+it does; DLNA renderers too), and `luch-win other NAME|ADDRESS|ID
 [--way cast|airplay|miracast] [--seconds N] [--sound-only] [--no-sound] [--bitrate KBPS]` shows to one of them as its
 row in the tray's menu does (its best way unless `--way`), stopped after `--seconds` (0: until the TV ends it). Its
 steps go to the console, and a code the TV asks for is read from it.
