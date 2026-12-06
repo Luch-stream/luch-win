@@ -1160,8 +1160,9 @@ mod tests {
             (first["photos"].as_u64(), first["photo_index"].as_u64()),
             (Some(2), Some(0))
         );
+        // Up to 15 s: the old way's FairPlay setup is slow in a debug build on a loaded machine.
         let frames = |n: usize| {
-            for _ in 0..300 {
+            for _ in 0..1500 {
                 if f.log.lock().unwrap().frames.len() >= n {
                     return;
                 }

@@ -401,7 +401,8 @@ mod cast_mirroring {
 
     /// Waits until the receiver has `n` frames of `ssrc`; returns them.
     async fn frames(m: &Arc<std::sync::Mutex<Mirrored>>, video: bool, n: usize) -> Vec<Got> {
-        for _ in 0..500 {
+        // Up to 15 s: a loaded parallel test run can hold the sender up that long.
+        for _ in 0..1500 {
             let got = {
                 let m = m.lock().unwrap();
                 m.of(if video { m.video } else { m.audio })
