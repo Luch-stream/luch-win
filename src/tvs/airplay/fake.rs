@@ -68,6 +68,8 @@ pub struct Config {
     pub clock_first: bool,
     /// The old way: FairPlay, no HomeKit (with `tv`, a projector's AirPlay receiver).
     pub old_way: bool,
+    /// RAOP's SETUP answered 200 with no Transport, as XGIMI's AirPlay server does (it wants FairPlay).
+    pub no_transport: bool,
     /// The old way with the raw pairing (feature 27); without it, the key from `ekey` is used as it is.
     pub raw_pairing: bool,
     /// The mode its m2 picks (0-3).
@@ -90,6 +92,7 @@ impl Default for Config {
             media_first: false,
             clock_first: false,
             old_way: false,
+            no_transport: false,
             raw_pairing: true,
             fp_mode: 3,
             ends: 0,
@@ -429,6 +432,9 @@ impl Conn {
                 let out = self.verify.step(&m.body, &known);
                 let secret = self.verify.secret.take();
                 (200, Vec::new(), out, secret)
+            }
+            ("SETUP", _) if self.cfg.raop && self.cfg.no_transport => {
+                (200, Vec::new(), Vec::new(), None)
             }
             ("SETUP", _) if self.cfg.raop => {
                 let tr = m.header("Transport").unwrap_or("");

@@ -283,6 +283,28 @@ async fn refusals_and_a_busy_device_are_told_in_words() {
     assert_eq!(e.to_string(), "it is busy playing for another device");
 }
 
+/// XGIMI's AirPlay server answers an AirPlay 1 SETUP with 200 and no Transport (it wants the old way's plist SETUP,
+/// keyed by FairPlay): told in words, not "no server port" (luchd c23f3cb1).
+#[tokio::test]
+async fn a_receiver_that_answers_setup_without_a_transport_is_told_it_wants_fairplay() {
+    let f = Fake::start(fake::Config {
+        raop: true,
+        no_transport: true,
+        ..Default::default()
+    })
+    .await;
+    let e = must_fail(
+        Session::start(
+            &target(f.addr, Proto::Raop),
+            &Auth::None,
+            &Options::default(),
+        )
+        .await,
+    );
+    assert!(matches!(e, Fail::Refused(_)), "{e}");
+    assert!(e.to_string().contains("FairPlay"), "{e}");
+}
+
 #[tokio::test]
 async fn an_airplay_1_speaker_with_a_password_plays_plain_pcm() {
     let f = Fake::start(fake::Config {
