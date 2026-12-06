@@ -27,6 +27,7 @@ pub mod latency;
 pub mod link;
 pub mod logs;
 pub mod mdns;
+pub mod mft;
 pub mod nowplaying;
 #[cfg(any(windows, test))]
 pub mod opus;

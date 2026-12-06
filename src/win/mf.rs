@@ -16,6 +16,7 @@ use windows::Win32::System::Variant::VARIANT;
 
 use super::convert::Converter;
 use crate::codec::Codec;
+use crate::mft::Output;
 use crate::pipeline::{Encoder, Packet};
 use crate::settings::{LowLatency, Vendor};
 
@@ -35,6 +36,14 @@ pub struct MfEncoder {
     fps: u32,
     /// METransformNeedInput events not answered yet.
     credits: u32,
+    /// The output type set up, and its codec: set again when the encoder changes its output format (mft.rs).
+    out_type: IMFMediaType,
+    subtype: GUID,
+    /// The bytes of an output sample made here for an encoder that makes none of its own; read again after a format
+    /// change.
+    out_bytes: Option<u32>,
+    /// A keyframe is asked for with the next picture: after a format change the receiver gets the new SPS and PPS.
+    key_next: bool,
     frame: i64,
     frame_100ns: i64,
     name: String,
@@ -249,6 +258,8 @@ impl MfEncoder {
                 mft.cast().map_err(at("IMFMediaEventGenerator"))?;
             let conv = Converter::new(dev, ctx, capture, (s.width, s.height), s.fps)
                 .map_err(at("video processor"))?;
+            let out_bytes =
+                sample_bytes(&mft, (s.width, s.height)).map_err(at("GetOutputStreamInfo"))?;
             Ok(MfEncoder {
                 mft,
                 events,
@@ -261,6 +272,10 @@ impl MfEncoder {
                 size: (s.width, s.height),
                 fps: s.fps,
                 credits: 0,
+                out_type: out,
+                subtype,
+                out_bytes,
+                key_next: false,
                 frame: 0,
                 frame_100ns: 10_000_000 / s.fps.max(1) as i64,
                 name,
@@ -279,17 +294,32 @@ impl MfEncoder {
         }
     }
 
-    fn take_output(&mut self) -> windows::core::Result<Packet> {
+    /// One ProcessOutput: a picture, nothing yet, or a format change (handled here: the output type is set again).
+    fn take_output(&mut self) -> windows::core::Result<Took> {
         let mut out = [MFT_OUTPUT_DATA_BUFFER::default()];
         let mut status = 0u32;
-        // SAFETY: the MFT provides its own output sample (hardware encoders do); both COM fields of the buffer are
-        // dropped by hand.
+        // SAFETY: the output sample is the MFT's own (hardware encoders) or one made here of the size it asked for;
+        // both COM fields of the buffer are dropped by hand.
         unsafe {
+            if let Some(n) = self.out_bytes {
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&MFCreateMemoryBuffer(n)?)?;
+                out[0].pSample = ManuallyDrop::new(Some(sample));
+            }
             let r = self.mft.ProcessOutput(0, &mut out, &mut status);
             let [mut b] = out;
             let sample = ManuallyDrop::take(&mut b.pSample);
             ManuallyDrop::drop(&mut b.pEvents);
-            r?;
+            let hr = r.as_ref().err().map_or(0, |e| e.code().0);
+            match crate::mft::output_step(hr, b.dwStatus) {
+                Output::Renegotiate => {
+                    self.renegotiate()?;
+                    return Ok(Took::Changed);
+                }
+                Output::NoneYet => return Ok(Took::Nothing),
+                Output::Failed => return r.map(|()| Took::Nothing),
+                Output::Sample => {}
+            }
             let sample = sample
                 .ok_or_else(|| windows::core::Error::new(MF_E_UNEXPECTED, "no output sample"))?;
             let idr = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
@@ -299,9 +329,60 @@ impl MfEncoder {
             buf.Lock(&mut ptr, None, Some(&mut len))?;
             let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             buf.Unlock()?;
-            Ok(Packet { data, idr })
+            Ok(Took::Packet(Packet { data, idr }))
         }
     }
+
+    /// The encoder changed its output format (MF_E_TRANSFORM_STREAM_CHANGE): one of the types it offers now, of the
+    /// same codec, is set; failing that the one it had. What an output sample needs is read again.
+    fn renegotiate(&mut self) -> windows::core::Result<()> {
+        // SAFETY: MF calls on a valid MFT.
+        unsafe {
+            let offered: Vec<IMFMediaType> = (0..32)
+                .map_while(|i| self.mft.GetOutputAvailableType(0, i).ok())
+                .collect();
+            let subtypes: Vec<GUID> = offered
+                .iter()
+                .map(|t| t.GetGUID(&MF_MT_SUBTYPE).unwrap_or(GUID::zeroed()))
+                .collect();
+            let set = match crate::mft::pick_type(&subtypes, &self.subtype) {
+                Some(k) => self.mft.SetOutputType(0, &offered[k], 0),
+                None => Err(windows::core::Error::from(MF_E_INVALIDMEDIATYPE)),
+            };
+            if let Err(e) = set {
+                eprintln!(
+                    "[luch-win] {}: an offered output type not taken ({e}): the one set up again",
+                    self.name
+                );
+                self.mft.SetOutputType(0, &self.out_type, 0)?;
+            }
+            self.out_bytes = sample_bytes(&self.mft, self.size)?;
+            eprintln!(
+                "[luch-win] {}: the encoder changed its output format: set again ({} types offered)",
+                self.name,
+                offered.len()
+            );
+        }
+        self.key_next = true;
+        Ok(())
+    }
+}
+
+/// What one ProcessOutput gave.
+enum Took {
+    Packet(Packet),
+    /// The encoder wants more input first.
+    Nothing,
+    /// Its output format changed and was set again: ask again (an asynchronous MFT says when, with its next
+    /// METransformHaveOutput).
+    Changed,
+}
+
+/// How large an output sample to make for this MFT, or None when it makes its own (mft.rs).
+fn sample_bytes(mft: &IMFTransform, size: (u32, u32)) -> windows::core::Result<Option<u32>> {
+    // SAFETY: plain call on a valid MFT.
+    let info = unsafe { mft.GetOutputStreamInfo(0) }?;
+    Ok(crate::mft::sample_bytes(info.dwFlags, info.cbSize, size))
 }
 
 impl Encoder for MfEncoder {
@@ -324,7 +405,8 @@ impl Encoder for MfEncoder {
             match self.event().map_err(e("GetEvent"))? as i32 {
                 t if t == METransformNeedInput.0 => self.credits += 1,
                 t if t == METransformHaveOutput.0 => {
-                    let _ = self.take_output(); // a late packet of an earlier frame: no longer wanted
+                    // A late packet of an earlier frame: no longer wanted. A format change is set again in there.
+                    let _ = self.take_output();
                 }
                 _ => {}
             }
@@ -332,7 +414,8 @@ impl Encoder for MfEncoder {
         self.conv.convert(frame).map_err(e("VideoProcessorBlt"))?;
         // SAFETY: MF calls on valid interfaces; the sample holds its own reference to the texture.
         unsafe {
-            if idr {
+            if idr || self.key_next {
+                self.key_next = false;
                 let _ = set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
             }
             let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &self.conv.nv12, 0, false)
@@ -351,11 +434,25 @@ impl Encoder for MfEncoder {
                 .map_err(e("ProcessInput"))?;
         }
         self.credits -= 1;
+        let mut changes = 0;
         loop {
             match self.event().map_err(e("GetEvent"))? as i32 {
                 t if t == METransformNeedInput.0 => self.credits += 1,
                 t if t == METransformHaveOutput.0 => {
-                    let mut p = self.take_output().map_err(e("ProcessOutput"))?;
+                    let mut p = match self.take_output().map_err(e("ProcessOutput"))? {
+                        Took::Packet(p) => p,
+                        // The format was set again: the picture comes with the next METransformHaveOutput.
+                        Took::Changed if changes < crate::mft::MAX_CHANGES => {
+                            changes += 1;
+                            continue;
+                        }
+                        Took::Changed => {
+                            return Err(format!(
+                                "ProcessOutput: the output format changed {changes} times without a picture"
+                            ))
+                        }
+                        Took::Nothing => continue,
+                    };
                     p.idr |= idr;
                     // Media Foundation's encoders need not write the VUI's bitstream restriction (no reordering):
                     // a decoder not told so holds pictures back until its buffer is full.
