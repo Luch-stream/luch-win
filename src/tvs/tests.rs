@@ -295,8 +295,8 @@ fn airplay_rows_say_what_they_do_and_speakers_have_no_screen() {
     let apple_tv = air("Living room TV", "192.168.1.50", "AppleTV14,1", &tv_bits);
     let row = &group([Entry::from(&apple_tv)])[0];
     assert_eq!(screen(row), None);
-    // Links are not played from Windows: mirroring, sound and volume only.
-    assert_eq!(can(row), ["mirror", "audio", "volume"]);
+    // Its screen, links and photos (the play queue), sound and volume.
+    assert_eq!(can(row), ["mirror", "media", "photo", "audio", "volume"]);
     // A HomePod says it has video bits like any Apple device, but its model is a speaker's.
     let homepod = air("Kitchen", "192.168.1.51", "AudioAccessory5,1", &tv_bits);
     // A speaker of another maker: sound only by its features.

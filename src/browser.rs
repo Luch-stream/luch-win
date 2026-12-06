@@ -351,7 +351,14 @@ impl<W: Write + Send + 'static> Host<W> {
     fn player(&self) -> Result<&crate::tvs::media::Player, String> {
         self.player
             .get_or_init(|| {
-                crate::tvs::media::Player::new().map(|p| p.with_fetch(self.fetch.clone()))
+                crate::tvs::media::Player::new().map(|p| {
+                    let p = p.with_fetch(self.fetch.clone());
+                    // AirPlay devices with the pairings kept where their screen was shown.
+                    match crate::pair::config_dir() {
+                        Ok(dir) => p.with_airplay(dir, self.me.0.clone(), self.me.1.clone()),
+                        Err(_) => p,
+                    }
+                })
             })
             .as_ref()
             .map_err(Clone::clone)

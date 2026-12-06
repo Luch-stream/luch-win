@@ -294,6 +294,10 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     let what = crate::tvs::media::what(&p.items)?;
     let player =
         crate::tvs::media::Player::new()?.with_fetch(Arc::new(super::http::WinHttp::new()?));
+    let player = match crate::pair::config_dir() {
+        Ok(dir) => player.with_airplay(dir, super::sender_id(), super::host_name()),
+        Err(_) => player,
+    };
     let (tx, rx) = mpsc::channel::<serde_json::Value>();
     let tx = std::sync::Mutex::new(tx);
     let tell = Arc::new(move |v: serde_json::Value| {

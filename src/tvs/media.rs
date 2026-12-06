@@ -46,6 +46,15 @@ pub struct Player {
     sessions: Arc<Mutex<HashMap<String, Playing>>>,
     /// How this PC fetches a link that needs the page's headers (WinHTTP on Windows).
     fetch: Arc<dyn relay::Fetch>,
+    /// Who we are to AirPlay devices and where their pairings are kept; None: AirPlay is not tried.
+    airplay: Option<AirPlayUs>,
+}
+
+#[derive(Clone)]
+struct AirPlayUs {
+    dir: PathBuf,
+    sender_id: String,
+    host: String,
 }
 
 /// How long a caller waits for a TV to answer a command.
@@ -64,7 +73,19 @@ impl Player {
             rt,
             sessions: Arc::default(),
             fetch: Arc::new(relay::PlainHttp),
+            airplay: None,
         })
+    }
+
+    /// AirPlay devices too: their pairings (airplay.json in `dir`, made when their screen or sound was first
+    /// played), this PC's sender id and name as they know it.
+    pub fn with_airplay(mut self, dir: PathBuf, sender_id: String, host: String) -> Player {
+        self.airplay = Some(AirPlayUs {
+            dir,
+            sender_id,
+            host,
+        });
+        self
     }
 
     pub fn with_fetch(mut self, fetch: Arc<dyn relay::Fetch>) -> Player {
@@ -117,10 +138,36 @@ impl Player {
             .ok()
             .filter(|a| a.items.len() > 1 || interval.is_some());
         let d2 = d.clone();
+        let airplay = match &d.control {
+            Control::AirPlay(info) => {
+                let us = self.airplay.clone().ok_or_else(|| {
+                    format!("{}: AirPlay plays no files or links from here", d.name)
+                })?;
+                if album.is_some() {
+                    return Err(format!(
+                        "{}: AirPlay takes one photo at a time from here, not an album",
+                        d.name
+                    ));
+                }
+                // A photo goes as its bytes (`PUT /photo`), not by its link.
+                let jpeg = match (&serves, m.photo) {
+                    (Serves::Files(srv), true) => Some(
+                        srv.read(&m.url)
+                            .map_err(|e| format!("{}: the photo: {e}", d.name))?,
+                    ),
+                    _ => None,
+                };
+                Some((info.clone(), us, jpeg, self.fetch.clone()))
+            }
+            _ => None,
+        };
         let (session, states) = self.rt.block_on(async move {
-            let (s, st) = match album {
-                Some(a) => super::show_photos(&d2, a).await?,
-                None => super::play(&d2, m).await?,
+            let (s, st) = match (album, airplay) {
+                (_, Some((info, us, jpeg, http))) => {
+                    airplay_play(&d2, &info, &us, m, jpeg, http).await?
+                }
+                (Some(a), None) => super::show_photos(&d2, a).await?,
+                (None, None) => super::play(&d2, m).await?,
             };
             Ok::<_, String>(match interval {
                 Some(secs) if kind == "photo" => {
@@ -248,6 +295,39 @@ fn message(
             }
         }
     }
+}
+
+/// `m` on the AirPlay device `d` through its pairing (play.rs): kept from when its screen or sound was played, else
+/// a transient one. One that wants its code typed is told to be paired first: that is asked where its screen is
+/// shown.
+async fn airplay_play(
+    d: &Device,
+    info: &super::airplay::Info,
+    us: &AirPlayUs,
+    m: Media,
+    jpeg: Option<Vec<u8>>,
+    http: Arc<dyn relay::Fetch>,
+) -> Result<(Session, tokio::sync::mpsc::UnboundedReceiver<Value>), String> {
+    use super::airplay::{self, play, session::Fail};
+    let t = airplay::target(d, info, &us.sender_id, &us.host)
+        .ok_or_else(|| format!("{}: no AirPlay way to it from here", d.name))?;
+    let said = |f: Fail| {
+        match f {
+        Fail::Code(_) | Fail::Password | Fail::Unpaired(_) => format!(
+            "{} wants to be paired first: show this PC's screen or sound on it once (it asks for its code), \
+             then play it again",
+            d.name
+        ),
+        Fail::Busy => format!("{} is busy with another AirPlay sender", d.name),
+        f => format!("{}: {f}", d.name),
+    }
+    };
+    let link = airplay::session::link(&t, &airplay::auth(&us.dir, &d.id))
+        .await
+        .map_err(said)?;
+    play::play(&t, &d.id, link, m, &http, jpeg)
+        .await
+        .map_err(said)
 }
 
 /// The rows of the TVs without Luch among `devices` (those at a Luch receiver's address in `luch` are that
@@ -647,5 +727,78 @@ mod tests {
             What::Link { .. } => panic!("files"),
         }
         assert!(what(&["https://a/1.mp4".into(), "C:\\b.jpg".into()]).is_err());
+    }
+
+    /// An AirPlay TV (HomeKit pairing, the play queue): a file goes by its link, the TV fetches it from our file
+    /// server and its states come back; several photos are refused (no stills from here yet), and without who we
+    /// are to AirPlay (`with_airplay`) it is not tried.
+    #[test]
+    fn an_airplay_tv_plays_a_file_by_its_link() {
+        use crate::tvs::airplay::{self, fake};
+        let rt = fakes();
+        let f = rt.block_on(fake::Fake::start(fake::Config {
+            tv: true,
+            ..Default::default()
+        }));
+        let bits = [0u32, 1, 7, 9, 48, 49].iter().fold(0u64, |a, b| a | 1 << b);
+        let d = crate::tvs::Device {
+            id: "airplay:aabbcc001122".into(),
+            kind: crate::tvs::Kind::AirPlay,
+            name: "Den".into(),
+            model: "AppleTV14,1".into(),
+            address: f.addr.ip(),
+            port: f.addr.port(),
+            local: Some(f.addr.ip()),
+            control: crate::tvs::Control::AirPlay(airplay::Info {
+                ap2: Some(airplay::Announce {
+                    port: f.addr.port(),
+                    features: bits,
+                    flags: 0,
+                    password: false,
+                    et: Vec::new(),
+                    home_only: false,
+                }),
+                raop: None,
+            }),
+        };
+        let g = crate::tvs::Group {
+            ways: vec![crate::tvs::Entry::from(&d)],
+        };
+        assert!(g.ways[0].can.contains(&"media"), "{:?}", g.ways[0].can);
+        let film = temp("Film.mp4", b"\x00\x00\x00\x18ftypmp42 and the rest");
+        let (tell, _) = heard();
+        let e = Player::new()
+            .unwrap()
+            .start("r", &d, What::Files(vec![film.clone()]), None, tell)
+            .unwrap_err();
+        assert!(e.contains("AirPlay"), "{e}");
+        let dir = std::env::temp_dir().join(format!("luch-media-ap-{}", crate::cast::token()));
+        let p = Player::new()
+            .unwrap()
+            .with_airplay(dir, "sender-1".into(), "This PC".into());
+        let (tell, states) = heard();
+        let kind = p
+            .start("airplay:row", &d, What::Files(vec![film]), None, tell)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(kind, "media");
+        let playing = until(&states, |v| v["state"] == "playing");
+        assert_eq!(playing["dur"], 10.0);
+        assert_eq!(
+            f.log.lock().unwrap().fetched[0].0,
+            206,
+            "the TV fetched it from us"
+        );
+        p.cmd("airplay:row", json!({"do": "pause"}))
+            .unwrap()
+            .unwrap();
+        until(&states, |v| v["state"] == "paused");
+        p.stop("airplay:row").unwrap().unwrap();
+        until(&states, |v| v["state"] == "stopped");
+        let (tell, _) = heard();
+        let photos = vec![temp("a.jpg", b"\xff\xd8a"), temp("b.jpg", b"\xff\xd8b")];
+        let e = p
+            .start("airplay:row", &d, What::Files(photos), None, tell)
+            .unwrap_err();
+        assert!(e.contains("one photo"), "{e}");
     }
 }

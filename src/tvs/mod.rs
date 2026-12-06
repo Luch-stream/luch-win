@@ -137,8 +137,8 @@ impl Kind {
         .find(|k| k.as_str() == s)
     }
 
-    /// What this PC does over it (an AirPlay device says it itself, `Entry::can`). Less than luchd: no links played
-    /// by the TV from here, so Cast and AirPlay rows are mirroring, sound and volume.
+    /// What this PC does over it (an AirPlay device says it itself, `Entry::can`). Less than luchd: no documents
+    /// (presentations as pictures) to a TV without Luch.
     pub fn can(self) -> &'static [&'static str] {
         match self {
             Kind::Luch => &[
@@ -149,7 +149,7 @@ impl Kind {
             ],
             Kind::Miracast => &["mirror"],
             Kind::Dlna => &["media", "photo", "volume", "subs"],
-            Kind::AirPlay => &["mirror", "audio", "volume"],
+            Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
         }
     }
 

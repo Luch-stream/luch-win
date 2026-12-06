@@ -1600,7 +1600,13 @@ fn player() -> Option<&'static crate::tvs::media::Player> {
                 Err(_) => Arc::new(crate::relay::PlainHttp),
             };
             match crate::tvs::media::Player::new() {
-                Ok(p) => Some(p.with_fetch(fetch)),
+                Ok(p) => {
+                    let p = p.with_fetch(fetch);
+                    Some(match crate::pair::config_dir() {
+                        Ok(dir) => p.with_airplay(dir, super::sender_id(), super::host_name()),
+                        Err(_) => p,
+                    })
+                }
                 Err(e) => {
                     failed("tv", words().failed, "", &e);
                     None
