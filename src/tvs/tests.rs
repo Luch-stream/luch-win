@@ -6,9 +6,66 @@ use std::net::IpAddr;
 use serde_json::{json, Value};
 use tokio::time::{timeout, Duration};
 
-use super::{fake_cast::FakeCast, *};
+use super::{fake_cast::FakeCast, fake_dlna::FakeRenderer, *};
 
 const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+/// This PC's file server, to loopback (luchd's `cast::Server` in its tests).
+fn files() -> crate::cast::FileServer {
+    crate::cast::FileServer::start(std::net::Ipv4Addr::LOCALHOST, std::net::Ipv4Addr::LOCALHOST)
+        .unwrap()
+}
+
+fn temp(name: &str, data: &[u8]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("luch-tv-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, data).unwrap();
+    p
+}
+
+/// The message a Luch receiver would get for these files, served by `srv`.
+fn build(srv: &crate::cast::FileServer, files: &[std::path::PathBuf]) -> Value {
+    crate::cast::message(files, |p, m| srv.share(p, m)).unwrap()
+}
+
+/// A video and its SubRip subtitles beside it, as a TV is given them.
+fn video_and_subs(srv: &crate::cast::FileServer) -> Media {
+    let v = temp("Holiday 2026.mp4", &vec![7u8; 50_000]);
+    let s = v.with_file_name("Holiday 2026.en.srt");
+    std::fs::write(&s, "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello\r\n").unwrap();
+    let mut m = Media::from_message(&build(srv, &[v])).unwrap();
+    m.subs.push(Sub {
+        url: srv.share(&s, "application/x-subrip"),
+        mime: "application/x-subrip".into(),
+        lang: "en".into(),
+    });
+    m
+}
+
+/// Waits for a state matching `want`, failing on any end that does not.
+async fn until(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    want: impl Fn(&Value) -> bool,
+) -> Value {
+    let mut seen = Vec::new();
+    let got = timeout(Duration::from_secs(15), async {
+        loop {
+            let v = rx.recv().await.expect("the session ended without it");
+            if want(&v) {
+                return v;
+            }
+            assert_ne!(v["state"], "stopped", "stopped early: {v}");
+            seen.push(v);
+        }
+    })
+    .await;
+    got.unwrap_or_else(|_| panic!("no such state in time; told instead: {seen:?}"))
+}
+
+fn is(state: &'static str) -> impl Fn(&Value) -> bool {
+    move |v| v["state"] == state
+}
 
 fn cast_txt(port: u16) -> Device {
     let txt = txt_map(&[
@@ -41,7 +98,7 @@ fn what_a_tv_is_given_comes_from_the_luch_message() {
     std::fs::create_dir_all(&dir).unwrap();
     let v = dir.join("Holiday 2026.mp4");
     std::fs::write(&v, b"mp4").unwrap();
-    let msg = crate::cast::message(&[v.clone()], |p, _| {
+    let msg = crate::cast::message(std::slice::from_ref(&v), |p, _| {
         format!("http://127.0.0.1/t/{}", p.display())
     })
     .unwrap();
@@ -839,4 +896,199 @@ mod cast_mirroring {
         }
         panic!("the session did not end");
     }
+}
+
+/// Found over real SSDP multicast (TTL 0: only this machine hears it), then played, paused, sought, its volume
+/// set, played to the end.
+#[tokio::test]
+async fn a_dlna_tv_is_found_and_plays_to_the_end() {
+    let fake = FakeRenderer::start(4.0).await;
+    let answers = ssdp::search(
+        ssdp::Target {
+            to: ssdp::GROUP.into(),
+            ttl: 0,
+        },
+        &[std::net::Ipv4Addr::LOCALHOST],
+        Duration::from_millis(1500),
+    )
+    .await
+    .unwrap();
+    let a = answers
+        .iter()
+        .find(|a| a.usn.starts_with(&fake.udn))
+        .unwrap_or_else(|| {
+            panic!("the fake renderer did not answer the multicast search: {answers:?}")
+        });
+    let d = ssdp::describe(&a.location, a.local).await.unwrap().unwrap();
+    assert_eq!((d.kind, d.name.as_str()), (Kind::Dlna, "Living room TV"));
+
+    let srv = files();
+    let m = video_and_subs(&srv);
+    dlna::prepare(&srv, &m);
+    let (s, mut rx) = play(&d, m.clone()).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    {
+        let av = fake.av.lock().unwrap();
+        let f = &av.fetches[0];
+        assert_eq!(f.status, 206, "a TV asks for a range: {f:?}");
+        assert_eq!(
+            f.headers["contentfeatures.dlna.org"],
+            crate::cast::DLNA_STREAM
+        );
+        assert_eq!(f.headers["transfermode.dlna.org"], "Streaming");
+        assert_eq!(f.headers["captioninfo.sec"], m.subs[0].url);
+        assert_eq!(f.headers["content-range"], "bytes 0-49999/50000");
+        assert!(av.meta.contains("sec:CaptionInfoEx"));
+        assert_eq!(av.uri, m.url);
+    }
+    let acts = fake.actions();
+    assert_eq!(
+        &acts[..3],
+        ["Stop", "SetAVTransportURI", "Play"],
+        "{acts:?}"
+    );
+
+    let cmd = |c: Value| s.ask(Ask::Cmd(c));
+    cmd(json!({"do": "pause"})).await.unwrap();
+    let p = until(&mut rx, is("paused")).await;
+    assert_eq!(p["by"], "sender");
+    cmd(json!({"do": "seek", "pos": 2})).await.unwrap();
+    until(&mut rx, |v| v["state"] == "paused" && v["pos"] == 2.0).await;
+    assert_eq!(
+        cmd(json!({"do": "rate", "rate": 1.5})).await.unwrap_err(),
+        "this TV plays at one speed only"
+    );
+    let vol = |v: Value| s.ask(Ask::Volume(v));
+    assert_eq!(
+        vol(json!({"t": "volume", "level": 40})).await.unwrap(),
+        json!({"level": 40, "muted": false})
+    );
+    assert_eq!(
+        vol(json!({"t": "volume", "step": 1})).await.unwrap(),
+        json!({"level": 45, "muted": false})
+    );
+    assert_eq!(
+        vol(json!({"t": "volume", "muted": true})).await.unwrap(),
+        json!({"level": 45, "muted": true})
+    );
+    cmd(json!({"do": "play"})).await.unwrap();
+    until(&mut rx, is("ended")).await;
+    let end = until(&mut rx, is("stopped")).await;
+    assert_eq!(end["reason"], "ended");
+}
+
+#[tokio::test]
+async fn a_dlna_tv_stopped_on_its_remote_or_by_us() {
+    let fake = FakeRenderer::start(600.0).await;
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let srv = files();
+    let mut m = Media::from_message(&build(&srv, &[temp("a.mp4", &[1u8; 1000])])).unwrap();
+    m.start = 30.0;
+    let (_s, mut rx) = play(&d, m.clone()).await.unwrap();
+    // The start position is sought once it plays.
+    until(&mut rx, |v| {
+        v["state"] == "playing" && v["pos"].as_f64().unwrap() >= 30.0
+    })
+    .await;
+    fake.press_stop();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "receiver");
+
+    let (s, mut rx) = play(&d, m).await.unwrap();
+    until(&mut rx, is("playing")).await;
+    s.ask(Ask::Stop).await.unwrap();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "sender");
+    assert_eq!(fake.av.lock().unwrap().state, "STOPPED");
+}
+
+// ---------- several pictures ----------
+
+/// `n` files that pass for JPEG pictures (the fakes fetch them, they do not decode them).
+fn pictures(n: usize) -> Vec<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("luch-album-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    (0..n)
+        .map(|i| {
+            let p = dir.join(format!("photo {i}.jpg"));
+            let mut b = vec![0xff, 0xd8, 0xff, 0xe0];
+            b.extend(std::iter::repeat_n(i as u8, 2000));
+            std::fs::write(&p, b).unwrap();
+            p
+        })
+        .collect()
+}
+
+/// An album of `n` pictures served to loopback, a black one for blanking, and a log of what was readied.
+fn album_of(
+    srv: &crate::cast::FileServer,
+    n: usize,
+) -> (album::Album, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+    let mut files = pictures(n + 1);
+    let black = files.pop().unwrap();
+    let mut a = album::from_message(&build(srv, &files)).unwrap();
+    a.blank = Some(
+        album::from_message(&build(srv, &[black]))
+            .unwrap()
+            .items
+            .remove(0),
+    );
+    let readied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let r = readied.clone();
+    a.prepare = Some(std::sync::Arc::new(move |n| {
+        r.lock().unwrap().push(n);
+        Box::pin(async { Ok(()) })
+    }));
+    (a, readied)
+}
+
+#[tokio::test]
+async fn a_dlna_tv_turns_through_an_album() {
+    // A renderer that "plays" a picture for half a second and stops, as many do: the album stays.
+    let fake = FakeRenderer::start(0.5).await;
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let srv = files();
+    let (a, _) = album_of(&srv, 3);
+    let urls: Vec<String> = a.items.iter().map(|m| m.url.clone()).collect();
+    let (s, mut rx) = show_photos(&d, a).await.unwrap();
+    let v = until(&mut rx, is("playing")).await;
+    assert_eq!(v["photos"], 3);
+    assert_eq!(fake.av.lock().unwrap().uri, urls[0]);
+    let f = fake.av.lock().unwrap().fetches[0].clone();
+    assert_eq!(
+        f.headers["contentfeatures.dlna.org"],
+        crate::cast::DLNA_PHOTO
+    );
+    assert!(fake
+        .av
+        .lock()
+        .unwrap()
+        .meta
+        .contains("object.item.imageItem.photo"));
+    s.ask(Ask::Cmd(json!({"do": "next"}))).await.unwrap();
+    until(&mut rx, |v| v["photo_index"] == 1).await;
+    assert_eq!(fake.av.lock().unwrap().uri, urls[1]);
+    let acts = fake.actions();
+    let tail: Vec<&str> = acts
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with("Get"))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "Stop",
+            "SetAVTransportURI",
+            "Play",
+            "SetAVTransportURI",
+            "Play"
+        ]
+    );
+    // STOPPED after a while ends nothing; the TV showing something else does.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!s.ended());
+    s.ask(Ask::Cmd(json!({"do": "blank", "on": true})))
+        .await
+        .unwrap();
+    until(&mut rx, |v| v["blank"] == true).await;
+    fake.av.lock().unwrap().uri = "http://192.0.2.9/other.mp4".into();
+    assert_eq!(until(&mut rx, is("stopped")).await["reason"], "replaced");
 }

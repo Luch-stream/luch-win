@@ -19,13 +19,19 @@ pub mod airplay;
 pub mod album;
 pub mod cast_stream;
 pub mod castv2;
+pub mod dlna;
+pub mod http;
 pub mod mdns;
 pub mod show;
+pub mod ssdp;
 pub mod wfd;
 pub mod words;
+mod xml;
 
 #[cfg(test)]
 pub(crate) mod fake_cast;
+#[cfg(test)]
+pub(crate) mod fake_dlna;
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +94,7 @@ pub enum Kind {
     Luch,
     Cast,
     AirPlay,
+    Dlna,
     Miracast,
 }
 
@@ -99,6 +106,11 @@ pub const RANKING: &[(&str, &[Kind])] = &[
         &[Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay],
     ),
     ("audio", &[Kind::Luch, Kind::Cast, Kind::AirPlay]),
+    // A link, a file, photos: the TV fetches them itself.
+    (
+        "media",
+        &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
+    ),
 ];
 
 impl Kind {
@@ -107,14 +119,21 @@ impl Kind {
             Kind::Luch => "luch",
             Kind::Cast => "cast",
             Kind::Miracast => "miracast",
+            Kind::Dlna => "dlna",
             Kind::AirPlay => "airplay",
         }
     }
 
     pub fn parse(s: &str) -> Option<Kind> {
-        [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Miracast]
-            .into_iter()
-            .find(|k| k.as_str() == s)
+        [
+            Kind::Luch,
+            Kind::Cast,
+            Kind::AirPlay,
+            Kind::Dlna,
+            Kind::Miracast,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
     }
 
     /// What this PC does over it (an AirPlay device says it itself, `Entry::can`). Less than luchd: no links played
@@ -126,6 +145,7 @@ impl Kind {
             ],
             Kind::Cast => &["mirror", "volume", "audio"],
             Kind::Miracast => &["mirror"],
+            Kind::Dlna => &["media", "photo", "volume", "subs"],
             Kind::AirPlay => &["mirror", "audio", "volume"],
         }
     }
@@ -142,7 +162,7 @@ impl Kind {
 /// A TV found on the network that is not (only) a Luch receiver.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
-    /// "cast:<id>", "airplay:<device id>" or "miracast:<container id>": stable across restarts, never a Luch UUID.
+    /// "dlna:<UDN>", "cast:<id>", "airplay:<device id>" or "miracast:<container id>": stable across restarts, never a Luch UUID.
     pub id: String,
     pub kind: Kind,
     pub name: String,
@@ -156,6 +176,12 @@ pub struct Device {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Control {
+    Dlna {
+        av_transport: String,
+        /// The service type as announced (AVTransport:1 or :2): SOAP actions are named with it.
+        av_type: String,
+        rendering: Option<(String, String)>,
+    },
     Cast,
     /// Its announcements, merged: `_airplay._tcp` and `_raop._tcp` come apart.
     AirPlay(airplay::Info),
@@ -644,6 +670,68 @@ impl Teller {
         let _ = self.watch.send(v.clone());
         let _ = self.out.send(v);
     }
+}
+
+/// Starts playing `m` on `d`; returns once the TV has taken it, with the session and its states.
+pub async fn play(
+    d: &Device,
+    m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    match &d.control {
+        Control::Dlna { .. } => dlna::play(d, m).await,
+        Control::Cast => Err(format!("{}: links on Google Cast are not here yet", d.name)),
+        Control::AirPlay(_) => Err(format!(
+            "{}: an AirPlay device plays links through its pairing",
+            d.name
+        )),
+        Control::Mice => {
+            Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
+        }
+    }
+}
+
+/// Shows the pictures of `a` on `d` one at a time (album.rs); returns once the TV shows the first, with the session
+/// and its states.
+pub async fn show_photos(
+    d: &Device,
+    a: album::Album,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    match &d.control {
+        Control::Dlna { .. } => dlna::show_photos(d, a).await,
+        Control::Cast => Err(format!(
+            "{}: photos on Google Cast are not here yet",
+            d.name
+        )),
+        Control::AirPlay(_) => Err(format!(
+            "{}: an AirPlay device shows pictures through its pairing",
+            d.name
+        )),
+        Control::Mice => {
+            Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
+        }
+    }
+}
+
+/// "H:MM:SS", the time format of AVTransport.
+pub fn hms(t: f64) -> String {
+    let t = t.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+
+/// "H+:MM:SS[.F+]" (also "MM:SS", fractions as decimals or "F0/F1") in seconds; None for "NOT_IMPLEMENTED" or "".
+pub fn parse_hms(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
+    let mut t = 0.0;
+    for part in whole.split(':') {
+        t = t * 60.0 + part.parse::<u64>().ok()? as f64;
+    }
+    let f = match frac.split_once('/') {
+        Some((a, b)) => a.parse::<f64>().ok()? / b.parse::<f64>().ok().filter(|b| *b > 0.0)?,
+        None if frac.is_empty() => 0.0,
+        None => format!("0.{frac}").parse().ok()?,
+    };
+    Some(t + f)
 }
 
 /// The address of this machine the TV reaches: the source the routing table picks for it.

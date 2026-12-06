@@ -147,6 +147,11 @@ pub async fn show(
         Control::Cast => cast(d, o, &src, &ui, &signals).await,
         Control::Mice => miracast(d, o, &src, &ui, &signals).await,
         Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
+        // DLNA plays files and links; its "screen" would be a live MPEG-TS video seconds late (luchd mirrors none).
+        Control::Dlna { .. } => Err(format!(
+            "{}: a DLNA TV plays files and links, not this PC's screen",
+            d.name
+        )),
     };
     signals.stop.store(true, Ordering::Relaxed);
     // A picture or sound that broke off ended it: that is the end to tell, not "stopped".
