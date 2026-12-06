@@ -29,6 +29,9 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
                                 --calibrate: once playing, each one's sound delay measured with the microphone;
                                 --here: this PC's own speakers in step too, one TV is then enough)
        luch-win cast --to IP[:PORT] [--from LOCAL_IP] FILE...   photos (a slideshow), a video, a sound or a PDF
+       luch-win tvs             the TVs without Luch on this network (Google Cast, AirPlay, DLNA, Miracast)
+       luch-win play TV FILE...|LINK [--interval S] [--way cast|dlna|airplay]   a video, a sound, photos or a
+                                link played by a TV without Luch itself (its name, id or address), until it ends
        luch-win present --to IP[:PORT] FILE...   a PDF (its notes from a .pdfpc beside it) or photos as slides, the
                                 presenter view in the browser here: next slide, notes, timer, laser, ink, black
        luch-win install-shell [--to IP[:PORT] [--name NAME]]   Show on TV in Explorer's menu and in Send To
@@ -57,6 +60,55 @@ pub struct Cast {
     pub files: Vec<String>,
     /// Started from Explorer's menu or Send To: no console, refusals in a message box, one selection gathered.
     pub shell: bool,
+}
+
+/// `play`: what a TV without Luch plays itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Play {
+    /// Its name, its row's id ("dlna:...", "cast:..."), or its address.
+    pub tv: String,
+    /// This PC's files, or one link.
+    pub items: Vec<String>,
+    /// Several photos turn by themselves every so many seconds.
+    pub interval: Option<u32>,
+    /// The way to take ("cast", "dlna", "airplay"); its best for links otherwise.
+    pub way: Option<String>,
+}
+
+fn play(args: impl IntoIterator<Item = String>) -> Result<Play, String> {
+    let (mut tv, mut items, mut interval, mut way) = (None, Vec::new(), None, None);
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        let mut v = || it.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--interval" => {
+                interval = Some(
+                    v()?.parse::<u32>()
+                        .map_err(|_| "--interval: whole seconds")?,
+                )
+            }
+            "--way" => {
+                let w = v()?;
+                if !["cast", "dlna", "airplay"].contains(&w.as_str()) {
+                    return Err(format!("--way: cast, dlna or airplay, not {w}"));
+                }
+                way = Some(w);
+            }
+            o if o.starts_with("--") => return Err(format!("unknown option {o}\n{USAGE}")),
+            _ if tv.is_none() => tv = Some(a),
+            _ => items.push(a),
+        }
+    }
+    let tv = tv.ok_or(format!("play on which TV?\n{USAGE}"))?;
+    if items.is_empty() {
+        return Err(format!("play what? a file or a link\n{USAGE}"));
+    }
+    Ok(Play {
+        tv,
+        items,
+        interval,
+        way,
+    })
 }
 
 /// `web`: a browser as the receiver (web/), until Ctrl-C.
@@ -199,6 +251,10 @@ pub enum Command {
     /// A TV without Luch (Google Cast, AirPlay, Miracast on the LAN) shown from the command line, as its row in the
     /// tray's menu does: for testing, not listed in the usage (docs/other-tvs.md).
     Other(Other),
+    /// The TVs without Luch on the LAN (Google Cast, AirPlay, DLNA, Miracast) and their ways, as `luchctl devices`.
+    Tvs,
+    /// Files or a link played by a TV without Luch itself, until it ends (tvs/media.rs).
+    Play(Play),
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
         to: SocketAddrV4,
@@ -359,6 +415,8 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             .map_err(|_| "speakers-guard PID".to_string()),
         Some("diag") if args.len() == 1 => Ok(Command::Diag),
         Some("other") => other(args.into_iter().skip(1)).map(Command::Other),
+        Some("tvs") if args.len() == 1 => Ok(Command::Tvs),
+        Some("play") => play(args.into_iter().skip(1)).map(Command::Play),
         Some("reports") => {
             let (mut log, mut keep_names) = (false, false);
             for a in &args[1..] {
@@ -817,6 +875,34 @@ mod tests {
     }
 
     /// A double click (no arguments) and Windows starting it at sign-in are the tray; `list` and `diag` stand alone.
+    /// TVs without Luch (luchctl's `devices` and `cast` to such a row): listed, and a file or link played by one.
+    #[test]
+    fn tvs_without_luch() {
+        assert_eq!(command(args("tvs")).unwrap(), Command::Tvs);
+        assert_eq!(
+            command(args("play Den C:\\a.mp4")).unwrap(),
+            Command::Play(Play {
+                tv: "Den".into(),
+                items: vec!["C:\\a.mp4".into()],
+                interval: None,
+                way: None,
+            })
+        );
+        assert_eq!(
+            command(args("play dlna:1234 a.jpg b.jpg --interval 5 --way dlna")).unwrap(),
+            Command::Play(Play {
+                tv: "dlna:1234".into(),
+                items: vec!["a.jpg".into(), "b.jpg".into()],
+                interval: Some(5),
+                way: Some("dlna".into()),
+            })
+        );
+        assert!(command(args("play Den")).is_err(), "nothing to play");
+        assert!(command(args("play")).is_err());
+        assert!(command(args("play Den a.mp4 --way roku")).is_err());
+        assert!(command(args("play Den a.mp4 --interval x")).is_err());
+    }
+
     #[test]
     fn no_arguments_is_the_tray() {
         assert_eq!(command(Vec::<String>::new()).unwrap(), Command::Tray);

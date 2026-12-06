@@ -250,6 +250,99 @@ fn message(
     }
 }
 
+/// The rows of the TVs without Luch among `devices` (those at a Luch receiver's address in `luch` are that
+/// receiver's), each a list of its ways, best first.
+fn rows_of(devices: &[Device], luch: &[IpAddr]) -> Vec<Vec<Device>> {
+    super::rows(luch, devices).1
+}
+
+/// The row `tv` names (its name, any of its ways' ids, or its address; names without regard to case) and the device
+/// its links go to: the way `way` when given, else its best for links (`RANKING`). Returns the row's id with it.
+pub fn pick(
+    devices: &[Device],
+    luch: &[IpAddr],
+    tv: &str,
+    way: Option<super::Kind>,
+) -> Result<(String, Device), String> {
+    let rows = rows_of(devices, luch);
+    let row = rows
+        .iter()
+        .find(|r| r.iter().any(|d| d.id == tv))
+        .or_else(|| rows.iter().find(|r| r[0].address.to_string() == tv))
+        .or_else(|| rows.iter().find(|r| r[0].name.eq_ignore_ascii_case(tv)))
+        .ok_or_else(|| {
+            let names: Vec<&str> = rows.iter().map(|r| r[0].name.as_str()).collect();
+            if names.is_empty() {
+                format!("no TV {tv} here, and no TV without Luch found on this network")
+            } else {
+                format!("no TV {tv} here; found: {}", names.join(", "))
+            }
+        })?;
+    let g = super::Group {
+        ways: row.iter().map(super::Entry::from).collect(),
+    };
+    let chosen = match way {
+        Some(k) => g
+            .ways
+            .iter()
+            .find(|w| w.kind == k)
+            .ok_or_else(|| format!("{} cannot be reached over {}", row[0].name, k.as_str()))?,
+        None => super::best_for(&g, "media").ok_or_else(|| {
+            if row.iter().all(|d| d.kind == super::Kind::Miracast) {
+                format!(
+                    "{} is a Miracast sink: it shows a mirrored screen, not files or links",
+                    row[0].name
+                )
+            } else {
+                format!("{} plays no files or links from here", row[0].name)
+            }
+        })?,
+    };
+    let d = row
+        .iter()
+        .find(|d| d.id == chosen.id)
+        .cloned()
+        .ok_or("the TV went away")?;
+    Ok((row[0].id.clone(), d))
+}
+
+/// One line per row: its name, address, id, its ways and what it does from here, tab-separated.
+pub fn listing(devices: &[Device], luch: &[IpAddr]) -> Vec<String> {
+    rows_of(devices, luch)
+        .iter()
+        .map(|row| {
+            let g = super::Group {
+                ways: row.iter().map(super::Entry::from).collect(),
+            };
+            let ways: Vec<&str> = row.iter().map(|d| d.kind.as_str()).collect();
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                row[0].name,
+                row[0].address,
+                row[0].id,
+                ways.join(", "),
+                super::can(&g).join(" ")
+            )
+        })
+        .collect()
+}
+
+/// What `items` from the command line are: this PC's files, or one link (fetched by the TV itself).
+pub fn what(items: &[String]) -> Result<What, String> {
+    let links = items
+        .iter()
+        .filter(|i| i.starts_with("http://") || i.starts_with("https://"))
+        .count();
+    match links {
+        0 => Ok(What::Files(items.iter().map(PathBuf::from).collect())),
+        1 if items.len() == 1 => Ok(What::Link {
+            msg: crate::browser::media_message(&items[0], &Value::Null)?,
+            fetch: None,
+        }),
+        _ => Err("one link at a time, or files: not both".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -473,5 +566,86 @@ mod tests {
             .start("x", &sink, file(), None, Arc::new(none))
             .unwrap_err();
         assert!(e.contains("Miracast"), "{e}");
+    }
+
+    fn device(kind: crate::tvs::Kind, id: &str, name: &str, address: &str) -> crate::tvs::Device {
+        let control = match kind {
+            crate::tvs::Kind::Dlna => crate::tvs::Control::Dlna {
+                av_transport: String::new(),
+                av_type: String::new(),
+                rendering: None,
+            },
+            crate::tvs::Kind::Miracast => crate::tvs::Control::Mice,
+            _ => crate::tvs::Control::Cast,
+        };
+        crate::tvs::Device {
+            id: id.into(),
+            kind,
+            name: name.into(),
+            model: String::new(),
+            address: address.parse().unwrap(),
+            port: 1,
+            local: None,
+            control,
+        }
+    }
+
+    /// The command line's `play TV`: a row by its name, its id or its address, the way its best for links unless
+    /// named; `tvs` lists each row with its ways.
+    #[test]
+    fn a_row_is_picked_by_name_id_or_address_and_listed() {
+        use crate::tvs::Kind;
+        let all = [
+            device(Kind::Dlna, "dlna:1", "Den", "192.0.2.5"),
+            device(Kind::Cast, "cast:2", "Den", "192.0.2.5"),
+            device(Kind::Miracast, "miracast:3", "Hall", "192.0.2.6"),
+            device(Kind::Dlna, "dlna:4", "Office", "192.0.2.7"),
+        ];
+        let (row, d) = pick(&all, &[], "den", None).unwrap();
+        assert_eq!(
+            (row.as_str(), d.id.as_str()),
+            ("cast:2", "cast:2"),
+            "Cast before DLNA"
+        );
+        let (row, d) = pick(&all, &[], "Den", Some(Kind::Dlna)).unwrap();
+        assert_eq!((row.as_str(), d.id.as_str()), ("cast:2", "dlna:1"));
+        assert_eq!(
+            pick(&all, &[], "dlna:1", None).unwrap().1.id,
+            "cast:2",
+            "an id names its row"
+        );
+        assert_eq!(pick(&all, &[], "192.0.2.7", None).unwrap().1.id, "dlna:4");
+        assert!(pick(&all, &[], "Hall", None)
+            .unwrap_err()
+            .contains("Miracast"));
+        assert!(
+            pick(&all, &[], "Kitchen", None)
+                .unwrap_err()
+                .contains("Den"),
+            "the TVs there are named"
+        );
+        assert!(pick(&all, &[], "Office", Some(Kind::Cast)).is_err());
+        let lines = listing(&all, &[]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Den\t192.0.2.5\tcast:2\tcast, dlna"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn what_is_played_files_or_one_link() {
+        match what(&["https://cdn.example/a.m3u8".into()]).unwrap() {
+            What::Link { msg, fetch } => {
+                assert_eq!(msg["src"][0]["url"], "https://cdn.example/a.m3u8");
+                assert!(fetch.is_none());
+            }
+            What::Files(_) => panic!("a link"),
+        }
+        match what(&["C:\\a.jpg".into(), "C:\\b.jpg".into()]).unwrap() {
+            What::Files(f) => assert_eq!(f.len(), 2),
+            What::Link { .. } => panic!("files"),
+        }
+        assert!(what(&["https://a/1.mp4".into(), "C:\\b.jpg".into()]).is_err());
     }
 }

@@ -249,3 +249,94 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
     println!("ended after {:.1} s: {r}", t0.elapsed().as_secs_f64());
     Ok(())
 }
+// ---------- the command line: `tvs` and `play` ----------
+
+/// The TVs without Luch on the LANs, and the addresses of the Luch receivers (whose other ways are theirs), asked at
+/// once.
+fn found() -> (Vec<crate::tvs::Device>, Vec<std::net::IpAddr>) {
+    let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
+    let luch = std::thread::spawn(|| {
+        sys::find_receivers(false)
+            .into_iter()
+            .map(|(f, _)| std::net::IpAddr::V4(*f.to.ip()))
+            .collect::<Vec<_>>()
+    });
+    let devices = crate::tvs::find(&lans, std::time::Duration::from_millis(2500));
+    (devices, luch.join().unwrap_or_default())
+}
+
+/// `luch-win tvs`: one line per TV without Luch: name, address, id, its ways, what it does from here.
+pub fn list_command() -> Result<(), String> {
+    let (devices, luch) = found();
+    let lines = crate::tvs::media::listing(&devices, &luch);
+    if lines.is_empty() {
+        eprintln!("no TVs without Luch found (the same network? the firewall allowing luch-win?)");
+    }
+    for l in lines {
+        println!("{l}");
+    }
+    Ok(())
+}
+
+static CTRL_C: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn on_ctrl_c(_: u32) -> windows::core::BOOL {
+    CTRL_C.store(true, std::sync::atomic::Ordering::Relaxed);
+    true.into()
+}
+
+/// `luch-win play TV ITEM...`: the TV plays it itself, its states said here, until it ends there or Ctrl-C stops it.
+pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let (devices, luch) = found();
+    let way = p.way.as_deref().and_then(crate::tvs::Kind::parse);
+    let (row, d) = crate::tvs::media::pick(&devices, &luch, &p.tv, way)?;
+    let what = crate::tvs::media::what(&p.items)?;
+    let player =
+        crate::tvs::media::Player::new()?.with_fetch(Arc::new(super::http::WinHttp::new()?));
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    let tx = std::sync::Mutex::new(tx);
+    let tell = Arc::new(move |v: serde_json::Value| {
+        let _ = tx.lock().unwrap().send(v);
+    });
+    // SAFETY: a handler of ours that only sets a flag.
+    let _ =
+        unsafe { windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl_c), true) };
+    let kind = player.start(&row, &d, what, p.interval.map(f64::from), tell)?;
+    eprintln!(
+        "{} plays the {kind} over {}; Ctrl-C stops it",
+        d.name,
+        crate::ways::name(d.kind.way(), false)
+    );
+    let mut last = String::new();
+    loop {
+        if CTRL_C.swap(false, Ordering::Relaxed) {
+            player.stop(&row);
+        }
+        let Ok(v) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
+            continue;
+        };
+        let line = match v["state"].as_str().unwrap_or("") {
+            "stopped" => {
+                eprintln!("stopped ({})", v["reason"].as_str().unwrap_or("?"));
+                return match v["detail"].as_str() {
+                    Some(d) => Err(d.to_string()),
+                    None => Ok(()),
+                };
+            }
+            "error" => format!("error: {}", v["detail"].as_str().unwrap_or("?")),
+            s => match (v["photo_index"].as_u64(), v["photos"].as_u64()) {
+                (Some(i), Some(n)) => format!("{s}: photo {} of {n}", i + 1),
+                _ => match (v["pos"].as_f64(), v["dur"].as_f64()) {
+                    (Some(pos), Some(dur)) => format!("{s} {pos:.0}/{dur:.0} s"),
+                    (Some(pos), None) => format!("{s} {pos:.0} s"),
+                    _ => s.to_string(),
+                },
+            },
+        };
+        if line != last {
+            eprintln!("{line}");
+            last = line;
+        }
+    }
+}

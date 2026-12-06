@@ -37,6 +37,7 @@ fn main() {
         Command::Tray => Some("tray"),
         Command::Receive(_) => Some("receive"),
         Command::Web(_) => Some("web"),
+        Command::Play(_) => Some("tv"),
         _ => None,
     };
     let result = match cmd {
@@ -126,6 +127,10 @@ fn main() {
             }
             Ok(())
         }
+        #[cfg(windows)]
+        Command::Tvs => luch_win::win::tvs::list_command(),
+        #[cfg(windows)]
+        Command::Play(p) => luch_win::win::tvs::play_command(&p),
         #[cfg(windows)]
         Command::Diag => {
             luch_win::win::sys::dpi_aware();
