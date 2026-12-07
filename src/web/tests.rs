@@ -216,7 +216,7 @@ fn a_session_to_a_browser() {
     assert_eq!(b.display, Some((2560, 1440)));
     assert_eq!(b.mode, "fast");
     assert_eq!(
-        crate::quality::Preset::Balanced.size(&b.welcome()),
+        crate::quality::Preset::Balanced.size(&b.welcome(), "video/avc", 60),
         (1920, 1080),
         "sized for its screen as for a TV's"
     );

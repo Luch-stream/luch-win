@@ -161,7 +161,8 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     let mut first = Some(first);
     let welcome = b.welcome();
     let (w, h) = match (&o.size, o.quality) {
-        (None, Some(q)) => q.size(&welcome),
+        // The browser is sent H.264 only.
+        (None, Some(q)) => q.size(&welcome, "video/avc", session::FPS),
         (size, _) => session::session_size(size.as_deref(), None),
     };
     let (w, h) = if pic.window.is_some() {

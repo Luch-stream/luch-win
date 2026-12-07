@@ -60,12 +60,12 @@ impl Preset {
         })
     }
 
-    /// The frame size for a TV from its welcome: the preset's height in the aspect of the TV's screen
-    /// (`hw.display.current`, taken landscape as the Mac does; 16:9 when it says none), never more than that screen
-    /// nor its decoder's `max`, even sizes for 4:2:0. Auto is the screen itself, at most 4K.
-    pub fn size(self, welcome: &Value) -> (u32, u32) {
+    /// The frame size for a TV from its welcome, for a picture in `codec` (a MIME type) at `fps`: the preset's height
+    /// in the aspect of the TV's screen (`screen`, taken landscape as the Mac does; 16:9 when it says none), never
+    /// more than that screen nor its decoder's `max`, even sizes for 4:2:0. Auto is the screen itself, at most 4K.
+    pub fn size(self, welcome: &Value, codec: &str, fps: u32) -> (u32, u32) {
         let max = welcome["max"].as_str();
-        let Some((sw, sh)) = screen(welcome) else {
+        let Some((sw, sh)) = screen(welcome, codec, fps) else {
             return match self {
                 Preset::Auto => session::session_size(Some("auto"), max),
                 p => {
@@ -84,10 +84,49 @@ impl Preset {
     }
 }
 
-/// The TV's screen as its welcome says it (`hw.display.current`, "WxH@Hz"), the long side first.
-pub fn screen(welcome: &Value) -> Option<(u32, u32)> {
-    let current = welcome["hw"]["display"]["current"].as_str()?;
-    let (w, h) = parse_size(current.split('@').next()?)?;
+/// The TV's screen as its welcome says it, the long side first: the mode its panel really shows (`hw.display.output`,
+/// PROTOCOL.md 5) when that is bigger than `current` on both sides in the same shape (within a percent) and its
+/// decoder for `codec` says it takes that size at `fps` (a TV that draws its menus at 1920x1080 on a 3840x2160 panel
+/// shows a video plane in 4K); otherwise `hw.display.current` ("WxH@Hz"), as for a TV that does not send `output`.
+pub fn screen(welcome: &Value, codec: &str, fps: u32) -> Option<(u32, u32)> {
+    let display = &welcome["hw"]["display"];
+    let current = long_first(display["current"].as_str()?)?;
+    let output = display["output"]
+        .as_str()
+        .and_then(long_first)
+        .filter(|o| o.0 > current.0 && o.1 > current.1)
+        // The same shape within a percent: a mode of another shape would put bars into the picture.
+        .filter(|o| {
+            let (a, b) = (
+                u64::from(o.0) * u64::from(current.1),
+                u64::from(o.1) * u64::from(current.0),
+            );
+            a.abs_diff(b) * 100 <= a
+        })
+        .filter(|o| decodes(&welcome["hw"]["video"][codec], *o, fps));
+    Some(output.unwrap_or(current))
+}
+
+/// Whether a TV's hardware decoder (`hw.video[codec]`) says it takes `size` (long side first) at `fps`: within its
+/// `max` either way round, and above 1080p its `2160p60` (or `2160p30` up to 30 frames) is true. A decoder that does
+/// not say is not taken to.
+fn decodes(decoder: &Value, (long, short): (u32, u32), fps: u32) -> bool {
+    let fits = decoder["max"]
+        .as_str()
+        .and_then(parse_size)
+        .is_some_and(|(w, h)| w.max(h) >= long && w.min(h) >= short);
+    let rate = match (u64::from(long) * u64::from(short) > 1920 * 1088, fps > 30) {
+        (true, true) => "2160p60",
+        (true, false) => "2160p30",
+        (false, true) => "1080p60",
+        (false, false) => return fits,
+    };
+    fits && decoder[rate] == true
+}
+
+/// "WxH@Hz" (or "WxH") as a size, the long side first.
+fn long_first(mode: &str) -> Option<(u32, u32)> {
+    let (w, h) = parse_size(mode.split('@').next()?)?;
     Some((w.max(h), w.min(h)))
 }
 
@@ -182,6 +221,8 @@ mod tests {
         assert_eq!(Preset::parse("8k"), None);
     }
 
+    const AVC: &str = "video/avc";
+
     fn tv(current: &str, max: &str) -> Value {
         serde_json::json!({"max": max, "hw": {"display": {"current": current}}})
     }
@@ -189,34 +230,74 @@ mod tests {
     #[test]
     fn the_size_follows_the_tv() {
         let uhd = tv("3840x2160@60", "4096x2304");
-        assert_eq!(Preset::Low.size(&uhd), (1280, 720));
-        assert_eq!(Preset::Balanced.size(&uhd), (1920, 1080));
-        assert_eq!(Preset::High.size(&uhd), (2560, 1440));
-        assert_eq!(Preset::Max.size(&uhd), (3840, 2160));
-        assert_eq!(Preset::Auto.size(&uhd), (3840, 2160));
+        assert_eq!(Preset::Low.size(&uhd, AVC, 60), (1280, 720));
+        assert_eq!(Preset::Balanced.size(&uhd, AVC, 60), (1920, 1080));
+        assert_eq!(Preset::High.size(&uhd, AVC, 60), (2560, 1440));
+        assert_eq!(Preset::Max.size(&uhd, AVC, 60), (3840, 2160));
+        assert_eq!(Preset::Auto.size(&uhd, AVC, 60), (3840, 2160));
         // a 1080p projector gets no more than its screen
         assert_eq!(
-            Preset::Max.size(&tv("1920x1080@60", "4096x2160")),
+            Preset::Max.size(&tv("1920x1080@60", "4096x2160"), AVC, 60),
             (1920, 1080)
         );
         assert_eq!(
-            Preset::Auto.size(&tv("1920x1080@60", "4096x2160")),
+            Preset::Auto.size(&tv("1920x1080@60", "4096x2160"), AVC, 60),
             (1920, 1080)
         );
         // a phone (its decoder's max is square and huge): its screen's aspect, held either way
         let phone = tv("1080x2404@120", "7680x7680");
-        assert_eq!(Preset::Low.size(&phone), (1602, 720));
-        assert_eq!(Preset::Auto.size(&phone), (2404, 1080));
+        assert_eq!(Preset::Low.size(&phone, AVC, 60), (1602, 720));
+        assert_eq!(Preset::Auto.size(&phone, AVC, 60), (2404, 1080));
         // the decoder's max holds
         assert_eq!(
-            Preset::Max.size(&tv("3840x2160@60", "1920x1088")),
+            Preset::Max.size(&tv("3840x2160@60", "1920x1088"), AVC, 60),
             (1920, 1088)
         );
         // a TV that says nothing of its screen: 16:9 within its max, and Auto its max as `--size auto`
         let old = serde_json::json!({"max": "3840x2160"});
-        assert_eq!(Preset::High.size(&old), (2560, 1440));
-        assert_eq!(Preset::Auto.size(&old), (3840, 2160));
-        assert_eq!(Preset::Balanced.size(&Value::Null), (1920, 1080));
+        assert_eq!(Preset::High.size(&old, AVC, 60), (2560, 1440));
+        assert_eq!(Preset::Auto.size(&old, AVC, 60), (3840, 2160));
+        assert_eq!(Preset::Balanced.size(&Value::Null, AVC, 60), (1920, 1080));
+    }
+
+    /// A Horizon 20 Pro: menus at 1920x1080 on a 3840x2160 panel (PROTOCOL.md 5, `output`).
+    fn horizon(hevc: Value) -> Value {
+        serde_json::json!({"max": "3840x2160", "hw": {"display": {"type": "tv", "current": "1920x1080@60",
+            "output": "3840x2160@60", "modes": ["3840x2160@60"]}, "video": {"video/hevc": hevc}}})
+    }
+
+    #[test]
+    fn a_tv_showing_4k_gets_4k_when_its_decoder_takes_it() {
+        const HEVC: &str = "video/hevc";
+        let both = horizon(
+            serde_json::json!({"max": "4096x2304", "1080p60": true, "2160p30": true, "2160p60": true}),
+        );
+        assert_eq!(screen(&both, HEVC, 60), Some((3840, 2160)));
+        assert_eq!(Preset::Auto.size(&both, HEVC, 60), (3840, 2160));
+        assert_eq!(Preset::Max.size(&both, HEVC, 60), (3840, 2160));
+        assert_eq!(Preset::Balanced.size(&both, HEVC, 60), (1920, 1080));
+        // 4K only at 30: the picture keeps its 60 frames at the menus' size.
+        let slow =
+            horizon(serde_json::json!({"max": "4096x2304", "2160p30": true, "2160p60": false}));
+        assert_eq!(Preset::Auto.size(&slow, HEVC, 60), (1920, 1080));
+        assert_eq!(Preset::Auto.size(&slow, HEVC, 30), (3840, 2160));
+        // No hardware decoder known for the codec, or one that stops at 1080p: nothing says 4K plays.
+        assert_eq!(Preset::Auto.size(&both, AVC, 60), (1920, 1080));
+        let small =
+            horizon(serde_json::json!({"max": "1920x1080", "1080p60": true, "2160p60": true}));
+        assert_eq!(Preset::Auto.size(&small, HEVC, 60), (1920, 1080));
+        // An older receiver: no output, its current as before.
+        let old = serde_json::json!({"hw": {"display": {"current": "1920x1080@60"},
+            "video": {"video/hevc": {"max": "4096x2304", "2160p60": true}}}});
+        assert_eq!(screen(&old, HEVC, 60), Some((1920, 1080)));
+        // Another shape than current: current.
+        let odd = serde_json::json!({"hw": {"display": {"current": "1920x1080@60", "output": "4096x2160@60"},
+            "video": {"video/hevc": {"max": "4096x2304", "2160p60": true}}}});
+        assert_eq!(screen(&odd, HEVC, 60), Some((1920, 1080)));
+        // A phone held upright that draws below its panel: the panel, long side first.
+        let phone = serde_json::json!({"hw": {"display": {"type": "phone", "current": "1008x2244@120",
+            "output": "1344x2992@120"}, "video": {"video/hevc": {"max": "4096x4096", "2160p60": true}}}});
+        assert_eq!(screen(&phone, HEVC, 60), Some((2992, 1344)));
     }
 
     #[test]

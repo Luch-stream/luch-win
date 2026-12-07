@@ -173,7 +173,7 @@ pub fn run(
         let (w, h) = video_tvs
             .iter()
             .map(|wel| match (&o.size, o.quality) {
-                (None, Some(q)) => q.size(wel),
+                (None, Some(q)) => q.size(wel, codecs[0].mime(), session::FPS),
                 (size, _) => session::session_size(size.as_deref(), wel["max"].as_str()),
             })
             .min_by_key(|(w, h)| w * h)

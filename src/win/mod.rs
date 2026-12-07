@@ -440,7 +440,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     );
     let max = ch.welcome["max"].as_str();
     let (w, h) = match (&o.size, o.quality) {
-        (None, Some(q)) => q.size(&ch.welcome),
+        (None, Some(q)) => q.size(&ch.welcome, codecs[0].mime(), session::FPS),
         (size, _) => session::session_size(size.as_deref(), max),
     };
     // A window at its own size and aspect, within that.
