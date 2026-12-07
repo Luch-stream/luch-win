@@ -97,7 +97,7 @@ vendored from a8a7e338 and has since had luchd's media and group code ported. �
 | DLNA: play a link or a file (SetAVTransportURI, Play, state polled, seek, pause, end) | ✅ | ✅ | SOAP over a small HTTP client bound to the LAN address (`tvs/http.rs`) |
 | DLNA: photos, an album, a slideshow | ✅ | ✅ | |
 | DLNA: volume (RenderingControl) | ✅ | ✅ | |
-| DLNA: the screen | — (not built in luchd either: a live MPEG-TS "video" is 2-5 s late) | — | nothing to port |
+| DLNA: the screen (the last resort: a live MPEG-TS "video", seconds late) | — (not yet) | ✅ | `tvs/live_ts.rs`, `show.rs` `dlna`; 2.5-2.9 s on an XGIMI MoGo 4 (its ExoPlayer waits for 2.5 s of buffer). What luchd and the Mac must do the same way: docs/other-tvs.md, "The screen over DLNA" |
 | Google Cast: play a link or a file (Default Media Receiver: LOAD, PLAY, PAUSE, SEEK, rate, subtitles) | ✅ | ✅ | |
 | Google Cast: photos, an album, a slideshow | ✅ | ✅ | |
 | Google Cast: the screen and sound (Cast Streaming) | ✅ | ✅ | |

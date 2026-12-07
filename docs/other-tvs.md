@@ -14,13 +14,16 @@ asked is used, and *Other ways…* lets the person pick another:
 
 | Asked | Order |
 |---|---|
-| Show the screen | Luch, Google Cast, Miracast, AirPlay |
+| Show the screen | Luch, Google Cast, Miracast, AirPlay, then DLNA (a live video, seconds late: the last resort, below) |
 | This PC's sound alone | Luch, Google Cast, AirPlay |
 | A file, photos or a link | Luch, Google Cast, AirPlay, DLNA, then an AirPlay of the old way (XGIMI's: its unpaired `/play` tells nothing of what plays or when it ends, which DLNA does). The same order as luchd and the Mac |
 
 Rows come in the same order: Luch receivers first, then TVs whose best way is Cast, then Miracast, then AirPlay,
 then speakers (AirPlay devices with no screen). A way found at a Luch receiver's address is one of that row's
-*Other ways…*. A DLNA renderer has no screen to mirror: its row plays files, photos and links only.
+*Other ways…*. A TV with DLNA alone shows the screen too, several seconds late, and says so wherever it is offered:
+its item is *Screen (DLNA): several seconds late* («Экран (DLNA): задержка несколько секунд»), its row carries the
+*Seconds late* badge, and `luch-win tvs` lists its `mirror` as `mirror(slow)`. A TV that has DLNA and any other way that
+mirrors mirrors over that other way; DLNA stays in its *Other ways…*.
 
 ## Files, photos and links (`src/tvs/media.rs`)
 
@@ -119,6 +122,62 @@ So a Miracast TV's row has *Windows' Connect (Win+K)…*: it opens that panel
 (`ms-settings-connectabledevices:devicediscovery`) and says in a notification to pick the TV there. Windows then
 mirrors by itself, without Luch's encoder settings, and *Stop Showing* does not reach it.
 
+## The screen over DLNA (the last resort)
+
+DLNA has no mirroring. A TV that has nothing else is given this PC's screen as an endless live "video": the screen is
+encoded as for every other way, muxed into MPEG-TS, served from this PC over HTTP, and the TV is told to play that
+link. Its player buffers what it fetches before it shows it, so the picture comes seconds late whatever is sent:
+2.5-2.9 s on an XGIMI MoGo 4 (measured 2026-12-07 against a clock with milliseconds on the PC's screen, its renderer an
+ExoPlayer 2.16 that starts after 2.5 s of buffer), and 2-5 s is what other TVs' players are known to wait. Fit for
+slides and pictures, not for a mouse, games or video (a video goes better as a file: *Show File…*).
+
+What is done for the least delay (`src/tvs/live_ts.rs`, `src/tvs/show.rs` `dlna`):
+
+- **The picture**: H.264 from the usual capture and Media Foundation encoder (low-latency mode: CBR, no B-frames, a
+  keyframe only when asked), at 30 frames a second, 8000 kbit/s unless `--bitrate` says otherwise, at most 1920x1080
+  with the screen's shape. A keyframe is asked every second (`GOP`) and at once when the TV connects, so a TV that
+  probes the link and then connects again starts on a picture.
+- **The sound**: AAC-LC in ADTS frames from Media Foundation's encoder (`win/aac.rs`), when the sound is on.
+- **The stream**: MPEG-TS by the Miracast muxer (`wfd/ts.rs`: PMT 0x0100, PCR 0x1000, video 0x1011 as stream type
+  0x1B, audio 0x1100 as 0x0F, PSI at version 1, an access unit delimiter in front of each picture). The PCR runs on the
+  capture's clock (it never goes back) and every PTS is 200 ms ahead of it; the stream's clock starts at 1 s. PAT and
+  PMT come at least every 100 ms and right before every keyframe.
+- **Each connection** starts at the next keyframe, its first bytes PAT, PMT, a PCR and the keyframe with its SPS and
+  PPS; nothing before it is sent to it. A connection more than about 2 s behind (128 muxed pieces waiting) waits for
+  the next keyframe, which is asked for. Each access unit and AAC frame is written the moment it is muxed, as whole
+  188-byte packets, with Nagle off.
+- **The link**: `http://<this PC's address on the TV's network>:<free port>/<random token>/screen.ts`, answered only
+  to the TV's address. The answer is `200 OK`, `Content-Type: video/mp2t`, no `Content-Length` (it ends with the
+  connection), `Accept-Ranges: none`, no caching, `transferMode.dlna.org: Streaming`, and when asked
+  `contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000` (no
+  seeking by time or bytes; streaming, background transfer, connection stall, DLNA 1.5; no `DLNA.ORG_PN`, which a strict
+  TV checks against its own list). A `Range` asked is answered with the stream from now, as 200. HEAD gets the head.
+- **The TV**: `Stop` (its answer ignored), `SetAVTransportURI` with a DIDL-Lite `object.item.videoItem` whose `res`
+  has `protocolInfo="http-get:*:video/mp2t:<the features above>"` and no size or duration, then `Play`. The picture
+  and the sound run before the TV is told, so its first fetch finds a stream.
+- **Followed**: `GetTransportInfo` and `GetPositionInfo` every 2 s. STOPPED after PLAYING: stopped on the TV.
+  Another link: something else plays there. ERROR, no fetch within 30 s, or no PLAYING within 30 s: told in words.
+  Stopped here: `Stop` to the TV.
+- **A refusal** (the TV will not take an endless MPEG-TS: UPnP 714 and the like) is said in words, "<TV> will not play
+  this PC's screen as a live video (SetAVTransportURI: UPnP error 714 ...)", as a person's answer: no error report.
+
+What luchd and the Mac must do the same way, for the parity scenario `dlna_mirror` (luch-parity):
+
+1. The rank: DLNA last in the mirror order (after AirPlay and the TV's browser), used only when the TV has no other
+   way that mirrors, or when picked by hand; `"mirror"` in its `can`; no sound alone over it.
+2. The words: `ways.json`'s DLNA line and the `slow` badge (copied here from this repository: luch-linux
+   `assets/transports/ways.json` should take them), and the item "Screen (DLNA): several seconds late" / «Экран
+   (DLNA): задержка несколько секунд».
+3. The stream as above: the same PIDs and stream types, tables before every keyframe, every connection from a keyframe,
+   a keyframe every second and on connect, H.264 without B-frames at CBR, AAC in ADTS, 30 fps. luchd has the muxer
+   (`wfd/ts.rs`) and the encoders' `MediaSink`; its `cast::Server` needs a live item like `live_ts::Server` (or one
+   of its own on another port). The Mac: VideoToolbox H.264 with `kVTCompressionPropertyKey_AllowFrameReordering`
+   false and `MaxKeyFrameIntervalDuration` 1 s (plus a keyframe forced on connect), AudioToolbox AAC, the TS muxer
+   ported from `wfd/ts.rs`.
+4. The HTTP answer and the DIDL-Lite byte for byte as above (the tests here check them: `live_ts::tests`,
+   `dlna::tests::the_screen_is_a_live_mpeg_ts_item`, `show::tests::a_dlna_tv_*` against the fake renderer).
+5. The end and the errors as above, in words.
+
 ## What is still Windows-only and needs a real PC and TV
 
 The tests play a whole session from the tray's code path (`tvs/show.rs`) against luchd's fake Chromecast, fake
@@ -128,6 +187,6 @@ encoders (H.264 baseline, AAC), WASAPI at the TV's rate, Windows' notifications 
 For trying them on a real PC there is a command not listed in the usage: `luch-win other` lists the TVs without
 Luch heard on the LAN (the `luch-win tvs` list, a line per TV, then each of its ways: name, address, model, id, what
 it does; DLNA renderers too), and `luch-win other NAME|ADDRESS|ID
-[--way cast|airplay|miracast] [--seconds N] [--sound-only] [--no-sound] [--bitrate KBPS]` shows to one of them as its
+[--way cast|airplay|miracast|dlna] [--seconds N] [--sound-only] [--no-sound] [--bitrate KBPS]` shows to one of them as its
 row in the tray's menu does (its best way unless `--way`), stopped after `--seconds` (0: until the TV ends it). Its
 steps go to the console, and a code the TV asks for is read from it.

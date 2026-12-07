@@ -342,8 +342,8 @@ fn other(args: impl IntoIterator<Item = String>) -> Result<Other, String> {
         match a.as_str() {
             "--way" => {
                 let w = it.next().ok_or("--way needs a value")?;
-                if !["cast", "airplay", "miracast"].contains(&w.as_str()) {
-                    return Err(format!("--way is cast, airplay or miracast, not {w}"));
+                if !["cast", "airplay", "miracast", "dlna"].contains(&w.as_str()) {
+                    return Err(format!("--way is cast, airplay, miracast or dlna, not {w}"));
                 }
                 way = Some(w);
             }
@@ -940,7 +940,12 @@ mod tests {
             panic!("not other")
         };
         assert!(o.who.is_empty() && o.way.is_none() && o.seconds == 0 && o.options.sound);
-        assert!(command(args("other x --way dlna")).is_err());
+        // DLNA's screen (the live stream, seconds late) can be asked for by hand; a way that is no way cannot.
+        let Command::Other(o) = command(args("other MoGo --way dlna --seconds 60")).unwrap() else {
+            panic!("not other")
+        };
+        assert_eq!(o.way.as_deref(), Some("dlna"));
+        assert!(command(args("other x --way roku")).is_err());
         assert!(command(args("other x y")).is_err());
     }
 
