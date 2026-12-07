@@ -33,6 +33,7 @@ const $ = id => document.getElementById(id);
 // Luch datagram header, 24 bytes big-endian: kind, flags, idx, shards, parity, seq, pts_us, len, host_lat.
 const head = b => ({kind: b[0], flags: b[1], pts: (b[12]<<24|b[13]<<16|b[14]<<8|b[15])>>>0, len: b[16]<<24|b[17]<<16|b[18]<<8|b[19]});
 let ws, vdec, adec, actx, at = 0, wrap = 0, lastPts = -1, stopping = false, stat = null, lastKf = 0;
+let shown = null;                                 // the session's start: a later one is said against it
 
 $('go').textContent = T.go;
 $('hint').textContent = T.hint;
@@ -118,7 +119,7 @@ function start() {
 }
 
 function reset() {
-  dropDecoder(); adec = null; sps = null; wrap = 0; lastPts = -1; stat = null; lastKf = 0; needKey = false;
+  dropDecoder(); adec = null; sps = null; wrap = 0; lastPts = -1; stat = null; lastKf = 0; needKey = false; shown = null;
   at = actx ? actx.currentTime : 0;
   $('msg').style.display = 'none';
   // The daemon waits 5 s for this; without it the socket closes -> "connection lost".
@@ -130,12 +131,20 @@ function reset() {
 
 function ctrl(m) {
   switch (m.t) {
-    case 'start':
+    case 'start': {
+      // A later start of the session (PROTOCOL.md 4): the sender's encoder refused or broke, or its size changed.
+      const what = s => s.video ? `${s.video.codec} ${s.video.width}x${s.video.height}` : 'sound only';
+      if (shown) {
+        console.info(`start again in this session: ${what(shown)} -> ${what(m)}; decoder reopened`);
+        dropDecoder(); sps = null;
+      }
+      shown = m;
       setStreaming(true);
       send({t: 'ready', video_port: 0, audio_port: 0});
       lastKf = Date.now();
       send({t: 'keyframe'});                      // begin with a clean IDR
       break;
+    }
     // The first visit: the computer asks its person, showing the same code as here.
     case 'confirm': msg(m.code, T.confirm, false); break;
     // Allowed: the token becomes a cookie the page cannot read, so the next visit is let straight in.
@@ -188,7 +197,12 @@ function askKeyframe() {
 function video(h, d, ts) {
   if (hidden) return;
   const key = !!(h.flags & 1);
-  if (key && !sps) sps = codecOf(d);
+  if (key) {
+    // Another encoder took over mid-show (the same codec, no new start): its parameter sets may say another profile.
+    const s = codecOf(d);
+    if (s && sps && s.join() !== sps.join()) dropDecoder();
+    if (s) sps = s;
+  }
   if (!vdec && sps) {
     try {
       vdec = new VideoDecoder({output: draw, error: bail});

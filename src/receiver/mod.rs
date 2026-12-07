@@ -195,9 +195,28 @@ pub fn parse_start(v: &Value, decoders: &[String], from: &str) -> Result<Start, 
     }
 }
 
+/// The log's line of a later `start` of a session (PROTOCOL.md 4): the sender's encoder refused or broke, or its
+/// size changed, and the picture goes on from the new start with a new decoder.
+pub fn start_again_line(old: &Start, new: &Start) -> String {
+    let what = |s: &Start| {
+        if s.audio_only {
+            "sound only".to_string()
+        } else {
+            format!("{} {}x{}", s.codec, s.width, s.height)
+        }
+    };
+    format!(
+        "start again in this session: {} -> {}; decoder reopened",
+        what(old),
+        what(new)
+    )
+}
+
 /// A session running: its threads stop on `stop`.
 struct Running {
     conn: u64,
+    /// What its `start` asked for: a later one on the same connection is said in the log against it.
+    start: Start,
     sender: String,
     ctl: Stream,
     stop: Arc<AtomicBool>,
@@ -828,7 +847,9 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
         }
     };
     if let Some(r) = old {
-        if r.conn != c.id {
+        if r.conn == c.id {
+            eprintln!("[luch-win] {}", start_again_line(&r.start, &s));
+        } else {
             let _ = r
                 .ctl
                 .write_line(&json!({"t": "stop", "by": "receiver", "reason": "replaced"}));
@@ -976,6 +997,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     }
     *srv.session.lock().unwrap() = Some(Running {
         conn: c.id,
+        start: s.clone(),
         sender: c.sender_id.clone(),
         ctl: c.stream.clone(),
         stop,
