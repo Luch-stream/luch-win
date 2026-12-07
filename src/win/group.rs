@@ -170,26 +170,31 @@ pub fn run(
                 &mf::encoders(crate::settings::Vendor::Other),
             ),
         );
-        let (w, h) = video_tvs
-            .iter()
-            .map(|wel| match (&o.size, o.quality) {
-                (None, Some(q)) => q.size(wel, codecs[0].mime(), session::FPS),
-                (size, _) => session::session_size(
-                    size.as_deref(),
-                    crate::quality::decoder_max(wel, codecs[0].mime()),
-                ),
-            })
-            .min_by_key(|(w, h)| w * h)
-            .unwrap_or((1920, 1080));
-        let (w, h) = if pic.window.is_some() {
-            crate::quality::fit_window(screen, (w, h))
-        } else {
-            (w, h)
+        // Each rung sized for its own codec, the smallest any TV asks for (quality::picture).
+        let ask = crate::quality::Ask {
+            size: o.size.as_deref(),
+            quality: o.quality,
+            fps: session::FPS,
+            own: Some(screen),
+            window: pic.window.map(|_| screen),
         };
-        let mut settings = LowLatency::new(w, h, session::FPS, codecs[0]);
-        settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-        let e = mf::MfEncoder::first_of(&pic.dev, &pic.ctx, screen, &settings, pic.vendor, &codecs)
-            .map_err(|e| format!("encoder: {e}"))?;
+        let settings_of = |r: &crate::ladder::Rung| {
+            let (w, h) = crate::quality::picture(&video_tvs, &ask, r.codec, r.software);
+            let mut s = LowLatency::new(w, h, session::FPS, r.codec);
+            s.kbps = crate::quality::kbps(o.kbps, (w, h));
+            s
+        };
+        let e = mf::MfEncoder::first_of(
+            &pic.dev,
+            &pic.ctx,
+            screen,
+            &settings_of,
+            pic.vendor,
+            &codecs,
+        )
+        .map_err(|e| format!("encoder: {e}"))?;
+        let settings = settings_of(&e.rung());
+        let (w, h) = (settings.width, settings.height);
         let codec = e.codec().mime();
         eprintln!(
             "[luch-win] group: {}x{} -> {w}x{h} {codec} {} kbit/s with {}",

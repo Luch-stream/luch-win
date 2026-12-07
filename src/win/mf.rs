@@ -234,20 +234,31 @@ impl MfEncoder {
         s: &LowLatency,
         vendor: Vendor,
     ) -> Result<Self, String> {
-        Self::first_of(dev, ctx, capture, s, vendor, &[s.codec])
+        Self::first_of(
+            dev,
+            ctx,
+            capture,
+            &|r| LowLatency {
+                codec: r.codec,
+                ..*s
+            },
+            vendor,
+            &[s.codec],
+        )
     }
 
     /// The first encoder of the ladder (ladder.rs) that starts: `codecs` best first, each on every hardware encoder
     /// that makes it, and Microsoft's software H.264 encoder only when none of them did. Starting is set up at the
     /// session's size and one picture encoded (`probe`), so that an encoder that would fail on the first picture is
-    /// passed over before the receiver is told the codec. `codec()` says which one it is. Each refusal new in this
-    /// process is said in the log and reported (non-fatal), with what took over; none started: an error naming
-    /// every refusal.
+    /// passed over before the receiver is told the codec. `codec()` says which one it is. `settings` gives each rung
+    /// its own: a rung of another codec is sized for that codec's decoder, the software one smaller
+    /// (quality::picture); `rung()` says which one started, for its settings. Each refusal new in this process is
+    /// said in the log and reported (non-fatal), with what took over; none started: an error naming every refusal.
     pub fn first_of(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         capture: (u32, u32),
-        s: &LowLatency,
+        settings: &dyn Fn(&ladder::Rung) -> LowLatency,
         vendor: Vendor,
         codecs: &[Codec],
     ) -> Result<Self, String> {
@@ -267,7 +278,7 @@ impl MfEncoder {
                 force,
             );
             ladder::walk(rungs, &mut refused, |r| {
-                Self::start(r, dev, ctx, capture, s, vendor)
+                Self::start(r, dev, ctx, capture, &settings(r), vendor)
             })
         };
         let took = walked.started.as_ref().ok().map(|(_, r)| r.clone());
@@ -344,6 +355,15 @@ impl MfEncoder {
     /// The codec this encoder makes.
     pub fn codec(&self) -> Codec {
         self.codec_of
+    }
+
+    /// The rung of the ladder it is: its codec, its name, whether it is the software encoder.
+    pub fn rung(&self) -> ladder::Rung {
+        ladder::Rung {
+            codec: self.codec_of,
+            name: self.name.clone(),
+            software: self.name == ladder::SOFTWARE_H264,
+        }
     }
 
     /// Whether a picture of the show has come out of it (`encode`; the probe's does not count): until then a

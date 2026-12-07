@@ -438,26 +438,29 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             &mf::encoders(crate::settings::Vendor::Other),
         ),
     );
-    let max = crate::quality::decoder_max(&ch.welcome, codecs[0].mime());
-    let (w, h) = match (&o.size, o.quality) {
-        (None, Some(q)) => q.size(&ch.welcome, codecs[0].mime(), session::FPS),
-        (size, _) => session::session_size(size.as_deref(), max),
+    // Each rung of the ladder sized for its own codec's decoder (the software encoder smaller), never more pixels
+    // than this PC's screen has; a window at its own size and aspect, within that.
+    let ask = crate::quality::Ask {
+        size: o.size.as_deref(),
+        quality: o.quality,
+        fps: session::FPS,
+        own: Some(screen),
+        window: window.map(|_| screen),
     };
-    // A window at its own size and aspect, within that.
-    let (w, h) = if window.is_some() {
-        crate::quality::fit_window(screen, (w, h))
-    } else {
-        (w, h)
+    let settings_of = |r: &crate::ladder::Rung| {
+        let (w, h) = crate::quality::picture(&[&ch_welcome], &ask, r.codec, r.software);
+        let mut s = LowLatency::new(w, h, session::FPS, r.codec);
+        s.kbps = crate::quality::kbps(o.kbps, (w, h));
+        s
     };
-    let mut settings = LowLatency::new(w, h, session::FPS, codecs[0]);
-    settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-    let mut enc = mf::MfEncoder::first_of(dev, ctx, screen, &settings, vendor, &codecs)
+    let mut enc = mf::MfEncoder::first_of(dev, ctx, screen, &settings_of, vendor, &codecs)
         .map_err(|e| format!("encoder: {e}"))?;
-    settings.codec = enc.codec();
-    let video = |codec: crate::codec::Codec| control::Video {
-        codec: codec.mime(),
-        width: w,
-        height: h,
+    let mut settings = settings_of(&enc.rung());
+    let (mut w, mut h) = (settings.width, settings.height);
+    let video = |s: &LowLatency| control::Video {
+        codec: s.codec.mime(),
+        width: s.width,
+        height: s.height,
         fps: session::FPS,
     };
     eprintln!(
@@ -476,7 +479,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     }
     let mut ready = ch
         .start(
-            Some(&video(enc.codec())),
+            Some(&video(&settings)),
             sound_codec.map(crate::sound_format::start_block).as_ref(),
             o.watch_device,
             &mut || ui.asking_on_tv(&tv),
@@ -662,20 +665,23 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             _ => break counts,
         };
         let next = refused_mid_show(&enc, &why, vendor, || {
-            mf::MfEncoder::first_of(dev, ctx, screen, &settings, vendor, &codecs)
+            mf::MfEncoder::first_of(dev, ctx, screen, &settings_of, vendor, &codecs)
         })
         .map_err(|e| format!("encoder: {e}"))?;
-        if next.codec() != enc.codec() {
+        // The next rung's own size: another codec's decoder, or the software encoder's 1080p.
+        let next_settings = settings_of(&next.rung());
+        if next.codec() != enc.codec() || (next_settings.width, next_settings.height) != (w, h) {
             drop(enc);
             ready = restart(
                 &ctl,
                 &answers,
-                &video(next.codec()),
+                &video(&next_settings),
                 sound_codec,
                 o.watch_device,
             )?;
         }
-        settings.codec = next.codec();
+        settings = next_settings;
+        (w, h) = (settings.width, settings.height);
         enc = next;
     };
     signals
@@ -698,12 +704,7 @@ fn refused_mid_show(
     vendor: crate::settings::Vendor,
     next: impl FnOnce() -> Result<mf::MfEncoder, String>,
 ) -> Result<mf::MfEncoder, String> {
-    use crate::pipeline::Encoder;
-    let rung = crate::ladder::Rung {
-        codec: enc.codec(),
-        name: enc.name().to_string(),
-        software: enc.name() == crate::ladder::SOFTWARE_H264,
-    };
+    let rung = enc.rung();
     let new = crate::ladder::refusals()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -714,11 +715,7 @@ fn refused_mid_show(
             rung: rung.clone(),
             why: why.to_string(),
         };
-        let took = n.as_ref().ok().map(|e| crate::ladder::Rung {
-            codec: e.codec(),
-            name: e.name().to_string(),
-            software: e.name() == crate::ladder::SOFTWARE_H264,
-        });
+        let took = n.as_ref().ok().map(mf::MfEncoder::rung);
         let t = crate::ladder::told(&r, &format!("{vendor:?}"), took.as_ref());
         eprintln!("[luch-win] {t}");
         crate::crash::warning("encoder", &t);
