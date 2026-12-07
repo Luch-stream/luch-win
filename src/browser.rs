@@ -33,7 +33,10 @@ pub const HOST: &str = "dev.luch.host";
 /// The ids Chromium browsers give the extension: a copy loaded unpacked has the one the `key` in its manifest.json
 /// fixes; one from the Chrome Web Store has the store's. The same list as luch-linux's luchctl/src/native.rs
 /// CHROME_IDS and luch-mac's NativeHost.swift (luch-linux browser-extension/store/README.md, "Extension ids").
-pub const CHROME_IDS: &[&str] = &["enoggfebgncdlpimolmheljkneecempd", "ekjbcgaelnobmdedabnbedpflgphhdfk"];
+pub const CHROME_IDS: &[&str] = &[
+    "enoggfebgncdlpimolmheljkneecempd",
+    "ekjbcgaelnobmdedabnbedpflgphhdfk",
+];
 pub const FIREFOX_ID: &str = "luch@toxblh.github.io";
 /// Browsers cap a message to the host at 4 GB and from it at 1 MB; ours are small.
 const MAX_IN: u32 = 1024 * 1024;
