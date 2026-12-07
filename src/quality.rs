@@ -64,7 +64,7 @@ impl Preset {
     /// in the aspect of the TV's screen (`screen`, taken landscape as the Mac does; 16:9 when it says none), never
     /// more than that screen nor its decoder's `max`, even sizes for 4:2:0. Auto is the screen itself, at most 4K.
     pub fn size(self, welcome: &Value, codec: &str, fps: u32) -> (u32, u32) {
-        let max = welcome["max"].as_str();
+        let max = decoder_max(welcome, codec);
         let Some((sw, sh)) = screen(welcome, codec, fps) else {
             return match self {
                 Preset::Auto => session::session_size(Some("auto"), max),
@@ -122,6 +122,14 @@ fn decodes(decoder: &Value, (long, short): (u32, u32), fps: u32) -> bool {
         (false, false) => return fits,
     };
     fits && decoder[rate] == true
+}
+
+/// The biggest picture the TV's decoder for `codec` takes: its own `hw.video[codec].max`, else the welcome's `max`,
+/// which is the H.264 decoder's (PROTOCOL.md 3) and says nothing of HEVC's or AV1's.
+pub fn decoder_max<'a>(welcome: &'a Value, codec: &str) -> Option<&'a str> {
+    welcome["hw"]["video"][codec]["max"]
+        .as_str()
+        .or_else(|| welcome["max"].as_str())
 }
 
 /// "WxH@Hz" (or "WxH") as a size, the long side first.
@@ -298,6 +306,17 @@ mod tests {
         let phone = serde_json::json!({"hw": {"display": {"type": "phone", "current": "1008x2244@120",
             "output": "1344x2992@120"}, "video": {"video/hevc": {"max": "4096x4096", "2160p60": true}}}});
         assert_eq!(screen(&phone, HEVC, 60), Some((2992, 1344)));
+        // The welcome's `max` is the H.264 decoder's: a TV whose H.264 stops at 1080p while HEVC takes 4K still gets
+        // 4K in HEVC, and its H.264 picture stays within H.264's own limit.
+        let mut avc_small = horizon(
+            serde_json::json!({"max": "4096x2304", "1080p60": true, "2160p30": true, "2160p60": true}),
+        );
+        avc_small["max"] = serde_json::json!("1920x1088");
+        avc_small["hw"]["video"][AVC] = serde_json::json!({"max": "1920x1088", "1080p60": true});
+        assert_eq!(Preset::Auto.size(&avc_small, HEVC, 60), (3840, 2160));
+        assert_eq!(Preset::Max.size(&avc_small, AVC, 60), (1920, 1080));
+        assert_eq!(decoder_max(&avc_small, HEVC), Some("4096x2304"));
+        assert_eq!(decoder_max(&avc_small, "video/av01"), Some("1920x1088"));
     }
 
     #[test]

@@ -174,7 +174,10 @@ pub fn run(
             .iter()
             .map(|wel| match (&o.size, o.quality) {
                 (None, Some(q)) => q.size(wel, codecs[0].mime(), session::FPS),
-                (size, _) => session::session_size(size.as_deref(), wel["max"].as_str()),
+                (size, _) => session::session_size(
+                    size.as_deref(),
+                    crate::quality::decoder_max(wel, codecs[0].mime()),
+                ),
             })
             .min_by_key(|(w, h)| w * h)
             .unwrap_or((1920, 1080));

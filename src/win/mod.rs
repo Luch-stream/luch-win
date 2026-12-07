@@ -438,7 +438,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             &mf::encoders(crate::settings::Vendor::Other),
         ),
     );
-    let max = ch.welcome["max"].as_str();
+    let max = crate::quality::decoder_max(&ch.welcome, codecs[0].mime());
     let (w, h) = match (&o.size, o.quality) {
         (None, Some(q)) => q.size(&ch.welcome, codecs[0].mime(), session::FPS),
         (size, _) => session::session_size(size.as_deref(), max),
