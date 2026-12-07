@@ -25,7 +25,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use super::{host_name, media, mf, sender_id, sound, sys, Picture};
 use crate::cli::Options;
 use crate::control::{Channel, PairUi, Target};
-use crate::pipeline::{pump, Clock, Signals};
+use crate::pipeline::{Clock, Signals};
 use crate::settings::LowLatency;
 use crate::sync::{self, Mode, Role};
 use crate::tx::{open_udp, Tx};
@@ -160,6 +160,7 @@ pub fn run(
         .collect();
     let mut enc = None;
     let mut video = None;
+    let mut picture_settings = None;
     if let (Some(pic), Some(screen), false) = (&pic, screen, video_tvs.is_empty()) {
         // Then what they take only from another GPU's encoders; the first whose encoder starts (ladder.rs).
         let codecs = crate::ladder::codecs(
@@ -185,8 +186,16 @@ pub fn run(
         };
         let mut settings = LowLatency::new(w, h, session::FPS, codecs[0]);
         settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-        let e = mf::MfEncoder::first_of(&pic.dev, &pic.ctx, screen, &settings, pic.vendor, &codecs)
-            .map_err(|e| format!("encoder: {e}"))?;
+        let e = mf::MfEncoder::first_of(
+            &pic.dev,
+            &pic.ctx,
+            screen,
+            &settings,
+            pic.vendor,
+            &codecs,
+            &[],
+        )
+        .map_err(|e| format!("encoder: {e}"))?;
         let codec = e.codec().mime();
         eprintln!(
             "[luch-win] group: {}x{} -> {w}x{h} {codec} {} kbit/s with {}",
@@ -196,6 +205,7 @@ pub fn run(
             crate::pipeline::Encoder::name(&e)
         );
         enc = Some(e);
+        picture_settings = Some(settings);
         video = Some(control::Video {
             codec,
             width: w,
@@ -540,26 +550,29 @@ pub fn run(
         })
     };
 
-    let result = match (pic, enc) {
-        (Some(pic), Some(mut enc)) => {
-            let open = || match first.take() {
-                Some(c) => Ok(c),
-                None => pic.open(),
-            };
+    let result = match (pic, enc, picture_settings) {
+        (Some(pic), Some(mut enc), Some(settings)) => {
             let sinks = video_sinks.clone();
-            pump(
-                open,
-                &mut enc,
-                &*clock,
-                session::FPS,
-                &signals,
-                |p, at, host| {
-                    let flags = if p.idr { wire::F_IDR } else { 0 };
-                    for (_, tx) in sinks.lock().unwrap().iter_mut() {
-                        tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
-                    }
-                },
-            )
+            // An encoder that refuses or breaks: the next one of the same codec goes on from a keyframe; every
+            // member would need a new start for another, so the group ends then.
+            match first.take() {
+                Some(first) => super::pump_one_codec(
+                    &pic,
+                    first,
+                    &mut enc,
+                    &settings,
+                    &*clock,
+                    session::FPS,
+                    &signals,
+                    |p, at, host| {
+                        let flags = if p.idr { wire::F_IDR } else { 0 };
+                        for (_, tx) in sinks.lock().unwrap().iter_mut() {
+                            tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
+                        }
+                    },
+                ),
+                None => Err("no capture".into()),
+            }
             .map(|_| ())
         }
         _ => {

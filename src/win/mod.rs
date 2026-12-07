@@ -36,6 +36,7 @@ pub mod wake;
 pub mod web;
 pub mod wgc;
 
+use std::cell::RefCell;
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
@@ -390,10 +391,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
 
     let pic = Picture::new(o)?;
     let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
-    let (dev, ctx) = (&pic.dev, &pic.ctx);
     let first = pic.open()?;
     let screen = crate::pipeline::Capture::size(&first);
-    let mut first = Some(first);
 
     let id = sender_id();
     let target = crate::control::Target {
@@ -451,8 +450,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let mut settings = LowLatency::new(w, h, session::FPS, codecs[0]);
     settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-    let mut enc = mf::MfEncoder::first_of(dev, ctx, screen, &settings, vendor, &codecs)
-        .map_err(|e| format!("encoder: {e}"))?;
+    let mut enc =
+        mf::MfEncoder::first_of(&pic.dev, &pic.ctx, screen, &settings, vendor, &codecs, &[])
+            .map_err(|e| format!("encoder: {e}"))?;
     settings.codec = enc.codec();
     let video = |codec: crate::codec::Codec| control::Video {
         codec: codec.mime(),
@@ -474,7 +474,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     if o.sound && sound_codec.is_none() {
         eprintln!("[luch-win] {tv} plays no sound format sent from here: no sound");
     }
-    let mut ready = ch
+    let ready = ch
         .start(
             Some(&video(enc.codec())),
             sound_codec.map(crate::sound_format::start_block).as_ref(),
@@ -546,10 +546,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let clock = sys::Qpc::new();
     // One start for the picture's and the sound's times (PROTOCOL.md 4: one clock for video and audio).
     let base = crate::pipeline::Clock::now_us(&clock);
-    let mut open = || match first.take() {
-        Some(c) => Ok(c),
-        None => pic.open(),
-    };
+    // The picture's device and its capture, made again when the GPU goes away mid-show; the session's `ready`, new
+    // with each new start.
+    let (pic, first) = (RefCell::new(pic), RefCell::new(Some(first)));
+    let ready = RefCell::new(ready);
     // The session's numbers, once a second: to the receiver (`sender_stats`, PROTOCOL.md 4) and to the latency lab.
     let stats = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
     let lab = latency_lab(
@@ -559,8 +559,15 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         if window.is_some() { "window" } else { "mirror" },
         crate::latency::offered(&ch_welcome),
     );
-    // The show, again from a new `ready` when the encoder refused its first picture and another codec took over.
-    let counts = loop {
+    // The show down its ladder (pipeline::climb): when its encoder refused its first picture or broke mid-show, the
+    // next rung goes on, after a new `start` when its codec is another.
+    let run = |enc: &mut mf::MfEncoder| {
+        let ready = ready.borrow().clone();
+        let pic = pic.borrow();
+        let open = || match first.borrow_mut().take() {
+            Some(c) => Ok(c),
+            None => pic.open(),
+        };
         let sock = open_udp(o.from, SocketAddrV4::new(*o.to.ip(), ready.video_port))
             .map_err(|e| format!("udp: {e}"))?;
         let qos = sys::Qos::new();
@@ -615,69 +622,77 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             }
             _ => None,
         };
-        let encoder = settings.ffmpeg(crate::settings::Vendor::Other).0;
+        let encoder = LowLatency {
+            codec: enc.codec(),
+            ..settings
+        }
+        .ffmpeg(crate::settings::Vendor::Other)
+        .0;
         let (mut since, mut bytes, mut frames, mut host_sum) =
             (std::time::Instant::now(), 0u64, 0u32, 0u64);
-        let counts = pump(
-            &mut open,
-            &mut enc,
-            &clock,
-            session::FPS,
-            &signals,
-            |p, at, host| {
-                let flags = if p.idr { wire::F_IDR } else { 0 };
-                video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
-                bytes += p.data.len() as u64;
-                frames += 1;
-                host_sum += host as u64;
-                let secs = since.elapsed().as_secs_f64();
-                if secs >= 1.0 {
-                    let s = serde_json::json!({"t": "sender_stats",
+        let counts = pump(open, enc, &clock, session::FPS, &signals, |p, at, host| {
+            let flags = if p.idr { wire::F_IDR } else { 0 };
+            video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
+            bytes += p.data.len() as u64;
+            frames += 1;
+            host_sum += host as u64;
+            let secs = since.elapsed().as_secs_f64();
+            if secs >= 1.0 {
+                let s = serde_json::json!({"t": "sender_stats",
                         "host_ms": (host_sum as f64 / frames.max(1) as f64).round() / 10.0,
                         "fps": (frames as f64 / secs * 10.0).round() / 10.0,
                         "mbps": (bytes as f64 * 8.0 / secs / 1e5).round() / 10.0,
                         "encoder": encoder, "res": format!("{w}x{h}")});
-                    let _ = ctl.write_line(&s);
-                    *stats.lock().unwrap() = serde_json::json!({"sender": s});
-                    (since, bytes, frames, host_sum) = (std::time::Instant::now(), 0, 0, 0);
-                }
-            },
-        );
+                let _ = ctl.write_line(&s);
+                *stats.lock().unwrap() = serde_json::json!({"sender": s});
+                (since, bytes, frames, host_sum) = (std::time::Instant::now(), 0, 0, 0);
+            }
+        });
         sound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = sound {
             let _ = t.join();
         }
         drop(input_link);
-        // The encoder failed on the show's first picture though its probe went through: it refused, and the next
-        // rung takes over; one of another codec after a new `start` (PROTOCOL.md 4: a new start on the same
-        // connection is a new session there, with new ports and key).
-        let why = match &counts {
-            Err(e)
-                if !enc.started()
-                    && crate::ladder::first_picture_refusal(e)
-                    && !signals.stop.load(std::sync::atomic::Ordering::Relaxed) =>
-            {
-                e.clone()
-            }
-            _ => break counts,
-        };
-        let next = refused_mid_show(&enc, &why, vendor, || {
-            mf::MfEncoder::first_of(dev, ctx, screen, &settings, vendor, &codecs)
-        })
-        .map_err(|e| format!("encoder: {e}"))?;
-        if next.codec() != enc.codec() {
-            drop(enc);
-            ready = restart(
-                &ctl,
-                &answers,
-                &video(next.codec()),
-                sound_codec,
-                o.watch_device,
-            )?;
-        }
-        settings.codec = next.codec();
-        enc = next;
+        counts
     };
+    // The next rung on the screen as it is now (its size may have changed since), on a new device when the GPU went
+    // away (a reset, a driver update): nothing made on the old one works again.
+    let next = |failed: &crate::ladder::Failed, broken: &[crate::ladder::Rung]| {
+        if let crate::ladder::Failed::MidShow(why) = failed {
+            if crate::ladder::device_lost(why) {
+                eprintln!("[luch-win] the GPU went away ({why}): the picture starts again on a new device");
+                *first.borrow_mut() = None;
+                *pic.borrow_mut() = Picture::new(o)?;
+            }
+        }
+        let pic = pic.borrow();
+        let capture = match first.borrow_mut().take() {
+            Some(c) => c,
+            None => pic.open()?,
+        };
+        let size = crate::pipeline::Capture::size(&capture);
+        *first.borrow_mut() = Some(capture);
+        mf::MfEncoder::first_of(&pic.dev, &pic.ctx, size, &settings, vendor, &codecs, broken)
+    };
+    let new_start = |enc: &mf::MfEncoder, _: &str| {
+        *ready.borrow_mut() = restart(
+            &ctl,
+            &answers,
+            &video(enc.codec()),
+            sound_codec,
+            o.watch_device,
+        )?;
+        Ok(())
+    };
+    let counts = crate::pipeline::climb(
+        &mut enc,
+        (w, h),
+        &format!("{vendor:?}"),
+        &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
+        run,
+        next,
+        new_start,
+    );
     signals
         .latency
         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -690,44 +705,55 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     Ok(())
 }
 
-/// The show's encoder refused its first picture (`why`): kept as refused, said and reported (non-fatal) with what
-/// took over, and the next rung of the ladder started (`next`).
-fn refused_mid_show(
-    enc: &mf::MfEncoder,
-    why: &str,
-    vendor: crate::settings::Vendor,
-    next: impl FnOnce() -> Result<mf::MfEncoder, String>,
-) -> Result<mf::MfEncoder, String> {
-    use crate::pipeline::Encoder;
-    let rung = crate::ladder::Rung {
-        codec: enc.codec(),
-        name: enc.name().to_string(),
-        software: enc.name() == crate::ladder::SOFTWARE_H264,
-    };
-    let new = crate::ladder::refusals()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .add(&rung, why);
-    let n = next();
-    if new {
-        let r = crate::ladder::Refusal {
-            rung: rung.clone(),
-            why: why.to_string(),
-        };
-        let took = n.as_ref().ok().map(|e| crate::ladder::Rung {
-            codec: e.codec(),
-            name: e.name().to_string(),
-            software: e.name() == crate::ladder::SOFTWARE_H264,
-        });
-        let t = crate::ladder::told(&r, &format!("{vendor:?}"), took.as_ref());
-        eprintln!("[luch-win] {t}");
-        crate::crash::warning("encoder", &t);
-    }
-    n
+/// A show that keeps its codec (a group's picture, a web page's, another make of TV's): `pump` from the capture
+/// `first` on, down the ladder of that codec's encoders (pipeline::climb): one that refuses or breaks hands over to
+/// the next from a keyframe. Another codec would need a new start that these receivers do not take: the show ends
+/// when none of its codec is left.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pump_one_codec(
+    pic: &Picture,
+    first: Source,
+    enc: &mut mf::MfEncoder,
+    settings: &LowLatency,
+    clock: &impl crate::pipeline::Clock,
+    fps: u32,
+    signals: &Signals,
+    mut send: impl FnMut(&crate::pipeline::Packet, u64, u16),
+) -> Result<crate::pipeline::Counts, String> {
+    let first = RefCell::new(Some(first));
+    let codec = enc.codec();
+    crate::pipeline::climb(
+        enc,
+        (settings.width, settings.height),
+        &format!("{:?}", pic.vendor),
+        &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
+        |enc| {
+            let open = || match first.borrow_mut().take() {
+                Some(c) => Ok(c),
+                None => pic.open(),
+            };
+            pump(open, enc, clock, fps, signals, &mut send)
+        },
+        |_, broken| {
+            let capture = pic.open()?;
+            let at = crate::pipeline::Capture::size(&capture);
+            *first.borrow_mut() = Some(capture);
+            mf::MfEncoder::first_of(
+                &pic.dev,
+                &pic.ctx,
+                at,
+                settings,
+                pic.vendor,
+                &[codec],
+                broken,
+            )
+        },
+        |_, _| Err(format!("no other {} encoder is left", codec.label())),
+    )
 }
 
-/// `start` again on the follow()ed connection, with another codec: the receiver's `ready` (new ports and key) or why
-/// not. Its answer comes through the channel's reader (`answers`).
+/// `start` again on the follow()ed connection, with another codec (its line in the log is climb's): the receiver's
+/// `ready` (new ports and key) or why not. Its answer comes through the channel's reader (`answers`).
 fn restart(
     ctl: &crate::control::Stream,
     answers: &std::sync::mpsc::Receiver<serde_json::Value>,
@@ -741,7 +767,6 @@ fn restart(
         sound_codec.map(crate::sound_format::start_block).as_ref(),
     );
     control::watch_device(&mut start, watch_device);
-    eprintln!("[luch-win] start again with {}", video.codec);
     ctl.write_line(&start)
         .map_err(|e| format!("start again: {e}"))?;
     let v = answers

@@ -6,6 +6,11 @@
 //! gives no first picture) is remembered for the rest of the process and not tried again; each refusal is said once,
 //! in the log and as an automatic report, with what took over. win/mf.rs walks it; here, out of the Windows code, so
 //! that its tests run anywhere.
+//!
+//! An encoder that worked and then breaks in the middle of a show (an error, no picture out of it for a while, the
+//! GPU reset under it) hands over to the next rung the same way: the same codec on another encoder goes on in the
+//! same stream from a keyframe, another codec after a new `start` (PROTOCOL.md 4). A rung that broke is not taken
+//! again in that session, so the show never goes round in circles; with none left it ends, naming each failure.
 
 use std::sync::Mutex;
 
@@ -48,6 +53,30 @@ pub fn fails_first(value: Option<&str>, name: &str) -> bool {
         .map(|p| p.trim().to_lowercase())
         .unwrap_or_default();
     !part.is_empty() && name.to_lowercase().contains(&part)
+}
+
+/// What a test asks of an encoder mid-show through `LUCH_ENCODER`: to fail, or to give no picture (stall).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    Fail,
+    Stall,
+}
+
+/// Whether `LUCH_ENCODER`'s value asks, for a test, that the encoder `name` break after N pictures of the show
+/// (`fail-after:PART:N`: an error; `stall-after:PART:N`: no picture comes out of it any more), PART in its name, any
+/// case: the break mid-show that hands the show over to the next rung, which otherwise needs a GPU reset or a driver
+/// that does it.
+pub fn trouble(value: Option<&str>, name: &str) -> Option<(Trouble, u64)> {
+    let v = value?.trim();
+    let (kind, rest) = if let Some(r) = v.strip_prefix("fail-after:") {
+        (Trouble::Fail, r)
+    } else {
+        (Trouble::Stall, v.strip_prefix("stall-after:")?)
+    };
+    let (part, n) = rest.rsplit_once(':')?;
+    let part = part.trim().to_lowercase();
+    let n = n.trim().parse().ok()?;
+    (!part.is_empty() && name.to_lowercase().contains(&part)).then_some((kind, n))
 }
 
 /// The codecs to walk: those the receiver takes from this GPU's own encoders, best first (codec::ranked, H.264
@@ -112,14 +141,15 @@ pub fn refusals() -> &'static Mutex<Refusals> {
 
 /// The rungs in order. `codecs`: what the receiver takes, best first (H.264 among them). `hardware(c)`: the names
 /// of the hardware encoders of `c`, the capturing GPU's own first. `software`: whether Microsoft's software H.264
-/// encoder is registered. Hardware encoders that refused before are left out; with `force_software` only the
-/// software one is there.
+/// encoder is registered. Hardware encoders that refused before are left out, and every rung that broke in this
+/// session (`broken`, the software one too); with `force_software` only the software one is there.
 pub fn plan(
     codecs: &[Codec],
     hardware: impl Fn(Codec) -> Vec<String>,
     software: bool,
     refused: &Refusals,
     force_software: bool,
+    broken: &[Rung],
 ) -> Vec<Rung> {
     let mut out = Vec::new();
     if !force_software {
@@ -143,6 +173,7 @@ pub fn plan(
             software: true,
         });
     }
+    out.retain(|r| !broken.contains(r));
     out
 }
 
@@ -217,6 +248,150 @@ pub fn first_picture_refusal(error: &str) -> bool {
     !error.starts_with("VideoProcessorBlt")
 }
 
+/// Whether a failure says that the GPU went away: removed, hung, reset or its driver failed (DXGI_ERROR_*). Nothing
+/// made on that device works again; the next rung starts on a new one.
+pub fn device_lost(error: &str) -> bool {
+    ["0x887A0005", "0x887A0006", "0x887A0007", "0x887A0020"]
+        .iter()
+        .any(|hr| error.contains(hr))
+}
+
+/// What ended a show's loop, for its ladder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failed {
+    /// The encoder refused before its first picture of the show: the next rung, the refusal kept for the process.
+    AtStart(String),
+    /// An encoder that worked broke: the next rung, the broken one left out for the rest of the session.
+    MidShow(String),
+}
+
+/// How the show's loop ended in `error`: by its encoder (`own`, the encoder's last failure, when the error is that)
+/// before or after its first picture of the show (`started`), or by anything else (None: the show ends as before).
+/// The conversion before the encoder is no encoder's failure, unless the GPU itself went away: that is a break
+/// whoever saw it first, the capture or the encoder.
+pub fn failed(error: &str, own: Option<&str>, started: bool) -> Option<Failed> {
+    let encoders = own == Some(error) && first_picture_refusal(error);
+    match (started, encoders || device_lost(error)) {
+        (false, _) if encoders => Some(Failed::AtStart(error.to_string())),
+        (true, true) => Some(Failed::MidShow(error.to_string())),
+        _ => None,
+    }
+}
+
+/// The rungs that broke mid-show in this session: none of them is taken again in it.
+#[derive(Debug, Default)]
+pub struct Broken {
+    list: Vec<Refusal>,
+}
+
+impl Broken {
+    pub fn rungs(&self) -> Vec<Rung> {
+        self.list.iter().map(|r| r.rung.clone()).collect()
+    }
+
+    /// Each break, for the words that end a show none is left for.
+    pub fn all(&self) -> String {
+        self.list
+            .iter()
+            .map(|r| format!("{}: {}", r.rung.label(), r.why))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// What a show goes on with after its encoder broke.
+pub enum Next<E> {
+    /// Another encoder of the same codec: the same stream, from a keyframe; the receiver is told nothing.
+    Same(E),
+    /// Another codec: a new `start` first, as for a refusal at the start.
+    NewCodec(E),
+    /// No rung left: the show ends with these words, naming each break.
+    End(String),
+}
+
+/// A step down after a break: what comes next, and the lines for the log.
+pub struct Stepped<E> {
+    pub next: Next<E>,
+    pub said: Vec<String>,
+}
+
+/// The encoder on `rung` broke mid-show (`why`): kept as broken for the session, and the next rung started by `next`
+/// (given every rung broken so far, to leave out; it gives the encoder and its rung, or why none started).
+pub fn broke<E>(
+    broken: &mut Broken,
+    rung: &Rung,
+    why: &str,
+    next: impl FnOnce(&[Rung]) -> Result<(E, Rung), String>,
+) -> Stepped<E> {
+    broken.list.push(Refusal {
+        rung: rung.clone(),
+        why: why.to_string(),
+    });
+    let line = |then: String| {
+        format!(
+            "encoder {} {} broke mid-show: {why}; {then}",
+            rung.codec.mime(),
+            rung.name
+        )
+    };
+    match next(&broken.rungs()) {
+        Ok((e, n)) if n.codec == rung.codec => Stepped {
+            said: vec![
+                line(format!("next {} {}", n.codec.mime(), n.name)),
+                format!(
+                    "{} goes on with {}: no new start, a keyframe first",
+                    n.codec.mime(),
+                    n.name
+                ),
+            ],
+            next: Next::Same(e),
+        },
+        Ok((e, n)) => Stepped {
+            said: vec![line(format!("next {} {}", n.codec.mime(), n.name))],
+            next: Next::NewCodec(e),
+        },
+        Err(none) => Stepped {
+            said: vec![line("no other encoder".into())],
+            next: Next::End(format!(
+                "the encoder broke mid-show and no other took over: {}; {none}",
+                broken.all()
+            )),
+        },
+    }
+}
+
+/// The log's line of a refusal at the start: `encoder video/av01 NVIDIA AV1 refused at start: …; next video/avc …`.
+pub fn refused_line(r: &Refusal, next: Option<&Rung>) -> String {
+    format!(
+        "encoder {} {} refused at start: {}; {}",
+        r.rung.codec.mime(),
+        r.rung.name,
+        r.why,
+        match next {
+            Some(n) => format!("next {} {}", n.codec.mime(), n.name),
+            None => "no other encoder".to_string(),
+        }
+    )
+}
+
+/// Why a `start` goes again in a session: the encoder on `rung` refused at the start, or broke mid-show.
+pub fn cause(rung: &Rung, mid_show: bool) -> String {
+    format!(
+        "{} {}",
+        rung.name,
+        if mid_show {
+            "broke mid-show"
+        } else {
+            "refused at start"
+        }
+    )
+}
+
+/// The log's line of a `start` sent again in a session (PROTOCOL.md 4): `start again with video/avc 1920x1080: …`.
+pub fn again_line(next: &Rung, (w, h): (u32, u32), cause: &str) -> String {
+    format!("start again with {} {w}x{h}: {cause}", next.codec.mime())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +444,7 @@ mod tests {
             true,
             &Refusals::default(),
             false,
+            &[],
         );
         assert_eq!(
             p,
@@ -286,13 +462,27 @@ mod tests {
     #[test]
     fn only_what_the_receiver_takes() {
         // A receiver of H.264 alone: no HEVC or AV1 rung.
-        let p = plan(&[Codec::Avc], two_gpus, true, &Refusals::default(), false);
+        let p = plan(
+            &[Codec::Avc],
+            two_gpus,
+            true,
+            &Refusals::default(),
+            false,
+            &[],
+        );
         assert_eq!(
             p.iter().map(|r| r.codec).collect::<Vec<_>>(),
             [Codec::Avc; 3]
         );
         // Not registered (Windows N without its media pack): no software rung.
-        let p = plan(&[Codec::Avc], two_gpus, false, &Refusals::default(), false);
+        let p = plan(
+            &[Codec::Avc],
+            two_gpus,
+            false,
+            &Refusals::default(),
+            false,
+            &[],
+        );
         assert!(p.iter().all(|r| !r.software));
     }
 
@@ -305,6 +495,7 @@ mod tests {
             true,
             &Refusals::default(),
             false,
+            &[],
         );
         assert_eq!(p, vec![rung(Codec::Avc, SOFTWARE_H264)]);
     }
@@ -322,6 +513,7 @@ mod tests {
             true,
             &Refusals::default(),
             true,
+            &[],
         );
         assert_eq!(p, vec![rung(Codec::Avc, SOFTWARE_H264)]);
     }
@@ -337,19 +529,19 @@ mod tests {
         assert!(!r.add(&rung(Codec::Hevc, "NVIDIA HEVC"), "again"));
         // The same encoder for another codec is another rung.
         assert!(!r.refused("NVIDIA HEVC", Codec::Avc));
-        let p = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false);
+        let p = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false, &[]);
         assert_eq!(p[0], rung(Codec::Hevc, "AMD HEVC"));
         // The software encoder, the last resort, is tried whatever it did before.
         let mut r = Refusals::default();
         r.add(&rung(Codec::Avc, SOFTWARE_H264), "E_FAIL");
-        let p = plan(&[Codec::Avc], |_| Vec::new(), true, &r, false);
+        let p = plan(&[Codec::Avc], |_| Vec::new(), true, &r, false, &[]);
         assert_eq!(p, vec![rung(Codec::Avc, SOFTWARE_H264)]);
     }
 
     #[test]
     fn the_walk_goes_down_until_one_starts() {
         let mut r = Refusals::default();
-        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false);
+        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false, &[]);
         let mut tried = Vec::new();
         let w = walk(rungs, &mut r, |g| {
             tried.push(g.name.clone());
@@ -380,7 +572,7 @@ mod tests {
             "{said}"
         );
         // The next show of the process starts on the one that worked, nothing new to say.
-        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false);
+        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false, &[]);
         assert_eq!(rungs[0], rung(Codec::Avc, "NVIDIA H.264"));
         let w = walk(rungs, &mut r, |g| Ok::<_, String>(g.name.clone()));
         assert!(w.new.is_empty());
@@ -389,7 +581,7 @@ mod tests {
     #[test]
     fn software_only_when_every_hardware_encoder_failed() {
         let mut r = Refusals::default();
-        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false);
+        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false, &[]);
         let w = walk(rungs, &mut r, |g| {
             if g.software {
                 Ok(())
@@ -404,7 +596,7 @@ mod tests {
     #[test]
     fn when_none_starts_the_error_names_every_refusal() {
         let mut r = Refusals::default();
-        let rungs = plan(&[Codec::Avc], two_gpus, true, &r, false);
+        let rungs = plan(&[Codec::Avc], two_gpus, true, &r, false, &[]);
         let w = walk(rungs, &mut r, |g| Err::<(), _>(format!("{} no", g.name)));
         let e = w.started.unwrap_err();
         for name in ["NVIDIA H.264", "AMD H.264", SOFTWARE_H264] {
@@ -415,7 +607,7 @@ mod tests {
             Some("nothing took over")
         );
         // Later in the process the hardware ones are skipped, and still named.
-        let rungs = plan(&[Codec::Avc], two_gpus, true, &r, false);
+        let rungs = plan(&[Codec::Avc], two_gpus, true, &r, false, &[]);
         let w = walk(rungs, &mut r, |g| Err::<(), _>(format!("{} no", g.name)));
         let e = w.started.unwrap_err();
         assert!(
@@ -423,6 +615,188 @@ mod tests {
             "{e}"
         );
         assert!(w.new.is_empty());
+    }
+
+    #[test]
+    fn a_test_can_make_an_encoder_break_or_stall_after_some_pictures() {
+        let nv = "NVIDIA AV1 Encoder MFT";
+        assert_eq!(
+            trouble(Some("fail-after:AV1:30"), nv),
+            Some((Trouble::Fail, 30))
+        );
+        assert_eq!(
+            trouble(Some(" stall-after:nvidia av1:5 "), nv),
+            Some((Trouble::Stall, 5))
+        );
+        assert_eq!(trouble(Some("fail-after:HEVC:30"), nv), None);
+        assert_eq!(
+            trouble(Some("fail-after:AV1"), nv),
+            None,
+            "a count is needed"
+        );
+        assert_eq!(
+            trouble(Some("fail-after::30"), nv),
+            None,
+            "a part is needed"
+        );
+        assert_eq!(trouble(Some("fail-first:AV1"), nv), None);
+        assert_eq!(trouble(None, nv), None);
+        assert!(!fails_first(Some("fail-after:AV1:30"), nv));
+    }
+
+    #[test]
+    fn a_lost_device_is_told_by_its_hresult() {
+        for lost in [
+            "GetEvent: The GPU device instance has been suspended. (0x887A0005)",
+            "ProcessInput: (0x887A0006)",
+            "VideoProcessorBlt: (0x887A0007)",
+            "AcquireNextFrame: (0x887A0020)",
+        ] {
+            assert!(device_lost(lost), "{lost}");
+        }
+        assert!(!device_lost("ProcessOutput: E_FAIL (0x80004005)"));
+    }
+
+    #[test]
+    fn a_failure_after_the_first_picture_is_a_break_mid_show() {
+        let e = "ProcessOutput: E_FAIL (0x80004005)";
+        // The encoder's own failure: before its first picture a refusal, after it a break.
+        assert_eq!(failed(e, Some(e), false), Some(Failed::AtStart(e.into())));
+        assert_eq!(failed(e, Some(e), true), Some(Failed::MidShow(e.into())));
+        // The conversion before the encoder: no encoder's fault, the show ends as before.
+        let blt = "VideoProcessorBlt: (0x80070057)";
+        assert_eq!(failed(blt, Some(blt), true), None);
+        assert_eq!(failed(blt, Some(blt), false), None);
+        // The capture's failure: the show ends as before, unless the GPU itself went away mid-show.
+        assert_eq!(failed("AcquireNextFrame: (0x887A0026)", None, true), None);
+        let gone = "D3D11CreateDevice: (0x887A0005)";
+        assert_eq!(failed(gone, None, true), Some(Failed::MidShow(gone.into())));
+        assert_eq!(failed(gone, None, false), None);
+        // A lost device in a conversion mid-show is a break all the same.
+        let lost_blt = "VideoProcessorBlt: (0x887A0005)";
+        assert_eq!(
+            failed(lost_blt, Some(lost_blt), true),
+            Some(Failed::MidShow(lost_blt.into()))
+        );
+    }
+
+    #[test]
+    fn an_encoder_that_broke_mid_show_hands_over_to_the_next_rung() {
+        let mut broken = Broken::default();
+        let rungs = plan(
+            &[Codec::Hevc, Codec::Avc],
+            two_gpus,
+            true,
+            &Refusals::default(),
+            false,
+            &[],
+        );
+        // The rungs a walk would start on, without those broken in this session.
+        let walk_from = |skip: &[Rung]| {
+            rungs
+                .iter()
+                .find(|r| !skip.contains(r))
+                .map(|r| (r.name.clone(), r.clone()))
+                .ok_or_else(|| "no encoder started: none left".to_string())
+        };
+        // HEVC on the NVIDIA card breaks: AMD's HEVC goes on, no new start.
+        let s = broke(
+            &mut broken,
+            &rungs[0],
+            "ProcessInput: (0x8000FFFF)",
+            walk_from,
+        );
+        assert!(
+            matches!(&s.next, Next::Same(e) if e == "AMD HEVC"),
+            "{:?}",
+            s.said
+        );
+        assert_eq!(
+            s.said,
+            [
+                "encoder video/hevc NVIDIA HEVC broke mid-show: ProcessInput: (0x8000FFFF); next video/hevc AMD HEVC",
+                "video/hevc goes on with AMD HEVC: no new start, a keyframe first",
+            ]
+        );
+        // Then AMD's breaks too: H.264, a new codec, so a new start.
+        let s = broke(
+            &mut broken,
+            &rungs[1],
+            "GetEvent: no picture for 3 s",
+            walk_from,
+        );
+        assert!(matches!(&s.next, Next::NewCodec(e) if e == "NVIDIA H.264"));
+        assert_eq!(
+            s.said,
+            ["encoder video/hevc AMD HEVC broke mid-show: GetEvent: no picture for 3 s; next video/avc NVIDIA H.264"]
+        );
+        assert_eq!(
+            broken.rungs(),
+            rungs[..2].to_vec(),
+            "neither is taken again"
+        );
+        // Every rung broke: the show ends, naming each.
+        for r in &rungs[2..rungs.len() - 1] {
+            broke(&mut broken, r, "E_FAIL", walk_from);
+        }
+        let s = broke(&mut broken, rungs.last().unwrap(), "E_FAIL", walk_from);
+        let Next::End(words) = s.next else {
+            panic!("nothing left")
+        };
+        assert_eq!(
+            s.said,
+            [format!(
+                "encoder video/avc {SOFTWARE_H264} broke mid-show: E_FAIL; no other encoder"
+            )]
+        );
+        for said in [
+            "HEVC with NVIDIA HEVC: ProcessInput: (0x8000FFFF)",
+            "HEVC with AMD HEVC: GetEvent",
+            "none left",
+        ] {
+            assert!(words.contains(said), "{words}");
+        }
+    }
+
+    #[test]
+    fn a_rung_broken_mid_show_is_not_planned_again_in_the_session_not_even_software() {
+        let sw = rung(Codec::Avc, SOFTWARE_H264);
+        let nv = rung(Codec::Avc, "NVIDIA H.264");
+        let p = plan(
+            &[Codec::Avc],
+            two_gpus,
+            true,
+            &Refusals::default(),
+            false,
+            &[nv.clone(), sw],
+        );
+        assert_eq!(p, vec![rung(Codec::Avc, "AMD H.264")]);
+    }
+
+    #[test]
+    fn the_log_says_what_refused_or_broke_and_what_a_new_start_is_for() {
+        let r = Refusal {
+            rung: rung(Codec::Av1, "NVIDIA AV1"),
+            why: "LUCH_ENCODER=fail-first: NVIDIA AV1 refused the first picture, for a test".into(),
+        };
+        let next = rung(Codec::Avc, "NVIDIA H.264");
+        assert_eq!(
+            refused_line(&r, Some(&next)),
+            "encoder video/av01 NVIDIA AV1 refused at start: LUCH_ENCODER=fail-first: NVIDIA AV1 refused the \
+             first picture, for a test; next video/avc NVIDIA H.264"
+        );
+        assert_eq!(
+            refused_line(&r, None).rsplit("; ").next(),
+            Some("no other encoder")
+        );
+        assert_eq!(
+            again_line(&next, (1920, 1080), &cause(&r.rung, false)),
+            "start again with video/avc 1920x1080: NVIDIA AV1 refused at start"
+        );
+        assert_eq!(
+            again_line(&next, (1280, 720), &cause(&r.rung, true)),
+            "start again with video/avc 1280x720: NVIDIA AV1 broke mid-show"
+        );
     }
 
     #[test]

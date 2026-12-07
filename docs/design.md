@@ -668,11 +668,32 @@ picture is passed over the same way, with a new `start` on the same connection w
 warning report (the MFT, the codec, the HRESULT, what took over). Only when every rung failed does the show end, with
 an error naming them all.
 
+**An encoder that breaks mid-show (`pipeline::climb`).** An encoder that worked may still break later: an error from
+the MFT, the GPU removed or reset under it (DXGI_ERROR_DEVICE_REMOVED and its kin), or no picture out of it for 3 s
+after one went in (its events are awaited with BeginGetEvent and a time limit, never for ever). The show goes on with
+the next rung: another encoder of the same codec in the same stream from a keyframe, the receiver told nothing;
+another codec after a new `start`, as for a refusal at the start. A lost GPU is opened anew first (a new device and
+capture). A rung that broke is left out for the rest of that session, so a show never goes round in circles; with none
+left it ends, naming each break. A group's picture, a web page's and another make of TV's keep their codec (their
+receivers take no new start): only that codec's encoders take over there. The log says each step:
+
+```
+[luch-win] encoder video/hevc NVIDIA HEVC Encoder MFT broke mid-show: ProcessInput: … (0x887A0005); next video/avc NVIDIA H.264 Encoder MFT
+[luch-win] start again with video/avc 1920x1080: NVIDIA HEVC Encoder MFT broke mid-show
+[luch-win] encoder video/avc NVIDIA H.264 Encoder MFT broke mid-show: GetEvent: nothing out of the encoder for 3 s; next video/avc Microsoft H.264 encoder (software)
+[luch-win] video/avc goes on with Microsoft H.264 encoder (software): no new start, a keyframe first
+```
+
+A refusal at the start is said as `encoder video/av01 … refused at start: …; next …`. This PC's receiver says a later
+`start` of a session as `start again in this session: video/hevc 1920x1080 -> video/avc 1920x1080; decoder reopened`.
+
 `LUCH_ENCODER=software` (in the environment of the tray or of `luch-win`) skips the hardware encoders and shows with
 Microsoft's software H.264 encoder alone, for testing a PC as one without a graphics driver would be.
 `LUCH_ENCODER=fail-first:PART`, also for a test, makes the encoder whose name has PART in it fail on the show's first
 picture, as a driver that refuses only then would: the show goes on in the next codec, with a new `start` to the
 receiver.
+`LUCH_ENCODER=fail-after:PART:N` makes that encoder fail after N pictures of the show, and `stall-after:PART:N` stop
+taking pictures after N (none comes out, the 3 s run out): a break mid-show, without a GPU reset.
 
 **Which codec (`src/codec.rs`).** `--codec`/the *Codec* menu, if the receiver decodes it and this PC encodes it. Else
 only what the receiver decodes in hardware (`hw.video`) and this PC encodes in hardware; of those the fastest by the
