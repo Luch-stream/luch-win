@@ -250,7 +250,25 @@ pub fn browse(locals: &[Ipv4Addr], wait: Duration) -> std::io::Result<Vec<Found>
         }
     })?;
     found.sort_by_key(|f| f.name.to_lowercase());
-    Ok(found)
+    Ok(without_own(found, own_id().as_deref()))
+}
+
+/// This PC's own receiver ("Receive on this PC", win/receive.rs) is not one to show on: it would show the screen
+/// inside itself. It answers whenever it runs, so it is told apart by its id, as the Mac does.
+fn without_own(found: Vec<Found>, own: Option<&str>) -> Vec<Found> {
+    found
+        .into_iter()
+        .filter(|f| Some(f.id.as_str()) != own)
+        .collect()
+}
+
+/// The id this PC's receiver announces (`%APPDATA%\Luch\receiver-id`), only read: none where it never ran.
+fn own_id() -> Option<String> {
+    let file = std::path::PathBuf::from(std::env::var_os("APPDATA")?)
+        .join("Luch")
+        .join("receiver-id");
+    let id = std::fs::read_to_string(file).ok()?;
+    Some(id.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// `browse` for any service types: every service heard within `wait`, the newest answer of each instance kept.
@@ -352,6 +370,21 @@ fn listen(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn this_pcs_own_receiver_is_not_listed() {
+        let at = |id: &str, name: &str| Found {
+            id: id.into(),
+            name: name.into(),
+            model: String::new(),
+            to: "192.168.5.88:47800".parse().unwrap(),
+            tls_port: 0,
+        };
+        let heard = vec![at("own-id", "Station"), at("tv-id", "MoGo")];
+        let names = |v: Vec<Found>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(without_own(heard.clone(), Some("own-id"))), ["MoGo"]);
+        assert_eq!(names(without_own(heard, None)), ["Station", "MoGo"]);
+    }
+
     use super::*;
 
     fn label_name(out: &mut Vec<u8>, name: &str) {
