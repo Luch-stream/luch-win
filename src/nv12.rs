@@ -221,7 +221,7 @@ impl ToNv12 {
                     *o = dot(&Y, c, 16);
                 }
             }
-            for (x, o) in cc.chunks_exact_mut(2).enumerate() {
+            for (x, o) in cc.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let mut m = [0i32; 3];
                 for row in &rows {
                     for c in &row[2 * x..2 * x + 2] {
@@ -323,20 +323,16 @@ fn bgra_rows(
         let r = first + k;
         let row = &mut row[..fw * 4];
         if r < oy || r >= oy + ph {
-            row.chunks_exact_mut(4)
-                .for_each(|p| p.copy_from_slice(&BLACK));
+            row.as_chunks_mut::<4>().0.fill(BLACK);
             continue;
         }
         let py = r - oy;
         let (yrow, crow) = (&ys[py * yp..], &uvs[(py / 2) * uvp..]);
         let (left, rest) = row.split_at_mut(ox * 4);
         let (mid, right) = rest.split_at_mut(pw * 4);
-        left.chunks_exact_mut(4)
-            .for_each(|p| p.copy_from_slice(&BLACK));
-        right
-            .chunks_exact_mut(4)
-            .for_each(|p| p.copy_from_slice(&BLACK));
-        for (x, p) in mid.chunks_exact_mut(4).enumerate() {
+        left.as_chunks_mut::<4>().0.fill(BLACK);
+        right.as_chunks_mut::<4>().0.fill(BLACK);
+        for (x, p) in mid.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let l = (yrow[x] as i32 - 16) * YR;
             let cb = crow[x & !1] as i32 - 128;
             let cr = crow[(x & !1) + 1] as i32 - 128;
