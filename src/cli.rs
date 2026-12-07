@@ -320,7 +320,7 @@ pub enum Command {
     },
 }
 
-/// `other WHO [--way cast|airplay|miracast] [--seconds N] [--sound-only] [mirror options]`.
+/// `other WHO [--way cast|airplay|miracast|dlna] [--seconds N] [--sound-only] [mirror options]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Other {
     /// A part of its name, its address or its id, as `luch-win other` lists them.

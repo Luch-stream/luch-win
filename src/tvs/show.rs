@@ -10,6 +10,8 @@
 //! - Miracast: H.264 (Constrained Baseline when that is what the sink took) and 48 kHz PCM into the sink's MPEG-TS.
 //! - AirPlay: H.264 access units, and 44.1 kHz 16-bit big-endian PCM (resampled here) that the session encodes; a
 //!   speaker gets the sound alone.
+//! - DLNA (the last resort, seconds late): H.264 at 30 a second with a keyframe every second, and AAC, muxed into a
+//!   live MPEG-TS that the TV fetches from this PC (live_ts.rs).
 
 use std::{
     net::SocketAddr,
@@ -150,11 +152,8 @@ pub async fn show(
         Control::Cast => cast(d, o, &src, &ui, &signals).await,
         Control::Mice => miracast(d, o, &src, &ui, &signals).await,
         Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
-        // DLNA plays files and links; its "screen" would be a live MPEG-TS video seconds late (luchd mirrors none).
-        Control::Dlna { .. } => Err(format!(
-            "{}: a DLNA TV plays files and links, not this PC's screen",
-            d.name
-        )),
+        // The last resort: the screen as a live MPEG-TS video, seconds late (live_ts.rs).
+        Control::Dlna { .. } => dlna(d, o, &src, &ui, &signals).await,
     };
     signals.stop.store(true, Ordering::Relaxed);
     // A picture or sound that broke off ended it: that is the end to tell, not "stopped".
@@ -449,7 +448,146 @@ async fn miracast(
     Ok(end.or(why).unwrap_or_else(|| "stopped".into()))
 }
 
-/// Asks the person, off the async threads.
+// ---------- DLNA: the screen as a live video ----------
+
+/// How often a renderer showing the screen is asked how it is.
+const DLNA_POLL: Duration = Duration::from_secs(2);
+/// How long a renderer may take to fetch the link after Play, and to say PLAYING after it.
+const DLNA_START_WITHIN: Duration = Duration::from_secs(30);
+
+async fn dlna(
+    d: &Device,
+    o: &Options,
+    src: &Arc<dyn Source>,
+    ui: &Arc<dyn Ui>,
+    signals: &Arc<Signals>,
+) -> Result<String, String> {
+    use super::{dlna, live_ts};
+    if o.sound_only {
+        return Err(format!("{}: {}", d.name, dlna::NO_SOUND_ALONE));
+    }
+    let local = super::local_of(d).ok_or_else(|| format!("{}: {}", d.name, dlna::NOT_ON_LAN))?;
+    let (width, height) = fit(src.screen(), MAX);
+    let e = Encode {
+        width,
+        height,
+        fps: live_ts::FPS,
+        kbps: if o.kbps > 0 { o.kbps } else { live_ts::KBPS },
+        baseline: false,
+    };
+    let sound = o.sound && aac::available();
+    let idr = signals.clone();
+    let live = Arc::new(live_ts::Live::new(
+        sound,
+        Box::new(move || idr.want_idr.store(true, Ordering::Relaxed)),
+    ));
+    let server = live_ts::Server::start(local, d.address, live.clone())
+        .map_err(|e| format!("{}: {e}", d.name))?;
+    eprintln!(
+        "[luch-win] {}: the screen over DLNA as a live MPEG-TS at {} ({}x{}, {} kbit/s{})",
+        d.name,
+        server.url(),
+        width,
+        height,
+        e.kbps,
+        if sound { ", AAC" } else { "" }
+    );
+    // The picture and the sound run before the TV is told, so its first fetch finds a stream.
+    let mut threads = Threads::default();
+    let l = live.clone();
+    let on: OnAu = Box::new(move |a: Au| l.video(&a.data, a.idr, a.pts_us));
+    threads.add(src.picture(e, signals.clone(), on), "the picture")?;
+    if sound {
+        let mut enc = aac::Encoder::new()?;
+        let (l, clock) = (live.clone(), src.clone());
+        let mut raw = Vec::new();
+        let on: OnPcm = Box::new(move |pcm: &[f32], at: u64| {
+            crate::sound_format::to_s16le(pcm, &mut raw);
+            for (f, pts, _) in enc.push(&raw, at, instant_of(&*clock, at)) {
+                l.aac(&f, pts);
+            }
+        });
+        threads.add(src.sound(signals.clone(), on), "the sound")?;
+    }
+    // A keyframe every GOP: a renderer that connects again (a probe, then the play) starts at once.
+    let gop = {
+        let s = signals.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(live_ts::GOP);
+            while !s.stop.load(Ordering::Relaxed) {
+                t.tick().await;
+                s.want_idr.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    let title = format!("Luch: {}", o.host);
+    let av = match dlna::play_live(d, server.url(), &title).await {
+        Ok(av) => av,
+        Err(e) => {
+            gop.abort();
+            threads.end(signals).await;
+            return Err(e);
+        }
+    };
+    ui.step(Step::Showing {
+        way: Kind::Dlna,
+        sound_only: false,
+    });
+    let started = Instant::now();
+    let (mut played, mut failures) = (false, 0);
+    let mut tick = tokio::time::interval(DLNA_POLL);
+    let end: Result<Option<String>, String> = loop {
+        tokio::select! {
+            _ = stopped_here(signals) => break Ok(None),
+            _ = tick.tick() => {}
+        }
+        let fetched = server.fetches.load(Ordering::Relaxed) > 0;
+        let (state, uri) = match dlna::live_state(&av).await {
+            Ok(x) => {
+                failures = 0;
+                x
+            }
+            Err(e) => {
+                failures += 1;
+                if failures >= 3 {
+                    eprintln!("[luch-win] DLNA: {e}");
+                    break Ok(Some("the TV went away".into()));
+                }
+                continue;
+            }
+        };
+        if !uri.is_empty() && !dlna::is_link(&uri, server.url()) {
+            break Ok(Some("something else plays on the TV now".into()));
+        }
+        match state.as_str() {
+            "PLAYING" => played = true,
+            "ERROR" => break Err(format!("{} {}", d.name, dlna::LIVE_FAILED)),
+            "STOPPED" | "NO_MEDIA_PRESENT" if played => break Ok(Some("stopped on the TV".into())),
+            _ if started.elapsed() > DLNA_START_WITHIN && !fetched => {
+                break Err(format!("{} {}", d.name, dlna::LIVE_UNFETCHED))
+            }
+            _ if started.elapsed() > DLNA_START_WITHIN && !played => {
+                break Err(format!(
+                    "{} {} (it says {state})",
+                    d.name,
+                    dlna::LIVE_FAILED
+                ))
+            }
+            _ => {}
+        }
+    };
+    eprintln!("[luch-win] {}: DLNA stream {:?}", d.name, live.counters);
+    // Our end, or the TV's: it is stopped, so it does not sit on a stream that is gone.
+    if !matches!(&end, Ok(Some(w)) if w.starts_with("stopped on") || w.starts_with("something else"))
+    {
+        let _ = av.call("Stop", &[("InstanceID", "0")]).await;
+    }
+    gop.abort();
+    threads.end(signals).await;
+    drop(server);
+    end.map(|e| e.unwrap_or_else(|| "stopped".into()))
+}
+
 /// Asks the person, off the async threads. A code comes back as its digits alone (spaces and dashes typed between
 /// them dropped); a password as typed.
 async fn ask(ui: &Arc<dyn Ui>, c: Code) -> Option<String> {

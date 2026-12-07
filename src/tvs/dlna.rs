@@ -143,6 +143,76 @@ pub fn didl(m: &Media) -> String {
     )
 }
 
+/// What a TV that does not take this PC's screen as a live video is said to do; a person's answer, not an error of
+/// the program (pair.rs `persons_answer`).
+pub const LIVE_REFUSED: &str = "will not play this PC's screen as a live video";
+/// A TV that took the link but never fetched it.
+pub const LIVE_UNFETCHED: &str = "did not fetch this PC's screen";
+/// A TV that fetched it and gave up.
+pub const LIVE_FAILED: &str = "could not play this PC's screen";
+/// DLNA's screen is a video: there is no sound alone to send.
+pub const NO_SOUND_ALONE: &str = "DLNA sends no sound without the picture";
+/// The TV is on no network of this PC, so there is no address of ours it could fetch the screen from.
+pub const NOT_ON_LAN: &str =
+    "it is on no network of this PC, so it cannot fetch the screen from here";
+
+/// The DIDL-Lite of this PC's screen as a live MPEG-TS (live_ts.rs): a video item without size or duration, whose
+/// protocolInfo offers no seeking (`live_ts::DLNA_LIVE`).
+pub fn didl_live(url: &str, title: &str) -> String {
+    let e = xml::escape;
+    format!(
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\">\
+         <item id=\"luch-screen\" parentID=\"0\" restricted=\"1\"><dc:title>{}</dc:title>\
+         <upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:{}:{}\">{}</res></item></DIDL-Lite>",
+        e(title),
+        super::live_ts::MIME,
+        super::live_ts::DLNA_LIVE,
+        e(url)
+    )
+}
+
+/// Gives the renderer `url`, this PC's screen as a live MPEG-TS, and has it play; the AVTransport to follow and stop
+/// it with. A refusal comes back in words (`LIVE_REFUSED`), with what the TV said.
+pub async fn play_live(d: &Device, url: &str, title: &str) -> Result<Soap, String> {
+    let Control::Dlna {
+        av_transport,
+        av_type,
+        ..
+    } = &d.control
+    else {
+        return Err("not a DLNA renderer".into());
+    };
+    let av = Soap::new(av_transport, av_type, super::local_of(d));
+    let refused = |e: String| format!("{} {LIVE_REFUSED} ({e})", d.name);
+    // Some TVs take a new link only when stopped; when nothing plays they answer 701, which is fine.
+    let _ = av.call("Stop", &[("InstanceID", "0")]).await;
+    av.call(
+        "SetAVTransportURI",
+        &[
+            ("InstanceID", "0"),
+            ("CurrentURI", url),
+            ("CurrentURIMetaData", &didl_live(url, title)),
+        ],
+    )
+    .await
+    .map_err(refused)?;
+    av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
+        .await
+        .map_err(refused)?;
+    Ok(av)
+}
+
+/// What the renderer says now: its transport state (ERROR when its status says so) and the link it has.
+pub async fn live_state(av: &Soap) -> Result<(String, String), String> {
+    poll(av).await.map(|s| (s.state, s.uri))
+}
+
+/// Whether the renderer's link is `ours` (TVs echo it percent-decoded or escaped their own way).
+pub fn is_link(uri: &str, ours: &str) -> bool {
+    same_link(uri, ours)
+}
+
 fn sub_type(s: &super::Sub) -> &'static str {
     if s.mime.contains("vtt") {
         "vtt"
@@ -622,6 +692,21 @@ mod tests {
         assert!(
             song.contains("object.item.audioItem.musicTrack") && song.contains("audio/mpeg:*\"")
         );
+    }
+
+    /// This PC's screen as a live item: MPEG-TS, a video item with no size or duration, and the features of a live
+    /// stream (no seeking by time or bytes).
+    #[test]
+    fn the_screen_is_a_live_mpeg_ts_item() {
+        let d = didl_live("http://192.168.1.20:40001/abc/screen.ts", "Office PC & co");
+        assert!(d.contains("<dc:title>Office PC &amp; co</dc:title>"), "{d}");
+        assert!(d.contains("<upnp:class>object.item.videoItem</upnp:class>"));
+        assert!(d.contains(&format!(
+            "<res protocolInfo=\"http-get:*:video/mp2t:{}\">http://192.168.1.20:40001/abc/screen.ts</res>",
+            crate::tvs::live_ts::DLNA_LIVE
+        )), "{d}");
+        assert!(crate::tvs::live_ts::DLNA_LIVE.starts_with("DLNA.ORG_OP=00;"));
+        assert!(!d.contains("size=") && !d.contains("duration="));
     }
 
     #[test]

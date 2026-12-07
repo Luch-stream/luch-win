@@ -1543,8 +1543,13 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
         // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
         unsafe {
             let Ok(sub) = CreatePopupMenu() else { continue };
-            if mirror.is_some() {
-                add(sub, base + OTHER_SHOW, w.show_screen, false, true);
+            // DLNA's screen is a live video, seconds late: its item says so.
+            match mirror {
+                Some(m) if m.kind == crate::tvs::Kind::Dlna => {
+                    add(sub, base + OTHER_SHOW, tw.show_screen_slow, false, true)
+                }
+                Some(_) => add(sub, base + OTHER_SHOW, w.show_screen, false, true),
+                None => {}
             }
             if audio.is_some() {
                 add(sub, base + OTHER_SOUND, w.sound_only, false, true);
@@ -1795,7 +1800,13 @@ impl crate::tvs::show::Ui for TvUi {
             Step::Connecting => fill(t.connecting, &self.name, "", 0),
             Step::AllowOnTv => fill(t.allow_on_tv, &self.name, "", 0),
             Step::Showing { way, sound_only } => fill(
-                if sound_only { t.sound_over } else { t.showing },
+                if sound_only {
+                    t.sound_over
+                } else if way == crate::tvs::Kind::Dlna {
+                    t.showing_slow
+                } else {
+                    t.showing
+                },
                 &self.name,
                 &crate::ways::name(way.way(), ru),
                 0,

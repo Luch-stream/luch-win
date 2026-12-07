@@ -664,13 +664,25 @@ pub fn listing(devices: &[Device], luch: &[IpAddr]) -> Vec<String> {
                 .into_iter()
                 .chain(row.iter().map(|d| d.kind.as_str()))
                 .collect();
+            // A screen that only DLNA shows comes seconds late: said where it is offered.
+            let slow = super::best_for(&g, "mirror").is_some_and(|w| w.kind == super::Kind::Dlna);
+            let can: Vec<&str> = super::can(&g)
+                .into_iter()
+                .map(|c| {
+                    if c == "mirror" && slow {
+                        "mirror(slow)"
+                    } else {
+                        c
+                    }
+                })
+                .collect();
             format!(
                 "{}\t{}\t{}\t{}\t{}",
                 row[0].name,
                 row[0].address,
                 row[0].id,
                 ways.join(", "),
-                super::can(&g).join(" ")
+                can.join(" ")
             )
         })
         .collect()

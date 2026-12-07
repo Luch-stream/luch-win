@@ -252,13 +252,26 @@ fn mirroring_takes_cast_then_miracast_then_airplay() {
         mirror_way(&tv[0], "airplay:a", "audio").unwrap().id,
         "airplay:a"
     );
-    // Every kind that mirrors is ranked; the order is the task's: Luch, Cast, Miracast, AirPlay.
+    // Every kind that mirrors is ranked; the order is the task's: Luch, Cast, Miracast, AirPlay, and DLNA's live
+    // stream last of all (seconds late).
     let mirror = RANKING.iter().find(|(n, _)| *n == "mirror").unwrap().1;
     assert_eq!(
         mirror,
-        [Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay]
+        [
+            Kind::Luch,
+            Kind::Cast,
+            Kind::Miracast,
+            Kind::AirPlay,
+            Kind::Dlna
+        ]
     );
-    for k in [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Miracast] {
+    for k in [
+        Kind::Luch,
+        Kind::Cast,
+        Kind::AirPlay,
+        Kind::Miracast,
+        Kind::Dlna,
+    ] {
         if k.can().contains(&"mirror") {
             assert!(mirror.contains(&k), "{k:?}");
         }
@@ -296,6 +309,73 @@ fn mirroring_takes_cast_then_miracast_then_airplay() {
         mirror_way(&rows[4], "airplay:s", "audio").unwrap().id,
         "airplay:s"
     );
+}
+
+/// DLNA's screen (a live MPEG-TS, seconds late) is the last resort: a TV mirrors over it only when it has no other
+/// way that mirrors; picked by hand it is used; it sends no sound alone. Rows mirrored only over it come after every
+/// other row that shows the screen, before the speakers.
+#[test]
+fn dlna_mirrors_last_and_only_when_nothing_else_does() {
+    let alone = group([entry(Kind::Dlna, "dlna:a", "192.168.1.80")]);
+    assert_eq!(best_for(&alone[0], "mirror").unwrap().id, "dlna:a");
+    assert!(best_for(&alone[0], "audio").is_none());
+    assert!(can(&alone[0]).contains(&"mirror"));
+    for other in [Kind::Cast, Kind::Miracast, Kind::AirPlay] {
+        let tv = group([
+            entry(Kind::Dlna, "dlna:b", "192.168.1.81"),
+            entry(other, "other:b", "192.168.1.81"),
+        ]);
+        assert_eq!(tv.len(), 1);
+        assert_eq!(best_for(&tv[0], "mirror").unwrap().kind, other, "{other:?}");
+        // Named by hand in "Other ways…", it mirrors (the row's own id means "the best": a DLNA way names a
+        // Miracast TV's row, as the kinds go).
+        if tv[0].ways[0].kind != Kind::Dlna {
+            assert_eq!(
+                mirror_way(&tv[0], "dlna:b", "mirror").unwrap().id,
+                "dlna:b",
+                "{other:?}"
+            );
+        }
+        assert_ne!(
+            mirror_way(&tv[0], "dlna:b", "audio").map(|w| w.kind),
+            Some(Kind::Dlna)
+        );
+    }
+    let speaker = Entry {
+        can: vec!["audio", "volume"],
+        screen: false,
+        ..entry(Kind::AirPlay, "airplay:s", "192.168.1.60")
+    };
+    let rows = group([
+        speaker,
+        entry(Kind::Dlna, "dlna:c", "192.168.1.82"),
+        entry(Kind::AirPlay, "airplay:e", "192.168.1.61"),
+    ]);
+    let ids: Vec<&str> = rows.iter().map(|g| g.ways[0].id.as_str()).collect();
+    assert_eq!(ids, ["airplay:e", "dlna:c", "airplay:s"]);
+}
+
+/// `luch-win tvs` marks a screen that only DLNA shows as slow.
+#[test]
+fn the_list_marks_a_dlna_screen_as_slow() {
+    let dlna = Device {
+        id: "dlna:uuid:1".into(),
+        kind: Kind::Dlna,
+        name: "Den TV".into(),
+        model: String::new(),
+        address: "192.168.1.83".parse().unwrap(),
+        port: 1400,
+        local: None,
+        control: Control::Dlna {
+            av_transport: "http://192.168.1.83:1400/av".into(),
+            av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+            rendering: None,
+        },
+    };
+    let lines = media::listing(&[dlna], &[]);
+    assert_eq!(lines.len(), 1);
+    let can = lines[0].rsplit('\t').next().unwrap();
+    assert!(can.split(' ').any(|c| c == "mirror(slow)"), "{can}");
 }
 
 #[test]
@@ -371,7 +451,13 @@ fn the_trays_rows_put_each_way_with_its_tv() {
 #[test]
 fn the_shared_words_cover_what_each_way_does_here() {
     let ways: Value = serde_json::from_str(include_str!("../../assets/ways/ways.json")).unwrap();
-    for k in [Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Miracast] {
+    for k in [
+        Kind::Luch,
+        Kind::Cast,
+        Kind::AirPlay,
+        Kind::Miracast,
+        Kind::Dlna,
+    ] {
         let shared = ways["ways"][k.way()]["can"].as_array().unwrap();
         for c in k.can() {
             assert!(shared.contains(&json!(c)), "{k:?} {c}");

@@ -47,9 +47,10 @@
     },
     "dlna": {
       "name": {"en": "DLNA", "ru": "DLNA"},
-      "line": {"en": "Almost any smart TV: videos and photos only; the screen comes seconds late", "ru": "Почти любой умный ТВ: только видео и фото; экран — с опозданием в секунды"},
-      "screen_ms": [1000, 4000],
-      "can": ["media", "photo", "doc", "volume", "subs"],
+      "line": {"en": "Almost any smart TV: videos and photos; the screen too, but several seconds late (a last resort)", "ru": "Почти любой умный ТВ: видео и фото; экран тоже, но с задержкой в несколько секунд (крайний случай)"},
+      "line_no_mirror": {"en": "Almost any smart TV: videos and photos", "ru": "Почти любой умный ТВ: видео и фото"},
+      "screen_ms": [2000, 5000],
+      "can": ["mirror", "media", "photo", "doc", "volume", "subs"],
       "color": "#A0662B"
     }
   },
@@ -63,6 +64,11 @@
       "name": {"en": "Shows the screen", "ru": "Показ экрана"},
       "hint": {"en": "This computer's screen or a window on the TV", "ru": "Экран или окно этого компьютера на ТВ"},
       "color": "#3A7BD5"
+    },
+    "slow": {
+      "name": {"en": "Seconds late", "ru": "Задержка — секунды"},
+      "hint": {"en": "The screen shows several seconds late: for slides and pictures, not for a mouse or games", "ru": "Экран появляется на несколько секунд позже: для слайдов и картинок, не для мыши и игр"},
+      "color": "#B23A3A"
     },
     "media": {
       "name": {"en": "Plays videos", "ru": "Видео и фото"},

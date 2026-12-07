@@ -17,7 +17,8 @@
 //!   program to a receiver is bound (tx.rs `open_udp`), instead of SO_BINDTODEVICE.
 //!
 //! Since ported from luch-linux main 16b4dfa2: DLNA, Cast and AirPlay playing files and links (`media`), AirPlay
-//! speakers in a group (`airplay::group`). Left out from luchd: AirPlay photos mirrored as stills and albums,
+//! speakers in a group (`airplay::group`). Ahead of luchd: this PC's screen to a DLNA TV as a live MPEG-TS
+//! (`live_ts`), the last resort. Left out from luchd: AirPlay photos mirrored as stills and albums,
 //! FairPlay's old way, presentations as pictures, Wi-Fi Direct (a Miracast TV that is not on the LAN goes through
 //! Windows' own Connect, see docs/other-tvs.md); docs/parity.md says why.
 
@@ -27,6 +28,7 @@ pub mod cast_stream;
 pub mod castv2;
 pub mod dlna;
 pub mod http;
+pub mod live_ts;
 pub mod mdns;
 pub mod media;
 pub mod remote;
@@ -67,6 +69,7 @@ pub enum Cmd {
 }
 
 /// Where a mirroring session's frames go (luchd's `mirror::MediaSink`): a Miracast sink's stream (wfd/send.rs).
+/// DLNA's live stream (live_ts.rs) takes AAC rather than PCM, so it has calls of its own.
 pub trait MediaSink: Send + Sync {
     /// One encoded picture; `idr` when it is a keyframe with its parameter sets. `pts_us` is the capture time.
     fn video(&self, data: &[u8], idr: bool, pts_us: u64);
@@ -107,11 +110,18 @@ pub enum Kind {
 }
 
 /// The ways to use for each thing asked, best first; the one place this order lives in code (docs/other-tvs.md,
-/// luchd's `tv::RANKING`): mirroring goes Luch, Cast Streaming, Miracast, then AirPlay (its lead is longer).
+/// luchd's `tv::RANKING`): mirroring goes Luch, Cast Streaming, Miracast, then AirPlay (its lead is longer), and last
+/// of all DLNA's live MPEG-TS (live_ts.rs: seconds late, for a TV that has nothing else).
 pub const RANKING: &[(&str, &[Kind])] = &[
     (
         "mirror",
-        &[Kind::Luch, Kind::Cast, Kind::Miracast, Kind::AirPlay],
+        &[
+            Kind::Luch,
+            Kind::Cast,
+            Kind::Miracast,
+            Kind::AirPlay,
+            Kind::Dlna,
+        ],
     ),
     ("audio", &[Kind::Luch, Kind::Cast, Kind::AirPlay]),
     // A link, a file, photos: the TV fetches them itself.
@@ -155,7 +165,8 @@ impl Kind {
                 "mirror", "media", "photo", "volume", "subs", "rate", "audio",
             ],
             Kind::Miracast => &["mirror"],
-            Kind::Dlna => &["media", "photo", "volume", "subs"],
+            // The screen too, but seconds late: the last resort (RANKING), marked slow wherever it is offered.
+            Kind::Dlna => &["mirror", "media", "photo", "volume", "subs"],
             Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
         }
     }

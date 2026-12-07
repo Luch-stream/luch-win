@@ -58,12 +58,17 @@ const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 const ENVELOPE: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const ENCODING: &str = "http://schemas.xmlsoap.org/soap/encoding/";
 
-/// What the TV fetched of a link.
+/// What the TV fetched of a link: the answer's status and headers, and the first bytes of its body (all of it, up to
+/// `PEEK`; an endless stream is read that far and let go, as a TV probes it).
 #[derive(Clone, Debug)]
 pub struct Fetch {
     pub status: u16,
     pub headers: HashMap<String, String>,
+    pub start: Vec<u8>,
 }
+
+/// How much of a link's body the TV reads before it takes the link.
+pub const PEEK: usize = 32 * 1024;
 
 #[derive(Debug)]
 pub struct Av {
@@ -79,6 +84,8 @@ pub struct Av {
     /// Every action asked, in order.
     pub actions: Vec<String>,
     pub fetches: Vec<Fetch>,
+    /// MIME types this TV will not play (SetAVTransportURI answers 714): one that plays no endless MPEG-TS.
+    pub refuse: Vec<String>,
 }
 
 impl Av {
@@ -129,6 +136,7 @@ impl FakeRenderer {
             muted: false,
             actions: Vec::new(),
             fetches: Vec::new(),
+            refuse: Vec::new(),
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
         tokio::spawn(async move {
@@ -340,6 +348,55 @@ async fn soap(
     }
 }
 
+/// GET `uri` as a TV does before it plays it (DLNA's features, streaming, from the start), reading the head and at
+/// most `PEEK` bytes of the body, or what comes within 3 s.
+async fn peek(uri: &str) -> Result<Fetch, String> {
+    let (_, host, port, path) = crate::relay::split_url(uri).ok_or("not a link")?;
+    let mut s = tokio::net::TcpStream::connect((host.trim_matches(['[', ']']), port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\ngetcontentFeatures.dlna.org: 1\r\n\
+         transferMode.dlna.org: Streaming\r\nRange: bytes=0-\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut all = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    let until = Instant::now() + Duration::from_secs(3);
+    let head_end = |all: &[u8]| all.windows(4).position(|w| w == b"\r\n\r\n");
+    loop {
+        if head_end(&all).is_some_and(|e| all.len() - e - 4 >= PEEK) {
+            break;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, s.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => all.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let e = head_end(&all).ok_or("no answer")?;
+    let head = String::from_utf8_lossy(&all[..e]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or("no status")?;
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let mut start = all[e + 4..].to_vec();
+    start.truncate(PEEK);
+    Ok(Fetch {
+        status,
+        headers,
+        start,
+    })
+}
+
 async fn act(
     action: &str,
     args: &HashMap<&str, String>,
@@ -352,26 +409,11 @@ async fn act(
         let mime = xml::attr(&meta, "res", "protocolInfo")
             .and_then(|p| p.split(':').nth(2).map(String::from))
             .ok_or((402, "Invalid Args"))?;
+        if av.lock().unwrap().refuse.contains(&mime) {
+            return Err((714, "Illegal MIME-type"));
+        }
         // As a TV does before it takes a link: ask for the DLNA features and the start of the file.
-        let res = super::http::request(
-            "GET",
-            &uri,
-            &[
-                ("getcontentFeatures.dlna.org", "1"),
-                ("transferMode.dlna.org", "Streaming"),
-                ("Range", "bytes=0-"),
-            ],
-            &[],
-            None,
-            Duration::from_secs(5),
-            64 << 20,
-        )
-        .await
-        .map_err(|_| (716, "Resource not found"))?;
-        let fetch = Fetch {
-            status: res.status,
-            headers: res.headers.into_iter().collect(),
-        };
+        let fetch = peek(&uri).await.map_err(|_| (716, "Resource not found"))?;
         let mut a = av.lock().unwrap();
         a.fetches.push(fetch.clone());
         if !(200..300).contains(&fetch.status) {

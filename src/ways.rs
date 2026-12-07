@@ -15,11 +15,13 @@ pub const ALL: [&str; 7] = [
 ];
 
 /// The badges a row can carry, in the order they are shown.
-pub const BADGES: [&str; 5] = ["fast", "mirror", "media", "audio", "speaker"];
+pub const BADGES: [&str; 6] = ["fast", "mirror", "slow", "media", "audio", "speaker"];
 
 /// A way whose screen shows within this (ms, `screen_ms` at worst) earns the "low delay" badge: Luch only, not a
 /// browser on the web receiver.
 const FAST_MS: u64 = 50;
+/// A way whose screen shows this late (ms, `screen_ms` at best) or later is marked slow: DLNA's live stream.
+const SLOW_MS: u64 = 1000;
 
 fn table() -> &'static Value {
     static T: OnceLock<Value> = OnceLock::new();
@@ -75,11 +77,12 @@ pub fn line(way: &str, can: &[String], ru: bool) -> String {
     text(&w["line"], ru)
 }
 
-/// The badges of a row: low delay, shows the screen, plays videos, sound only, a speaker (`screen` false).
+/// The badges of a row: low delay, shows the screen, seconds late, plays videos, sound only, a speaker (`screen`
+/// false).
 pub fn badges(way: &str, can: &[String], screen: Option<bool>) -> Vec<&'static str> {
-    let fast = table()["ways"][way]["screen_ms"][1]
-        .as_u64()
-        .is_some_and(|ms| ms <= FAST_MS);
+    let ms = &table()["ways"][way]["screen_ms"];
+    let fast = ms[1].as_u64().is_some_and(|ms| ms <= FAST_MS);
+    let slow = ms[0].as_u64().is_some_and(|ms| ms >= SLOW_MS);
     let has = |c: &str| can.iter().any(|x| x == c);
     let media = has("media") || has("photo");
     BADGES
@@ -87,6 +90,7 @@ pub fn badges(way: &str, can: &[String], screen: Option<bool>) -> Vec<&'static s
         .filter(|b| match *b {
             "fast" => fast,
             "mirror" => has("mirror"),
+            "slow" => slow && has("mirror"),
             "media" => media,
             "audio" => has("audio") && !has("mirror") && !media,
             "speaker" => screen == Some(false),
@@ -310,7 +314,17 @@ mod tests {
         );
         // A browser answers as fast, but its picture is not: no flash. luchd's web receiver plays no files.
         assert_eq!(badges("browser", &can("browser"), None), ["mirror"]);
-        assert_eq!(badges("dlna", &can("dlna"), None), ["media"]);
+        // DLNA shows the screen too, seconds late, and says so.
+        assert_eq!(
+            badges("dlna", &can("dlna"), None),
+            ["mirror", "slow", "media"]
+        );
+        assert_eq!(badges("dlna", &v(&["media", "photo"]), None), ["media"]);
+        assert_eq!(
+            row_note("dlna", &can("dlna"), None, true),
+            "Показ экрана · Задержка — секунды · Видео и фото"
+        );
+        assert!(line("dlna", &can("dlna"), false).contains("seconds late"));
         assert_eq!(
             badges("airplay", &v(&["audio", "volume"]), Some(false)),
             ["audio", "speaker"]

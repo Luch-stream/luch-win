@@ -1,6 +1,6 @@
 //! What the tray says about TVs without Luch, in English and Russian as the rest of the tray (win/tray.rs): the
 //! steps of a session starting, the code or PIN asked, Windows' own Connect for Miracast over Wi-Fi Direct, and what
-//! plays there from a file.
+//! plays there from a file, and the screen over DLNA, which is seconds late and says so.
 //! `{way}`, `{tv}` and `{n}` are filled in by `fill`.
 
 pub struct Words {
@@ -20,6 +20,9 @@ pub struct Words {
     pub stop_playing: &'static str,
     pub plays: &'static str,
     pub ended: &'static str,
+    /// The screen over DLNA (a live video, the last resort): its menu item and what is said when it shows.
+    pub show_screen_slow: &'static str,
+    pub showing_slow: &'static str,
 }
 
 pub const EN: Words = Words {
@@ -39,6 +42,9 @@ pub const EN: Words = Words {
     stop_playing: "Stop Playing",
     plays: "{tv} plays it over {way}.",
     ended: "{tv} is done playing.",
+    show_screen_slow: "Screen (DLNA): several seconds late",
+    showing_slow: "The screen goes to {tv} over DLNA as a live video: it shows several seconds late, after the TV \
+                   has filled its buffer. Slides and pictures are fine; a mouse or a video is not.",
 };
 
 pub const RU: Words = Words {
@@ -58,6 +64,9 @@ pub const RU: Words = Words {
     stop_playing: "Остановить воспроизведение",
     plays: "{tv} воспроизводит через {way}.",
     ended: "{tv} закончил воспроизведение.",
+    show_screen_slow: "Экран (DLNA): задержка несколько секунд",
+    showing_slow: "Экран идёт на {tv} по DLNA как видеотрансляция: он появится с задержкой в несколько секунд, \
+                   когда ТВ наполнит буфер. Для слайдов и картинок годится, для мыши и видео — нет.",
 };
 
 pub fn get(ru: bool) -> &'static Words {
@@ -79,8 +88,10 @@ pub fn fill(text: &str, tv: &str, way: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn all(w: &Words) -> [&'static str; 15] {
+    fn all(w: &Words) -> [&'static str; 17] {
         [
+            w.show_screen_slow,
+            w.showing_slow,
             w.connecting,
             w.allow_on_tv,
             w.showing,
@@ -117,6 +128,13 @@ mod tests {
             "The screen is on Living room TV over Google Cast."
         );
         assert_eq!(fill(EN.plays, "Den", "DLNA", 0), "Den plays it over DLNA.");
+        // The screen over DLNA is offered as what it is: seconds late.
+        assert_eq!(
+            RU.show_screen_slow,
+            "Экран (DLNA): задержка несколько секунд"
+        );
+        assert_eq!(EN.show_screen_slow, "Screen (DLNA): several seconds late");
+        assert!(fill(RU.showing_slow, "Den", "", 0).contains("несколько секунд"));
         assert_eq!(
             fill(RU.code_prompt, "Living room TV", "", 4),
             "Введите 4-значный код, который показывает Living room TV:"

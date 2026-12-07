@@ -559,7 +559,7 @@ pub const NOT_ANSWERING: &str = "the TV does not answer: it is off, or Luch is n
 /// not answer, a Windows session whose screen another user has. Those are told to the person and are not errors of
 /// the program: never sent as error reports.
 pub fn persons_answer(message: &str) -> bool {
-    const ANSWERS: [&str; 25] = [
+    const ANSWERS: [&str; 30] = [
         " refused the connection",
         " was refused too often from here",
         " is already asking about another device",
@@ -577,6 +577,12 @@ pub fn persons_answer(message: &str) -> bool {
         crate::tvs::airplay::session::REFUSED_WORDS,
         crate::tvs::airplay::session::HOME_ONLY_WORDS,
         "it is busy playing for another device",
+        // DLNA's screen: a TV whose player will not take it, or never fetched it.
+        crate::tvs::dlna::LIVE_REFUSED,
+        crate::tvs::dlna::LIVE_UNFETCHED,
+        crate::tvs::dlna::LIVE_FAILED,
+        crate::tvs::dlna::NO_SOUND_ALONE,
+        crate::tvs::dlna::NOT_ON_LAN,
         "no window ",
         NOT_ANSWERING,
         crate::monitor::NOT_SHOWN,

@@ -11,7 +11,10 @@ use super::*;
 use crate::tvs::{
     airplay::fake::{self, Fake},
     fake_cast::FakeCast,
-    txt_map,
+    fake_dlna::FakeRenderer,
+    live_ts::tests::{nal_types, packets, pes},
+    ssdp, txt_map,
+    wfd::ts::{PAT_PID, PMT_PID, TS, VIDEO_PID},
     wfd::{fake_sink::FakeSink, tests::MICROSOFT},
 };
 
@@ -399,4 +402,108 @@ async fn a_miracast_sink_asks_for_its_pin_and_shows_the_screen() {
     assert_eq!((e.width, e.height, e.fps), (640, 480, 60));
     assert!(ts.lock().unwrap().errors.is_empty());
     assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+}
+
+// ---------- DLNA: the screen as a live MPEG-TS ----------
+
+async fn dlna_tv() -> (FakeRenderer, Device) {
+    let fake = FakeRenderer::start(36_000.0).await;
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    (fake, d)
+}
+
+/// A TV with DLNA alone: it is given the link of a live MPEG-TS of the screen (SetAVTransportURI, then Play), and
+/// what it fetches from it starts with PAT, PMT and a keyframe. The picture is asked at 30 a second at the DLNA rate;
+/// the end asked here stops the TV.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_tv_plays_the_screen_as_a_live_stream() {
+    let (fake, d) = dlna_tv().await;
+    let ui = Arc::new(TestUi::default());
+    let (signals, src, run) = start(d, options(&temp_dir("dlna")), ui.clone());
+    until("the TV plays", || {
+        let a = fake.actions();
+        a.contains(&"Play".to_string())
+            && a.iter().filter(|x| *x == "GetTransportInfo").count() >= 2
+    })
+    .await;
+    {
+        let av = fake.av.lock().unwrap();
+        assert!(av.uri.ends_with("/screen.ts"), "{}", av.uri);
+        assert!(
+            av.meta.contains(&format!(
+                "http-get:*:video/mp2t:{}",
+                crate::tvs::live_ts::DLNA_LIVE
+            )),
+            "{}",
+            av.meta
+        );
+        let f = &av.fetches[0];
+        assert_eq!(f.status, 200);
+        assert_eq!(f.headers["content-type"], "video/mp2t");
+        assert!(!f.headers.contains_key("content-length"));
+        assert!(f.headers["contentfeatures.dlna.org"].contains("DLNA.ORG_OP=00"));
+        // Its first bytes: the tables, then a keyframe with its parameter sets.
+        let whole = &f.start[..f.start.len() / TS * TS];
+        assert!(whole.len() >= 20 * TS, "{} bytes", f.start.len());
+        let p = packets(whole);
+        assert_eq!(p[0].pid, PAT_PID);
+        assert_eq!(p[1].pid, PMT_PID);
+        let first = nal_types(&pes(whole, VIDEO_PID)[0]);
+        assert!(first.contains(&7) && first.contains(&5), "{first:?}");
+        // The sound goes as AAC with it.
+        assert!(p[1].payload.windows(3).any(|w| w == [0x0f, 0xf1, 0x00]));
+    }
+    let e = src.asked.lock().unwrap()[0];
+    assert_eq!(
+        (e.fps, e.kbps),
+        (crate::tvs::live_ts::FPS, crate::tvs::live_ts::KBPS)
+    );
+    assert!(ui.steps.lock().unwrap().contains(&Step::Showing {
+        way: Kind::Dlna,
+        sound_only: false
+    }));
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    assert_eq!(fake.actions().last().map(String::as_str), Some("Stop"));
+}
+
+/// Stopped with the TV's remote: the session ends and says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_screen_stopped_on_the_tv_ends() {
+    let (fake, d) = dlna_tv().await;
+    let (_signals, _src, run) = start(d, options(&temp_dir("dlna-stop")), Arc::default());
+    until("the TV plays", || {
+        fake.av.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    fake.press_stop();
+    let r = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    assert_eq!(r.unwrap(), "stopped on the TV");
+}
+
+/// A TV whose player takes no endless MPEG-TS refuses the link: the person is told so in words (not an error
+/// report), and nothing is left running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_tv_that_will_not_play_the_stream_says_so_in_words() {
+    let (fake, d) = dlna_tv().await;
+    fake.av.lock().unwrap().refuse.push("video/mp2t".into());
+    let name = d.name.clone();
+    let (_signals, _src, run) = start(d, options(&temp_dir("dlna-no")), Arc::default());
+    let r = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    let e = r.unwrap_err();
+    assert!(e.starts_with(&name), "{e}");
+    assert!(e.contains(crate::tvs::dlna::LIVE_REFUSED), "{e}");
+    assert!(crate::pair::persons_answer(&e), "{e}");
+    // The sound alone is not a DLNA thing either.
+    let (_fake, d) = dlna_tv().await;
+    let mut o = options(&temp_dir("dlna-sound"));
+    o.sound_only = true;
+    let (_s, _src, run) = start(d, o, Arc::default());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(crate::pair::persons_answer(&e), "{e}");
 }
