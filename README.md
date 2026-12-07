@@ -4,6 +4,10 @@
 
 Receiver: [luch-android](https://github.com/Luch-stream/luch-android) · Other senders: [Linux](https://github.com/Luch-stream/luch-linux) · [macOS](https://github.com/Luch-stream/luch-linux/tree/main/macos)
 
+**A *To TV* button on every web video:** the Luch extension for Chrome, Edge, Brave and other Chromium browsers (Luch must be installed here too).
+
+<a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/chrome-web-store/v/ekjbcgaelnobmdedabnbedpflgphhdfk?style=for-the-badge&logo=googlechrome&logoColor=white&label=Add%20to%20Chrome&color=4285F4" height="28" alt="Luch for Chrome: send a page's video to a TV (Chrome Web Store)"></a>
+
 ## Install
 
 1. **Download [luch-win-setup.exe](https://github.com/Luch-stream/luch-win/releases/latest/download/luch-win-setup.exe).**
@@ -116,7 +120,7 @@ Started, Luch goes into the notification area.
   crash is written to `%APPDATA%\Luch\crashes` first and sent then or at the next start. Unticked, nothing is kept
   or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Only a build given `LUCH_REPORT_DSN=<DSN>` (at build time,
   or in the environment) sends anything; the release builds take it from CI.
-- **The Luch browser extension** (luch-linux `browser-extension`, in its releases) casts a page's video to a TV
+- **The Luch browser extension** ([Chrome Web Store](https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk); source in luch-linux `browser-extension`) casts a page's video to a TV
   through luch-win, which lets the browsers reach it each time the tray starts (the installer registers it for everyone;
   `luch-win browser install` by hand): the TV plays the link itself, the page's controls follow it. A link the TV
   cannot reach (a private address, a VPN, the page's login) is passed on through this PC, playlists (HLS, DASH) and
