@@ -603,7 +603,9 @@ impl Encoder for MfEncoder {
 
     fn new_input(&mut self, size: (u32, u32)) -> Result<(), String> {
         // Drawn over the whole frame, as at the start; the old capture's input views (and textures) let go.
-        self.conv = Nv12Input::new(&self.dev, &self.ctx, size, self.size, self.fps)
+        self.conv = self
+            .conv
+            .resized(&self.dev, &self.ctx, size, self.size, self.fps)
             .map_err(|e| format!("converter for {}x{}: {e}", size.0, size.1))?;
         Ok(())
     }

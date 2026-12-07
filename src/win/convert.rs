@@ -412,6 +412,22 @@ impl Nv12Input {
     pub fn on_cpu(&self) -> bool {
         matches!(self, Nv12Input::Cpu(_))
     }
+
+    /// The same kind of converter for a new capture size: once on the processor, the show stays there (the video
+    /// processor refused, or LUCH_CONVERT=cpu, is not asked again).
+    pub fn resized(
+        &self,
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        input: (u32, u32),
+        output: (u32, u32),
+        fps: u32,
+    ) -> Result<Self, String> {
+        match self {
+            Nv12Input::Cpu(_) => Ok(Nv12Input::Cpu(Cpu::new(dev, ctx, input, output))),
+            Nv12Input::Gpu(_) => Nv12Input::new(dev, ctx, input, output, fps),
+        }
+    }
 }
 
 #[cfg(test)]
