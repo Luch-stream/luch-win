@@ -588,7 +588,14 @@ fn loader(
 /// receiver's), each a list of its ways, best first.
 /// The TVs without Luch, then the other ways of those with Luch (the tray has them in their submenus).
 fn rows_of(devices: &[Device], luch: &[IpAddr]) -> Vec<Vec<Device>> {
-    let (with_luch, mut rows) = super::rows(luch, devices);
+    // One row per TV: two Luch receivers at one address (the app and a test build of it) are the same TV.
+    let mut at: Vec<IpAddr> = Vec::new();
+    for a in luch {
+        if !at.contains(a) {
+            at.push(*a);
+        }
+    }
+    let (with_luch, mut rows) = super::rows(&at, devices);
     rows.extend(with_luch.into_iter().filter(|r| !r.is_empty()));
     rows
 }
@@ -996,6 +1003,24 @@ mod tests {
             lines
                 .iter()
                 .any(|l| l.starts_with("Den\t192.0.2.5\tcast:2\tluch, cast, dlna")),
+            "{lines:?}"
+        );
+    }
+
+    /// Two Luch receivers at one address (a TV with the release and a test build of the app, each announcing itself)
+    /// are one TV: its other ways are listed once, not once per receiver.
+    #[test]
+    fn two_luch_receivers_at_one_address_are_one_tv() {
+        use crate::tvs::Kind;
+        let all = [
+            device(Kind::Dlna, "dlna:1", "Den", "192.0.2.5"),
+            device(Kind::Cast, "cast:2", "Den", "192.0.2.5"),
+        ];
+        let luch = ["192.0.2.5".parse().unwrap(), "192.0.2.5".parse().unwrap()];
+        let lines = listing(&all, &luch);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Den\t192.0.2.5\tcast:2\tluch, cast, dlna"),
             "{lines:?}"
         );
     }

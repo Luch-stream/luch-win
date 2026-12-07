@@ -100,7 +100,7 @@ pub fn group_command(g: &crate::cli::Group) -> Result<(), String> {
         Vec::new()
     } else {
         let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
-        let found = crate::tvs::find(&lans, std::time::Duration::from_millis(2500));
+        let found = crate::tvs::find(&lans, crate::tvs::LOOK);
         g.airplay
             .iter()
             .map(|who| {

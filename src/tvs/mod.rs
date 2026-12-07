@@ -697,6 +697,11 @@ impl Teller {
     }
 }
 
+/// How long one look for the TVs without Luch listens. Chromecasts and Luch answer at once, but a projector's AirPlay
+/// responder is slow: an XGIMI MoGo 4's (nbcast) answered Luch's question after 1.0 s, then after 3.2 s (2026-12-07),
+/// so a 2.5 s look listed it without its AirPlay every other time.
+pub const LOOK: Duration = Duration::from_secs(4);
+
 /// Every TV without Luch on the LANs of `lans` within `wait`: mDNS (Google Cast, AirPlay, Miracast) and SSDP (DLNA
 /// renderers) asked at once.
 pub fn find(lans: &[std::net::Ipv4Addr], wait: Duration) -> Vec<Device> {

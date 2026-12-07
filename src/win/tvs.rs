@@ -173,7 +173,7 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
     use crate::tvs::{best_for, Entry, Group};
     init();
     let lans: Vec<std::net::Ipv4Addr> = sys::lan_addresses().into_iter().map(|l| l.0).collect();
-    let all = crate::tvs::find(&lans, std::time::Duration::from_millis(3000));
+    let all = crate::tvs::find(&lans, crate::tvs::LOOK);
     let who = c.who.to_lowercase();
     let row: Vec<crate::tvs::Device> = all
         .iter()
@@ -263,7 +263,7 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
 /// The TVs without Luch on the LANs, and the addresses of the Luch receivers (whose other ways are theirs), asked at
 /// once.
 fn found() -> (Vec<crate::tvs::Device>, Vec<std::net::IpAddr>) {
-    found_in(std::time::Duration::from_millis(2500))
+    found_in(crate::tvs::LOOK)
 }
 
 /// What answers within `wait`: a projector's AirPlay responder can take a few seconds.

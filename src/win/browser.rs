@@ -159,7 +159,7 @@ pub fn host() -> Result<(), String> {
                     .into_iter()
                     .map(|l| l.0)
                     .collect();
-                crate::tvs::find(&lans, std::time::Duration::from_millis(2000))
+                crate::tvs::find(&lans, crate::tvs::LOOK)
             }),
     );
     h.run(&mut std::io::stdin().lock());

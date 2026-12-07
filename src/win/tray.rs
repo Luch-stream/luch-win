@@ -1091,8 +1091,7 @@ fn search_loop() {
                 .into_iter()
                 .map(|l| l.0)
                 .collect();
-            let others =
-                std::thread::spawn(move || crate::tvs::find(&lans, Duration::from_millis(2500)));
+            let others = std::thread::spawn(move || crate::tvs::find(&lans, crate::tvs::LOOK));
             let list = super::sys::find_receivers(false);
             let others = others.join().unwrap_or_default();
             super::wake::remember(&list.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
