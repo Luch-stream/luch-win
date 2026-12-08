@@ -463,7 +463,8 @@ impl MfEncoder {
                 Ok(t)
             };
             // The output type goes first: encoders list their input types only once they know it.
-            let output = |color: bool| -> windows::core::Result<()> {
+            // The type that took is kept (`out_type`): a stream change none of the offered types fits sets it again.
+            let output = |color: bool| -> windows::core::Result<IMFMediaType> {
                 let out = video(&subtype, color)?;
                 out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)?;
                 if s.baseline && s.codec == Codec::Avc {
@@ -474,9 +475,10 @@ impl MfEncoder {
                         let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_BASELINE);
                     }
                 }
-                mft.SetOutputType(0, &out, 0)
+                mft.SetOutputType(0, &out, 0)?;
+                Ok(out)
             };
-            output(true)
+            let out = output(true)
                 .or_else(|_| output(false))
                 .map_err(at("SetOutputType"))?;
             let input = |color: bool| -> windows::core::Result<()> {
