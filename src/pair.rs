@@ -559,7 +559,7 @@ pub const NOT_ANSWERING: &str = "the TV does not answer: it is off, or Luch is n
 /// not answer, a Windows session whose screen another user has. Those are told to the person and are not errors of
 /// the program: never sent as error reports.
 pub fn persons_answer(message: &str) -> bool {
-    const ANSWERS: [&str; 30] = [
+    const ANSWERS: [&str; 32] = [
         " refused the connection",
         " was refused too often from here",
         " is already asking about another device",
@@ -571,6 +571,8 @@ pub fn persons_answer(message: &str) -> bool {
         NOBODY_ALLOWED,
         REFUSED_ON_TV,
         TV_BUSY,
+        crate::cast::NOBODY_OPENED,
+        crate::cast::STOPPED_HERE,
         crate::tvs::airplay::FAIRPLAY_WORDS,
         crate::tvs::airplay::NO_MIRRORING_WORDS,
         crate::tvs::airplay::AIRPLAY1_WORDS,

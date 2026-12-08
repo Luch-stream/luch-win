@@ -23,6 +23,10 @@ pub struct Words {
     /// The screen over DLNA (a live video, the last resort): its menu item and what is said when it shows.
     pub show_screen_slow: &'static str,
     pub showing_slow: &'static str,
+    /// A Luch TV that could not bring its screen up for a show (`screen_not_shown`, PROTOCOL.md 4): the show waits
+    /// there a minute for its person to open Luch; and the end, when nobody did.
+    pub not_shown: &'static str,
+    pub nobody_opened: &'static str,
 }
 
 pub const EN: Words = Words {
@@ -45,6 +49,9 @@ pub const EN: Words = Words {
     show_screen_slow: "Screen (DLNA): several seconds late",
     showing_slow: "The screen goes to {tv} over DLNA as a live video: it shows several seconds late, after the TV \
                    has filled its buffer. Slides and pictures are fine; a mouse or a video is not.",
+    not_shown: "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have \
+                it open by itself: Luch's settings on the TV, \"Open shows by itself\".",
+    nobody_opened: "Nobody opened the show on the TV",
 };
 
 pub const RU: Words = Words {
@@ -67,6 +74,9 @@ pub const RU: Words = Words {
     show_screen_slow: "Экран (DLNA): задержка несколько секунд",
     showing_slow: "Экран идёт на {tv} по DLNA как видеотрансляция: он появится с задержкой в несколько секунд, \
                    когда ТВ наполнит буфер. Для слайдов и картинок годится, для мыши и видео — нет.",
+    not_shown: "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без \
+                этого: на ТВ Луч → Настройки → «Открывать показ самому».",
+    nobody_opened: "Никто не открыл показ на ТВ",
 };
 
 pub fn get(ru: bool) -> &'static Words {

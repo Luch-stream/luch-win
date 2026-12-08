@@ -218,6 +218,7 @@ fn show(c: cli::Cast) -> Result<(), String> {
         if shell {
             notice = match s {
                 Step::WaitingForAllow => Some(luch_win::win::code::allow_notice("", false)),
+                Step::NotShown(_) => Some(luch_win::win::code::not_shown_notice()),
                 Step::Showing(_) => None,
             };
         }
@@ -226,6 +227,7 @@ fn show(c: cli::Cast) -> Result<(), String> {
                 "{}",
                 match s {
                     Step::WaitingForAllow => "allow this PC on the TV".to_string(),
+                    Step::NotShown(_) => luch_win::tvs::words::get(false).not_shown.to_string(),
                     Step::Showing(kind) => format!("on the TV ({kind}); Ctrl-C ends it"),
                 }
             );
@@ -233,7 +235,12 @@ fn show(c: cli::Cast) -> Result<(), String> {
     });
     #[cfg(windows)]
     if let (Err(e), true) = (&r, shell) {
-        luch_win::win::shell::message(e);
+        let said = cast::said(e, luch_win::win::code::ru());
+        if e == cast::NOBODY_OPENED {
+            luch_win::win::shell::info(&said);
+        } else {
+            luch_win::win::shell::message(&said);
+        }
     }
     r
 }

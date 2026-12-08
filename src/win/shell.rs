@@ -16,7 +16,9 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHChangeNotify, ShellLink, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+};
 
 use crate::shell::{self, Key, Receiver};
 
@@ -220,6 +222,19 @@ pub fn uninstall() -> Result<(), String> {
 pub fn hide_console() {
     // SAFETY: detaches this process from its console; nothing is written to it afterwards.
     let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
+}
+
+/// `message` for news that is no error (nobody opened the show on the TV).
+pub fn info(text: &str) {
+    // SAFETY: a modal box with no owner window.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from("Luch"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
 }
 
 pub fn message(text: &str) {

@@ -594,6 +594,19 @@ fn failed(component: &str, title: &str, who: &str, e: &str) {
     note(title, &text, true);
 }
 
+/// A show that did not go on: nobody opened it on the TV (said plainly, not under "failed"), stopped here (nothing
+/// to say), or a failure.
+fn show_failed(component: &str, tv: &str, e: &str) {
+    if e == crate::cast::STOPPED_HERE {
+        return;
+    }
+    if e == crate::cast::NOBODY_OPENED {
+        note(tv, crate::tvs::words::get(ru()).nobody_opened, false);
+        return;
+    }
+    failed(component, words().failed, tv, e);
+}
+
 /// Says something in a notification, from any thread.
 fn note(title: &str, text: &str, warn: bool) {
     // A notification shown since is not the update's (an empty one only redraws the icon).
@@ -1078,6 +1091,9 @@ impl crate::control::PairUi for TrayUi {
     fn paired(&mut self, tv: &str) {
         note(tv, words().paired, false);
     }
+    fn not_shown(&mut self, tv: &str) {
+        note(tv, crate::tvs::words::get(ru()).not_shown, true);
+    }
 }
 
 fn search_loop() {
@@ -1214,8 +1230,14 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             super::run_with(&o, signals.clone(), &mut TrayUi)
         };
         shared().lock().unwrap().session = None;
+        // The TV ended it because nobody opened it there (screen_not_shown): said so, not "ended".
+        let reason = signals.stop_reason.lock().unwrap().clone();
         match r {
-            Ok(()) => note(&name, w.ended, false),
+            Ok(()) => note(
+                &name,
+                crate::cast::ended_words(reason.as_deref(), ru()).unwrap_or(w.ended),
+                false,
+            ),
             Err(e) => failed("session", w.failed, &name, &e.to_string()),
         }
     });
@@ -2561,7 +2583,7 @@ fn present_files(tv: Tv) {
         let _casting = Casting::start();
         let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
         if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
-            failed("present", words().failed, &tv.name, &e.to_string());
+            show_failed("present", &tv.name, &e.to_string());
         }
     });
 }
@@ -2591,14 +2613,16 @@ fn show_files(tv: Tv) {
             &id,
             &super::host_name(),
             &mut TrayUi,
-            &mut |step| {
-                if let crate::cast::Step::WaitingForAllow = step {
-                    note(&tv.name, words().allow, false);
+            &mut |step| match step {
+                crate::cast::Step::WaitingForAllow => note(&tv.name, words().allow, false),
+                crate::cast::Step::NotShown(_) => {
+                    note(&tv.name, crate::tvs::words::get(ru()).not_shown, true)
                 }
+                crate::cast::Step::Showing(_) => {}
             },
         );
         if let Err(e) = r {
-            failed("cast", words().failed, &tv.name, &e.to_string());
+            show_failed("cast", &tv.name, &e);
         }
     });
 }

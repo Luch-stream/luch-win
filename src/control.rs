@@ -249,6 +249,13 @@ pub trait PairUi {
     /// waiting for it (it refused, timed out, or closed the connection): a window asking for it then closes.
     fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String>;
     fn paired(&mut self, _tv: &str) {}
+    /// The TV could not bring its screen up for a show and waits a minute for its person to open Luch there
+    /// (`screen_not_shown`, PROTOCOL.md 4): the person here is told so (`tvs::words` `not_shown`).
+    fn not_shown(&mut self, _tv: &str) {}
+    /// The TV opened the show late (its person opened Luch there): what `not_shown` said is over.
+    fn shown_late(&mut self, _tv: &str) {}
+    /// Nobody opened the show on the TV within its minute: the end, told in words, not as a failure.
+    fn nobody_opened(&mut self, _tv: &str) {}
 }
 
 /// Nobody to ask: for `Unpaired::Leave`, which never pairs.
@@ -771,7 +778,12 @@ impl Channel {
             while let Ok(Some(v)) = rd.next(None) {
                 match v["t"].as_str() {
                     Some("keyframe") => signals.want_idr.store(true, Ordering::Relaxed),
-                    Some("stop") | Some("bye") => break,
+                    Some("stop") | Some("bye") => {
+                        if let Some(r) = v["reason"].as_str() {
+                            *signals.stop_reason.lock().unwrap() = Some(r.to_string());
+                        }
+                        break;
+                    }
                     Some("ping") => {
                         let _ = pong.write_line(&json!({"t": "pong", "n": v["n"]}));
                     }
@@ -999,6 +1011,8 @@ mod tests {
         }
         assert!(signals.want_idr.load(Ordering::Relaxed));
         assert!(signals.stop.load(Ordering::Relaxed));
+        // The TV's reason stays for the end to be told in (screen_not_shown: nobody opened the show).
+        assert_eq!(signals.stop_reason.lock().unwrap().as_deref(), Some("back"));
         let kinds: Vec<_> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["hello", "start", "pong", "pong"]);
         assert_eq!(got[0]["name"], "Linux Laptop");

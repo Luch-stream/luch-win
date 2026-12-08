@@ -439,11 +439,74 @@ fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
     Ok(())
 }
 
-/// What a cast is doing, for the person: the TV asks them first, or it shows the files now.
+/// What a cast is doing, for the person: the TV asks them first, could not bring its screen up and waits for its
+/// person to open Luch there (`tvs::words` `not_shown`; a late `Showing` follows when they do), or shows the files now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     WaitingForAllow,
+    NotShown(String),
     Showing(String),
+}
+
+/// How long a sender waits for the TV's answer to a show. A TV that cannot bring its screen up says so only at about
+/// 6.5 s (`screen_not_shown`, PROTOCOL.md 4, "When the screen does not come up"); its other answers come at once.
+pub const FIRST_ANSWER: Duration = Duration::from_secs(10);
+
+/// After `screen_not_shown` the TV keeps the show for a minute for its person to open Luch: the late ready, or the
+/// stop that says nobody did, comes within it (some slack for the clocks).
+pub const SCREEN_WAIT: Duration = Duration::from_secs(70);
+
+/// The show waited on the TV and nobody opened Luch there (`stop` reason `screen_not_shown`).
+pub const NOBODY_OPENED: &str = "nobody opened the show on the TV";
+
+/// A cast's failure as the person reads it: the ones that are the TV's person's doing in the tray's language.
+pub fn said(e: &str, ru: bool) -> String {
+    if e.contains(NOBODY_OPENED) {
+        return crate::tvs::words::get(ru).nobody_opened.to_string();
+    }
+    e.to_string()
+}
+
+/// The person here stopped or cancelled a show while the TV waited for its own person: no news to tell.
+pub const STOPPED_HERE: &str = "stopped on this PC";
+
+/// The words for a session the TV ended with `reason`, when they are not the plain "ended": a mirror nobody opened on
+/// the TV (`screen_not_shown`).
+pub fn ended_words(reason: Option<&str>, ru: bool) -> Option<&'static str> {
+    (reason == Some("screen_not_shown")).then(|| crate::tvs::words::get(ru).nobody_opened)
+}
+
+/// The TV's refusal of a show (an `error` for it) in words: the same whether it comes as the first answer or late.
+fn refusal(answer: &Value) -> String {
+    match answer["code"].as_str() {
+        Some("busy") => crate::pair::TV_BUSY.into(),
+        _ => answer["detail"]
+            .as_str()
+            .or(answer["code"].as_str())
+            .unwrap_or("refused")
+            .to_string(),
+    }
+}
+
+/// `shown`, ended early when `stop` is set (Err(STOPPED_HERE)) while the TV waits for its person to open Luch.
+pub fn shown_until(
+    ch: &mut Channel,
+    msg: &Value,
+    step: &mut dyn FnMut(Step),
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let ready = format!("{}_ready", msg["t"].as_str().unwrap_or(""));
+    match taken(ch, msg, &ready, step)? {
+        Taken::Ready => Ok(()),
+        Taken::NotShown => late(ch, msg, &ready, step, stop),
+    }
+}
+
+/// How a show was taken: at once, or held on the TV until its person opens Luch there (`screen_not_shown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taken {
+    Ready,
+    NotShown,
 }
 
 fn timed_out(e: &io::Error) -> bool {
@@ -460,20 +523,35 @@ pub fn shown(ch: &mut Channel, msg: &Value, step: &mut dyn FnMut(Step)) -> Resul
     shown_as(ch, msg, &format!("{kind}_ready"), step)
 }
 
-/// `shown`, for a message whose taking is said by `ready` (`open_app` is answered by `app_opened`).
+/// `shown`, for a message whose taking is said by `ready` (`open_app` is answered by `app_opened`). A TV that could
+/// not bring its screen up holds the show: the wait goes on for its late ready (`late`).
 pub fn shown_as(
     ch: &mut Channel,
     msg: &Value,
     ready: &str,
     step: &mut dyn FnMut(Step),
 ) -> Result<(), String> {
+    match taken(ch, msg, ready, step)? {
+        Taken::Ready => Ok(()),
+        Taken::NotShown => late(ch, msg, ready, step, &AtomicBool::new(false)),
+    }
+}
+
+/// `shown_as` up to the TV's first say: its ready, or `screen_not_shown` (said as `Step::NotShown`), when the show
+/// waits there for its person and the caller decides how to wait on (`late`).
+pub fn taken(
+    ch: &mut Channel,
+    msg: &Value,
+    ready: &str,
+    step: &mut dyn FnMut(Step),
+) -> Result<Taken, String> {
     let kind = msg["t"].as_str().unwrap_or("").to_string();
     let until = Instant::now() + Duration::from_secs(60);
     let mut told = false;
     while Instant::now() < until {
         ch.send(msg).map_err(|e| e.to_string())?;
         let answer = loop {
-            match ch.recv(Duration::from_secs(5)) {
+            match ch.recv(FIRST_ANSWER) {
                 Ok(Some(v)) if v["t"] == ready || v["t"] == "error" => break v,
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(crate::pair::REFUSED_ON_TV.into()),
@@ -483,18 +561,15 @@ pub fn shown_as(
         };
         if answer["t"] == ready {
             step(Step::Showing(kind));
-            return Ok(());
+            return Ok(Taken::Ready);
         }
-        let detail = answer["detail"]
-            .as_str()
-            .or(answer["code"].as_str())
-            .unwrap_or("refused")
-            .to_string();
-        if answer["code"] != "not_allowed" || detail.contains("refused") {
-            return Err(match answer["code"].as_str() {
-                Some("busy") => crate::pair::TV_BUSY.into(),
-                _ => detail,
-            });
+        if answer["code"] == "screen_not_shown" {
+            step(Step::NotShown(kind));
+            return Ok(Taken::NotShown);
+        }
+        let said = refusal(&answer);
+        if answer["code"] != "not_allowed" || said.contains("refused") {
+            return Err(said);
         }
         if !told {
             told = true;
@@ -503,6 +578,55 @@ pub fn shown_as(
         std::thread::sleep(Duration::from_millis(1500));
     }
     Err(crate::pair::NOBODY_ALLOWED.into())
+}
+
+/// After `screen_not_shown`: the show is not over, the TV holds it for a minute (the files stay served, the message is
+/// not sent again). Its ready comes late once the person opens Luch there (`Step::Showing`), or a stop says nobody did;
+/// a late refusal (no app, a file it could not show) ends it in the words the first answer would have had. `stop`, set
+/// here (the person stopped or cancelled it), ends the wait with Err(STOPPED_HERE).
+pub fn late(
+    ch: &mut Channel,
+    msg: &Value,
+    ready: &str,
+    step: &mut dyn FnMut(Step),
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let kind = msg["t"].as_str().unwrap_or("").to_string();
+    let until = Instant::now() + SCREEN_WAIT;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(STOPPED_HERE.into());
+        }
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            return Err(NOBODY_OPENED.into());
+        };
+        match ch.recv(left.min(Duration::from_millis(250))) {
+            Ok(Some(v)) if v["t"] == ready => {
+                step(Step::Showing(kind));
+                return Ok(());
+            }
+            Ok(Some(v)) if v["t"] == "stop" && v["reason"] == "screen_not_shown" => {
+                return Err(NOBODY_OPENED.into())
+            }
+            Ok(Some(v)) if v["t"] == "stop" || v["t"] == "bye" => {
+                return Err(format!(
+                    "the TV stopped it ({})",
+                    v["reason"].as_str().unwrap_or("bye")
+                ))
+            }
+            Ok(Some(v))
+                if v["t"] == "error"
+                    && v["code"] != "screen_not_shown"
+                    && (v["for"] == kind.as_str() || v["for"].is_null()) =>
+            {
+                return Err(refusal(&v))
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(crate::pair::REFUSED_ON_TV.into()),
+            Err(e) if timed_out(&e) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// Shows `files` on the receiver at `to` and serves them until it is done with them: Back on the remote, the end
@@ -896,6 +1020,195 @@ mod tests {
         assert_eq!(got[0]["want"], json!(["media", "photo"]));
         assert_eq!(got[0]["name"], "Windows PC");
         assert_eq!(body, b"jpeg bytes");
+    }
+
+    /// A TV whose screen does not come up (PROTOCOL.md 4, "When the screen does not come up"): it says so after
+    /// `after`, fetches the photo meanwhile, then `late` is what comes once the person did or did not open Luch.
+    fn not_shown_receiver(after: Duration, late: Value) -> (SocketAddrV4, Heard) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut got = Vec::new();
+            let mut say = |v: Value| wr.write_all(control::line(&v).as_bytes()).unwrap();
+            let mut line = String::new();
+            let mut body = Vec::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                got.push(v.clone());
+                match v["t"].as_str() {
+                    Some("hello") => {
+                        say(json!({"t": "welcome", "v": 0, "modes": ["photo", "media"]}))
+                    }
+                    Some("photo") => {
+                        std::thread::sleep(after);
+                        say(json!({"t": "error", "code": "screen_not_shown", "for": "photo"}));
+                        // The show is not over: the files are still served while the TV waits.
+                        body = get(v["items"][0]["url"].as_str().unwrap(), "").1;
+                        say(json!({"t": "ping", "n": 3}));
+                        if late.is_null() {
+                            continue;
+                        }
+                        say(late.clone());
+                        if late["t"] != "stop" && late["t"] != "error" {
+                            say(json!({"t": "stop", "by": "receiver", "reason": "back"}));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (got, body)
+        });
+        (addr, h)
+    }
+
+    #[test]
+    fn the_first_answer_is_waited_for_past_six_and_a_half_seconds() {
+        // The TV says screen_not_shown at about 6.5 s: a sender waiting 5 s gave up before it.
+        assert!(FIRST_ANSWER >= Duration::from_secs(10));
+        let f = temp("IMG_late.jpg", b"late jpeg");
+        let (addr, rx) =
+            not_shown_receiver(Duration::from_millis(5600), json!({"t": "photo_ready"}));
+        let mut steps = Vec::new();
+        run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "PC",
+            &mut Nobody,
+            &mut |s| steps.push(s),
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::NotShown("photo".into()),
+                Step::Showing("photo".into())
+            ]
+        );
+        let (got, body) = rx.join().unwrap();
+        assert_eq!(body, b"late jpeg");
+        let kinds: Vec<_> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
+        // Sent once: the TV holds the show, it is not asked again.
+        assert_eq!(kinds, ["hello", "photo", "pong"]);
+    }
+
+    #[test]
+    fn nobody_opening_the_show_ends_it_in_words() {
+        let f = temp("IMG_nobody.jpg", b"x");
+        let (addr, _rx) = not_shown_receiver(
+            Duration::ZERO,
+            json!({"t": "stop", "by": "receiver", "reason": "screen_not_shown"}),
+        );
+        let mut steps = Vec::new();
+        let e = run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "PC",
+            &mut Nobody,
+            &mut |s| steps.push(s),
+        )
+        .unwrap_err();
+        assert_eq!(e, NOBODY_OPENED);
+        assert!(crate::pair::persons_answer(&e));
+        assert_eq!(steps, [Step::NotShown("photo".into())]);
+    }
+
+    #[test]
+    fn the_words_for_a_screen_not_shown() {
+        let en = crate::tvs::words::get(false);
+        let ru = crate::tvs::words::get(true);
+        assert_eq!(
+            en.not_shown,
+            "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
+             To have it open by itself: Luch's settings on the TV, \"Open shows by itself\"."
+        );
+        // One text on every platform, a colon where a dash was.
+        assert_eq!(
+            ru.not_shown,
+            "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось \
+             без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
+        );
+        assert_eq!(en.nobody_opened, "Nobody opened the show on the TV");
+        assert_eq!(ru.nobody_opened, "Никто не открыл показ на ТВ");
+        assert_eq!(said(NOBODY_OPENED, true), "Никто не открыл показ на ТВ");
+        assert_eq!(said("other", true), "other");
+        // A mirror the TV ended because nobody opened it: the same words, not "ended".
+        assert_eq!(
+            ended_words(Some("screen_not_shown"), true),
+            Some("Никто не открыл показ на ТВ")
+        );
+        assert_eq!(
+            ended_words(Some("screen_not_shown"), false),
+            Some("Nobody opened the show on the TV")
+        );
+        assert_eq!(ended_words(Some("back"), false), None);
+        assert_eq!(ended_words(None, false), None);
+    }
+
+    #[test]
+    fn a_late_error_ends_the_show_in_its_own_words() {
+        let f = temp("IMG_err.jpg", b"x");
+        let (addr, _rx) = not_shown_receiver(
+            Duration::ZERO,
+            json!({"t": "error", "code": "busy", "for": "photo"}),
+        );
+        let began = Instant::now();
+        let e = run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "PC",
+            &mut Nobody,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        // As the first answer would have said it, and at once, not as "nobody opened" a minute later.
+        assert_eq!(e, crate::pair::TV_BUSY);
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_stop_here_ends_the_wait_without_words() {
+        let f = temp("IMG_stop.jpg", b"x");
+        let (addr, _rx) = not_shown_receiver(Duration::ZERO, Value::Null);
+        let mut ch = Channel::connect(
+            &known(addr),
+            None,
+            "id-1",
+            "PC",
+            &["photo"],
+            crate::control::Unpaired::Pair,
+            &mut Nobody,
+        )
+        .unwrap();
+        let me = ch.local_ip().unwrap();
+        let server = FileServer::start(me, *addr.ip()).unwrap();
+        let msg = message(&[f], |p, m| server.share(p, m)).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            s.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let began = Instant::now();
+        let mut steps = Vec::new();
+        let e = shown_until(&mut ch, &msg, &mut |s| steps.push(s), &stop).unwrap_err();
+        assert_eq!(e, STOPPED_HERE);
+        assert!(crate::pair::persons_answer(&e));
+        assert_eq!(said(&e, true), STOPPED_HERE);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert_eq!(steps, [Step::NotShown("photo".into())]);
     }
 
     #[test]

@@ -71,6 +71,8 @@ pub struct Signals {
     /// Why the picture or the sound broke off mid-session (a capture or encoder error): set with `stop`, so that the
     /// session ends with the reason (tvs/show.rs), as luchd's MirrorFailed says it.
     pub failed: std::sync::Mutex<Option<String>>,
+    /// The reason of the TV's `stop` that ended the session, for the end to be told in (cast::ended_words).
+    pub stop_reason: std::sync::Mutex<Option<String>>,
 }
 
 impl Signals {
