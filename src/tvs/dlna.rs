@@ -583,6 +583,30 @@ async fn command(av: &Soap, c: &Value, seen: &Seen) -> Result<Value, String> {
     .map(|_| json!({}))
 }
 
+/// The renderer's volume and mute through RenderingControl (PROTOCOL.md 4e, the levels next to its name); nothing
+/// when it has no RenderingControl. A TV that cannot tell its mute still tells its volume.
+pub async fn levels(d: &Device) -> Result<crate::levels::Levels, String> {
+    let Control::Dlna {
+        rendering: Some((url, ty)),
+        ..
+    } = &d.control
+    else {
+        return Err("the TV keeps its volume to itself".into());
+    };
+    let rc = Soap::new(url, ty, super::local_of(d));
+    let master = [("InstanceID", "0"), ("Channel", "Master")];
+    let level = rc.call("GetVolume", &master).await?;
+    let mute = rc.call("GetMute", &master).await.ok();
+    let mut l = crate::levels::Levels::default();
+    l.apply_dlna(
+        xml::text(&level, "CurrentVolume").as_deref(),
+        mute.as_deref()
+            .and_then(|m| xml::text(m, "CurrentMute"))
+            .as_deref(),
+    );
+    Ok(l)
+}
+
 /// A Luch `volume` message ({"level"}, {"step"}, {"muted"}) done over RenderingControl; the volume after it.
 async fn volume(rc: &Soap, v: &Value) -> Result<Value, String> {
     let master = [("InstanceID", "0"), ("Channel", "Master")];

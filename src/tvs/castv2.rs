@@ -590,6 +590,30 @@ pub(super) async fn launch(d: &Device, app: &str, launch: Value) -> Result<Launc
     })
 }
 
+/// The TV's volume from a `GET_STATUS` on a short connection of its own (PROTOCOL.md 4e, the levels next to its
+/// name): nothing is launched, nothing shows on the TV.
+pub async fn levels(d: &Device, within: Duration) -> Result<crate::levels::Levels, String> {
+    timeout(within, async {
+        let mut ch = Channel::open(d).await.map_err(|e| e.to_string())?;
+        ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = ch
+            .request(PLATFORM, NS_RECEIVER, json!({"type": "GET_STATUS"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let v = ch.answer(id, within).await?;
+        let _ = ch
+            .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+            .await;
+        let mut l = crate::levels::Levels::default();
+        l.apply_cast(&v["status"]);
+        Ok(l)
+    })
+    .await
+    .map_err(|_| "the Chromecast did not answer".to_string())?
+}
+
 /// Wakes the TV: the Default Media Receiver launched and stopped again, so nothing of it stays on the screen. An
 /// Android TV's screensaver goes with the launch (and ends AirPlay pictures at once while it shows: screen.rs
 /// `run_waking`).

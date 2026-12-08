@@ -729,6 +729,44 @@ pub fn find(lans: &[std::net::Ipv4Addr], wait: Duration) -> Vec<Device> {
     all
 }
 
+/// `levels` of each of `ds` at once, from a thread with no runtime of its own (the tray's, the browser host's).
+pub fn levels_now(ds: &[Device], within: Duration) -> Vec<Option<crate::levels::Levels>> {
+    if ds.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return vec![None; ds.len()];
+    };
+    rt.block_on(async {
+        let asks: Vec<_> = ds
+            .iter()
+            .cloned()
+            .map(|d| tokio::spawn(async move { levels(&d, within).await }))
+            .collect();
+        let mut out = Vec::new();
+        for a in asks {
+            out.push(a.await.ok().flatten());
+        }
+        out
+    })
+}
+
+/// A TV's volume by its own protocol, for the levels next to its name (PROTOCOL.md 4e): Cast's receiver status,
+/// DLNA's RenderingControl, within `within`. None for a way that tells nothing (AirPlay, Miracast) or no answer.
+pub async fn levels(d: &Device, within: Duration) -> Option<crate::levels::Levels> {
+    let ask = async {
+        match &d.control {
+            Control::Cast => castv2::levels(d, within).await.ok(),
+            Control::Dlna { .. } => dlna::levels(d).await.ok(),
+            _ => None,
+        }
+    };
+    tokio::time::timeout(within, ask).await.ok().flatten()
+}
+
 /// Starts playing `m` on `d`; returns once the TV has taken it, with the session and its states.
 pub async fn play(
     d: &Device,

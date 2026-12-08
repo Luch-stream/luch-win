@@ -1,0 +1,482 @@
+{
+ "about": "The TV's levels next to its name (PROTOCOL.md 4e): what every sender shows for a welcome, the pushes after it, a Cast receiver status or a DLNA renderer's answers. Each row: the inputs in order, and the text. A row's inputs are applied one after another to an empty state: welcome (the whole welcome), msg (a pushed line: volume, device or stats), cast (a RECEIVER_STATUS's status object), dlna (GetVolume's CurrentVolume and GetMute's CurrentMute, as the strings the SOAP answer carries).",
+ "rows": [
+  {
+   "name": "volume only",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "charging": true
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "muted keeps its level",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": true
+      }
+     }
+    }
+   ],
+   "text": "🔇 35%"
+  },
+  {
+   "name": "volume and battery",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 80%"
+  },
+  {
+   "name": "charging",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": true
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔌 80%"
+  },
+  {
+   "name": "low at 20",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 20,
+        "charging": false
+       }
+      }
+     }
+    }
+   ],
+   "text": "🪫 20%"
+  },
+  {
+   "name": "not low at 21",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 21
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔋 21%"
+  },
+  {
+   "name": "no volume, no battery",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "charging": true,
+        "thermal": "none"
+       }
+      }
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "older receiver's null volume",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": null
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "halves round up",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 34.5,
+       "muted": false
+      }
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "below a half rounds down",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 34.49,
+       "muted": false
+      }
+     }
+    }
+   ],
+   "text": "🔊 34%"
+  },
+  {
+   "name": "held to 0..100",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 140,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": -5
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 100% · 🪫 0%"
+  },
+  {
+   "name": "wrong types read as absent",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": "35",
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": "80",
+        "charging": "yes"
+       }
+      }
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "a missing muted is not muted",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 7
+      }
+     }
+    }
+   ],
+   "text": "🔊 7%"
+  },
+  {
+   "name": "volume pushed after the welcome",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "volume",
+      "level": 50,
+      "muted": true
+     }
+    }
+   ],
+   "text": "🔇 50%"
+  },
+  {
+   "name": "device pushed after the welcome",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "device",
+      "battery": 79,
+      "charging": true
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔌 79%"
+  },
+  {
+   "name": "stats carry the battery too",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "stats",
+      "fps": 60,
+      "battery": 77
+     }
+    }
+   ],
+   "text": "🔋 77%"
+  },
+  {
+   "name": "stats without the battery keep it",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "stats",
+      "fps": 60,
+      "charging": true
+     }
+    }
+   ],
+   "text": "🔌 80%"
+  },
+  {
+   "name": "Cast",
+   "in": [
+    {
+     "cast": {
+      "applications": [],
+      "volume": {
+       "level": 0.35,
+       "muted": false,
+       "controlType": "attenuation",
+       "stepInterval": 0.05
+      }
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "Cast muted",
+   "in": [
+    {
+     "cast": {
+      "volume": {
+       "level": 0.125,
+       "muted": true
+      }
+     }
+    }
+   ],
+   "text": "🔇 13%"
+  },
+  {
+   "name": "Cast without a volume",
+   "in": [
+    {
+     "cast": {
+      "applications": []
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "DLNA",
+   "in": [
+    {
+     "dlna": {
+      "CurrentVolume": "35",
+      "CurrentMute": "0"
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "DLNA muted, said as true",
+   "in": [
+    {
+     "dlna": {
+      "CurrentVolume": "12",
+      "CurrentMute": "true"
+     }
+    }
+   ],
+   "text": "🔇 12%"
+  },
+  {
+   "name": "DLNA without GetMute",
+   "in": [
+    {
+     "dlna": {
+      "CurrentVolume": "60"
+     }
+    }
+   ],
+   "text": "🔊 60%"
+  },
+  {
+   "name": "DLNA with a broken volume",
+   "in": [
+    {
+     "dlna": {
+      "CurrentVolume": "loud",
+      "CurrentMute": "1"
+     }
+    }
+   ],
+   "text": ""
+  }
+ ],
+ "query_about": "The short query against fake Luch receivers (fakes/luch.py) on 127.0.0.1, all asked at once as a menu does: each must be asked with a probe hello (nothing else), and its text must be the one given. A silent receiver takes the connection and never answers: the query gives up within its 1.5 s and says nothing, and all of them together take less than within_s, which only asking them at once makes.",
+ "within_s": 2.5,
+ "query": [
+  {
+   "name": "Living room TV",
+   "welcome": {
+    "t": "welcome",
+    "v": 0,
+    "id": "00000000-0000-4000-8000-000000000001",
+    "name": "Living room TV",
+    "model": "Projector",
+    "decoders": [
+     "video/avc",
+     "video/hevc"
+    ],
+    "max": "3840x2160",
+    "modes": [],
+    "tls_port": 47802,
+    "volume": {
+     "level": 35,
+     "muted": false
+    },
+    "hw": {
+     "device": {
+      "battery": 80,
+      "charging": false,
+      "thermal": "none",
+      "power_save": false,
+      "interactive": true
+     }
+    }
+   },
+   "text": "🔊 35% · 🔋 80%"
+  },
+  {
+   "name": "Bedroom TV",
+   "welcome": {
+    "t": "welcome",
+    "v": 0,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "name": "Bedroom TV",
+    "model": "TV",
+    "decoders": [
+     "video/avc"
+    ],
+    "max": "1920x1080",
+    "modes": [],
+    "volume": {
+     "level": 12,
+     "muted": true
+    },
+    "hw": {
+     "device": {
+      "charging": true,
+      "thermal": "none"
+     }
+    }
+   },
+   "text": "🔇 12%"
+  },
+  {
+   "name": "Sleeping TV",
+   "silent": true,
+   "text": ""
+  }
+ ]
+}
