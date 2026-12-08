@@ -268,13 +268,14 @@ pub fn run(
             }
             eprintln!("[luch-win] group: {tv} plays no {sound_codec}: no sound for it");
         }
-        let start = sync::member_start(
+        let mut start = sync::member_start(
             video.as_ref(),
             sounds.then_some(&sound_block),
             m.role,
             (gid.as_str(), timeline, mode),
             o.watch_device,
         );
+        crate::color::stamp(&mut start, &ch.welcome);
         let ready = match ch.start_with(&start, &mut || ui.asking_on_tv(&tv)) {
             Ok(r) => r,
             Err(e) => {

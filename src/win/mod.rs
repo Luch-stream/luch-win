@@ -683,6 +683,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                 &answers,
                 &video(&next_settings),
                 sound_codec,
+                &ch_welcome,
                 o.watch_device,
             )?;
         }
@@ -736,14 +737,17 @@ fn restart(
     answers: &std::sync::mpsc::Receiver<serde_json::Value>,
     video: &control::Video,
     sound_codec: Option<&'static str>,
+    welcome: &serde_json::Value,
     watch_device: bool,
 ) -> Result<crate::control::Ready, String> {
     while answers.try_recv().is_ok() {}
-    let mut start = control::start(
+    // The same start as the first (colour included), in the next rung's codec.
+    let start = crate::color::mirror_start(
         Some(video),
         sound_codec.map(crate::sound_format::start_block).as_ref(),
+        welcome,
+        watch_device,
     );
-    control::watch_device(&mut start, watch_device);
     eprintln!("[luch-win] start again with {}", video.codec);
     ctl.write_line(&start)
         .map_err(|e| format!("start again: {e}"))?;

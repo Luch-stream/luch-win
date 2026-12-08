@@ -16,6 +16,7 @@ pub mod calibrate;
 pub mod cast;
 pub mod cli;
 pub mod codec;
+pub mod color;
 pub mod control;
 pub mod crash;
 pub mod find;
