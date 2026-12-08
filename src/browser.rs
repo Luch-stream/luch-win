@@ -1702,7 +1702,7 @@ mod tests {
             assert!(title.starts_with("Five and a half x"), "{title}");
             assert_eq!(n["next"]["title"], "Six", "{n}");
             assert_eq!(n["next"]["episode"], 6, "{n}");
-            assert_eq!(n["by"], "ko dik", "{n}");
+            assert!(n.get("by").is_none(), "{n}");
             assert_eq!(n["season"], 1, "{n}");
         };
         check(&media_message("https://cdn.example/e5.mp4", &json!({"nav": dirty})).unwrap()["nav"]);
@@ -1788,6 +1788,82 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![json!({"event": "go", "receiver": "tv", "to": "prev"})]
         );
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// The nav the TV gets is the shared rule's (PROTOCOL.md 4b): only its fields, numbers that are JSON numbers from 0
+    /// to 2^53-1, texts one line of 200 code points with invisible and direction characters as spaces, `by` a plain
+    /// name; anything else dropped, a prev or next that is not an object null.
+    #[test]
+    fn nav_is_cleaned_to_the_shared_rule() {
+        let nav = |n: Value| {
+            media_message("https://cdn.example/e5.mp4", &json!({"nav": n})).unwrap()["nav"].clone()
+        };
+        let title = format!("{}😀😀", "a".repeat(199));
+        assert_eq!(
+            nav(
+                json!({"show": "A\u{2028}B\u{200B}C \u{2060} \t D\u{FEFF}", "title": title,
+                "season": 1, "episode": -1, "outro_at": "1280", "extra": "x", "by": "KoDik",
+                "prev": [1], "next": {"season": 2, "episode": 1, "title": "\u{FEFF} \u{FFF9}", "url": "http://x"}})
+            ),
+            json!({"show": "A B C D", "title": format!("{}😀", "a".repeat(199)), "season": 1, "by": "kodik",
+                "prev": null, "next": {"season": 2, "episode": 1}})
+        );
+        assert_eq!(
+            nav(
+                json!({"title": "  ", "season": 9007199254740991u64, "episode": 12.5,
+                "outro_at": 9007199254740992u64, "by": "my player", "prev": "x", "next": null})
+            ),
+            json!({"season": 9007199254740991u64, "episode": 12.5, "prev": null, "next": null})
+        );
+        assert_eq!(
+            nav(json!({"by": "a".repeat(41), "show": {"x": 1}, "season": "2", "title": ["x"]})),
+            json!({})
+        );
+        assert_eq!(nav(json!({"by": "kodik.v2_x-1"}))["by"], "kodik.v2_x-1");
+        // The same rule for media_nav.
+        let tv = episode_tv(false);
+        let host = episode_host(&tv, Out::default());
+        cast_episode(&host, "https://cdn.example/e5.mp4", Value::Null).unwrap();
+        host.handle(&json!({"op": "nav", "receiver": "tv",
+            "nav": {"episode": 5, "extra": [1], "next": {"episode": 6, "x": 1}}}))
+            .unwrap();
+        assert_eq!(
+            tv.next("media_nav", SOON).unwrap()["nav"],
+            json!({"episode": 5, "next": {"episode": 6}})
+        );
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// A media_go is answered by the other episode only: the same one cast again (another quality, the page's player
+    /// reloaded) leaves it waiting, and nav_failed comes when nothing else did.
+    #[test]
+    fn the_same_episode_cast_again_does_not_answer_a_media_go() {
+        let tv = episode_tv(false);
+        let out = Out::default();
+        let mut host = episode_host(&tv, out.clone());
+        host.nav_wait = Duration::from_millis(500);
+        let gone = |n: usize| {
+            let deadline = std::time::Instant::now() + SOON;
+            while events(&out).iter().filter(|v| v["event"] == "go").count() < n {
+                assert!(std::time::Instant::now() < deadline, "{:?}", events(&out));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.say.send(json!({"t": "media_go", "to": "next"})).unwrap();
+        gone(1);
+        cast_episode(&host, "https://cdn.example/e5-720.mp4", nav5()).unwrap();
+        let e = tv.next("error", SOON).expect("the media_go still waits");
+        assert_eq!(e["code"], "nav_failed");
+        // The other episode does answer it.
+        tv.say.send(json!({"t": "media_go", "to": "next"})).unwrap();
+        gone(2);
+        cast_episode(&host, "https://cdn.example/e6.mp4", json!({"episode": 6})).unwrap();
+        assert!(tv.next("error", Duration::from_millis(900)).is_none());
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
     }
