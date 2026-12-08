@@ -1,5 +1,5 @@
 {
- "about": "The TV's levels next to its name (PROTOCOL.md 4e): what every sender shows for a welcome, the pushes after it, a Cast receiver status or a DLNA renderer's answers. Each row: the inputs in order, and the text. A row's inputs are applied one after another to an empty state: welcome (the whole welcome), msg (a pushed line: volume, device or stats), cast (a RECEIVER_STATUS's status object), dlna (GetVolume's CurrentVolume and GetMute's CurrentMute, as the strings the SOAP answer carries), failed (a query of that TV that failed, heard_s_ago seconds after the values were last heard). A later input keeps every value it does not carry as a good one. text_no_low: the text where the system has no 🪫 (Android before 13, Windows 10), when it differs.",
+ "about": "The TV's levels next to its name (PROTOCOL.md 4e): what every sender shows for a welcome, the pushes after it, a Cast receiver status or a DLNA renderer's answers. Each row: the inputs in order, and the text. A row's inputs are applied one after another to an empty state: welcome (the whole welcome), msg (a pushed line: volume, device or stats), cast (a RECEIVER_STATUS's status object), dlna (GetVolume's CurrentVolume and GetMute's CurrentMute, as the strings the SOAP answer carries), failed (a query of that TV that failed, heard_s_ago seconds after the values were last heard). A later input keeps every value it does not carry as a good one. text_no_low: the text where the system has no 🪫 (Android before 13, Windows 10), when it differs. A battery is shown only below 100%: a full one (after rounding and holding to 0..100), charging or not, shows nothing.",
  "rows": [
   {
    "name": "volume only",
@@ -111,6 +111,174 @@
     }
    ],
    "text": "🔋 21%"
+  },
+  {
+   "name": "a full battery is not shown",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 100,
+        "charging": false
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "a full battery charging is not shown",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 100,
+        "charging": true
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "a full battery alone shows nothing",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 100
+       }
+      }
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "99 is shown",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 99,
+        "charging": true
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔌 99%"
+  },
+  {
+   "name": "a battery that rounds to 100 is not shown",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 99.5,
+        "charging": false
+       }
+      }
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "a battery above 100 is held to 100, not shown",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 140
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "a battery filling up to 100 goes away",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 99,
+        "charging": true
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "device",
+      "battery": 100,
+      "charging": true
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "a full battery dropping to 99 shows again",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 100,
+        "charging": true
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "device",
+      "battery": 99,
+      "charging": false
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 99%"
   },
   {
    "name": "no volume, no battery",

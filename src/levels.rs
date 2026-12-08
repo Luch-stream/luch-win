@@ -114,13 +114,14 @@ impl Levels {
         self.text_with(low_glyph())
     }
 
-    /// The text; without `low_glyph` (a system without 🪫, U+1FAAB) a low battery reads "🔋 15% !".
+    /// The text; without `low_glyph` (a system without 🪫, U+1FAAB) a low battery reads "🔋 15% !". A full
+    /// battery (100%) is not shown.
     pub fn text_with(&self, low_glyph: bool) -> String {
         let mut parts = Vec::new();
         if let Some(v) = self.volume {
             parts.push(format!("{} {v}%", if self.muted { "🔇" } else { "🔊" }));
         }
-        if let Some(b) = self.battery {
+        if let Some(b) = self.battery.filter(|&b| b < 100) {
             parts.push(if self.charging {
                 format!("🔌 {b}%")
             } else if b <= LOW && low_glyph {
@@ -134,7 +135,7 @@ impl Levels {
         parts.join(" · ")
     }
 
-    /// Nothing known: no text to show.
+    /// Nothing known. A full battery alone is known but shows nothing: `text` is empty then.
     pub fn is_empty(&self) -> bool {
         self.volume.is_none() && self.battery.is_none()
     }
