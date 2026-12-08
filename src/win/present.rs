@@ -72,11 +72,22 @@ pub fn run(
     };
     let msg = cast::message(&only, |p, m| server.share(p, m))?;
     let photo_count = msg["items"].as_array().map_or(0, |i| i.len()) as u64;
-    cast::shown(&mut ch, &msg, &mut |s| match s {
-        Step::WaitingForAllow => ui.asking_on_tv(&tv),
-        Step::NotShown(_) => ui.not_shown(&tv),
-        Step::Showing(_) => {}
-    })?;
+    // A TV that holds the show for its person to open Luch: the note until it opens late; Stop here ends the wait.
+    let mut held = false;
+    cast::shown_until(
+        &mut ch,
+        &msg,
+        &mut |s| match s {
+            Step::WaitingForAllow => ui.asking_on_tv(&tv),
+            Step::NotShown(_) => {
+                held = true;
+                ui.not_shown(&tv)
+            }
+            Step::Showing(_) if held => ui.shown_late(&tv),
+            Step::Showing(_) => {}
+        },
+        &stop,
+    )?;
     let (name, pages, notes) = match (&pdf, &pdf_path) {
         (Some(d), Some(p)) => (file_name(p), d.pages(), present::notes_of(p)),
         _ => (

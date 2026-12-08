@@ -235,7 +235,12 @@ fn show(c: cli::Cast) -> Result<(), String> {
     });
     #[cfg(windows)]
     if let (Err(e), true) = (&r, shell) {
-        luch_win::win::shell::message(&cast::said(e, luch_win::win::code::ru()));
+        let said = cast::said(e, luch_win::win::code::ru());
+        if e == cast::NOBODY_OPENED {
+            luch_win::win::shell::info(&said);
+        } else {
+            luch_win::win::shell::message(&said);
+        }
     }
     r
 }

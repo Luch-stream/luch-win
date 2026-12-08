@@ -412,4 +412,17 @@ impl crate::control::PairUi for WindowUi {
     fn paired(&mut self, _tv: &str) {
         self.notice = None;
     }
+    fn not_shown(&mut self, _tv: &str) {
+        self.notice = Some(not_shown_notice());
+    }
+    fn shown_late(&mut self, _tv: &str) {
+        self.notice = None;
+    }
+    fn nobody_opened(&mut self, tv: &str) {
+        self.notice = None;
+        super::shell::info(&format!(
+            "{tv}: {}",
+            crate::tvs::words::get(ru()).nobody_opened
+        ));
+    }
 }
