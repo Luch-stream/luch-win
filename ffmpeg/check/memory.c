@@ -17,7 +17,10 @@ static unsigned long long sum(void *keep) {
 }
 int main(int argc, char **argv) {
     char err[256];
-    FILE *fp = fopen(argv[1], "rb"); fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+    if (argc < 2) { fprintf(stderr, "usage: %s CLIP.h264\n", argv[0]); return 2; }
+    FILE *fp = fopen(argv[1], "rb");
+    if (!fp) { perror(argv[1]); return 2; }
+    fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
     unsigned char *buf = malloc(n); fread(buf, 1, n, fp); fclose(fp);
     LuchDec *d = luch_dec_open(LUCH_H264, 0, NULL, err, sizeof err);
     if (!d) { fprintf(stderr, "open: %s\n", err); return 1; }
@@ -53,6 +56,7 @@ int main(int argc, char **argv) {
     }
     if (held) luch_frame_free(held);
     luch_dec_close(d);
+    if (!pics) { fprintf(stderr, "no picture decoded\n"); return 1; }
     printf("%d pictures, receive %.1f us/picture, held pictures changed: %d, shared buffers: %d\n", pics, t / pics * 1e6, bad, same);
     return bad || same;
 }
