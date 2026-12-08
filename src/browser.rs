@@ -1365,7 +1365,11 @@ mod tests {
     #[test]
     fn each_row_carries_the_tvs_levels() {
         use std::io::{BufRead, BufReader};
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // An address of its own where there is one (Linux, Windows): a TV this program is connected to is not asked
+        // (levels::connected, by address), and other tests hold connections to 127.0.0.1 while this one runs.
+        let l = std::net::TcpListener::bind("127.0.0.2:0")
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
         let to = match l.local_addr().unwrap() {
             std::net::SocketAddr::V4(a) => a,
             _ => unreachable!(),
