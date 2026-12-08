@@ -4,12 +4,17 @@
 //!
 //! Each message is a 4-byte native-endian length and then JSON.
 //! In:  {"id":1,"op":"receivers"}  → {"id":1,"ok":[{"id","name","model","connected","mirroring","media","kind",
-//!                                                   "media_types"}]}
+//!                                                   "media_types","levels"}]}
 //!      {"id":2,"op":"cast","receiver":R,"items":[url],"options":{...}} → {"id":2,"ok":"media"}
 //!      {"id":3,"op":"cmd","receiver":R,"cmd":{"do":"pause"}}  → {"id":3,"ok":true}
 //!      {"id":4,"op":"state","receiver":R}  → {"id":4,"ok":{the last media_state, or {}}}
 //!      {"id":5,"op":"stop","receiver":R}   → {"id":5,"ok":true}
 //!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.1"}
+//!      {"id":7,"op":"levels"}              → {"id":7,"ok":[{"id","levels"}]}  what is known now of the TVs
+//!                                             listed before; then each is asked again and every change for 2.5 s
+//!                                             comes as {"event":"levels","tvs":[{"id","levels"}]}
+//! Each row of "receivers" carries "levels" too: {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"},
+//! the fields only when known, {} when nothing is (PROTOCOL.md 4e; the same as the Mac's and luchctl's hosts).
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end.
 //! A failure answers {"id":n,"error":"<reason>"}.
 //!
@@ -42,6 +47,77 @@ pub const FIREFOX_ID: &str = "luch@toxblh.github.io";
 const MAX_IN: u32 = 1024 * 1024;
 /// The headers a TV takes along when it fetches (PROTOCOL.md 4b).
 const PASSED_HEADERS: [&str; 5] = ["Referer", "User-Agent", "Origin", "Cookie", "Authorization"];
+
+/// How long after the "levels" op its events may come.
+const LEVELS_FOR: Duration = Duration::from_millis(2500);
+
+/// Asks the TVs given at once (Luch by a probe hello, the others by their own protocols; the caller picked them with
+/// `Board::claim`) and tells each change as {"event":"levels","tvs":[{"id","levels"}]} as it comes, for at most
+/// LEVELS_FOR. A TV that does not answer keeps young values; older ones are cleared, and that is told too.
+fn ask_levels<W: Write + Send + 'static>(
+    out: Arc<Mutex<W>>,
+    me: (String, String),
+    luch: Vec<(String, std::net::SocketAddrV4)>,
+    others: Vec<(String, crate::tvs::Device)>,
+) {
+    let since = std::time::Instant::now();
+    let board = crate::levels::board();
+    let tell = |id: &str, key: &str, changed: bool| {
+        if changed && since.elapsed() < LEVELS_FOR {
+            let tv = json!({"id": id, "levels": levels_json(key)});
+            let _ = write_frame(
+                &mut *out.lock().unwrap(),
+                &json!({"event": "levels", "tvs": [tv]}),
+            );
+        }
+    };
+    std::thread::scope(|s| {
+        for (id, to) in &luch {
+            let (me, tell) = (&me, &tell);
+            s.spawn(move || {
+                let key = crate::levels::key(to);
+                let changed = match crate::levels::welcome_of(
+                    (*to).into(),
+                    crate::levels::QUERY,
+                    (&me.0, &me.1),
+                ) {
+                    Some(w) => board.welcome(&key, &w),
+                    None => board.failed(&key),
+                };
+                tell(id, &key, changed);
+            });
+        }
+        for (id, d) in &others {
+            let tell = &tell;
+            s.spawn(move || {
+                let got = crate::tvs::levels_now(std::slice::from_ref(d), crate::levels::QUERY);
+                let changed = match got.into_iter().next().flatten() {
+                    Some(got) => board.answer(id, &got),
+                    None => board.failed(id),
+                };
+                tell(id, id, changed);
+            });
+        }
+    });
+}
+
+/// What the board knows of `key`, for a row: `{"text", "volume", "muted", "battery", "charging"}`, the fields known.
+fn levels_json(key: &str) -> Value {
+    crate::levels::board()
+        .get(key)
+        .unwrap_or_default()
+        .to_json()
+}
+
+/// A Luch row's levels: its probe's welcome, kept on the board (a session's pushes keep it current there).
+fn luch_levels(t: &Target, w: &Value) -> Value {
+    let key = crate::levels::key(&t.to);
+    crate::levels::board().owner(&key, &t.id);
+    if w["t"] == "welcome" {
+        crate::levels::board().welcome(&key, w);
+    }
+    levels_json(&key)
+}
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
     let mut len = [0u8; 4];
@@ -373,6 +449,37 @@ impl<W: Write + Send + 'static> Host<W> {
     }
 
     /// The player, when something plays on row `id` for us.
+    /// Asks, in the background, the TVs of `luch` and every TV without Luch known here that may be asked now
+    /// (`Board::claim`: not one this host casts to, not a Luch older than 0.5, not twice in 5 s); their levels follow
+    /// as events.
+    fn ask_after(&self, luch: Vec<Target>) {
+        let board = crate::levels::board();
+        let luch: Vec<(String, std::net::SocketAddrV4)> = luch
+            .into_iter()
+            .filter(|t| {
+                let busy = self.sessions.lock().unwrap().contains_key(&t.id)
+                    || crate::levels::connected((*t.to.ip()).into());
+                board.claim(&crate::levels::key(&t.to), t.tls_port > 0, busy)
+            })
+            .map(|t| (t.id, t.to))
+            .collect();
+        let others: Vec<(String, crate::tvs::Device)> = self
+            .known_others
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, d)| (k.clone(), d.clone()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|(id, _)| board.claim(id, true, self.playing_other(id).is_some()))
+            .collect();
+        if luch.is_empty() && others.is_empty() {
+            return;
+        }
+        let (out, me) = (self.out.clone(), self.me.clone());
+        std::thread::spawn(move || ask_levels(out, me, luch, others));
+    }
+
     fn playing_other(&self, id: &str) -> Option<&crate::tvs::media::Player> {
         self.player
             .get()
@@ -471,6 +578,8 @@ impl<W: Write + Send + 'static> Host<W> {
                         .collect();
                     let luch: Vec<std::net::IpAddr> =
                         list.iter().map(|t| (*t.to.ip()).into()).collect();
+                    // The TVs without Luch, found while the probes run; their levels as known now (asked after the
+                    // answer, below).
                     let others = s.spawn(move || self.other_rows(&luch));
                     let mut rows: Vec<Value> = list
                         .iter()
@@ -484,17 +593,39 @@ impl<W: Write + Send + 'static> Host<W> {
                             json!({"id": t.id, "name": t.name, "model": w["model"].as_str().unwrap_or(""),
                                 "connected": self.sessions.lock().unwrap().contains_key(&t.id),
                                 "mirroring": false, "media": media, "kind": "luch",
-                                "media_types": w["media_types"].clone()})
+                                "media_types": w["media_types"].clone(),
+                                "levels": luch_levels(t, &w)})
                         })
                         .collect();
                     for (id, d) in others.join().unwrap_or_default() {
                         rows.push(json!({"id": id, "name": d.name, "model": d.model,
                             "connected": self.playing_other(&id).is_some(), "mirroring": false,
-                            "media": true, "kind": d.kind.as_str(), "media_types": Value::Null}));
+                            "media": true, "kind": d.kind.as_str(), "media_types": Value::Null,
+                            "levels": levels_json(&id)}));
                     }
                     rows
                 });
+                // The list never waits for the volumes of the TVs without Luch: they follow as events.
+                self.ask_after(Vec::new());
                 Ok(Value::Array(rows))
+            }
+            // The levels next to each TV listed before (PROTOCOL.md 4e): what is known now at once, then every TV
+            // asked again without a search, each change for 2.5 s an {"event":"levels"} (the popup fills them in).
+            "levels" => {
+                let luch: Vec<Target> = self.known.lock().unwrap().values().cloned().collect();
+                let others: Vec<String> =
+                    self.known_others.lock().unwrap().keys().cloned().collect();
+                let now: Vec<Value> = luch
+                    .iter()
+                    .map(|t| json!({"id": t.id, "levels": levels_json(&crate::levels::key(&t.to))}))
+                    .chain(
+                        others
+                            .iter()
+                            .map(|id| json!({"id": id, "levels": levels_json(id)})),
+                    )
+                    .collect();
+                self.ask_after(luch);
+                Ok(Value::Array(now))
             }
             "cast" => {
                 let url = req["items"]
@@ -895,6 +1026,171 @@ mod tests {
         }
     }
 
+    /// The levels next to each TV (PROTOCOL.md 4e): in the list from the probe's welcome, and asked again with
+    /// "levels" without a search.
+    #[test]
+    fn each_row_carries_the_tvs_levels() {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            for level in [35, 40] {
+                let (s, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                let hello: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(hello["probe"], true);
+                let w = json!({"t": "welcome", "v": 0, "id": "tv-l", "name": "Den", "modes": ["media"],
+                    "volume": {"level": level, "muted": false},
+                    "hw": {"device": {"battery": 80, "charging": false}}});
+                (&s).write_all(luch_proto::control::line(&w).as_bytes())
+                    .unwrap();
+            }
+        });
+        // tls_port: it speaks the probe (0.5 and later), so "levels" may ask it again.
+        let t = Target {
+            to,
+            tls_port: 47802,
+            id: "tv-l".into(),
+            name: "Den".into(),
+        };
+        let out = Out::default();
+        let host = Host::new(
+            out.clone(),
+            ("pc".into(), "PC".into()),
+            move || vec![t.clone()],
+            Arc::new(crate::relay::PlainHttp),
+        );
+        let list = host.handle(&json!({"op": "receivers"})).unwrap();
+        assert_eq!(
+            list[0]["levels"],
+            json!({"text": "🔊 35% · 🔋 80%", "volume": 35, "muted": false, "battery": 80, "charging": false})
+        );
+        // "levels": what is known at once, then the TV asked again and its change told as an event.
+        let again = host.handle(&json!({"op": "levels"})).unwrap();
+        assert_eq!(
+            again,
+            json!([{"id": "tv-l", "levels": {"text": "🔊 35% · 🔋 80%", "volume": 35,
+            "muted": false, "battery": 80, "charging": false}}])
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let event = loop {
+            let mut r = io::Cursor::new(out.0.lock().unwrap().clone());
+            let mut seen = None;
+            while let Ok(Some(v)) = read_frame(&mut r) {
+                if v["event"] == "levels" {
+                    seen = Some(v);
+                }
+            }
+            if let Some(v) = seen {
+                break v;
+            }
+            assert!(std::time::Instant::now() < until, "no levels event");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            event,
+            json!({"event": "levels", "tvs": [{"id": "tv-l", "levels": {"text": "🔊 40% · 🔋 80%",
+            "volume": 40, "muted": false, "battery": 80, "charging": false}}]})
+        );
+        tv.join().unwrap();
+    }
+
+    /// "receivers" answers at once with what is known of a TV without Luch, and its volume, slow to come, follows as
+    /// an event (PROTOCOL.md 4e: a program asking the list never waits for the levels).
+    #[test]
+    fn the_list_does_not_wait_for_the_levels() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        // A DLNA renderer whose RenderingControl answers each request after 700 ms.
+        std::thread::spawn(move || {
+            for c in l.incoming().take(2) {
+                let Ok(mut c) = c else { return };
+                std::thread::spawn(move || {
+                    // The whole request, its body too: a socket closed with unread bytes resets, and the client
+                    // may lose the answer with it.
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    while !String::from_utf8_lossy(&req).contains("Envelope>") {
+                        match c.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(700));
+                    let body = "<s:Envelope><s:Body><u:R><CurrentVolume>42</CurrentVolume>\
+                        <CurrentMute>0</CurrentMute></u:R></s:Body></s:Envelope>";
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        let d = crate::tvs::Device {
+            id: "dlna:uuid:slow-tv".into(),
+            kind: crate::tvs::Kind::Dlna,
+            name: "Slow TV".into(),
+            model: "Renderer".into(),
+            address: "127.0.0.1".parse().unwrap(),
+            port,
+            local: None,
+            control: crate::tvs::Control::Dlna {
+                av_transport: format!("http://127.0.0.1:{port}/av"),
+                av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                rendering: Some((
+                    format!("http://127.0.0.1:{port}/rc"),
+                    "urn:schemas-upnp-org:service:RenderingControl:1".into(),
+                )),
+            },
+        };
+        let out = Out::default();
+        let host = Host::new(
+            out.clone(),
+            ("pc".into(), "PC".into()),
+            Vec::new,
+            Arc::new(crate::relay::PlainHttp),
+        )
+        .with_others(move || vec![d.clone()]);
+        let t = std::time::Instant::now();
+        let list = host.handle(&json!({"op": "receivers"})).unwrap();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+        let row = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "dlna:uuid:slow-tv")
+            .expect("the TV listed")
+            .clone();
+        assert_eq!(row["levels"], json!({}));
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let event = loop {
+            let mut r = io::Cursor::new(out.0.lock().unwrap().clone());
+            let mut seen = None;
+            while let Ok(Some(v)) = read_frame(&mut r) {
+                if v["event"] == "levels" {
+                    seen = Some(v);
+                }
+            }
+            if let Some(v) = seen {
+                break v;
+            }
+            assert!(std::time::Instant::now() < until, "no levels event");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(event["tvs"][0]["id"], "dlna:uuid:slow-tv");
+        assert_eq!(event["tvs"][0]["levels"]["text"], "🔊 42%");
+    }
+
     #[test]
     fn list_cast_command_and_stop() {
         let (t, rx) = tv();
@@ -1130,6 +1426,10 @@ mod tests {
         let mut r = io::Cursor::new(bytes);
         let mut events = Vec::new();
         while let Ok(Some(v)) = read_frame(&mut r) {
+            // The TV's volume, asked after the list.
+            if v["event"] == "levels" {
+                continue;
+            }
             assert_eq!(v["receiver"], d.id);
             events.push(v["state"]["state"].as_str().unwrap_or("").to_string());
         }

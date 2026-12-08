@@ -25,6 +25,7 @@ pub mod h264;
 pub mod input;
 pub mod ladder;
 pub mod latency;
+pub mod levels;
 pub mod link;
 pub mod logs;
 pub mod mdns;

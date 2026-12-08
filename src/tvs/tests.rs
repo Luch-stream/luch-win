@@ -1412,3 +1412,36 @@ async fn renderers_are_found_and_described() {
     assert_eq!(d.name, "Living room TV");
     assert!(d.local.is_some(), "{d:?}");
 }
+
+/// The levels next to a Cast TV's name: its receiver status's volume, from a GET_STATUS that launches nothing.
+#[tokio::test]
+async fn a_cast_tv_tells_its_volume_without_launching_anything() {
+    let fake = FakeCast::start(600.0).await;
+    {
+        let mut t = fake.tv.lock().unwrap();
+        t.volume = 0.35;
+        t.muted = true;
+    }
+    let d = cast_txt(fake.port);
+    let l = levels(&d, Duration::from_millis(1500)).await.unwrap();
+    assert_eq!(l.text(), "🔇 35%");
+    assert!(fake.tv.lock().unwrap().app.is_none(), "nothing launched");
+}
+
+/// The levels next to a DLNA TV's name: RenderingControl's GetVolume and GetMute.
+#[tokio::test]
+async fn a_dlna_tv_tells_its_volume_through_rendering_control() {
+    let fake = FakeRenderer::start(60.0).await;
+    fake.av.lock().unwrap().volume = 35;
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let l = levels(&d, Duration::from_millis(1500)).await.unwrap();
+    assert_eq!(l.text(), "🔊 35%");
+    let acts = fake.actions();
+    assert!(acts.iter().any(|a| a.contains("GetVolume")), "{acts:?}");
+    assert!(
+        !acts
+            .iter()
+            .any(|a| a.contains("Play") || a.contains("SetAVTransportURI")),
+        "{acts:?}"
+    );
+}

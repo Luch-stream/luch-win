@@ -226,7 +226,7 @@ const EN: Words = Words {
     none_yet: "No TVs found yet",
     stop: "Stop Showing",
     search: "Search Again",
-    watch: "Watch the TV's Heat and Battery",
+    watch: "Watch the TV's Heat",
     autostart: "Start with Windows",
     explorer: "Add \"Show on TV\" to Explorer's Menu",
     quit: "Quit Luch",
@@ -341,7 +341,7 @@ const RU: Words = Words {
     none_yet: "ТВ пока не найдены",
     stop: "Остановить показ",
     search: "Искать ещё раз",
-    watch: "Следить за нагревом и батареей ТВ",
+    watch: "Следить за нагревом ТВ",
     autostart: "Запускать вместе с Windows",
     explorer: "Добавить «Показать на ТВ» в меню Проводника",
     quit: "Выйти из Luch",
@@ -1522,6 +1522,99 @@ fn airplay_paired() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A row's levels: what its Cast or DLNA way told last (the others tell nothing).
+fn row_levels(row: &[crate::tvs::Device]) -> String {
+    row.iter()
+        .filter(|d| levels_way(d))
+        .map(|d| crate::levels::board().text(&d.id))
+        .find(|t| !t.is_empty())
+        .unwrap_or_default()
+}
+
+/// Whether the TV tells its volume by its own protocol: Cast's receiver status, DLNA's RenderingControl.
+fn levels_way(d: &crate::tvs::Device) -> bool {
+    matches!(
+        d.control,
+        crate::tvs::Control::Cast
+            | crate::tvs::Control::Dlna {
+                rendering: Some(_),
+                ..
+            }
+    )
+}
+
+/// The levels next to each TV's name (PROTOCOL.md 4e), asked again in the background: as the pointer comes over the
+/// icon (so the menu a click opens has them) and when the menu opens (`opening`). The menu never waits for them.
+/// Each TV is asked at most once in 5 s, never while this PC is connected or sending to it (its session's own lines
+/// keep it current), and a Luch older than 0.5 (no `tls_port`) never: it takes a probe for a real hello. A TV that
+/// does not answer keeps its values for 2 minutes after they were last heard, then shows nothing.
+fn refresh_levels(opening: bool) {
+    // Mouse moves come many a second: the list of TVs is looked at once a second at most for them.
+    static LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut l = LOOKED.lock().unwrap();
+        let now = Instant::now();
+        if !opening && l.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        *l = Some(now);
+    }
+    let board = crate::levels::board();
+    let (session_to, session_tv) = {
+        let s = shared().lock().unwrap();
+        (
+            s.session.as_ref().map(|m| m.to),
+            s.session.as_ref().and_then(|m| m.tv.clone()),
+        )
+    };
+    let luch: Vec<Tv> = tvs()
+        .into_iter()
+        .filter(|t| {
+            let key = crate::levels::key(&t.to);
+            board.owner(&key, &t.id);
+            let busy = session_to == Some(t.to) || crate::levels::connected((*t.to.ip()).into());
+            board.claim(&key, t.tls_port > 0, busy)
+        })
+        .collect();
+    let others: Vec<crate::tvs::Device> = others_now()
+        .into_iter()
+        .filter(levels_way)
+        .filter(|d| {
+            let busy = session_tv.as_deref() == Some(d.id.as_str()) || playing_other(&d.id);
+            board.claim(&d.id, true, busy)
+        })
+        .collect();
+    if luch.is_empty() && others.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let me = (super::sender_id(), super::host_name());
+        std::thread::scope(|s| {
+            let o = s.spawn(|| crate::tvs::levels_now(&others, crate::levels::QUERY));
+            for t in &luch {
+                let me = &me;
+                s.spawn(move || {
+                    let key = crate::levels::key(&t.to);
+                    match crate::levels::welcome_of(
+                        t.to.into(),
+                        crate::levels::QUERY,
+                        (&me.0, &me.1),
+                    ) {
+                        Some(w) => board.welcome(&key, &w),
+                        None => board.failed(&key),
+                    };
+                });
+            }
+            for (d, got) in others.iter().zip(o.join().unwrap_or_default()) {
+                match got {
+                    Some(got) => board.answer(&d.id, &got),
+                    None => board.failed(&d.id),
+                };
+            }
+        });
+    });
+}
+
 /// The rows of the TVs without Luch, after the Luch ones: Google Cast, then Miracast, then AirPlay, then speakers
 /// (tvs::RANKING), each with its best way's icon, its badges, and its items.
 fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Option<&str>) {
@@ -1592,7 +1685,8 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
             } else {
                 ""
             };
-            let label = format!("{mark}{}\t{badges}", first.name);
+            let name = crate::levels::with_name(&first.name, &row_levels(row));
+            let label = format!("{mark}{name}\t{badges}");
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, auto);
         }
@@ -1749,6 +1843,10 @@ fn other_ask(d: &crate::tvs::Device, v: serde_json::Value) {
         };
         match r {
             Some(Ok(v)) if v["level"].is_number() => {
+                crate::levels::board().update(&id, |l| {
+                    l.apply(&serde_json::json!({"t": "volume",
+                    "level": v["level"], "muted": v["muted"]}))
+                });
                 let level = v["level"].as_u64().unwrap_or(0);
                 let muted = v["muted"].as_bool().unwrap_or(false);
                 note(
@@ -2037,10 +2135,14 @@ fn show_menu() {
             separator(sub);
             other_ways(sub, base + TV_WAY, &ways, way);
             let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
+            let name = crate::levels::with_name(
+                &tv.name,
+                &crate::levels::board().text(&crate::levels::key(&tv.to)),
+            );
             let label = if on.is_some() {
-                format!("● {}\t{note}", tv.name)
+                format!("● {name}\t{note}")
             } else {
-                format!("{}\t{note}", tv.name)
+                format!("{name}\t{note}")
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, way);
@@ -2325,6 +2427,7 @@ fn tv_command(tv: Tv, msg: serde_json::Value) {
         ) {
             Ok(v) if v["t"] == "sleeping" => note(&tv.name, w.turned_off, false),
             Ok(v) => {
+                crate::levels::board().update(&crate::levels::key(&tv.to), |l| l.apply(&v));
                 let level = v["level"].as_u64().unwrap_or(0);
                 let muted = v["muted"].as_bool().unwrap_or(false);
                 note(
@@ -3321,7 +3424,10 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     match msg {
         WM_TRAY => {
             let event = (lp.0 & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP || event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+            if event == WM_MOUSEMOVE {
+                refresh_levels(false);
+            } else if event == WM_LBUTTONUP || event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                refresh_levels(true);
                 show_menu();
             } else if event == NIN_BALLOONUSERCLICK && UPDATE_NOTE.swap(false, Ordering::Relaxed) {
                 update_clicked();

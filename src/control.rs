@@ -232,6 +232,8 @@ pub struct Channel {
     rd: Reader,
     wr: Stream,
     pub welcome: Value,
+    /// Marks the TV as connected while the channel lasts: the levels' short query leaves it alone (PROTOCOL.md 4e).
+    busy: crate::levels::Busy,
 }
 
 fn bad(what: String) -> io::Error {
@@ -455,7 +457,12 @@ impl Channel {
         if welcome["t"] != "welcome" {
             return Err(bad(format!("expected welcome, got {welcome}")));
         }
-        Ok(Channel { rd, wr, welcome })
+        Ok(Channel {
+            rd,
+            wr,
+            welcome,
+            busy: crate::levels::Busy::new((*to.ip()).into()),
+        })
     }
 
     /// The receiver as a probe hello sees it on its plain port: its id, name and TLS port (0 on an older one).
@@ -599,7 +606,14 @@ impl Channel {
                         ),
                     ));
                 }
-                "welcome" => return Ok(Channel { rd, wr, welcome: v }),
+                "welcome" => {
+                    return Ok(Channel {
+                        rd,
+                        wr,
+                        welcome: v,
+                        busy: crate::levels::Busy::new((*t.to.ip()).into()),
+                    })
+                }
                 "pair" if unpaired == Unpaired::Leave => {
                     // Paired here, forgotten there: it asks again, and an errand does not answer that.
                     let _ = wr.write_line(&json!({"t": "bye"}));
@@ -748,9 +762,12 @@ impl Channel {
         signals: Arc<Signals>,
         mut other: impl FnMut(&Value) + Send + 'static,
     ) -> io::Result<Stream> {
-        let Channel { mut rd, wr, .. } = self;
+        let Channel {
+            mut rd, wr, busy, ..
+        } = self;
         let pong = wr.clone();
         std::thread::spawn(move || {
+            let _busy = busy;
             while let Ok(Some(v)) = rd.next(None) {
                 match v["t"].as_str() {
                     Some("keyframe") => signals.want_idr.store(true, Ordering::Relaxed),

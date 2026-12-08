@@ -12,13 +12,14 @@
 | Guest mode (Allow each time) | ✅ | ✅ | ✅ | `--guest` |
 | Notification-area / menu-bar app | ✅ | ✅ (GNOME) | ✅ | |
 | Start at login | ✅ | ✅ | ✅ | |
-| Watch the TV's heat and battery | ✅ | ✅ | ✅ | |
+| Watch the TV's heat | ✅ | ✅ | ✅ | |
 | Show on TV from the file manager | ✅ | ✅ | ✅ | Explorer's menu and Send To |
 | Command line | ✅ | ✅ | ✅ | `list`, `mirror`, `cast`, `diag` |
 | The PC's sound on the TV | ✅ | ✅ | ✅ | WASAPI loopback, Opus 5 ms, sealed; silence sent as zeros in 5 ms steps |
 | Sound as raw PCM (no Opus) | ✅ | ✅ | ✅ | tray: Sound Format (Automatic, Opus, PCM); `--sound-format`. 16-bit 48 kHz stereo in 5 ms frames of 960 bytes, no head; Automatic follows the receiver's `hw.audio` (PCM to a receiver without Opus); a group agrees on one. Receive on This PC plays both and lists Opus first, PCM first with Receive Sound Uncompressed (`receive --prefer-pcm`); a lost PCM frame is a 3 ms fade, not a click |
 | Sound only (TV as a speaker) | ✅ | ✅ | ✅ | tray: the TV's submenu; `sound --to IP` |
 | TV volume: louder, quieter, level | ✅ | ✅ | ✅ | tray; `volume up/down/mute/N --to IP` |
+| The TV's volume and battery next to its name | ✅ | ✅ | ✅ | tray rows and the browser popup: "🔊 35% · 🔋 80%", the battery only below 100% (PROTOCOL.md 4e, `src/levels.rs`). Asked in the background with a probe hello as the pointer comes over the tray icon and when the menu opens (at most every 3 s, 1.5 s each, all at once); the menu shows what is known and never waits. Kept live during a show from `volume`, `device` and `stats`. Cast TVs: `GET_STATUS`'s volume; DLNA: `GetVolume`/`GetMute` |
 | Turn the TV off | ✅ | ✅ | ✅ | tray; `sleep --to IP` |
 | Turn the TV on | ✅ | ✅ | ✅ | every TV seen is kept in `known.json` with its MAC (GetIpNetTable2); one that is off is listed as "· off" with Turn On: Wake-on-LAN, and the remote's Bluetooth signal through a paired Luch device that is on (PROTOCOL 4l) when one was learned (by luchd or the Mac app; `wake TV set ble HEX`); `wake [TV]`. Learning the remote here: not yet |
 | Which monitor | ✅ | ✅ | ✅ | tray: Screen (with more than one monitor); `--output N` |
