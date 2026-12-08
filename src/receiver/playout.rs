@@ -982,9 +982,10 @@ impl Playout {
             // Nothing at all is here: the packet is late (a stall), or lost with nothing after it yet. It is waited
             // for, the sound stretched by a whole period at a time (NetEq's "expand"), so that whatever comes is
             // played, not thrown away as late; what that adds is caught up after by leaving periods out. With packets
-            // after it here, it was lost (or comes later than they): concealed for its length, and skipped.
+            // after it here, it was lost (or comes later than they): concealed for its length, and skipped; unless
+            // losses come and its copy is still on the way (`copy_to_come`): that is waited for the same way.
             plc = Some(self.concealed);
-            let (n, st) = self.conceal(!ahead);
+            let (n, st) = self.conceal(!ahead || self.copy_to_come(seq));
             self.concealed += n;
             if st {
                 stretch = true;
@@ -1046,6 +1047,28 @@ impl Playout {
             inserted: true,
         });
         self.fifo.extend(std::iter::repeat_n(0.0, n * 2));
+    }
+
+    /// While losses come (copies are waited for in the delay), whether frame `seq` may still come as a copy: the
+    /// packet that carries its nearest copy (`red_wait` behind it) has not come, nor any after it. The delay covers
+    /// that wait only once the regulator has followed it (0.1 % at most): until then, with a few ms of jitter, the
+    /// packets right behind the lost one are here before its turn, and it was concealed, its copy coming a few ms
+    /// later as late (5 ms sends, a 128-frame card, 4 ms of jitter: none of 12 losses played from its copy). Waited
+    /// for no longer than the copy's distance and the most the network's part of the delay may be: a carrier lost as
+    /// well, or a network gone quiet with a packet behind the lost one here, ends in a concealment, not an endless
+    /// stretch. (luch-recv's and the Mac receiver's playout do the same.)
+    fn copy_to_come(&self, seq: i64) -> bool {
+        let Some(now) = self.last_now else {
+            return false;
+        };
+        let losing = self.last_gap.is_some_and(|g| now - g < RED_WAIT_FOR_US);
+        let waited_us = self.concealed as f64 * 1e6 / RATE as f64;
+        if !losing || self.red_wait <= 0.0 || waited_us >= self.red_wait + self.max_wait {
+            return false;
+        }
+        let len_us = self.frame as f64 * 1e6 / RATE as f64;
+        let carrier = seq + (self.red_wait / len_us).round().max(1.0) as i64;
+        self.seq.is_some_and(|(_, last)| last < carrier)
     }
 
     /// Samples into the FIFO, the gain heading for the concealment's level (`plc`: samples concealed before these) or
