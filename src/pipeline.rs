@@ -589,11 +589,11 @@ mod tests {
     }
 
     /// Datagrams as their numbers on the wire.
-    struct Wire(Rc<std::cell::RefCell<Vec<u32>>>);
+    struct Wire(Rc<std::cell::RefCell<Vec<(u32, u32)>>>);
     impl crate::tx::Datagram for Wire {
         fn send(&self, b: &[u8]) -> std::io::Result<usize> {
             let (h, _) = luch_proto::wire::Header::parse(b).unwrap();
-            self.0.borrow_mut().push(h.seq);
+            self.0.borrow_mut().push((h.seq, h.pts_us));
             Ok(b.len())
         }
     }
@@ -603,6 +603,8 @@ mod tests {
         result: Result<Counts, String>,
         /// Each picture's number on the wire, and the encoder it came from.
         seqs: Vec<(u32, String)>,
+        /// Each picture's time on the wire.
+        pts: Vec<u32>,
         sent: Vec<(u32, bool, String)>,
         starts: Vec<String>,
         tried: Vec<Vec<String>>,
@@ -667,9 +669,9 @@ mod tests {
                         luch_proto::wire::KIND_VIDEO,
                     ))
                 })?;
-                pump(open, enc, &clock, 60, &signals, |p, _, _| {
+                pump(open, enc, &clock, 60, &signals, |p, at, _| {
                     let id = u32::from_be_bytes(p.data[..4].try_into().unwrap());
-                    tx.send_frame(&p.data, 0, 0, 0);
+                    tx.send_frame(&p.data, 0, at, 0);
                     sent.push((id, p.idr, String::from_utf8_lossy(&p.data[4..]).into()));
                 })
             },
@@ -690,11 +692,13 @@ mod tests {
             .borrow()
             .iter()
             .zip(&sent)
-            .map(|(n, s)| (*n, s.2.clone()))
+            .map(|((n, _), s)| (*n, s.2.clone()))
             .collect();
+        let pts = wire_seqs.borrow().iter().map(|(_, p)| *p).collect();
         Climbed {
             result,
             seqs,
+            pts,
             sent,
             starts,
             tried,
@@ -770,6 +774,8 @@ mod tests {
                 (2, "C H.264"),
             ]
         );
+        // The pictures' times go on across every handover: one clock for the session, never back to 0.
+        assert!(c.pts.windows(2).all(|p| p[0] < p[1]), "{:?}", c.pts);
     }
 
     /// The next rung of the same codec at another size (the software encoder's smaller picture): the receiver starts
