@@ -428,6 +428,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
     let ch_welcome = ch.welcome.clone();
+    // The TV's levels next to its name in the tray (PROTOCOL.md 4e): from this welcome, then from what it pushes.
+    let levels_key = crate::levels::key(&o.to);
+    crate::levels::board().update(&levels_key, |l| l.apply_welcome(&ch.welcome));
     // What the TV decodes in hardware and this GPU encodes (codec.rs): AV1, HEVC, then H.264; then what it takes
     // only from another GPU's encoders. The first of them whose encoder starts (ladder.rs).
     let codecs = crate::ladder::codecs(
@@ -538,7 +541,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             Some("ready") | Some("error") => {
                 let _ = answers_tx.send(v.clone());
             }
-            _ => {}
+            // `volume`, `device` and `stats` keep the levels in the tray current.
+            _ => {
+                crate::levels::board().update(&levels_key, |l| l.apply(v));
+            }
         }
     };
     let ctl = ch
