@@ -748,6 +748,8 @@ mod tests {
 
     /// A rung that goes on in the same stream carries on its numbers: a sealed stream never takes one twice under
     /// its key (PROTOCOL.md 4), and the receiver sees no number go back. After a new start they begin anew.
+    /// `climbing` holds its stream as win/mod.rs's mirroring does (PerStart, renewed by the new start): that wiring
+    /// is Windows only, so this covers a copy of it.
     #[test]
     fn a_handover_in_the_same_stream_keeps_its_numbers() {
         use crate::codec::Codec::{Avc, Hevc};

@@ -245,9 +245,14 @@ pub fn told(r: &Refusal, gpu: &str, took_over: Option<&Rung>) -> String {
 /// Whether a failure of an encoder that has given no picture of the show yet is its refusal: the encoder's own
 /// steps, not the conversion of the captured picture before it (which every encoder would meet).
 pub fn first_picture_refusal(error: &str) -> bool {
-    // The encoder's picture is drawn by `convert` (mf.rs: the GPU's video processor, or the processor).
-    !error.starts_with("convert")
+    !error
+        .strip_prefix(CONVERT)
+        .is_some_and(|rest| rest.starts_with(": "))
 }
+
+/// The step that draws the encoder's picture (mf.rs: the GPU's video processor, or the processor): its failures
+/// start with this and ": ".
+pub const CONVERT: &str = "convert";
 
 /// Whether a failure says that the GPU went away: removed, hung, reset or its driver failed (DXGI_ERROR_*). Nothing
 /// made on that device works again; the next rung starts on a new one.
@@ -652,7 +657,7 @@ mod tests {
         for lost in [
             "GetEvent: The GPU device instance has been suspended. (0x887A0005)",
             "ProcessInput: (0x887A0006)",
-            "convert: (0x887A0007)",
+            &format!("{CONVERT}: (0x887A0007)"),
             "AcquireNextFrame: (0x887A0020)",
         ] {
             assert!(device_lost(lost), "{lost}");
@@ -667,7 +672,8 @@ mod tests {
         assert_eq!(failed(e, Some(e), false), Some(Failed::AtStart(e.into())));
         assert_eq!(failed(e, Some(e), true), Some(Failed::MidShow(e.into())));
         // The conversion before the encoder: no encoder's fault, the show ends as before.
-        let blt = "convert: (0x80070057)";
+        let blt = format!("{CONVERT}: (0x80070057)");
+        let blt = blt.as_str();
         assert_eq!(failed(blt, Some(blt), true), None);
         assert_eq!(failed(blt, Some(blt), false), None);
         // The capture's failure: the show ends as before, unless the GPU itself went away mid-show.
@@ -676,7 +682,8 @@ mod tests {
         assert_eq!(failed(gone, None, true), Some(Failed::MidShow(gone.into())));
         assert_eq!(failed(gone, None, false), None);
         // A lost device in a conversion mid-show is a break all the same.
-        let lost_blt = "convert: (0x887A0005)";
+        let lost_blt = format!("{CONVERT}: (0x887A0005)");
+        let lost_blt = lost_blt.as_str();
         assert_eq!(
             failed(lost_blt, Some(lost_blt), true),
             Some(Failed::MidShow(lost_blt.into()))
@@ -857,6 +864,8 @@ mod tests {
     fn a_conversion_failure_is_no_encoders_refusal() {
         assert!(first_picture_refusal("ProcessOutput: E_FAIL (0x80004005)"));
         assert!(first_picture_refusal("GetEvent: (0x8000FFFF)"));
-        assert!(!first_picture_refusal("convert: (0x80070057)"));
+        assert!(!first_picture_refusal(&format!("{CONVERT}: (0x80070057)")));
+        // Only that step: an encoder's own word that merely starts so is its own.
+        assert!(first_picture_refusal("converter: (0x80004005)"));
     }
 }

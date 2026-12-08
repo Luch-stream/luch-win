@@ -819,7 +819,7 @@ impl MfEncoder {
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         if self.events.is_none() {
             if let Some(f) = frame {
-                self.conv.convert(f).map_err(e("convert"))?;
+                self.conv.convert(f).map_err(e(ladder::CONVERT))?;
             }
             return self.encode_sync(idr);
         }
@@ -834,7 +834,7 @@ impl MfEncoder {
             }
         }
         if let Some(f) = frame {
-            self.conv.convert(f).map_err(e("convert"))?;
+            self.conv.convert(f).map_err(e(ladder::CONVERT))?;
         }
         if !self.stalled {
             self.submit(idr).map_err(e("ProcessInput"))?;

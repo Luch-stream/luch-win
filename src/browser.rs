@@ -1184,9 +1184,12 @@ impl<W: Write + Send + 'static> Host<W> {
                         let mut s = sessions.lock().unwrap();
                         if mine(&s) {
                             let mut x = s.remove(&id);
-                            // A cast waiting on this connection fails when the TV said stop; when the TV went away,
-                            // it is cast again on a new connection.
-                            if matches!(&line, Ok(Some(v)) if v["t"] == "stop") {
+                            // A cast waiting on this connection fails when its person stopped the show on the TV
+                            // (Back, its screen closed). The old show's own end (ended, its error) crossing that cast,
+                            // or the TV gone: it is cast again on a new connection.
+                            if matches!(&line, Ok(Some(v)) if v["t"] == "stop"
+                                && (v["reason"] == "back" || v["reason"] == "screen_closed"))
+                            {
                                 if let Some(x) = x.as_mut() {
                                     x.end_wait("stopped on the TV");
                                 }
@@ -2382,6 +2385,30 @@ mod tests {
         assert!(again.join().unwrap().is_err());
         assert!(tv.next("media", Duration::from_millis(500)).is_none());
         assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The old show's own end on the TV (ended, or its error) crossing a cast again on its connection (the next
+    /// episode cast as one ends): nobody stopped it, so the cast goes on, on a new connection.
+    #[test]
+    fn the_old_shows_end_crossing_a_cast_again_does_not_fail_it() {
+        let tv = episode_tv(false);
+        let host = Arc::new(episode_host(&tv, Out::default()));
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.slow.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+        let again = cast_again_waiting(&host, &tv, "https://cdn.example/e6.mp4", 6);
+        tv.slow.store(0, std::sync::atomic::Ordering::SeqCst);
+        tv.say
+            .send(json!({"t": "stop", "by": "receiver", "reason": "ended"}))
+            .unwrap();
+        assert_eq!(again.join().unwrap(), Ok(json!("media")));
+        let fresh = tv
+            .next("media", SOON)
+            .expect("cast again on a new connection");
+        assert_eq!(fresh["nav"]["episode"], 6);
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 2);
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
     }
 
     /// A cast again whose links cannot be passed on fails before it is sent, and awaits no answer: the TV's next
