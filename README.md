@@ -134,7 +134,7 @@ Started, Luch goes into the notification area.
   this PC asks, with the same code, whether to let it in. Allowed, it is not asked again (*Forget* in the submenu).
 - *Mirror When Luch Starts* shows the screen on the TV it was last shown on as soon as that TV is found (or on the only
   TV there is).
-- *Watch the TV's Heat and Battery*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
+- *Watch the TV's Heat*, *Start with Windows*, and *"Show on TV" in Explorer's menu* (photos, videos,
   sounds and PDFs, also in *Send To*).
 - **_Receive on This PC_ makes the PC a receiver too**, as the TV is: another computer (a Mac, a Linux laptop,
   another PC) finds it, shows its screen and plays its sound here, in a full-screen window (F11, a double click or

@@ -50,7 +50,7 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
   --window: one window alone (its title, or a part of it only one window has; or its handle), at its own size.
   --latency: the latency lab: a page here that counts this screen's refreshes, the TV's own pattern over the picture.
   --input: let the TV's touch screen, keyboard and mouse control this PC (when the TV offers it).
-  --watch-device: watch the TV's heat and battery (a badge on a hot TV; off by default).
+  --watch-device: watch the TV's heat (a badge on a hot TV; off by default).
   --sound-format: the sound as Opus or as raw PCM (no compression: more bits, no codec delay); auto: what the TV
   lists first (PCM for one without Opus). A TV that does not play the chosen one gets the other.
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no

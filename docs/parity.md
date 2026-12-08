@@ -12,7 +12,7 @@
 | Guest mode (Allow each time) | ✅ | ✅ | ✅ | `--guest` |
 | Notification-area / menu-bar app | ✅ | ✅ (GNOME) | ✅ | |
 | Start at login | ✅ | ✅ | ✅ | |
-| Watch the TV's heat and battery | ✅ | ✅ | ✅ | |
+| Watch the TV's heat | ✅ | ✅ | ✅ | |
 | Show on TV from the file manager | ✅ | ✅ | ✅ | Explorer's menu and Send To |
 | Command line | ✅ | ✅ | ✅ | `list`, `mirror`, `cast`, `diag` |
 | The PC's sound on the TV | ✅ | ✅ | ✅ | WASAPI loopback, Opus 5 ms, sealed; silence sent as zeros in 5 ms steps |
