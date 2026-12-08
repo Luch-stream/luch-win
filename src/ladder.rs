@@ -304,8 +304,8 @@ impl Broken {
 pub enum Next<E> {
     /// Another encoder of the same codec: the same stream, from a keyframe; the receiver is told nothing.
     Same(E),
-    /// Another codec: a new `start` first, as for a refusal at the start.
-    NewCodec(E),
+    /// Another codec, or a picture of another size: a new `start` first, as for a refusal at the start.
+    NewStart(E),
     /// No rung left: the show ends with these words, naming each break.
     End(String),
 }
@@ -318,10 +318,12 @@ pub struct Stepped<E> {
 
 /// The encoder on `rung` broke mid-show (`why`): kept as broken for the session, and the next rung started by `next`
 /// (given every rung broken so far, to leave out; it gives the encoder and its rung, or why none started).
+/// `same_stream`: whether that rung goes on in the stream as it is (its codec and its size), with no new start.
 pub fn broke<E>(
     broken: &mut Broken,
     rung: &Rung,
     why: &str,
+    same_stream: impl Fn(&Rung) -> bool,
     next: impl FnOnce(&[Rung]) -> Result<(E, Rung), String>,
 ) -> Stepped<E> {
     broken.list.push(Refusal {
@@ -336,7 +338,7 @@ pub fn broke<E>(
         )
     };
     match next(&broken.rungs()) {
-        Ok((e, n)) if n.codec == rung.codec => Stepped {
+        Ok((e, n)) if same_stream(&n) => Stepped {
             said: vec![
                 line(format!("next {} {}", n.codec.mime(), n.name)),
                 format!(
@@ -349,7 +351,7 @@ pub fn broke<E>(
         },
         Ok((e, n)) => Stepped {
             said: vec![line(format!("next {} {}", n.codec.mime(), n.name))],
-            next: Next::NewCodec(e),
+            next: Next::NewStart(e),
         },
         Err(none) => Stepped {
             said: vec![line("no other encoder".into())],
@@ -681,6 +683,39 @@ mod tests {
         );
     }
 
+    /// The next rung of the same codec at another size (the software encoder's smaller picture) needs a new start:
+    /// the log does not say it goes on without one.
+    #[test]
+    fn the_same_codec_at_another_size_is_a_new_start() {
+        let mut broken = Broken::default();
+        let (hw, sw) = (
+            Rung {
+                codec: Codec::Avc,
+                name: "NVIDIA H.264".into(),
+                software: false,
+            },
+            Rung {
+                codec: Codec::Avc,
+                name: SOFTWARE_H264.into(),
+                software: true,
+            },
+        );
+        let s = broke(
+            &mut broken,
+            &hw,
+            "E_FAIL",
+            |n| !n.software,
+            |_| Ok((sw.name.clone(), sw.clone())),
+        );
+        assert!(matches!(&s.next, Next::NewStart(_)));
+        assert_eq!(
+            s.said,
+            [format!(
+                "encoder video/avc NVIDIA H.264 broke mid-show: E_FAIL; next video/avc {SOFTWARE_H264}"
+            )]
+        );
+    }
+
     #[test]
     fn an_encoder_that_broke_mid_show_hands_over_to_the_next_rung() {
         let mut broken = Broken::default();
@@ -700,11 +735,16 @@ mod tests {
                 .map(|r| (r.name.clone(), r.clone()))
                 .ok_or_else(|| "no encoder started: none left".to_string())
         };
+        let same_codec = |r: &Rung| {
+            let codec = r.codec;
+            move |n: &Rung| n.codec == codec
+        };
         // HEVC on the NVIDIA card breaks: AMD's HEVC goes on, no new start.
         let s = broke(
             &mut broken,
             &rungs[0],
             "ProcessInput: (0x8000FFFF)",
+            same_codec(&rungs[0]),
             walk_from,
         );
         assert!(
@@ -724,9 +764,10 @@ mod tests {
             &mut broken,
             &rungs[1],
             "GetEvent: no picture for 3 s",
+            same_codec(&rungs[1]),
             walk_from,
         );
-        assert!(matches!(&s.next, Next::NewCodec(e) if e == "NVIDIA H.264"));
+        assert!(matches!(&s.next, Next::NewStart(e) if e == "NVIDIA H.264"));
         assert_eq!(
             s.said,
             ["encoder video/hevc AMD HEVC broke mid-show: GetEvent: no picture for 3 s; next video/avc NVIDIA H.264"]
@@ -738,9 +779,10 @@ mod tests {
         );
         // Every rung broke: the show ends, naming each.
         for r in &rungs[2..rungs.len() - 1] {
-            broke(&mut broken, r, "E_FAIL", walk_from);
+            broke(&mut broken, r, "E_FAIL", same_codec(r), walk_from);
         }
-        let s = broke(&mut broken, rungs.last().unwrap(), "E_FAIL", walk_from);
+        let last = rungs.last().unwrap();
+        let s = broke(&mut broken, last, "E_FAIL", same_codec(last), walk_from);
         let Next::End(words) = s.next else {
             panic!("nothing left")
         };

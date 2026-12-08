@@ -232,10 +232,11 @@ pub fn climb<E: OnRung>(
                 if first_time {
                     crate::crash::warning("encoder", &ladder::told(&refusal, gpu, took.as_ref()));
                 }
-                n?
+                n.map_err(|e| format!("encoder: {e}"))?
             }
             Failed::MidShow(why) => {
-                let stepped = ladder::broke(&mut broken, &rung, why, |skip| {
+                let same = |n: &ladder::Rung| n.codec == rung.codec && size(n) == size(&rung);
+                let stepped = ladder::broke(&mut broken, &rung, why, same, |skip| {
                     next(&failed, skip).map(|e| {
                         let r = e.rung();
                         (e, r)
@@ -249,7 +250,7 @@ pub fn climb<E: OnRung>(
                     &format!("{} (the screen from the {gpu} GPU)", stepped.said[0]),
                 );
                 match stepped.next {
-                    Next::Same(e) | Next::NewCodec(e) => e,
+                    Next::Same(e) | Next::NewStart(e) => e,
                     Next::End(words) => return Err(words),
                 }
             }
@@ -735,6 +736,15 @@ mod tests {
         );
         assert_eq!(c.sent.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 3]);
         assert!(c.sent[0].1, "from a keyframe");
+    }
+
+    /// No rung takes over from one that refused at the start: the show's error says it was the encoder.
+    #[test]
+    fn a_refusal_with_nothing_after_it_is_the_encoders_error() {
+        use crate::codec::Codec::Av1;
+        let c = climbing(&[(Av1, "Refusing AV1 (test)", Some(0))], 3);
+        let e = c.result.unwrap_err();
+        assert!(e.starts_with("encoder: no encoder started"), "{e}");
     }
 
     #[test]
