@@ -672,6 +672,17 @@ impl System {
     }
 }
 
+/// This Windows' build number ("22631"), 0 when it cannot be read: 22000 and later are Windows 11.
+#[cfg(windows)]
+pub fn windows_build() -> u32 {
+    windows_version()
+        .1
+        .rsplit('.')
+        .next()
+        .and_then(|b| b.parse().ok())
+        .unwrap_or(0)
+}
+
 /// "11 24H2" and "10.0.26100", from the registry (what winver says).
 #[cfg(windows)]
 fn windows_version() -> (String, String) {

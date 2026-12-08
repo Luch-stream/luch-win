@@ -1,5 +1,5 @@
 {
- "about": "The TV's levels next to its name (PROTOCOL.md 4e): what every sender shows for a welcome, the pushes after it, a Cast receiver status or a DLNA renderer's answers. Each row: the inputs in order, and the text. A row's inputs are applied one after another to an empty state: welcome (the whole welcome), msg (a pushed line: volume, device or stats), cast (a RECEIVER_STATUS's status object), dlna (GetVolume's CurrentVolume and GetMute's CurrentMute, as the strings the SOAP answer carries).",
+ "about": "The TV's levels next to its name (PROTOCOL.md 4e): what every sender shows for a welcome, the pushes after it, a Cast receiver status or a DLNA renderer's answers. Each row: the inputs in order, and the text. A row's inputs are applied one after another to an empty state: welcome (the whole welcome), msg (a pushed line: volume, device or stats), cast (a RECEIVER_STATUS's status object), dlna (GetVolume's CurrentVolume and GetMute's CurrentMute, as the strings the SOAP answer carries), failed (a query of that TV that failed, heard_s_ago seconds after the values were last heard). A later input keeps every value it does not carry as a good one. text_no_low: the text where the system has no 🪫 (Android before 13, Windows 10), when it differs.",
  "rows": [
   {
    "name": "volume only",
@@ -93,7 +93,8 @@
      }
     }
    ],
-   "text": "🪫 20%"
+   "text": "🪫 20%",
+   "text_no_low": "🔋 20% !"
   },
   {
    "name": "not low at 21",
@@ -188,7 +189,8 @@
      }
     }
    ],
-   "text": "🔊 100% · 🪫 0%"
+   "text": "🔊 100% · 🪫 0%",
+   "text_no_low": "🔊 100% · 🔋 0% !"
   },
   {
    "name": "wrong types read as absent",
@@ -411,9 +413,412 @@
     }
    ],
    "text": ""
+  },
+  {
+   "name": "a bad level after a good one keeps it",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "volume",
+      "level": "50",
+      "muted": true
+     }
+    }
+   ],
+   "text": "🔇 35% · 🔋 80%"
+  },
+  {
+   "name": "muted alone changes only the mute",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "volume",
+      "muted": true
+     }
+    }
+   ],
+   "text": "🔇 35% · 🔋 80%"
+  },
+  {
+   "name": "muted alone shows nothing before a level",
+   "in": [
+    {
+     "msg": {
+      "t": "volume",
+      "muted": true
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "a second welcome without volume keeps it",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 70,
+        "charging": false
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 70%"
+  },
+  {
+   "name": "a second welcome with a null volume keeps it",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": null
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 80%"
+  },
+  {
+   "name": "a bad battery after a good one keeps it",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "device",
+      "battery": "79",
+      "charging": "yes"
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 80%"
+  },
+  {
+   "name": "a device without charging keeps the cable",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 50,
+        "charging": true
+       }
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "device",
+      "battery": 51
+     }
+    }
+   ],
+   "text": "🔌 51%"
+  },
+  {
+   "name": "a level without muted keeps the mute",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": true
+      }
+     }
+    },
+    {
+     "msg": {
+      "t": "volume",
+      "level": 40
+     }
+    }
+   ],
+   "text": "🔇 40%"
+  },
+  {
+   "name": "a Cast status without a volume keeps it",
+   "in": [
+    {
+     "cast": {
+      "volume": {
+       "level": 0.35,
+       "muted": false
+      }
+     }
+    },
+    {
+     "cast": {
+      "applications": []
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "a DLNA answer broken after a good one keeps it",
+   "in": [
+    {
+     "dlna": {
+      "CurrentVolume": "35",
+      "CurrentMute": "0"
+     }
+    },
+    {
+     "dlna": {
+      "CurrentVolume": "loud"
+     }
+    }
+   ],
+   "text": "🔊 35%"
+  },
+  {
+   "name": "a failed query keeps young values",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "failed": {
+      "heard_s_ago": 30
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 80%"
+  },
+  {
+   "name": "a failed query keeps them up to 2 minutes",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "failed": {
+      "heard_s_ago": 119
+     }
+    }
+   ],
+   "text": "🔊 35% · 🔋 80%"
+  },
+  {
+   "name": "a failed query clears old values",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "failed": {
+      "heard_s_ago": 121
+     }
+    }
+   ],
+   "text": ""
+  },
+  {
+   "name": "an answer after the clearing shows again",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 80,
+        "charging": false
+       }
+      }
+     }
+    },
+    {
+     "failed": {
+      "heard_s_ago": 300
+     }
+    },
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 20,
+       "muted": false
+      }
+     }
+    }
+   ],
+   "text": "🔊 20%"
+  },
+  {
+   "name": "low battery",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 15,
+        "charging": false
+       }
+      }
+     }
+    }
+   ],
+   "text": "🪫 15%",
+   "text_no_low": "🔋 15% !"
+  },
+  {
+   "name": "low battery after the volume",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "volume": {
+       "level": 35,
+       "muted": false
+      },
+      "hw": {
+       "device": {
+        "battery": 5
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔊 35% · 🪫 5%",
+   "text_no_low": "🔊 35% · 🔋 5% !"
+  },
+  {
+   "name": "low battery charging needs no warning",
+   "in": [
+    {
+     "welcome": {
+      "t": "welcome",
+      "hw": {
+       "device": {
+        "battery": 5,
+        "charging": true
+       }
+      }
+     }
+    }
+   ],
+   "text": "🔌 5%"
   }
  ],
- "query_about": "The short query against fake Luch receivers (fakes/luch.py) on 127.0.0.1, all asked at once as a menu does: each must be asked with a probe hello (nothing else), and its text must be the one given. A silent receiver takes the connection and never answers: the query gives up within its 1.5 s and says nothing, and all of them together take less than within_s, which only asking them at once makes.",
+ "query_about": "The short query against fake Luch receivers (fakes/luch.py) on 127.0.0.1, all asked at once as a menu does: each must be asked with probe hellos only (every hello it gets carries probe true), and its text must be the one given. A silent receiver takes the connection and never answers: the query gives up within its 1.5 s and says nothing. Two of them: one after the other they would take 3 s, more than within_s, which only asking all at once makes.",
  "within_s": 2.5,
  "query": [
   {
@@ -477,6 +882,70 @@
    "name": "Sleeping TV",
    "silent": true,
    "text": ""
+  },
+  {
+   "name": "Attic TV",
+   "silent": true,
+   "text": ""
+  }
+ ],
+ "ask_about": "Whom the short query asks (PROTOCOL.md 4e, 'Whom it asks'): each row a TV as the sender knows it: tls (its last welcome carried tls_port, or its mDNS TXT tls), connected (this sender is connected to it or sending to it), asked_s_ago (seconds since it was last asked, answered or not; null: never). ask: whether it is asked now.",
+ "ask": [
+  {
+   "name": "a new TV",
+   "tls": true,
+   "connected": false,
+   "asked_s_ago": null,
+   "ask": true
+  },
+  {
+   "name": "asked a while ago",
+   "tls": true,
+   "connected": false,
+   "asked_s_ago": 60,
+   "ask": true
+  },
+  {
+   "name": "asked 5 s ago",
+   "tls": true,
+   "connected": false,
+   "asked_s_ago": 5,
+   "ask": true
+  },
+  {
+   "name": "asked 4.9 s ago",
+   "tls": true,
+   "connected": false,
+   "asked_s_ago": 4.9,
+   "ask": false
+  },
+  {
+   "name": "asked just now",
+   "tls": true,
+   "connected": false,
+   "asked_s_ago": 0,
+   "ask": false
+  },
+  {
+   "name": "connected",
+   "tls": true,
+   "connected": true,
+   "asked_s_ago": null,
+   "ask": false
+  },
+  {
+   "name": "older than 0.5",
+   "tls": false,
+   "connected": false,
+   "asked_s_ago": null,
+   "ask": false
+  },
+  {
+   "name": "older and connected",
+   "tls": false,
+   "connected": true,
+   "asked_s_ago": 60,
+   "ask": false
   }
  ]
 }
