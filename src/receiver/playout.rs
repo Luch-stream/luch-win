@@ -414,13 +414,9 @@ impl Playout {
             self.stats.overflow_dropped += 1;
             return;
         }
-        let before = self.seq.map(|s| s.1);
         let Some(k) = self.unwrap_seq(seq) else {
             return;
         };
-        if before.is_some_and(|l| k > l + 1) {
-            self.last_gap = Some(now);
-        }
         let pts = self.unwrap_pts(pts);
         self.arrived(now, now - pts);
         let slot = k.rem_euclid(RING as i64) as usize;
@@ -467,6 +463,9 @@ impl Playout {
         if self.had[slot] == k || self.packets.contains_key(&k) {
             return;
         }
+        // The copy came before its frame: that one was lost (or comes later than its copy), and copies are worth
+        // waiting for in the delay. A gap in the sequence alone is not a loss: packets reordered on the way fill it.
+        self.last_gap = Some(now_us as f64);
         self.had[slot] = k;
         let pts = match self.pts {
             Some((raw, t)) => t + pts.wrapping_sub(raw) as i32 as f64,
@@ -606,6 +605,9 @@ impl Playout {
                     self.window.clear();
                     self.slots.clear();
                     self.allow = None;
+                    // Whether the new stream has copies, and loses, is its own.
+                    self.red_wait = 0.0;
+                    self.last_gap = None;
                     self.seq = Some((seq, last + MAX_PACKETS as i64 * 2));
                     return self.seq.map(|s| s.1);
                 }
@@ -982,9 +984,10 @@ impl Playout {
             // Nothing at all is here: the packet is late (a stall), or lost with nothing after it yet. It is waited
             // for, the sound stretched by a whole period at a time (NetEq's "expand"), so that whatever comes is
             // played, not thrown away as late; what that adds is caught up after by leaving periods out. With packets
-            // after it here, it was lost (or comes later than they): concealed for its length, and skipped.
+            // after it here, it was lost (or comes later than they): concealed for its length, and skipped; unless
+            // losses come and its copy is still on the way (`copy_to_come`): that is waited for the same way.
             plc = Some(self.concealed);
-            let (n, st) = self.conceal(!ahead);
+            let (n, st) = self.conceal(!ahead || self.copy_to_come(seq));
             self.concealed += n;
             if st {
                 stretch = true;
@@ -1046,6 +1049,24 @@ impl Playout {
             inserted: true,
         });
         self.fifo.extend(std::iter::repeat_n(0.0, n * 2));
+    }
+
+    /// With copies sent (`red_wait`: the nearest one's distance), whether frame `seq` may still come as a copy: the
+    /// packet that carries its nearest copy has not come, nor any after it. The delay covers that wait only while
+    /// losses come, and once the regulator has followed it (0.1 % at most): until then, with a few ms of jitter, the
+    /// packets right behind the lost one are here before its turn, and it was concealed, its copy coming a few ms
+    /// later as late (5 ms sends, a 128-frame card, 4 ms of jitter: none of 12 losses played from its copy). The first
+    /// loss of a stream is waited for too. Waited for no longer than the copy's distance and the most the network's
+    /// part of the delay may be: a carrier lost as well, or a network gone quiet with a packet behind the lost one
+    /// here, ends in a concealment, not an endless stretch. (luch-recv's and the Mac receiver's playout do the same.)
+    fn copy_to_come(&self, seq: i64) -> bool {
+        let waited_us = self.concealed as f64 * 1e6 / RATE as f64;
+        if self.red_wait <= 0.0 || waited_us >= self.red_wait + self.max_wait {
+            return false;
+        }
+        let len_us = self.frame as f64 * 1e6 / RATE as f64;
+        let carrier = seq + (self.red_wait / len_us).round().max(1.0) as i64;
+        self.seq.is_some_and(|(_, last)| last < carrier)
     }
 
     /// Samples into the FIFO, the gain heading for the concealment's level (`plc`: samples concealed before these) or

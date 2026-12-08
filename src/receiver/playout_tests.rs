@@ -267,6 +267,8 @@ enum Kind {
 #[derive(Clone, Copy)]
 struct Net {
     base_us: f64,
+    /// Lost (`loss`) only from this many µs in: a network that starts losing while the sound plays.
+    loss_from_us: f64,
     /// netem's `delay 5ms 10ms distribution pareto`: Pareto (α 3) scaled to this mean and deviation, clipped at 0
     /// and at `cap_us`.
     pareto: Option<(f64, f64, f64)>,
@@ -319,6 +321,7 @@ fn wifi((secs, seed): (f64, u64)) -> Vec<(f64, f64)> {
 
 const CLEAN: Net = Net {
     base_us: 2_000.0,
+    loss_from_us: 0.0,
     pareto: None,
     loss: 0.0,
     stalls: None,
@@ -552,7 +555,7 @@ fn simulate(r: Run) -> Outcome {
         };
         let sent = slot * every + 300.0 + woke;
         sent_frames.push((k as u32 + 1, pts as u64 as u32, data.clone()));
-        if rng.next() < r.net.loss {
+        if rng.next() < r.net.loss && pts - start_us >= r.net.loss_from_us {
             continue;
         }
         let mut at = sent + r.net.base_us;
@@ -802,6 +805,7 @@ fn report(name: &str, o: &Outcome) {
 
 const NETEM: Net = Net {
     base_us: 2_000.0,
+    loss_from_us: 0.0,
     pareto: Some((5_000.0, 10_000.0, 45_000.0)),
     loss: 0.01,
     stalls: None,
@@ -1255,8 +1259,8 @@ fn opus_of_longer_frames_plays_each_packet_whole() {
 
 /// While losses come the delay also covers the wait for a lost frame's nearest copy (10 ms with copies of n−2 and
 /// n−4 in 5 ms frames), and only then: on one steady stream, a frame lost raises the delay by that at once. The first
-/// loss itself is concealed, its copy coming after its time (the first minute's 10 ms spread covered it before: there
-/// is none now).
+/// loss itself is waited for, stretched (`copy_to_come`), and played from its copy two packets later; before December
+/// 2026 it was concealed at once, its copy coming after its time (late).
 #[test]
 fn a_gap_raises_the_delay_by_the_copies_wait() {
     let mut p = Playout::new(Box::new(Floats), 5_000);
@@ -1284,15 +1288,96 @@ fn a_gap_raises_the_delay_by_the_copies_wait() {
             p.stats.plc,
             p.stats.underruns
         ),
-        (0, 1, 1, 0),
+        (1, 0, 1, 0),
         "{:?}",
         p.stats
     );
+    assert_eq!(p.stats.stretched, 1, "the wait for the copy: {:?}", p.stats);
     assert!(
         (p.stats.target_ms - before - 10.0).abs() < 0.1,
         "{} after the gap, {before} before",
         p.stats.target_ms
     );
+}
+
+/// A network that starts losing while the sound plays, with 4 to 5 ms of jitter (luch-recv's
+/// `a_copy_on_its_way_is_waited_for_when_losses_begin`): the frames right behind a lost one are here before its turn,
+/// its copy (two packets later) a few ms after. The delay grows by the copy's wait at once, the sound follows it
+/// slowly; meanwhile the copy is waited for (stretched), not given up for a concealment and then thrown away as late.
+/// Sent every 5 ms (as luchd sends) to a 128-frame card with 4 ms of jitter, none of the 12 losses was played from its
+/// copy before (each copy late), against all 12 with 2 or 8 ms; now all 12, the wait (p99) 18 → 30 ms.
+#[test]
+fn a_copy_on_its_way_is_waited_for_when_losses_begin() {
+    for (jitter_us, period) in [(4_000.0, 128), (5_000.0, 128), (4_000.0, 480)] {
+        let take = |red| {
+            let mut r = run(Kind::Opus, 8.0);
+            r.sends = (5_000.0, 0.0);
+            r.period = period;
+            r.red = red;
+            r.net = Net {
+                loss: 0.03,
+                loss_from_us: 5e6,
+                jitter_us,
+                ..CLEAN
+            };
+            simulate(r)
+        };
+        let (without, with) = (take(false), take(true));
+        let lost = without.stats.plc - without.stats.stretched;
+        let s = &with.stats;
+        let name = format!(
+            "{period}-frame card, jitter up to {} ms: {lost} lost, repaired {}, plc {}, stretched {}, late {}, \
+             audio_ms p99 {:.1}",
+            jitter_us / 1000.0,
+            s.repaired,
+            s.plc,
+            s.stretched,
+            s.late,
+            s.audio_ms_p99
+        );
+        report(&name, &with);
+        assert!(lost > 10, "{name}");
+        assert_eq!(s.repaired, lost, "{name}");
+        assert_eq!((s.underruns, with.card_underruns), (0, 0), "{name}");
+        assert!(with.clicks.is_empty(), "{name}: {:?}", with.clicks);
+        // luch-recv's bound, 30 ms of wait, and the card's cycle and a half and 2 ms on top (as the Mac's test).
+        let card = 1.5 * period as f32 * 1000.0 / RATE as f32 + 2.0;
+        assert!(s.audio_ms_p99 < 30.0 + card, "{name}");
+    }
+}
+
+/// With copies sent, a lost frame whose copy's packet has not come is waited for (`copy_to_come`); but when that
+/// packet never comes either and nothing more does (the network gone quiet, one packet behind the lost frame here),
+/// the wait ends: concealed, the packet behind played, and the sound stops as any starved one does. Without the bound
+/// it was stretched on without end, the packet behind it never played.
+#[test]
+fn a_copy_waited_for_is_given_up_when_nothing_more_comes() {
+    let mut p = Playout::new(Box::new(Floats), 5_000);
+    let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    let mut out = vec![0f32; 2 * FRAME];
+    let t = |k: u32| 1_000_000 + k as u64 * 5000;
+    // 2 s steady with copies; frame 200 lost, then 300 lost and only 301 after it, then nothing.
+    for k in 0..=301u32 {
+        if k != 200 && k != 300 {
+            p.push(k, k * 5000, &frame, t(k));
+            for c in [2, 4].iter().filter_map(|&b| k.checked_sub(b)) {
+                p.repair(c, c * 5000, &frame, t(k));
+            }
+        }
+        p.render(&mut out, t(k), 0);
+    }
+    let before = p.stats;
+    for k in 302..502u32 {
+        p.render(&mut out, t(k), 0);
+    }
+    let s = &p.stats;
+    let name = format!("{before:?}\n{s:?}");
+    // Stretched by periods of 10 to 15 ms: up to 40 ms for the copy (red_wait and the 30 ms cap), then up to the 90 ms
+    // a starved sound is concealed for, with nothing at all here.
+    assert!(s.stretched - before.stretched <= 13, "{name}");
+    assert!(p.packets.is_empty(), "301 played: {name}");
+    assert_eq!(s.underruns - before.underruns, 1, "{name}");
+    assert!(p.next.is_none(), "{name}");
 }
 
 /// What a copy does to the playout, frame by frame: it fills a frame not had, counted once; the frame itself coming
@@ -2032,4 +2117,52 @@ fn a_silence_is_a_second_at_most() {
     let mut p = Playout::new(Box::new(Floats), 5_000);
     p.silence(usize::MAX / 4);
     assert_eq!(p.fifo.len(), 2 * MAX_SILENCE);
+}
+
+/// A packet that comes after the one behind it (reordered on the way) is no loss: its copy does not come before it,
+/// and the delay does not grow by the copies' wait. Before December 2026 any gap in the sequence counted as a loss.
+/// A sender that starts again starts a stream of its own: whether it has copies, and loses, is not carried over.
+#[test]
+fn reordering_is_no_loss_and_a_new_stream_forgets_the_copies() {
+    let mut p = Playout::new(Box::new(Floats), 5_000);
+    let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    let mut out = vec![0f32; 2 * FRAME];
+    let send = |p: &mut Playout, k: u32, now: u64| {
+        p.push(k, k * 5000, &frame, now);
+        for c in [2, 4].iter().filter_map(|&b| k.checked_sub(b)) {
+            p.repair(c, c * 5000, &frame, now);
+        }
+    };
+    let mut before = 0.0;
+    for k in 0..800u32 {
+        let now = 1_000_000 + k as u64 * 5000;
+        // 601 comes before 600, 1 ms apart.
+        match k {
+            600 => send(&mut p, 601, now),
+            601 => send(&mut p, 600, now - 4000),
+            _ => send(&mut p, k, now),
+        }
+        p.render(&mut out, now, 0);
+        if k == 599 {
+            before = p.stats.target_ms;
+        }
+    }
+    assert_eq!(
+        (p.stats.repaired, p.stats.late, p.stats.plc),
+        (0, 0, 0),
+        "{:?}",
+        p.stats
+    );
+    assert!(p.last_gap.is_none(), "{:?}", p.stats);
+    assert!(
+        (p.stats.target_ms - before).abs() < 1.0,
+        "{} after, {before} before",
+        p.stats.target_ms
+    );
+    assert!(p.red_wait > 0.0);
+    // A loss, then the sender starts again far away in the sequence.
+    send(&mut p, 802, 1_000_000 + 802 * 5000);
+    assert!(p.last_gap.is_some());
+    p.push(100_000, 803 * 5000, &frame, 1_000_000 + 803 * 5000);
+    assert_eq!((p.red_wait, p.last_gap), (0.0, None));
 }
