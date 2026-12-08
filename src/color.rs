@@ -491,6 +491,8 @@ mod tests {
         assert_eq!(s["video"]["color"], Color::SDR.json());
         assert_eq!(s["audio"], audio);
         assert_eq!(s["watch_device"], true);
+        // What protocol/schema/start.json takes, the colour included (luch-proto's copy).
+        luch_proto::schema::assert_valid("start", &s);
         let plain = mirror_start(Some(&video), None, &Value::Null, false);
         assert_eq!(
             plain["video"]["color"],
@@ -500,5 +502,26 @@ mod tests {
         assert!(plain.get("watch_device").is_none());
         let sound = mirror_start(None, Some(&audio), &welcome, false);
         assert!(sound.get("video").is_none());
+    }
+
+    /// A group member's start (sync::member_start) stamped as group.rs stamps it validates, colour and group alike.
+    #[test]
+    fn a_stamped_member_start_validates() {
+        let video = luch_proto::control::Video {
+            codec: H,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        };
+        let mut s = crate::sync::member_start(
+            Some(&video),
+            None,
+            crate::sync::Role::Video,
+            ("g", 1, crate::sync::Mode::Interactive),
+            false,
+        );
+        stamp(&mut s, &w(l(&["hdr10"]), H, T));
+        assert_eq!(s["video"]["color"], Color::SDR.json());
+        luch_proto::schema::assert_valid("start", &s);
     }
 }
