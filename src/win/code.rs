@@ -51,10 +51,15 @@ const RU: Words = Words {
     cancel: "Отмена",
 };
 
-fn words() -> &'static Words {
+/// Russian for a Russian Windows, English otherwise (as the tray).
+pub fn ru() -> bool {
     // SAFETY: no arguments.
     let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    if lang & 0x3FF == 0x19 {
+    lang & 0x3FF == 0x19
+}
+
+fn words() -> &'static Words {
+    if ru() {
         &RU
     } else {
         &EN
@@ -225,6 +230,17 @@ pub fn allow_notice(tv: &str, then_code: bool) -> super::prompt::Asked {
                 w.allow_only
             }
         ),
+        None,
+        vec![("OK".into(), crate::receiver::Answer::Dismissed)],
+    )
+}
+
+/// A notice on this PC that the TV could not bring its screen up for the show and waits a minute for its person to
+/// open Luch there (`screen_not_shown`); taken down when dropped (the late ready, the end).
+pub fn not_shown_notice() -> super::prompt::Asked {
+    super::prompt::ask(
+        "Luch",
+        crate::tvs::words::get(ru()).not_shown,
         None,
         vec![("OK".into(), crate::receiver::Answer::Dismissed)],
     )

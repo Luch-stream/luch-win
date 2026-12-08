@@ -617,7 +617,15 @@ impl<W: Write + Send + 'static> Host<W> {
         .map_err(|e| format!("{}: {e}", target.name))?;
         if msg["t"] == "open_app" {
             // The TV's own app plays it, outside Luch: no state to follow.
-            let r = crate::cast::shown_as(&mut ch, &msg, "app_opened", &mut |_| {});
+            let r = crate::cast::taken(&mut ch, &msg, "app_opened", &mut |_| {});
+            if r == Ok(crate::cast::Taken::NotShown) {
+                // The TV waits a minute for its person to open Luch, then opens the app late: kept until then.
+                std::thread::spawn(move || {
+                    let _ = crate::cast::late(&mut ch, &msg, "app_opened", &mut |_| {});
+                    let _ = ch.send(&json!({"t": "bye"}));
+                });
+                return Ok(json!("app"));
+            }
             let _ = ch.send(&json!({"t": "bye"}));
             return r.map(|_| json!("app"));
         }
@@ -629,17 +637,31 @@ impl<W: Write + Send + 'static> Host<W> {
         } else {
             (msg, None)
         };
-        crate::cast::shown(&mut ch, &msg, &mut |_| {})?;
+        // A TV that could not bring its screen up holds the show for a minute: the cast stands (its links passed on,
+        // its commands taken), the browser hears that it waits, and the late media_ready brings its media_state.
+        let waits = crate::cast::taken(&mut ch, &msg, "media_ready", &mut |_| {})?
+            == crate::cast::Taken::NotShown;
         let wr = ch.writer();
+        let state = if waits {
+            json!({"t": "media_state", "state": "waiting", "reason": "screen_not_shown"})
+        } else {
+            json!({})
+        };
         self.sessions.lock().unwrap().insert(
             id.clone(),
             Session {
                 wr: wr.clone(),
-                state: json!({}),
+                state: state.clone(),
                 stopped: false,
                 _relay: relay,
             },
         );
+        if waits {
+            let _ = Self::say(
+                &self.out,
+                &json!({"event": "state", "receiver": id, "state": state}),
+            );
+        }
         let (out, sessions) = (self.out.clone(), self.sessions.clone());
         std::thread::spawn(move || {
             loop {
@@ -672,14 +694,21 @@ impl<W: Write + Send + 'static> Host<W> {
                         }
                     }
                     _ => {
-                        // Stopped on the TV (Back, the end, another show) or the TV gone.
+                        // Stopped on the TV (Back, the end, another show, nobody opened it: its reason goes on)
+                        // or the TV gone.
                         let mut s = sessions.lock().unwrap();
                         if mine(&s) {
                             s.remove(&id);
                             drop(s);
+                            let mut end = json!({"state": "stopped"});
+                            if let Ok(Some(v)) = &line {
+                                if v["reason"].is_string() {
+                                    end["reason"] = v["reason"].clone();
+                                }
+                            }
                             let _ = Self::say(
                                 &out,
-                                &json!({"event": "state", "receiver": id, "state": {"state": "stopped"}}),
+                                &json!({"event": "state", "receiver": id, "state": end}),
                             );
                         }
                         return;
@@ -953,6 +982,103 @@ mod tests {
         }
         // one for the cast, one for each media_cmd (the state asked for, the pause)
         assert_eq!(events, ["playing", "playing", "paused"]);
+    }
+
+    /// A TV whose screen does not come up at once: screen_not_shown, then (Luch opened on it) the late media_ready and
+    /// its media_state, then a stop that says nobody opened the next show.
+    fn tv_not_shown(late: bool) -> (Target, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut say = |v: Value| {
+                wr.write_all(luch_proto::control::line(&v).as_bytes())
+                    .unwrap()
+            };
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                match v["t"].as_str().unwrap_or("") {
+                    "hello" => say(json!({"t": "welcome", "v": 0, "id": "tv", "name": "Den",
+                        "model": "Pixel", "modes": ["media"], "media_types": ["video/mp4"]})),
+                    "media" => {
+                        say(json!({"t": "error", "code": "screen_not_shown", "for": "media"}));
+                        std::thread::sleep(Duration::from_millis(400));
+                        if late {
+                            say(json!({"t": "media_ready"}));
+                            say(json!({"t": "media_state", "state": "playing", "pos": 0.0}));
+                            std::thread::sleep(Duration::from_millis(200));
+                        }
+                        say(json!({"t": "stop", "by": "receiver", "reason": "screen_not_shown"}));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let t = Target {
+            to,
+            tls_port: 0,
+            id: "tv".into(),
+            name: "Den".into(),
+        };
+        (t, h)
+    }
+
+    fn events(out: &Out) -> Vec<Value> {
+        let bytes = out.0.lock().unwrap().clone();
+        let mut r = io::Cursor::new(bytes);
+        let mut all = Vec::new();
+        while let Ok(Some(v)) = read_frame(&mut r) {
+            all.push(v["state"].clone());
+        }
+        all
+    }
+
+    #[test]
+    fn a_screen_not_shown_keeps_the_cast_and_says_it_waits() {
+        for late in [true, false] {
+            let (t, rx) = tv_not_shown(late);
+            let out = Out::default();
+            let found = t.clone();
+            let host = Host::new(
+                out.clone(),
+                ("pc".into(), "PC".into()),
+                move || vec![found.clone()],
+                Arc::new(crate::relay::PlainHttp),
+            );
+            let cast = json!({"op": "cast", "receiver": "tv", "items": ["https://cdn.example/v.mp4"],
+                "options": {"via": "direct"}});
+            assert_eq!(host.handle(&cast).unwrap(), "media", "late {late}");
+            // Asked right after the answer, the state says the TV waits for its person.
+            let now = host
+                .handle(&json!({"op": "state", "receiver": "tv"}))
+                .unwrap();
+            assert_eq!(now["state"], "waiting", "late {late}: {now}");
+            assert_eq!(now["reason"], "screen_not_shown");
+            std::thread::sleep(Duration::from_millis(1200));
+            let ev = events(&out);
+            assert_eq!(
+                ev[0],
+                json!({"t": "media_state", "state": "waiting", "reason": "screen_not_shown"})
+            );
+            let states: Vec<&str> = ev.iter().map(|v| v["state"].as_str().unwrap()).collect();
+            let want: &[&str] = if late {
+                &["waiting", "playing", "stopped"]
+            } else {
+                &["waiting", "stopped"]
+            };
+            assert_eq!(states, want, "late {late}");
+            assert_eq!(ev.last().unwrap()["reason"], "screen_not_shown");
+            drop(host);
+            let _ = rx.join();
+        }
     }
 
     /// `via: sender`: the TV is given links of this PC's, the page's headers stay here.

@@ -1078,6 +1078,9 @@ impl crate::control::PairUi for TrayUi {
     fn paired(&mut self, tv: &str) {
         note(tv, words().paired, false);
     }
+    fn not_shown(&mut self, tv: &str) {
+        note(tv, crate::tvs::words::get(ru()).not_shown, true);
+    }
 }
 
 fn search_loop() {
@@ -2458,7 +2461,12 @@ fn present_files(tv: Tv) {
         let _casting = Casting::start();
         let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
         if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
-            failed("present", words().failed, &tv.name, &e.to_string());
+            failed(
+                "present",
+                words().failed,
+                &tv.name,
+                &crate::cast::said(&e.to_string(), ru()),
+            );
         }
     });
 }
@@ -2488,14 +2496,21 @@ fn show_files(tv: Tv) {
             &id,
             &super::host_name(),
             &mut TrayUi,
-            &mut |step| {
-                if let crate::cast::Step::WaitingForAllow = step {
-                    note(&tv.name, words().allow, false);
+            &mut |step| match step {
+                crate::cast::Step::WaitingForAllow => note(&tv.name, words().allow, false),
+                crate::cast::Step::NotShown(_) => {
+                    note(&tv.name, crate::tvs::words::get(ru()).not_shown, true)
                 }
+                crate::cast::Step::Showing(_) => {}
             },
         );
         if let Err(e) = r {
-            failed("cast", words().failed, &tv.name, &e.to_string());
+            failed(
+                "cast",
+                words().failed,
+                &tv.name,
+                &crate::cast::said(&e, ru()),
+            );
         }
     });
 }

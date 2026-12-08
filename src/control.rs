@@ -247,6 +247,9 @@ pub trait PairUi {
     /// waiting for it (it refused, timed out, or closed the connection): a window asking for it then closes.
     fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String>;
     fn paired(&mut self, _tv: &str) {}
+    /// The TV could not bring its screen up for a show and waits a minute for its person to open Luch there
+    /// (`screen_not_shown`, PROTOCOL.md 4): the person here is told so (`tvs::words` `not_shown`).
+    fn not_shown(&mut self, _tv: &str) {}
 }
 
 /// Nobody to ask: for `Unpaired::Leave`, which never pairs.

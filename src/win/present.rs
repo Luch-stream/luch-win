@@ -72,10 +72,10 @@ pub fn run(
     };
     let msg = cast::message(&only, |p, m| server.share(p, m))?;
     let photo_count = msg["items"].as_array().map_or(0, |i| i.len()) as u64;
-    cast::shown(&mut ch, &msg, &mut |s| {
-        if let Step::WaitingForAllow = s {
-            ui.asking_on_tv(&tv)
-        }
+    cast::shown(&mut ch, &msg, &mut |s| match s {
+        Step::WaitingForAllow => ui.asking_on_tv(&tv),
+        Step::NotShown(_) => ui.not_shown(&tv),
+        Step::Showing(_) => {}
     })?;
     let (name, pages, notes) = match (&pdf, &pdf_path) {
         (Some(d), Some(p)) => (file_name(p), d.pages(), present::notes_of(p)),
