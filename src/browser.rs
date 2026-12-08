@@ -1040,13 +1040,17 @@ impl<W: Write + Send + 'static> Host<W> {
                     |s: &HashMap<String, Session>| s.get(&id).is_some_and(|x| x.wr.same(&wr));
                 match line {
                     Ok(Some(v)) if v["t"] == "media_ready" => {
-                        // The late start of a show the TV held: loading, as a start that just came, until the TV's
-                        // own media_state.
+                        // The answer to a cast on this connection (cast_again), or the late start of a show the TV
+                        // held: loading, as a start that just came, until the TV's own media_state.
                         let mut s = sessions.lock().unwrap();
                         if !mine(&s) {
                             return;
                         }
                         let Some(x) = s.get_mut(&id) else { continue };
+                        if let Some(a) = x.answer.as_ref() {
+                            let _ = a.send(v);
+                            continue;
+                        }
                         if x.state["reason"] != "screen_not_shown" {
                             continue;
                         }
@@ -1119,9 +1123,7 @@ impl<W: Write + Send + 'static> Host<W> {
                         }
                     }
                     Ok(Some(v))
-                        if v["t"] == "media_ready"
-                            || (v["t"] == "error"
-                                && (v["for"] == "media" || v["for"].is_null())) =>
+                        if v["t"] == "error" && (v["for"] == "media" || v["for"].is_null()) =>
                     {
                         // The answer to a cast on this connection (cast_again).
                         let s = sessions.lock().unwrap();
