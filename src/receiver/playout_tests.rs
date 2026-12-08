@@ -1337,7 +1337,7 @@ fn a_copy_on_its_way_is_waited_for_when_losses_begin() {
         );
         report(&name, &with);
         assert!(lost > 10, "{name}");
-        assert!(s.repaired * 10 >= lost * 8, "{name}");
+        assert_eq!(s.repaired, lost, "{name}");
         assert_eq!((s.underruns, with.card_underruns), (0, 0), "{name}");
         assert!(with.clicks.is_empty(), "{name}: {:?}", with.clicks);
         // luch-recv's bound, 30 ms of wait, and the card's cycle and a half and 2 ms on top (as the Mac's test).
@@ -1346,7 +1346,7 @@ fn a_copy_on_its_way_is_waited_for_when_losses_begin() {
     }
 }
 
-/// While losses come, a lost frame whose copy's packet has not come is waited for (`copy_to_come`); but when that
+/// With copies sent, a lost frame whose copy's packet has not come is waited for (`copy_to_come`); but when that
 /// packet never comes either and nothing more does (the network gone quiet, one packet behind the lost frame here),
 /// the wait ends: concealed, the packet behind played, and the sound stops as any starved one does. Without the bound
 /// it was stretched on without end, the packet behind it never played.
@@ -1356,7 +1356,7 @@ fn a_copy_waited_for_is_given_up_when_nothing_more_comes() {
     let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
     let mut out = vec![0f32; 2 * FRAME];
     let t = |k: u32| 1_000_000 + k as u64 * 5000;
-    // 2 s steady with copies; frame 200 lost (so losses come), then 300 lost and only 301 after it, then nothing.
+    // 2 s steady with copies; frame 200 lost, then 300 lost and only 301 after it, then nothing.
     for k in 0..=301u32 {
         if k != 200 && k != 300 {
             p.push(k, k * 5000, &frame, t(k));
@@ -1375,6 +1375,7 @@ fn a_copy_waited_for_is_given_up_when_nothing_more_comes() {
     // Stretched by periods of 10 to 15 ms: up to 40 ms for the copy (red_wait and the 30 ms cap), then up to the 90 ms
     // a starved sound is concealed for, with nothing at all here.
     assert!(s.stretched - before.stretched <= 13, "{name}");
+    assert!(p.packets.is_empty(), "301 played: {name}");
     assert_eq!(s.underruns - before.underruns, 1, "{name}");
     assert!(p.next.is_none(), "{name}");
 }
@@ -2116,4 +2117,52 @@ fn a_silence_is_a_second_at_most() {
     let mut p = Playout::new(Box::new(Floats), 5_000);
     p.silence(usize::MAX / 4);
     assert_eq!(p.fifo.len(), 2 * MAX_SILENCE);
+}
+
+/// A packet that comes after the one behind it (reordered on the way) is no loss: its copy does not come before it,
+/// and the delay does not grow by the copies' wait. Before December 2026 any gap in the sequence counted as a loss.
+/// A sender that starts again starts a stream of its own: whether it has copies, and loses, is not carried over.
+#[test]
+fn reordering_is_no_loss_and_a_new_stream_forgets_the_copies() {
+    let mut p = Playout::new(Box::new(Floats), 5_000);
+    let frame: Vec<u8> = (0..FRAME * 2).flat_map(|_| 0.1f32.to_le_bytes()).collect();
+    let mut out = vec![0f32; 2 * FRAME];
+    let send = |p: &mut Playout, k: u32, now: u64| {
+        p.push(k, k * 5000, &frame, now);
+        for c in [2, 4].iter().filter_map(|&b| k.checked_sub(b)) {
+            p.repair(c, c * 5000, &frame, now);
+        }
+    };
+    let mut before = 0.0;
+    for k in 0..800u32 {
+        let now = 1_000_000 + k as u64 * 5000;
+        // 601 comes before 600, 1 ms apart.
+        match k {
+            600 => send(&mut p, 601, now),
+            601 => send(&mut p, 600, now - 4000),
+            _ => send(&mut p, k, now),
+        }
+        p.render(&mut out, now, 0);
+        if k == 599 {
+            before = p.stats.target_ms;
+        }
+    }
+    assert_eq!(
+        (p.stats.repaired, p.stats.late, p.stats.plc),
+        (0, 0, 0),
+        "{:?}",
+        p.stats
+    );
+    assert!(p.last_gap.is_none(), "{:?}", p.stats);
+    assert!(
+        (p.stats.target_ms - before).abs() < 1.0,
+        "{} after, {before} before",
+        p.stats.target_ms
+    );
+    assert!(p.red_wait > 0.0);
+    // A loss, then the sender starts again far away in the sequence.
+    send(&mut p, 802, 1_000_000 + 802 * 5000);
+    assert!(p.last_gap.is_some());
+    p.push(100_000, 803 * 5000, &frame, 1_000_000 + 803 * 5000);
+    assert_eq!((p.red_wait, p.last_gap), (0.0, None));
 }
