@@ -177,6 +177,97 @@ where
     Ok(counts)
 }
 
+/// An encoder on a rung of the ladder (ladder.rs), as `climb` needs it.
+pub trait OnRung: Encoder {
+    fn rung(&self) -> crate::ladder::Rung;
+    /// Whether a picture of the show has come out of it.
+    fn started(&self) -> bool;
+    /// Its last failure, as its `encode` returned it.
+    fn failure(&self) -> Option<&str>;
+}
+
+/// A show down its ladder: `run` (the pump, on the session's current `ready`) until it ends; when its encoder refused
+/// its first picture or broke mid-show, the next rung (`next`, given the rungs broken in this session to leave out,
+/// and what failed) goes on. The same codec goes on in the same stream from a keyframe; another codec only after a
+/// new `start` (`restart`, given the log's words for it). A refusal at the start is kept for the process
+/// (ladder::refusals), a break for the session; each is said in the log and reported (`gpu`: the screen's GPU).
+/// Anything else, or a stop, ends the show as before. `size`: each rung's picture; another size also needs a new start.
+pub fn climb<E: OnRung>(
+    enc: &mut E,
+    size: &dyn Fn(&crate::ladder::Rung) -> (u32, u32),
+    gpu: &str,
+    stopped: &dyn Fn() -> bool,
+    mut run: impl FnMut(&mut E) -> Result<Counts, String>,
+    mut next: impl FnMut(&crate::ladder::Failed, &[crate::ladder::Rung]) -> Result<E, String>,
+    mut restart: impl FnMut(&E, &str) -> Result<(), String>,
+) -> Result<Counts, String> {
+    use crate::ladder::{self, Failed, Next};
+    let mut broken = ladder::Broken::default();
+    loop {
+        let r = run(enc);
+        let Err(e) = &r else { return r };
+        if stopped() {
+            return r;
+        }
+        let Some(failed) = ladder::failed(e, enc.failure(), enc.started()) else {
+            return r;
+        };
+        let rung = enc.rung();
+        let new = match &failed {
+            Failed::AtStart(why) => {
+                let refusal = ladder::Refusal {
+                    rung: rung.clone(),
+                    why: why.clone(),
+                };
+                let first_time = ladder::refusals()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .add(&rung, why);
+                let n = next(&failed, &broken.rungs());
+                let took = n.as_ref().ok().map(OnRung::rung);
+                eprintln!(
+                    "[luch-win] {}",
+                    ladder::refused_line(&refusal, took.as_ref())
+                );
+                if first_time {
+                    crate::crash::warning("encoder", &ladder::told(&refusal, gpu, took.as_ref()));
+                }
+                n?
+            }
+            Failed::MidShow(why) => {
+                let stepped = ladder::broke(&mut broken, &rung, why, |skip| {
+                    next(&failed, skip).map(|e| {
+                        let r = e.rung();
+                        (e, r)
+                    })
+                });
+                for line in &stepped.said {
+                    eprintln!("[luch-win] {line}");
+                }
+                crate::crash::warning(
+                    "encoder",
+                    &format!("{} (the screen from the {gpu} GPU)", stepped.said[0]),
+                );
+                match stepped.next {
+                    Next::Same(e) | Next::NewCodec(e) => e,
+                    Next::End(words) => return Err(words),
+                }
+            }
+        };
+        // Another codec, or a picture of another size (each rung is sized for its own codec's decoder, the software
+        // encoder smaller): the receiver starts again.
+        let again = new.rung().codec != rung.codec || size(&new.rung()) != size(&rung);
+        // The one that failed lets go of its GPU session before the receiver is asked to start again.
+        drop(std::mem::replace(enc, new));
+        if again {
+            let cause = ladder::cause(&rung, matches!(failed, Failed::MidShow(_)));
+            let said = ladder::again_line(&enc.rung(), size(&enc.rung()), &cause);
+            eprintln!("[luch-win] {said}");
+            restart(enc, &said)?;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +510,260 @@ mod tests {
         let (r, sent, _) = run(vec![Step::Frame(1, 0), Step::Fatal], None);
         assert_eq!(r.unwrap_err(), "device removed");
         assert_eq!(sent.len(), 1);
+    }
+
+    /// An encoder of a ladder for `climb`: it names its rung, and fails (or refuses its first picture) as told.
+    struct RungEncoder {
+        rung: crate::ladder::Rung,
+        /// Fails on the picture after this many (0: refuses the first).
+        fail_after: Option<u64>,
+        shown: u64,
+        failure: Option<String>,
+    }
+
+    impl Encoder for RungEncoder {
+        type Frame = u32;
+        fn name(&self) -> &str {
+            &self.rung.name
+        }
+        fn encode(&mut self, frame: &u32, idr: bool) -> Result<Packet, String> {
+            if self.fail_after == Some(self.shown) {
+                let e = format!("ProcessInput: {} gave up (0x8000FFFF)", self.rung.name);
+                self.failure = Some(e.clone());
+                return Err(e);
+            }
+            self.shown += 1;
+            let mut data = frame.to_be_bytes().to_vec();
+            data.extend(self.rung.name.bytes());
+            Ok(Packet { data, idr })
+        }
+        fn new_input(&mut self, _: (u32, u32)) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl OnRung for RungEncoder {
+        fn rung(&self) -> crate::ladder::Rung {
+            self.rung.clone()
+        }
+        fn started(&self) -> bool {
+            self.shown > 0
+        }
+        fn failure(&self) -> Option<&str> {
+            self.failure.as_deref()
+        }
+    }
+
+    /// What a climbing show did: each picture sent (id, keyframe, encoder), and each new start's words.
+    struct Climbed {
+        result: Result<Counts, String>,
+        sent: Vec<(u32, bool, String)>,
+        starts: Vec<String>,
+        tried: Vec<Vec<String>>,
+    }
+
+    /// A show of `frames` pictures down a ladder of (codec, name, fails after) rungs, the first one already started
+    /// as a session's is.
+    fn climbing(rungs: &[(crate::codec::Codec, &str, Option<u64>)], frames: u32) -> Climbed {
+        climbing_sized(rungs, frames, &|_| (1920, 1080))
+    }
+
+    /// The same, each rung's picture `size`d by it.
+    fn climbing_sized(
+        rungs: &[(crate::codec::Codec, &str, Option<u64>)],
+        frames: u32,
+        size: &dyn Fn(&crate::ladder::Rung) -> (u32, u32),
+    ) -> Climbed {
+        use crate::ladder::Rung;
+        let make = |k: usize| RungEncoder {
+            rung: Rung {
+                codec: rungs[k].0,
+                name: rungs[k].1.to_string(),
+                software: false,
+            },
+            fail_after: rungs[k].2,
+            shown: 0,
+            failure: None,
+        };
+        let signals = Rc::new(Signals::default());
+        let clock = FakeClock::default();
+        let steps = Rc::new(std::cell::RefCell::new(
+            (1..=frames)
+                .map(|i| Step::Frame(i, i as u64 * 16_667))
+                .collect::<VecDeque<_>>(),
+        ));
+        let mut sent = Vec::new();
+        let mut starts = Vec::new();
+        let mut tried = Vec::new();
+        let mut enc = make(0);
+        let result = climb(
+            &mut enc,
+            size,
+            "Nvidia",
+            &|| false,
+            |enc| {
+                let (c, s, st) = (clock.clone(), signals.clone(), steps.clone());
+                let open = move || {
+                    Ok(FakeCapture {
+                        steps: st.clone(),
+                        clock: c.clone(),
+                        signals: s.clone(),
+                        size: (1920, 1080),
+                        mode: Rc::new(Cell::new((1920, 1080))),
+                    })
+                };
+                pump(open, enc, &clock, 60, &signals, |p, _, _| {
+                    let id = u32::from_be_bytes(p.data[..4].try_into().unwrap());
+                    sent.push((id, p.idr, String::from_utf8_lossy(&p.data[4..]).into()));
+                })
+            },
+            |_, skip| {
+                tried.push(skip.iter().map(|r| r.name.clone()).collect());
+                (1..rungs.len())
+                    .map(make)
+                    .find(|e| !skip.contains(&e.rung) && e.rung != make(0).rung)
+                    .ok_or_else(|| "no encoder started: none left".to_string())
+            },
+            |enc, said| {
+                starts.push(format!("{} / {said}", enc.rung.name));
+                Ok(())
+            },
+        );
+        Climbed {
+            result,
+            sent,
+            starts,
+            tried,
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_breaks_mid_show_hands_over_to_the_next_rung() {
+        use crate::codec::Codec::{Avc, Hevc};
+        let c = climbing(
+            &[
+                (Hevc, "A HEVC", Some(3)),
+                (Hevc, "B HEVC", Some(2)),
+                (Avc, "C H.264", None),
+            ],
+            10,
+        );
+        assert!(c.result.is_ok(), "{:?}", c.result);
+        let by: Vec<(u32, bool, &str)> = c
+            .sent
+            .iter()
+            .map(|(i, k, e)| (*i, *k, e.as_str()))
+            .collect();
+        assert_eq!(
+            by,
+            [
+                (1, true, "A HEVC"),
+                (2, false, "A HEVC"),
+                (3, false, "A HEVC"),
+                // Picture 4 broke A: B, the same codec, goes on in the same stream from a keyframe.
+                (5, true, "B HEVC"),
+                (6, false, "B HEVC"),
+                // Picture 7 broke B: H.264 after a new start.
+                (8, true, "C H.264"),
+                (9, false, "C H.264"),
+                (10, false, "C H.264"),
+            ]
+        );
+        assert_eq!(
+            c.starts,
+            ["C H.264 / start again with video/avc 1920x1080: B HEVC broke mid-show"],
+            "a new start for a new codec only"
+        );
+        // What broke is left out of the rest of the session.
+        assert_eq!(c.tried, [vec!["A HEVC"], vec!["A HEVC", "B HEVC"]]);
+    }
+
+    /// The next rung of the same codec at another size (the software encoder's smaller picture): the receiver starts
+    /// again, at that size, as for another codec.
+    #[test]
+    fn the_next_rung_of_another_size_starts_again() {
+        use crate::codec::Codec::Avc;
+        let c = climbing_sized(
+            &[(Avc, "A H.264", Some(2)), (Avc, "S H.264 (software)", None)],
+            5,
+            &|r| {
+                if r.name.contains("software") {
+                    (1280, 720)
+                } else {
+                    (1920, 1080)
+                }
+            },
+        );
+        assert!(c.result.is_ok(), "{:?}", c.result);
+        assert_eq!(
+            c.starts,
+            ["S H.264 (software) / start again with video/avc 1280x720: A H.264 broke mid-show"]
+        );
+    }
+
+    #[test]
+    fn a_show_whose_every_encoder_broke_ends_naming_each() {
+        use crate::codec::Codec::Avc;
+        let c = climbing(&[(Avc, "A H.264", Some(2)), (Avc, "B H.264", Some(1))], 10);
+        let e = c.result.unwrap_err();
+        assert!(
+            e.contains("H.264 with A H.264: ProcessInput: A H.264 gave up"),
+            "{e}"
+        );
+        assert!(
+            e.contains("H.264 with B H.264: ProcessInput: B H.264 gave up"),
+            "{e}"
+        );
+        assert_eq!(c.sent.len(), 3);
+        assert!(c.starts.is_empty());
+    }
+
+    #[test]
+    fn an_encoder_that_refuses_its_first_picture_still_hands_over_at_the_start() {
+        use crate::codec::Codec::{Av1, Avc};
+        let c = climbing(
+            &[
+                (Av1, "Refusing AV1 (test)", Some(0)),
+                (Avc, "D H.264", None),
+            ],
+            3,
+        );
+        assert!(c.result.is_ok(), "{:?}", c.result);
+        assert_eq!(
+            c.starts,
+            ["D H.264 / start again with video/avc 1920x1080: Refusing AV1 (test) refused at start"]
+        );
+        assert_eq!(c.sent.iter().map(|s| s.0).collect::<Vec<_>>(), [2, 3]);
+        assert!(c.sent[0].1, "from a keyframe");
+    }
+
+    #[test]
+    fn a_failure_of_the_capture_ends_the_show_as_before() {
+        let signals = Signals::default();
+        let mut enc = RungEncoder {
+            rung: crate::ladder::Rung {
+                codec: crate::codec::Codec::Avc,
+                name: "E H.264".into(),
+                software: false,
+            },
+            fail_after: None,
+            shown: 1,
+            failure: None,
+        };
+        let mut stepped = false;
+        let r = climb(
+            &mut enc,
+            &|_| (1920, 1080),
+            "Nvidia",
+            &|| signals.stop.load(Ordering::Relaxed),
+            |_| Err("AcquireNextFrame: (0x887A0026)".to_string()),
+            |_, _| {
+                stepped = true;
+                Err("none".to_string())
+            },
+            |_, _| Ok(()),
+        );
+        assert_eq!(r.unwrap_err(), "AcquireNextFrame: (0x887A0026)");
+        assert!(!stepped);
     }
 }

@@ -8,10 +8,13 @@
 //!
 //! With no hardware encoder at all (a virtual machine, a PC without its graphics driver) H.264 is encoded on the
 //! processor by Microsoft's own encoder, synchronous, in the same low-latency settings: slower, but the show starts.
+//!
+//! An encoder's events are awaited for `STALL` at most: one that takes a picture and gives nothing back for that long
+//! (a hung driver, a GPU that stopped) has broken, and the show goes on with the next rung (ladder.rs).
 
 use std::mem::ManuallyDrop;
 
-use windows::core::{Interface, GUID};
+use windows::core::{implement, Interface, Ref, GUID};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -21,13 +24,13 @@ use super::convert::{Nv12, Nv12Input};
 use crate::codec::Codec;
 use crate::ladder;
 use crate::mft::Output;
-use crate::pipeline::{Encoder, Packet};
+use crate::pipeline::{Encoder, OnRung, Packet};
 use crate::settings::{LowLatency, Vendor};
 
 pub struct MfEncoder {
     mft: IMFTransform,
     /// An asynchronous (hardware) MFT's events; None for a synchronous one (Microsoft's software encoder).
-    events: Option<IMFMediaEventGenerator>,
+    events: Option<Events>,
     codec: ICodecAPI,
     /// The encoder's NV12 picture, drawn on the GPU or, with no video processor, on the processor.
     conv: Nv12Input,
@@ -56,6 +59,12 @@ pub struct MfEncoder {
     /// The codec it makes, and whether a picture of the show has come out of it yet.
     codec_of: Codec,
     started: bool,
+    /// Pictures of the show out of it, its last failure, and what a test asked of it (`LUCH_ENCODER`, ladder::trouble).
+    shown: u64,
+    failure: Option<String>,
+    trouble: Option<(ladder::Trouble, u64)>,
+    /// A test's stall: pictures go in no more, so none comes out.
+    stalled: bool,
     _manager: Option<IMFDXGIDeviceManager>,
     /// Last: Media Foundation is shut down after every one of its objects above is released.
     _mf: Option<Mf>,
@@ -82,12 +91,12 @@ impl Drop for Mf {
 /// How a failure of the probe's picture begins (`MfEncoder::start`).
 const PROBE: &str = "first picture: ";
 
-/// Refusals new in this process, in the log and as non-fatal reports, with what took over (ladder.rs).
+/// Refusals new in this process, in the log and as non-fatal reports (with the screen's GPU), with what took over
+/// (ladder.rs).
 fn tell(new: &[ladder::Refusal], vendor: Vendor, took: Option<&ladder::Rung>) {
     for r in new {
-        let t = ladder::told(r, &format!("{vendor:?}"), took);
-        eprintln!("[luch-win] {t}");
-        crate::crash::warning("encoder", &t);
+        eprintln!("[luch-win] {}", ladder::refused_line(r, took));
+        crate::crash::warning("encoder", &ladder::told(r, &format!("{vendor:?}"), took));
     }
 }
 
@@ -244,6 +253,7 @@ impl MfEncoder {
             },
             vendor,
             &[s.codec],
+            &[],
         )
     }
 
@@ -261,6 +271,7 @@ impl MfEncoder {
         settings: &dyn Fn(&ladder::Rung) -> LowLatency,
         vendor: Vendor,
         codecs: &[Codec],
+        broken: &[ladder::Rung],
     ) -> Result<Self, String> {
         let force = ladder::forced_software(std::env::var(ladder::ENV).ok().as_deref());
         let software = software_h264().is_ok();
@@ -276,6 +287,7 @@ impl MfEncoder {
                 software,
                 &refused,
                 force,
+                broken,
             );
             ladder::walk(rungs, &mut refused, |r| {
                 Self::start(r, dev, ctx, capture, &settings(r), vendor)
@@ -493,14 +505,17 @@ impl MfEncoder {
                 .map_err(at("BEGIN_STREAMING"))?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .map_err(at("START_OF_STREAM"))?;
-            let events: Option<IMFMediaEventGenerator> = if software {
+            let events = if software {
                 None
             } else {
-                Some(mft.cast().map_err(at("IMFMediaEventGenerator"))?)
+                Some(Events::new(
+                    mft.cast().map_err(at("IMFMediaEventGenerator"))?,
+                ))
             };
             let conv = Nv12Input::new(dev, ctx, capture, (s.width, s.height), s.fps)?;
             let out_bytes =
                 sample_bytes(&mft, (s.width, s.height)).map_err(at("GetOutputStreamInfo"))?;
+            let trouble = ladder::trouble(std::env::var(ladder::ENV).ok().as_deref(), &name);
             Ok(MfEncoder {
                 mft,
                 events,
@@ -522,22 +537,22 @@ impl MfEncoder {
                 name,
                 codec_of: s.codec,
                 started: false,
+                shown: 0,
+                failure: None,
+                trouble,
+                stalled: false,
                 _manager: manager,
                 _mf: None,
             })
         }
     }
 
-    /// Waits for the MFT's next event and returns its type.
-    fn event(&self) -> windows::core::Result<u32> {
-        // SAFETY: blocking GetEvent on a valid generator.
-        unsafe {
-            self.events
-                .as_ref()
-                .ok_or_else(|| windows::core::Error::from(MF_E_UNEXPECTED))?
-                .GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?
-                .GetType()
-        }
+    /// Waits for the MFT's next event, `STALL` at most, and returns its type.
+    fn event(&mut self) -> Result<u32, String> {
+        self.events
+            .as_mut()
+            .ok_or("GetEvent: a synchronous encoder has no events")?
+            .next(STALL)
     }
 
     /// One ProcessOutput: a picture, nothing yet, or a format change (handled here: the output type is set again).
@@ -614,6 +629,70 @@ impl MfEncoder {
     }
 }
 
+/// An asynchronous MFT's events, awaited with a time limit: BeginGetEvent, its callback sending the event's type.
+struct Events {
+    generator: IMFMediaEventGenerator,
+    callback: IMFAsyncCallback,
+    got: std::sync::mpsc::Receiver<windows::core::Result<u32>>,
+    /// A BeginGetEvent not answered yet (a wait that timed out leaves it so).
+    pending: bool,
+}
+
+#[implement(IMFAsyncCallback)]
+struct EventArrived {
+    generator: IMFMediaEventGenerator,
+    tx: std::sync::mpsc::Sender<windows::core::Result<u32>>,
+}
+
+impl IMFAsyncCallback_Impl for EventArrived_Impl {
+    fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+        // The defaults: a standard work queue.
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, result: Ref<IMFAsyncResult>) -> windows::core::Result<()> {
+        // SAFETY: ends the BeginGetEvent this callback was given to, on its own result.
+        let got = unsafe { self.generator.EndGetEvent(result.ok()?) }
+            .and_then(|e| unsafe { e.GetType() });
+        let _ = self.tx.send(got);
+        Ok(())
+    }
+}
+
+impl Events {
+    fn new(generator: IMFMediaEventGenerator) -> Events {
+        let (tx, got) = std::sync::mpsc::channel();
+        let callback = EventArrived {
+            generator: generator.clone(),
+            tx,
+        }
+        .into();
+        Events {
+            generator,
+            callback,
+            got,
+            pending: false,
+        }
+    }
+
+    /// The next event's type, or an error when none came `within`.
+    fn next(&mut self, within: std::time::Duration) -> Result<u32, String> {
+        if !self.pending {
+            // SAFETY: a valid generator and callback; one wait at a time.
+            unsafe { self.generator.BeginGetEvent(&self.callback, None) }
+                .map_err(|e| format!("GetEvent: {e}"))?;
+            self.pending = true;
+        }
+        match self.got.recv_timeout(within) {
+            Ok(r) => {
+                self.pending = false;
+                r.map_err(|e| format!("GetEvent: {e}"))
+            }
+            Err(_) => Err(stalled()),
+        }
+    }
+}
+
 /// What one ProcessOutput gave.
 enum Took {
     Packet(Packet),
@@ -651,6 +730,47 @@ impl Encoder for MfEncoder {
     }
 
     fn encode(&mut self, frame: &ID3D11Texture2D, idr: bool) -> Result<Packet, String> {
+        let p = self.encode_show(frame, idr);
+        if let Err(e) = &p {
+            self.failure = Some(e.clone());
+        }
+        p
+    }
+}
+
+impl OnRung for MfEncoder {
+    fn rung(&self) -> ladder::Rung {
+        ladder::Rung {
+            codec: self.codec_of,
+            name: self.name.clone(),
+            software: self.name == ladder::SOFTWARE_H264,
+        }
+    }
+
+    fn started(&self) -> bool {
+        self.started
+    }
+
+    fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+}
+
+/// How long an encoder that took a picture may give nothing back before it counts as broken: a hardware encoder
+/// answers within milliseconds, its first picture within a few hundred.
+const STALL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The words of an encoder that gave nothing back for `STALL`.
+fn stalled() -> String {
+    format!(
+        "GetEvent: nothing out of the encoder for {} s",
+        STALL.as_secs()
+    )
+}
+
+impl MfEncoder {
+    /// One picture of the show, with what a test asked of the encoder (`LUCH_ENCODER`).
+    fn encode_show(&mut self, frame: &ID3D11Texture2D, idr: bool) -> Result<Packet, String> {
         if !self.started
             && ladder::fails_first(std::env::var(ladder::ENV).ok().as_deref(), &self.name)
         {
@@ -660,8 +780,26 @@ impl Encoder for MfEncoder {
                 self.name
             ));
         }
+        match self.trouble {
+            Some((ladder::Trouble::Fail, n)) if self.shown >= n => {
+                return Err(format!(
+                    "{}=fail-after: {} broke after {n} pictures, for a test",
+                    ladder::ENV,
+                    self.name
+                ))
+            }
+            Some((ladder::Trouble::Stall, n)) if self.shown >= n => {
+                if self.events.is_none() {
+                    // Microsoft's software encoder is synchronous: it would hang the show rather than time out.
+                    return Err(stalled());
+                }
+                self.stalled = true;
+            }
+            _ => {}
+        }
         let p = self.encode_from(Some(frame), idr)?;
         self.started = true;
+        self.shown += 1;
         Ok(p)
     }
 }
@@ -686,7 +824,7 @@ impl MfEncoder {
             return self.encode_sync(idr);
         }
         while self.credits == 0 {
-            match self.event().map_err(e("GetEvent"))? as i32 {
+            match self.event()? as i32 {
                 t if t == METransformNeedInput.0 => self.credits += 1,
                 t if t == METransformHaveOutput.0 => {
                     // A late packet of an earlier frame: no longer wanted. A format change is set again in there.
@@ -698,11 +836,13 @@ impl MfEncoder {
         if let Some(f) = frame {
             self.conv.convert(f).map_err(e("convert"))?;
         }
-        self.submit(idr).map_err(e("ProcessInput"))?;
+        if !self.stalled {
+            self.submit(idr).map_err(e("ProcessInput"))?;
+        }
         self.credits -= 1;
         let mut changes = 0;
         loop {
-            match self.event().map_err(e("GetEvent"))? as i32 {
+            match self.event()? as i32 {
                 t if t == METransformNeedInput.0 => self.credits += 1,
                 t if t == METransformHaveOutput.0 => {
                     match self.take_output().map_err(e("ProcessOutput"))? {
@@ -824,6 +964,12 @@ impl Drop for MfEncoder {
         // SAFETY: valid MFT, after its last use (Media Foundation is shut down by `_mf`, after the fields).
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            // A stalled encoder still holds the wait for its event: shut down, it lets go of it.
+            if self.events.as_ref().is_some_and(|e| e.pending) {
+                if let Ok(s) = self.mft.cast::<IMFShutdown>() {
+                    let _ = s.Shutdown();
+                }
+            }
         }
     }
 }
@@ -938,6 +1084,7 @@ mod tests {
             software_h264().is_ok(),
             &ladder::Refusals::default(),
             true,
+            &[],
         );
         assert_eq!(rungs.len(), 1, "registered: {rungs:?}");
         super::super::convert::FORCE_CPU.with(|f| f.set(cpu));
@@ -1067,6 +1214,7 @@ mod tests {
             software_h264().is_ok(),
             &ladder::Refusals::default(),
             true,
+            &[],
         );
         let mut enc = MfEncoder::start(&rungs[0], &dev, &ctx, (w, h), &s, Vendor::Other)
             .expect("the software encoder starts");
@@ -1129,5 +1277,146 @@ mod tests {
         assert!(buffering > sps.max_num_ref_frames, "{sps:?}");
         let p = enc.encode(&tex, false).unwrap();
         assert!(!p.idr);
+    }
+
+    /// Microsoft's software H.264 encoder told to break after 3 pictures (`fail-after`, as LUCH_ENCODER sets it):
+    /// 3 pictures, then a failure that the ladder takes for a break mid-show.
+    #[test]
+    fn an_encoder_told_to_fail_after_3_pictures_breaks_mid_show() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        let s = LowLatency::new(640, 368, 60, Codec::Avc);
+        let rungs = ladder::plan(
+            &[Codec::Avc],
+            |_| Vec::new(),
+            software_h264().is_ok(),
+            &ladder::Refusals::default(),
+            true,
+            &[],
+        );
+        let mut enc = MfEncoder::start(&rungs[0], &dev, &ctx, (640, 368), &s, Vendor::Other)
+            .expect("the software encoder starts");
+        enc.trouble = Some((ladder::Trouble::Fail, 3));
+        let tex = picture(&dev, (640, 368));
+        for k in 0..3 {
+            enc.encode(&tex, k == 0).expect("the first 3 pictures");
+        }
+        let e = enc.encode(&tex, false).unwrap_err();
+        assert!(e.contains("fail-after"), "{e}");
+        assert_eq!(enc.failure(), Some(e.as_str()));
+        assert_eq!(
+            ladder::failed(&e, enc.failure(), enc.started()),
+            Some(ladder::Failed::MidShow(e.clone()))
+        );
+    }
+
+    /// A hardware encoder that takes pictures and gives nothing back (`stall-after`: they go in no more) is broken
+    /// after STALL, not waited for for ever; and it is let go of without hanging. Skipped without one.
+    #[test]
+    fn a_hardware_encoder_that_gives_nothing_back_breaks_after_the_stall_time() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        let s = LowLatency::new(640, 368, 60, Codec::Avc);
+        let mut enc = match MfEncoder::new(&dev, &ctx, (640, 368), &s, Vendor::Other) {
+            Ok(e) if e.events.is_some() => e,
+            _ => {
+                eprintln!("no hardware H.264 encoder: skipped");
+                return;
+            }
+        };
+        enc.trouble = Some((ladder::Trouble::Stall, 2));
+        let tex = picture(&dev, (640, 368));
+        enc.encode(&tex, true).unwrap();
+        enc.encode(&tex, false).unwrap();
+        let t0 = std::time::Instant::now();
+        let e = enc.encode(&tex, false).unwrap_err();
+        let took = t0.elapsed();
+        eprintln!("{}: {e} after {took:?}", enc.name());
+        assert_eq!(e, stalled());
+        assert!(took >= STALL && took < STALL * 2, "{took:?}");
+        assert_eq!(
+            ladder::failed(&e, enc.failure(), enc.started()),
+            Some(ladder::Failed::MidShow(e.clone()))
+        );
+        let t0 = std::time::Instant::now();
+        drop(enc);
+        assert!(t0.elapsed() < STALL, "let go of at once");
+    }
+
+    /// The real encoders down the ladder: the first H.264 one breaks after 3 pictures of the show, and the next one
+    /// (another GPU's, or the software one) goes on in the same stream from a keyframe, with no new start; the broken
+    /// one is not taken again.
+    #[test]
+    fn a_real_encoder_that_breaks_mid_show_hands_over_to_the_next() {
+        let Ok((dev, ctx)) = super::super::decode::device() else {
+            eprintln!("no D3D11 device: skipped");
+            return;
+        };
+        let s = LowLatency::new(640, 368, 60, Codec::Avc);
+        let mut enc = MfEncoder::first_of(
+            &dev,
+            &ctx,
+            (640, 368),
+            &|_| s,
+            Vendor::Other,
+            &[Codec::Avc],
+            &[],
+        )
+        .expect("an H.264 encoder");
+        let first = enc.rung();
+        enc.trouble = Some((ladder::Trouble::Fail, 3));
+        let tex = picture(&dev, (640, 368));
+        let mut sent: Vec<(String, bool)> = Vec::new();
+        let mut starts = 0;
+        let mut skipped = Vec::new();
+        let r = crate::pipeline::climb(
+            &mut enc,
+            &|_| (640, 368),
+            "test",
+            &|| false,
+            |enc| {
+                for k in 0..4 {
+                    let p = enc.encode(&tex, k == 0)?;
+                    sent.push((enc.name().to_string(), p.idr));
+                }
+                Ok(crate::pipeline::Counts::default())
+            },
+            |_, broken| {
+                skipped = broken.to_vec();
+                MfEncoder::first_of(
+                    &dev,
+                    &ctx,
+                    (640, 368),
+                    &|_| s,
+                    Vendor::Other,
+                    &[Codec::Avc],
+                    broken,
+                )
+            },
+            |_, _| {
+                starts += 1;
+                Ok(())
+            },
+        );
+        if let Err(e) = &r {
+            assert!(e.contains("no other took over"), "{e}");
+            eprintln!("only one H.264 encoder here: {e}");
+            return;
+        }
+        eprintln!("{sent:?}");
+        assert_eq!(skipped.as_slice(), std::slice::from_ref(&first));
+        assert_eq!(starts, 0, "the same codec: no new start");
+        assert_eq!(sent.len(), 7);
+        assert!(sent[..3].iter().all(|(n, _)| *n == first.name));
+        assert!(sent[3..].iter().all(|(n, _)| *n != first.name));
+        assert!(
+            sent[0].1 && sent[3].1,
+            "each encoder starts from a keyframe"
+        );
+        assert!(!sent[4].1);
     }
 }

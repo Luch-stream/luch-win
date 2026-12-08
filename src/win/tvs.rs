@@ -9,7 +9,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use super::{audio, mf, sys, Picture};
 use crate::cli::Options;
-use crate::pipeline::{pump, Capture, Clock, Encoder, Signals};
+use crate::pipeline::{Capture, Clock, Encoder, Signals};
 use crate::settings::LowLatency;
 use crate::tvs::show::{Au, Encode, OnAu, OnPcm, Source};
 
@@ -84,9 +84,9 @@ impl Source for WinSource {
                         e.kbps,
                         enc.name()
                     );
-                    Ok((pic, first, enc))
+                    Ok((pic, first, enc, s))
                 };
-                let (pic, first, mut enc) = match set_up() {
+                let (pic, first, mut enc, s) = match set_up() {
                     Ok(x) => {
                         let _ = ready_tx.send(Ok(()));
                         x
@@ -96,19 +96,24 @@ impl Source for WinSource {
                         return;
                     }
                 };
-                let mut first = Some(first);
-                let open = || match first.take() {
-                    Some(c) => Ok(c),
-                    None => pic.open(),
-                };
                 let clock = sys::Qpc::new();
-                let r = pump(open, &mut enc, &clock, e.fps, &signals, |p, at, _| {
-                    on(Au {
-                        data: p.data.clone(),
-                        idr: p.idr,
-                        pts_us: at,
-                    })
-                });
+                // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
+                let r = super::pump_one_codec(
+                    &pic,
+                    first,
+                    &mut enc,
+                    &s,
+                    &clock,
+                    e.fps,
+                    &signals,
+                    |p, at, _| {
+                        on(Au {
+                            data: p.data.clone(),
+                            idr: p.idr,
+                            pts_us: at,
+                        })
+                    },
+                );
                 // The picture is gone: an error ends the session with its reason; the window closed, or a stop, with
                 // none.
                 match r {

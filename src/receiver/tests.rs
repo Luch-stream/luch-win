@@ -765,3 +765,36 @@ fn the_welcome_of_any_pc_is_the_schemas() {
     }
     luch_proto::schema::assert_valid("display", &display_message("2560x1440@144".into(), None));
 }
+
+/// A later `start` of the same session (the sender's encoder refused or broke, or a new size): said in the log as
+/// what changed, as on every receiver (PROTOCOL.md 4).
+#[test]
+fn a_start_again_in_the_session_says_what_changed() {
+    let decoders = vec!["video/av01".to_string(), "video/avc".to_string()];
+    let start = |codec: &str, w: u32, h: u32| {
+        let v = serde_json::json!({"t": "start", "mode": "mirror",
+            "video": {"codec": codec, "width": w, "height": h, "fps": 60}});
+        parse_start(&v, &decoders, "Linux Laptop").unwrap()
+    };
+    assert_eq!(
+        start_again_line(&start("video/av01", 1920, 1080), &start("video/avc", 1920, 1080)),
+        "start again in this session: video/av01 1920x1080 -> video/avc 1920x1080; decoder reopened"
+    );
+    assert_eq!(
+        start_again_line(
+            &start("video/avc", 1920, 1080),
+            &start("video/avc", 1280, 720)
+        ),
+        "start again in this session: video/avc 1920x1080 -> video/avc 1280x720; decoder reopened"
+    );
+    let sound = parse_start(
+        &serde_json::json!({"t": "start", "mode": "audio", "audio": {"codec": "audio/opus", "rate": 48000, "channels": 2}}),
+        &decoders,
+        "Linux Laptop",
+    )
+    .unwrap();
+    assert_eq!(
+        start_again_line(&sound, &start("video/avc", 1920, 1080)),
+        "start again in this session: sound only -> video/avc 1920x1080; decoder reopened"
+    );
+}

@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{mf, sound, sys, Picture};
 use crate::cli::Options;
-use crate::pipeline::{pump, Encoder, Signals};
+use crate::pipeline::{Encoder, Signals};
 use crate::receiver::{Answer, Prompt};
 use crate::settings::LowLatency;
 use crate::tx::Tx;
@@ -158,7 +158,6 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     let pic = Picture::new(o)?;
     let first = pic.open()?;
     let screen = crate::pipeline::Capture::size(&first);
-    let mut first = Some(first);
     let welcome = b.welcome();
     let (w, h) = match (&o.size, o.quality) {
         // The browser is sent H.264 only.
@@ -221,14 +220,13 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     } else {
         None
     };
-    let open = || match first.take() {
-        Some(c) => Ok(c),
-        None => pic.open(),
-    };
     let (mut since, mut bytes, mut frames, mut host_sum) = (Instant::now(), 0u64, 0u32, 0u64);
-    let counts = pump(
-        open,
+    // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
+    let counts = super::pump_one_codec(
+        &pic,
+        first,
         &mut enc,
+        &settings,
         &clock,
         session::FPS,
         &signals,
