@@ -492,7 +492,8 @@ const NAV_WAIT: Duration = Duration::from_secs(30);
 /// do not add up: a media_go's wait ends when the page's cast is sent, not when the TV is ready.
 const READY_WAIT: Duration = NAV_WAIT;
 
-/// Each media_go's number, so that a wait for one is not taken for another's.
+/// Each media_go's number, and each cast's waiting on an open connection, so that a wait for one is not taken for
+/// another's.
 static GOES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct Session {
@@ -513,7 +514,21 @@ struct Session {
     nav: Value,
     going_from: Value,
     /// A cast on this open connection waits here for the TV's media_ready or error.
-    answer: Option<std::sync::mpsc::Sender<Value>>,
+    /// Its number (GOES) tells whether the cast that timed out is still the one waiting.
+    answer: Option<(u64, std::sync::mpsc::Sender<Value>)>,
+}
+
+/// What a cast waiting on an open connection hears when it was ended here (a stop, another cast in its place) rather
+/// than by the connection: it fails, and is not cast again on a fresh connection.
+const ENDED_HERE: &str = "ended_here";
+
+impl Session {
+    /// Ends the wait of a cast on this connection, if one waits: `why` is its failure.
+    fn end_wait(&mut self, why: &str) {
+        if let Some((_, a)) = self.answer.take() {
+            let _ = a.send(json!({"t": ENDED_HERE, "detail": why}));
+        }
+    }
 }
 
 /// One browser's host: the TVs it found and the casts it started.
@@ -919,6 +934,7 @@ impl<W: Write + Send + 'static> Host<W> {
                 }
                 if let Some(mut s) = self.sessions.lock().unwrap().remove(id) {
                     s.stopped = true;
+                    s.end_wait("stopped");
                     let _ = s.wr.write_line(&json!({"t": "stop"}));
                     let _ = s.wr.write_line(&json!({"t": "bye"}));
                 }
@@ -946,7 +962,8 @@ impl<W: Write + Send + 'static> Host<W> {
             }
         }
         // Otherwise a new cast to the same TV replaces the one playing: the old connection goes.
-        if let Some(old) = self.sessions.lock().unwrap().remove(&id) {
+        if let Some(mut old) = self.sessions.lock().unwrap().remove(&id) {
+            old.end_wait("another cast took its place");
             let _ = old.wr.write_line(&json!({"t": "bye"}));
         }
         if let Some(app) = self.apps.lock().unwrap().remove(&id) {
@@ -1039,27 +1056,60 @@ impl<W: Write + Send + 'static> Host<W> {
                 let mine =
                     |s: &HashMap<String, Session>| s.get(&id).is_some_and(|x| x.wr.same(&wr));
                 match line {
-                    Ok(Some(v)) if v["t"] == "media_ready" => {
-                        // The answer to a cast on this connection (cast_again), or the late start of a show the TV
-                        // held: loading, as a start that just came, until the TV's own media_state.
+                    Ok(Some(v))
+                        if v["t"] == "media_ready"
+                            || (v["t"] == "error"
+                                && (v["for"] == "media" || v["for"].is_null())) =>
+                    {
                         let mut s = sessions.lock().unwrap();
                         if !mine(&s) {
                             return;
                         }
                         let Some(x) = s.get_mut(&id) else { continue };
-                        if let Some(a) = x.answer.as_ref() {
-                            let _ = a.send(v);
-                            continue;
+                        let not_shown = v["code"] == "screen_not_shown";
+                        let ready = v["t"] == "media_ready";
+                        let answered = x.answer.take();
+                        // What the browser hears now, if anything. The state is set here, in the order the TV said
+                        // things, so that an answer after this one (below) is not undone by the cast it answers.
+                        let state = if not_shown {
+                            // Its screen did not come up: the show waits for its person (see cast).
+                            Some(json!({"state": "waiting", "reason": "screen_not_shown"}))
+                        } else if answered.is_some() {
+                            // The answer to a cast on this connection (cast_again): played, its states start afresh;
+                            // refused, what played goes on.
+                            if ready {
+                                x.state = json!({});
+                            }
+                            None
+                        } else if ready {
+                            // The late start of a show the TV held: loading, as a start that just came, until the
+                            // TV's own media_state. Otherwise the answer to a cast that crossed a held show's late
+                            // ready (which that cast took for its own): it plays already.
+                            (x.state["reason"] == "screen_not_shown")
+                                .then(|| json!({"state": "loading"}))
+                        } else if v["for"] == "media" {
+                            // A late failure: of a held show, or of a cast that stopped waiting for its answer.
+                            let why = v["detail"]
+                                .as_str()
+                                .or(v["code"].as_str())
+                                .unwrap_or("refused");
+                            Some(json!({"state": "error", "detail": why}))
+                        } else {
+                            None
+                        };
+                        if let Some(st) = &state {
+                            x.state = st.clone();
                         }
-                        if x.state["reason"] != "screen_not_shown" {
-                            continue;
-                        }
-                        x.state = json!({"state": "loading"});
                         drop(s);
-                        let _ = Self::say(
-                            &out,
-                            &json!({"event": "state", "receiver": id, "state": {"state": "loading"}}),
-                        );
+                        if let Some((_, a)) = answered {
+                            let _ = a.send(v);
+                        }
+                        if let Some(st) = state {
+                            let _ = Self::say(
+                                &out,
+                                &json!({"event": "state", "receiver": id, "state": st}),
+                            );
+                        }
                     }
                     Ok(Some(v)) if v["t"] == "media_state" => {
                         let mut s = sessions.lock().unwrap();
@@ -1122,19 +1172,6 @@ impl<W: Write + Send + 'static> Host<W> {
                             }
                         }
                     }
-                    Ok(Some(v))
-                        if v["t"] == "error" && (v["for"] == "media" || v["for"].is_null()) =>
-                    {
-                        // The answer to a cast on this connection (cast_again).
-                        let s = sessions.lock().unwrap();
-                        if let Some(a) = s
-                            .get(&id)
-                            .filter(|x| x.wr.same(&wr))
-                            .and_then(|x| x.answer.as_ref())
-                        {
-                            let _ = a.send(v);
-                        }
-                    }
                     Ok(Some(v)) if v["t"] != "stop" && v["t"] != "bye" => {}
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                         if !mine(&sessions.lock().unwrap()) {
@@ -1176,11 +1213,14 @@ impl<W: Write + Send + 'static> Host<W> {
         relay: Option<Arc<dyn crate::relay::Fetch>>,
     ) -> Option<Result<Value, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let mine = GOES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nav = msg["nav"].clone();
         let (wr, me) = {
             let mut s = self.sessions.lock().unwrap();
             let x = s.get_mut(&target.id)?;
-            x.answer = Some(tx);
+            // A cast still waiting here is replaced by this one: it fails, it is not cast afresh.
+            x.end_wait("another cast took its place");
+            x.answer = Some((mine, tx));
             (x.wr.clone(), x.me)
         };
         let (msg, relay) = match relay {
@@ -1209,6 +1249,9 @@ impl<W: Write + Send + 'static> Host<W> {
             // The connection ended meanwhile (its session went): a new one.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(_) => Err("the receiver did not answer".to_string()),
+            Ok(v) if v["t"] == ENDED_HERE => {
+                return Some(Err(v["detail"].as_str().unwrap_or("").into()))
+            }
             Ok(v) if v["t"] == "media_ready" => Ok(v),
             // The TV could not bring its screen up: it holds the show for a minute, as for a first cast (see cast).
             Ok(v) if v["code"] == "screen_not_shown" => Ok(v),
@@ -1221,30 +1264,20 @@ impl<W: Write + Send + 'static> Host<W> {
         let Some(x) = x else {
             return Some(Err("the receiver went away".into()));
         };
-        x.answer = None;
-        let waits = matches!(&answer, Ok(v) if v["code"] == "screen_not_shown");
-        let said = Some(answer.map(|_| {
-            // The new one plays (or waits for the TV's screen): the old one's states and its links go.
-            x.state = if waits {
-                json!({"state": "waiting", "reason": "screen_not_shown"})
-            } else {
-                json!({})
-            };
+        // Timed out: no answer is awaited any more (a late one is said as the show's state), unless another cast
+        // waits by now.
+        if x.answer.as_ref().is_some_and(|(n, _)| *n == mine) {
+            x.answer = None;
+        }
+        // The new one plays (or waits for the TV's screen): the old one's links go. Its state was set by the reader as
+        // the answer came (and the browser told if it waits).
+        Some(answer.map(|_| {
             x.nav = nav;
             x._relay = relay;
             // A new cast asks the TV about episodes again: it may have been updated since it answered unknown.
             x.no_nav = false;
             json!("media")
-        }));
-        drop(s);
-        if waits && matches!(said, Some(Ok(_))) {
-            let _ = Self::say(
-                &self.out,
-                &json!({"event": "state", "receiver": target.id,
-                        "state": {"state": "waiting", "reason": "screen_not_shown"}}),
-            );
-        }
-        said
+        }))
     }
 
     /// Until the browser closes stdin: each request on a thread of its own (a cast waits for Allow on the TV).
@@ -1986,6 +2019,8 @@ mod tests {
 
     /// `EpisodeTv::slow` set to this: the TV answers media with screen_not_shown.
     const NOT_SHOWN: u64 = u64::MAX;
+    /// `EpisodeTv::slow` set to this: the TV answers media with nothing; the test says what it answers (`say`).
+    const SILENT: u64 = u64::MAX - 1;
 
     fn episode_tv(old: bool) -> EpisodeTv {
         use std::io::{BufRead, BufReader};
@@ -2040,6 +2075,10 @@ mod tests {
                                         &now,
                                         &json!({"t": "error", "code": "screen_not_shown", "for": "media"}),
                                     );
+                                    let _ = got_tx.send(v);
+                                    continue;
+                                }
+                                if wait == SILENT {
                                     let _ = got_tx.send(v);
                                     continue;
                                 }
@@ -2216,6 +2255,116 @@ mod tests {
             host.sessions.lock().unwrap().get("tv").unwrap().state,
             waiting
         );
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// A cast on the open connection sent off; `tv` saw its media. The cast's answer comes from the thread joined.
+    fn cast_again_waiting(
+        host: &Arc<Host<Out>>,
+        tv: &EpisodeTv,
+        url: &'static str,
+        n: u64,
+    ) -> std::thread::JoinHandle<Result<Value, String>> {
+        let h = host.clone();
+        let t = std::thread::spawn(move || cast_episode(&h, url, json!({"episode": n})));
+        let got = tv.next("media", SOON).expect("the TV got the cast");
+        assert_eq!(got["nav"]["episode"], n);
+        t
+    }
+
+    /// A stop while a cast on the open connection waits for the TV's answer ends that cast here: no fresh connection
+    /// is made to cast it again after the person stopped it.
+    #[test]
+    fn a_stop_while_a_cast_again_waits_is_not_cast_afresh() {
+        let tv = episode_tv(false);
+        let host = Arc::new(episode_host(&tv, Out::default()));
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.slow.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+        let again = cast_again_waiting(&host, &tv, "https://cdn.example/e6.mp4", 6);
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+        assert!(again.join().unwrap().is_err());
+        assert!(tv.next("media", Duration::from_millis(500)).is_none());
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!host.sessions.lock().unwrap().contains_key("tv"));
+    }
+
+    /// A second cast while the first waits on the open connection: the first ends with a failure here (the second
+    /// took its place), not a fresh connection that would replace the second.
+    #[test]
+    fn a_cast_again_replaced_meanwhile_is_not_cast_afresh() {
+        let tv = episode_tv(false);
+        let host = Arc::new(episode_host(&tv, Out::default()));
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.slow.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+        let first = cast_again_waiting(&host, &tv, "https://cdn.example/e6.mp4", 6);
+        let second = cast_again_waiting(&host, &tv, "https://cdn.example/e7.mp4", 7);
+        assert!(first.join().unwrap().is_err());
+        tv.say.send(json!({"t": "media_ready"})).unwrap();
+        assert_eq!(second.join().unwrap(), Ok(json!("media")));
+        assert!(tv.next("media", Duration::from_millis(500)).is_none());
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// A held show's late media_ready, crossing the next cast on its way, is taken for that cast's answer (nothing
+    /// tells them apart); the next cast's own answer after it still counts: its screen not shown, it waits.
+    #[test]
+    fn the_answer_after_a_held_shows_late_ready_still_counts() {
+        let tv = episode_tv(false);
+        let out = Out::default();
+        let host = Arc::new(episode_host(&tv, out.clone()));
+        tv.slow
+            .store(NOT_SHOWN, std::sync::atomic::Ordering::SeqCst);
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.slow.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+        let again = cast_again_waiting(&host, &tv, "https://cdn.example/e6.mp4", 6);
+        tv.say.send(json!({"t": "media_ready"})).unwrap();
+        tv.say
+            .send(json!({"t": "error", "code": "screen_not_shown", "for": "media"}))
+            .unwrap();
+        assert_eq!(again.join().unwrap(), Ok(json!("media")));
+        let waiting = json!({"state": "waiting", "reason": "screen_not_shown"});
+        until(|| host.sessions.lock().unwrap().get("tv").unwrap().state == waiting);
+        until(|| {
+            events(&out)
+                .iter()
+                .rev()
+                .find(|v| v["event"] == "state")
+                .is_some_and(|v| v["state"] == waiting)
+        });
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// A held show the TV then fails (its error comes late, nobody waits for an answer): the browser hears the
+    /// error, the state no longer says it waits.
+    #[test]
+    fn a_late_error_for_a_held_show_is_said() {
+        let tv = episode_tv(false);
+        let out = Out::default();
+        let host = episode_host(&tv, out.clone());
+        tv.slow
+            .store(NOT_SHOWN, std::sync::atomic::Ordering::SeqCst);
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.say
+            .send(
+                json!({"t": "error", "code": "media_failed", "for": "media", "detail": "no codec"}),
+            )
+            .unwrap();
+        let failed = json!({"state": "error", "detail": "no codec"});
+        until(|| host.sessions.lock().unwrap().get("tv").unwrap().state == failed);
+        until(|| {
+            events(&out)
+                .iter()
+                .any(|v| v["event"] == "state" && v["state"] == failed)
+        });
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
     }
