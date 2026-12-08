@@ -12,8 +12,8 @@
 //!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.1"}
 //!      {"id":7,"op":"nav","receiver":R,"nav":{...}|null} → {"id":7,"ok":true}: media_nav to a Luch receiver
 //!      {"id":8,"op":"nav","receiver":R,"failed":"why"}   → {"id":8,"ok":true}: nav_failed for its media_go
-//!      (a `failed` of any kind is a failure, its reason one line of 300 characters at most; the nav's texts reach
-//!      the TV as one line each, of 200 at most)
+//!      (a `failed` of any kind is a failure, its reason one line of 300 characters at most; the nav reaches the TV
+//!      by the rule shared with luchd, the Mac and the receiver, PROTOCOL.md 4b: only its fields, texts one line)
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end;
 //!      {"event":"go","receiver":R,"to":"next"|"prev"} when the TV asks for another episode (PROTOCOL.md 4b, Episodes),
 //!      to this browser only (the one whose cast it is); a media_go to anywhere else is logged and ignored.
@@ -281,36 +281,97 @@ const NAV_TEXT: usize = 200;
 /// The longest reason of the page's `failed` the TV gets, in characters.
 const FAILED_TEXT: usize = 300;
 
-/// `s` as one line the TV can show as it is: line breaks, control characters and direction marks (which would turn
-/// the text around or hide part of it) become spaces, the ends trimmed, `cap` characters at most.
+/// `s` as one line the TV can show as it is (the rule shared with luchd, the Mac and the receiver, PROTOCOL.md 4b):
+/// control characters (C0, C1), line and paragraph separators, zero-width and invisible characters and direction
+/// marks (which would turn the text around or hide part of it) become spaces, runs of white space one space, the ends
+/// trimmed, then `cap` characters (code points) at most.
 fn one_line(s: &str, cap: usize) -> String {
-    let s: String = s
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{2028}' | '\u{2029}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2060}'..='\u{2065}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}')
+    };
+    let spaced: String = s.chars().map(|c| if hidden(c) { ' ' } else { c }).collect();
+    spaced
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
         .chars()
-        .map(|c| match c {
-            c if c.is_control() => ' ',
-            '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{061C}' => ' ',
-            '\u{2028}' | '\u{2029}' => ' ',
-            c => c,
-        })
-        .collect();
-    let capped: String = s.trim().chars().take(cap).collect();
-    capped.trim_end().to_string()
+        .take(cap)
+        .collect()
 }
 
-/// The page's nav as the TV gets it: every text in it one line of `NAV_TEXT` at most, numbers as they are.
-fn clean_nav(v: &Value) -> Value {
-    match v {
-        Value::String(s) => json!(one_line(s, NAV_TEXT)),
-        Value::Object(o) => {
-            Value::Object(o.iter().map(|(k, v)| (k.clone(), clean_nav(v))).collect())
-        }
-        Value::Array(a) => Value::Array(a.iter().map(clean_nav).collect()),
-        v => v.clone(),
+/// A text of the nav: one line of `NAV_TEXT` at most, or nothing when it is not text or nothing is left of it.
+fn nav_text(v: &Value) -> Option<Value> {
+    v.as_str()
+        .map(|s| one_line(s, NAV_TEXT))
+        .filter(|s| !s.is_empty())
+        .map(Value::String)
+}
+
+/// A number of the nav: a JSON number from 0 to 2^53-1 (a number in a string is not one).
+fn nav_number(v: &Value) -> Option<Value> {
+    let n = v.as_f64()?;
+    (n.is_finite() && (0.0..=9_007_199_254_740_991.0).contains(&n)).then(|| v.clone())
+}
+
+/// `prev` or `next`: its season, episode and title only, or null when it is not an object.
+fn nav_episode(v: &Value) -> Value {
+    if !v.is_object() {
+        return Value::Null;
     }
+    let mut o = serde_json::Map::new();
+    for k in ["season", "episode"] {
+        if let Some(n) = nav_number(&v[k]) {
+            o.insert(k.into(), n);
+        }
+    }
+    if let Some(t) = nav_text(&v["title"]) {
+        o.insert("title".into(), t);
+    }
+    Value::Object(o)
+}
+
+/// The page's nav as the TV gets it, by the rule shared with luchd, the Mac and the receiver (PROTOCOL.md 4b): only
+/// show and title (text), season, episode and outro_at (numbers), by (a plain lowercase name of 40 at most), prev and
+/// next; whatever else the page put there is dropped.
+fn clean_nav(v: &Value) -> Value {
+    let mut o = serde_json::Map::new();
+    for k in ["show", "title"] {
+        if let Some(t) = nav_text(&v[k]) {
+            o.insert(k.into(), t);
+        }
+    }
+    for k in ["season", "episode", "outro_at"] {
+        if let Some(n) = nav_number(&v[k]) {
+            o.insert(k.into(), n);
+        }
+    }
+    if let Some(by) = v["by"].as_str().map(str::to_lowercase).filter(|b| {
+        (1..=40).contains(&b.len())
+            && b.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
+    }) {
+        o.insert("by".into(), json!(by));
+    }
+    for k in ["prev", "next"] {
+        if let Some(e) = v.get(k) {
+            o.insert(k.into(), nav_episode(e));
+        }
+    }
+    Value::Object(o)
+}
+
+/// Which episode a nav says plays: a cast of the same one again (another quality) does not answer a media_go.
+fn episode_of(nav: &Value) -> Value {
+    json!([nav["season"], nav["episode"], nav["title"]])
 }
 
 /// What an `op:"nav"` asks (as luchctl's nav_request): the page's episodes for media_nav (an object, or null to take
@@ -368,6 +429,10 @@ struct Session {
     no_nav: bool,
     /// The number of the TV's media_go waiting for the page to switch the episode; 0 when none waits.
     going: u64,
+    /// The nav the TV has now (its media's, or the last media_nav), and which episode played when it asked to go:
+    /// a cast answers the media_go only when it is another one.
+    nav: Value,
+    going_from: Value,
     /// A cast on this open connection waits here for the TV's media_ready or error.
     answer: Option<std::sync::mpsc::Sender<Value>>,
 }
@@ -696,7 +761,10 @@ impl<W: Write + Send + 'static> Host<W> {
                         nav_failed(&why)
                     }
                     Ok(_) if x.no_nav => return Ok(json!(true)),
-                    Ok(nav) => json!({"t": "media_nav", "nav": nav}),
+                    Ok(nav) => {
+                        x.nav = nav.clone();
+                        json!({"t": "media_nav", "nav": nav})
+                    }
                 };
                 let wr = x.wr.clone();
                 drop(s);
@@ -777,6 +845,8 @@ impl<W: Write + Send + 'static> Host<W> {
                 me: ch.local_ip().ok(),
                 no_nav: false,
                 going: 0,
+                nav: msg["nav"].clone(),
+                going_from: Value::Null,
                 answer: None,
             },
         );
@@ -821,6 +891,7 @@ impl<W: Write + Send + 'static> Host<W> {
                             return;
                         };
                         x.going = n;
+                        x.going_from = episode_of(&x.nav);
                         drop(s);
                         let _ = Self::say(&out, &json!({"event": "go", "receiver": id, "to": to}));
                         let (sessions, id, wr) = (sessions.clone(), id.clone(), wr.clone());
@@ -896,6 +967,7 @@ impl<W: Write + Send + 'static> Host<W> {
         relay: Option<Arc<dyn crate::relay::Fetch>>,
     ) -> Option<Result<Value, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let nav = msg["nav"].clone();
         let (wr, me) = {
             let mut s = self.sessions.lock().unwrap();
             let x = s.get_mut(&target.id)?;
@@ -910,13 +982,14 @@ impl<W: Write + Send + 'static> Host<W> {
             None => (msg.clone(), None),
         };
         wr.write_line(&msg).ok()?;
-        // The page answered: a media_go waiting on it is answered now, however long the TV takes to be ready.
+        // The page switched the episode: a media_go waiting on it is answered now, however long the TV takes to be
+        // ready. The same episode again (another quality) is no answer to it.
         if let Some(x) = self
             .sessions
             .lock()
             .unwrap()
             .get_mut(&target.id)
-            .filter(|x| x.wr.same(&wr))
+            .filter(|x| x.wr.same(&wr) && episode_of(&nav) != x.going_from)
         {
             x.going = 0;
         }
@@ -939,9 +1012,9 @@ impl<W: Write + Send + 'static> Host<W> {
         };
         x.answer = None;
         Some(answer.map(|_| {
-            // The new one plays: the old one's states and its links go, a media_go is answered.
+            // The new one plays: the old one's states and its links go.
             x.state = json!({});
-            x.going = 0;
+            x.nav = nav;
             x._relay = relay;
             // A new cast asks the TV about episodes again: it may have been updated since it answered unknown.
             x.no_nav = false;
@@ -1678,7 +1751,7 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(detail.chars().count(), 300, "{detail}");
-        assert!(detail.starts_with("no next  ё"), "{detail}");
+        assert!(detail.starts_with("no next ё"), "{detail}");
         // Neither nav nor failed: nothing the page asks for.
         assert!(host
             .handle(&json!({"op": "nav", "receiver": "tv"}))
