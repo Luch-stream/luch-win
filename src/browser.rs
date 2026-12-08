@@ -12,8 +12,11 @@
 //!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.1"}
 //!      {"id":7,"op":"nav","receiver":R,"nav":{...}|null} → {"id":7,"ok":true}: media_nav to a Luch receiver
 //!      {"id":8,"op":"nav","receiver":R,"failed":"why"}   → {"id":8,"ok":true}: nav_failed for its media_go
+//!      (a `failed` of any kind is a failure, its reason one line of 300 characters at most; the nav's texts reach
+//!      the TV as one line each, of 200 at most)
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end;
-//!      {"event":"go","receiver":R,"to":"next"|"prev"} when the TV asks for another episode (PROTOCOL.md 4b, Episodes).
+//!      {"event":"go","receiver":R,"to":"next"|"prev"} when the TV asks for another episode (PROTOCOL.md 4b, Episodes),
+//!      to this browser only (the one whose cast it is); a media_go to anywhere else is logged and ignored.
 //!      The page answers with a cast (`options.nav` becomes media's `nav`) or a `failed`; after 30 s the host answers
 //!      nav_failed itself.
 //! A failure answers {"id":n,"error":"<reason>"}.
@@ -268,15 +271,86 @@ pub fn media_message(url: &str, o: &Value) -> Result<Value, String> {
     }
     // Where the video sits in a series (PROTOCOL.md 4b, Episodes): the receiver offers the other episodes.
     if o["nav"].is_object() {
-        msg["nav"] = o["nav"].clone();
+        msg["nav"] = clean_nav(&o["nav"]);
     }
     Ok(msg)
+}
+
+/// The longest text of the page's nav the TV gets (a title, the show's name), in characters.
+const NAV_TEXT: usize = 200;
+/// The longest reason of the page's `failed` the TV gets, in characters.
+const FAILED_TEXT: usize = 300;
+
+/// `s` as one line the TV can show as it is: line breaks, control characters and direction marks (which would turn
+/// the text around or hide part of it) become spaces, the ends trimmed, `cap` characters at most.
+fn one_line(s: &str, cap: usize) -> String {
+    let s: String = s
+        .chars()
+        .map(|c| match c {
+            c if c.is_control() => ' ',
+            '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061C}' => ' ',
+            '\u{2028}' | '\u{2029}' => ' ',
+            c => c,
+        })
+        .collect();
+    let capped: String = s.trim().chars().take(cap).collect();
+    capped.trim_end().to_string()
+}
+
+/// The page's nav as the TV gets it: every text in it one line of `NAV_TEXT` at most, numbers as they are.
+fn clean_nav(v: &Value) -> Value {
+    match v {
+        Value::String(s) => json!(one_line(s, NAV_TEXT)),
+        Value::Object(o) => {
+            Value::Object(o.iter().map(|(k, v)| (k.clone(), clean_nav(v))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(clean_nav).collect()),
+        v => v.clone(),
+    }
+}
+
+/// What an `op:"nav"` asks (as luchctl's nav_request): the page's episodes for media_nav (an object, or null to take
+/// them away), or, with `failed` of any kind, that it could not switch: its reason, or a plain one.
+fn nav_request(req: &Value) -> Result<Result<Value, String>, String> {
+    if let Some(why) = req.get("failed") {
+        let why = why
+            .as_str()
+            .map(|s| one_line(s, FAILED_TEXT))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "the page could not switch the episode".into());
+        return Ok(Err(why));
+    }
+    match req.get("nav") {
+        Some(n) if n.is_object() => Ok(Ok(clean_nav(n))),
+        Some(Value::Null) => Ok(Ok(Value::Null)),
+        _ => Err("nav must be an object or null".into()),
+    }
+}
+
+/// Where a TV's media_go asks to go: "next" or "prev", or what else it said (for the log; it is ignored).
+fn go_to(v: &Value) -> Result<&'static str, String> {
+    match v["to"].as_str() {
+        Some("next") => Ok("next"),
+        Some("prev") => Ok("prev"),
+        _ => Err(one_line(&v["to"].to_string(), 40)),
+    }
 }
 
 /// What the TV is told when a media_go of its was not answered (PROTOCOL.md 4b, Episodes).
 fn nav_failed(detail: &str) -> Value {
     json!({"t": "error", "code": "nav_failed", "for": "media_go", "detail": detail})
 }
+
+/// How long a TV's media_go waits for the page to switch before the host answers nav_failed itself (as luchd's).
+const NAV_WAIT: Duration = Duration::from_secs(30);
+/// How long a cast on the connection open to a TV waits for its media_ready. The TV answers once its player's screen
+/// is up, which a slow TV opening it first takes a while: as long as the page is given to switch an episode. The two
+/// do not add up: a media_go's wait ends when the page's cast is sent, not when the TV is ready.
+const READY_WAIT: Duration = NAV_WAIT;
 
 /// Each media_go's number, so that a wait for one is not taken for another's.
 static GOES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -341,7 +415,7 @@ impl<W: Write + Send + 'static> Host<W> {
             others: Arc::new(Vec::new),
             known_others: Mutex::new(HashMap::new()),
             player: std::sync::OnceLock::new(),
-            nav_wait: Duration::from_secs(30),
+            nav_wait: NAV_WAIT,
         }
     }
 
@@ -611,22 +685,18 @@ impl<W: Write + Send + 'static> Host<W> {
                 // The page's episodes (PROTOCOL.md 4b): told to a Luch receiver playing our cast, or the page could
                 // not switch the episode the TV asked for. Elsewhere (a TV without Luch, nothing cast) nothing to say.
                 let id = req["receiver"].as_str().ok_or("no receiver")?;
-                let failed = req["failed"].as_str();
-                let nav = &req["nav"];
-                if failed.is_none() && !(nav.is_object() || nav.is_null()) {
-                    return Err("nav must be an object or null".into());
-                }
+                let asked = nav_request(req)?;
                 let mut s = self.sessions.lock().unwrap();
                 let Some(x) = s.get_mut(id) else {
                     return Ok(json!(true));
                 };
-                let m = match failed {
-                    Some(why) => {
+                let m = match asked {
+                    Err(why) => {
                         x.going = 0;
-                        nav_failed(why)
+                        nav_failed(&why)
                     }
-                    None if x.no_nav => return Ok(json!(true)),
-                    None => json!({"t": "media_nav", "nav": nav}),
+                    Ok(_) if x.no_nav => return Ok(json!(true)),
+                    Ok(nav) => json!({"t": "media_nav", "nav": nav}),
                 };
                 let wr = x.wr.clone();
                 drop(s);
@@ -735,11 +805,16 @@ impl<W: Write + Send + 'static> Host<W> {
                             &json!({"event": "state", "receiver": id, "state": state}),
                         );
                     }
-                    Ok(Some(v))
-                        if v["t"] == "media_go" && (v["to"] == "next" || v["to"] == "prev") =>
-                    {
+                    Ok(Some(v)) if v["t"] == "media_go" => {
                         // The TV asks for the other episode: the page switches it (a new cast) or says it failed;
                         // when neither came within nav_wait, the TV hears so from here.
+                        let to = match go_to(&v) {
+                            Ok(to) => to,
+                            Err(to) => {
+                                eprintln!("[luch-win] {id} asks for episode {to}: not next or prev, ignored");
+                                continue;
+                            }
+                        };
                         let n = GOES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let mut s = sessions.lock().unwrap();
                         let Some(x) = s.get_mut(&id).filter(|x| x.wr.same(&wr)) else {
@@ -747,8 +822,7 @@ impl<W: Write + Send + 'static> Host<W> {
                         };
                         x.going = n;
                         drop(s);
-                        let _ =
-                            Self::say(&out, &json!({"event": "go", "receiver": id, "to": v["to"]}));
+                        let _ = Self::say(&out, &json!({"event": "go", "receiver": id, "to": to}));
                         let (sessions, id, wr) = (sessions.clone(), id.clone(), wr.clone());
                         std::thread::spawn(move || {
                             std::thread::sleep(nav_wait);
@@ -836,7 +910,17 @@ impl<W: Write + Send + 'static> Host<W> {
             None => (msg.clone(), None),
         };
         wr.write_line(&msg).ok()?;
-        let answer = rx.recv_timeout(Duration::from_secs(10));
+        // The page answered: a media_go waiting on it is answered now, however long the TV takes to be ready.
+        if let Some(x) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&target.id)
+            .filter(|x| x.wr.same(&wr))
+        {
+            x.going = 0;
+        }
+        let answer = rx.recv_timeout(READY_WAIT);
         let mut s = self.sessions.lock().unwrap();
         let x = s.get_mut(&target.id).filter(|x| x.wr.same(&wr));
         let answer = match answer {
@@ -859,6 +943,8 @@ impl<W: Write + Send + 'static> Host<W> {
             x.state = json!({});
             x.going = 0;
             x._relay = relay;
+            // A new cast asks the TV about episodes again: it may have been updated since it answered unknown.
+            x.no_nav = false;
             json!("media")
         }))
     }
