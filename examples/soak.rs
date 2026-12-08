@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use luch_proto::msg::Message;
 use luch_win::control::{Channel, PairUi, Target};
 use luch_win::receiver::{
     Answer, AudioOut, Config, Event, Host, Prompt, Receiver, Start, VideoOut,
@@ -61,10 +62,10 @@ struct H {
     audio: Arc<AtomicU64>,
 }
 impl Host for H {
-    fn caps(&self) -> Value {
-        json!({"decoders": ["video/avc"], "max": "1920x1080",
+    fn caps(&self) -> luch_proto::msg::Welcome {
+        luch_proto::msg::Welcome::read(&json!({"decoders": ["video/avc"], "max": "1920x1080",
             "hw": {"video": {"video/avc": {"max": "1920x1080", "1080p60": true}}, "audio": ["audio/opus"],
-                   "display": {"current": "1920x1080@60", "modes": ["1920x1080@60"], "type": "desktop"}}})
+                   "display": {"current": "1920x1080@60", "modes": ["1920x1080@60"], "type": "desktop"}}}))
     }
     fn ask_allow(&self, _: &str) -> Box<dyn Prompt> {
         Box::new(Yes)
@@ -98,7 +99,10 @@ impl PairUi for Ui {
 }
 
 fn main() -> Result<(), String> {
-    let a: Vec<u64> = std::env::args().skip(1).filter_map(|s| s.parse().ok()).collect();
+    let a: Vec<u64> = std::env::args()
+        .skip(1)
+        .filter_map(|s| s.parse().ok())
+        .collect();
     let secs = *a.first().unwrap_or(&60);
     let sessions = *a.get(1).unwrap_or(&1);
     let kbps = *a.get(2).unwrap_or(&20_000);
@@ -159,11 +163,17 @@ fn main() -> Result<(), String> {
             .start(Some(&video), Some(&audio), false, &mut || {})
             .map_err(|e| format!("start: {e}"))?;
         let local = Some(Ipv4Addr::LOCALHOST);
-        let vs = open_udp(local, SocketAddrV4::new(*to.ip(), ready.video_port)).map_err(|e| e.to_string())?;
+        let vs = open_udp(local, SocketAddrV4::new(*to.ip(), ready.video_port))
+            .map_err(|e| e.to_string())?;
         let mut vtx = Tx::new(vs, luch_proto::wire::KIND_VIDEO).sealed(ready.key.as_deref());
         let mut atx = if ready.audio_port != 0 {
-            let s = open_udp(local, SocketAddrV4::new(*to.ip(), ready.audio_port)).map_err(|e| e.to_string())?;
-            Some(Tx::new(s, luch_proto::wire::KIND_AUDIO).sealed(ready.key.as_deref()).redundant(true, 20))
+            let s = open_udp(local, SocketAddrV4::new(*to.ip(), ready.audio_port))
+                .map_err(|e| e.to_string())?;
+            Some(
+                Tx::new(s, luch_proto::wire::KIND_AUDIO)
+                    .sealed(ready.key.as_deref())
+                    .redundant(true, 20),
+            )
         } else {
             None
         };
@@ -175,9 +185,14 @@ fn main() -> Result<(), String> {
             if let Some(w) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(w);
             }
-            let idr = n % 120 == 0;
+            let idr = n.is_multiple_of(120);
             let au = if idr { &i_frame } else { &p_frame };
-            vtx.send_frame(au, if idr { luch_proto::wire::F_IDR } else { 0 }, n * 1_000_000 / 60, 0);
+            vtx.send_frame(
+                au,
+                if idr { luch_proto::wire::F_IDR } else { 0 },
+                n * 1_000_000 / 60,
+                0,
+            );
             n += 1;
             if let Some(atx) = atx.as_mut() {
                 while an * 20_000 <= n * 1_000_000 / 60 {
