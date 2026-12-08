@@ -1210,6 +1210,8 @@ impl<W: Write + Send + 'static> Host<W> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
             Err(_) => Err("the receiver did not answer".to_string()),
             Ok(v) if v["t"] == "media_ready" => Ok(v),
+            // The TV could not bring its screen up: it holds the show for a minute, as for a first cast (see cast).
+            Ok(v) if v["code"] == "screen_not_shown" => Ok(v),
             Ok(v) => Err(v["detail"]
                 .as_str()
                 .or(v["code"].as_str())
@@ -1220,15 +1222,29 @@ impl<W: Write + Send + 'static> Host<W> {
             return Some(Err("the receiver went away".into()));
         };
         x.answer = None;
-        Some(answer.map(|_| {
-            // The new one plays: the old one's states and its links go.
-            x.state = json!({});
+        let waits = matches!(&answer, Ok(v) if v["code"] == "screen_not_shown");
+        let said = Some(answer.map(|_| {
+            // The new one plays (or waits for the TV's screen): the old one's states and its links go.
+            x.state = if waits {
+                json!({"state": "waiting", "reason": "screen_not_shown"})
+            } else {
+                json!({})
+            };
             x.nav = nav;
             x._relay = relay;
             // A new cast asks the TV about episodes again: it may have been updated since it answered unknown.
             x.no_nav = false;
             json!("media")
-        }))
+        }));
+        drop(s);
+        if waits && matches!(said, Some(Ok(_))) {
+            let _ = Self::say(
+                &self.out,
+                &json!({"event": "state", "receiver": target.id,
+                        "state": {"state": "waiting", "reason": "screen_not_shown"}}),
+            );
+        }
+        said
     }
 
     /// Until the browser closes stdin: each request on a thread of its own (a cast waits for Allow on the TV).
@@ -1968,6 +1984,9 @@ mod tests {
         slow: Arc<std::sync::atomic::AtomicU64>,
     }
 
+    /// `EpisodeTv::slow` set to this: the TV answers media with screen_not_shown.
+    const NOT_SHOWN: u64 = u64::MAX;
+
     fn episode_tv(old: bool) -> EpisodeTv {
         use std::io::{BufRead, BufReader};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2015,6 +2034,15 @@ mod tests {
                             "media" => {
                                 let now = now.clone();
                                 let wait = slow.load(Ordering::SeqCst);
+                                if wait == NOT_SHOWN {
+                                    // Its screen does not come up: the show waits on it.
+                                    write(
+                                        &now,
+                                        &json!({"t": "error", "code": "screen_not_shown", "for": "media"}),
+                                    );
+                                    let _ = got_tx.send(v);
+                                    continue;
+                                }
                                 let ready = move || {
                                     std::thread::sleep(Duration::from_millis(wait));
                                     write(&now, &json!({"t": "media_ready"}));
@@ -2157,6 +2185,36 @@ mod tests {
             host.handle(&json!({"op": "nav", "receiver": "dlna:x", "nav": nav5()}))
                 .unwrap(),
             true
+        );
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// Another cast on the connection open to a TV whose screen then does not come up: the show waits there, as a
+    /// first cast's would, and the browser hears so; no failure.
+    #[test]
+    fn a_cast_again_to_a_tv_whose_screen_is_down_waits() {
+        let tv = episode_tv(false);
+        let out = Out::default();
+        let host = episode_host(&tv, out.clone());
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.slow
+            .store(NOT_SHOWN, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            cast_episode(&host, "https://cdn.example/e6.mp4", json!({"episode": 6})),
+            Ok(json!("media"))
+        );
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let waiting = json!({"state": "waiting", "reason": "screen_not_shown"});
+        until(|| {
+            events(&out)
+                .iter()
+                .any(|v| v["event"] == "state" && v["state"] == waiting)
+        });
+        assert_eq!(
+            host.sessions.lock().unwrap().get("tv").unwrap().state,
+            waiting
         );
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
