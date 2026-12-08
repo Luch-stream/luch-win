@@ -1183,7 +1183,15 @@ impl<W: Write + Send + 'static> Host<W> {
                         // or the TV gone.
                         let mut s = sessions.lock().unwrap();
                         if mine(&s) {
-                            s.remove(&id);
+                            let mut x = s.remove(&id);
+                            // A cast waiting on this connection fails when the TV said stop; when the TV went away,
+                            // it is cast again on a new connection.
+                            if matches!(&line, Ok(Some(v)) if v["t"] == "stop") {
+                                if let Some(x) = x.as_mut() {
+                                    x.end_wait("stopped on the TV");
+                                }
+                            }
+                            drop(x);
                             drop(s);
                             let mut end = json!({"state": "stopped"});
                             if let Ok(Some(v)) = &line {
@@ -1215,14 +1223,8 @@ impl<W: Write + Send + 'static> Host<W> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mine = GOES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nav = msg["nav"].clone();
-        let (wr, me) = {
-            let mut s = self.sessions.lock().unwrap();
-            let x = s.get_mut(&target.id)?;
-            // A cast still waiting here is replaced by this one: it fails, it is not cast afresh.
-            x.end_wait("another cast took its place");
-            x.answer = Some((mine, tx));
-            (x.wr.clone(), x.me)
-        };
+        let me = self.sessions.lock().unwrap().get(&target.id)?.me;
+        // The links passed on first: a cast that fails here awaits no answer.
         let (msg, relay) = match relay {
             Some(fetch) => match crate::relay::Relay::start(me?, *target.to.ip(), fetch) {
                 Ok(r) => (crate::relay::relayed(msg, &r), Some(r)),
@@ -1230,7 +1232,29 @@ impl<W: Write + Send + 'static> Host<W> {
             },
             None => (msg.clone(), None),
         };
-        wr.write_line(&msg).ok()?;
+        let wr = {
+            let mut s = self.sessions.lock().unwrap();
+            let x = s.get_mut(&target.id)?;
+            // A cast still waiting here is replaced by this one: it fails, it is not cast afresh.
+            x.end_wait("another cast took its place");
+            x.answer = Some((mine, tx));
+            x.wr.clone()
+        };
+        if wr.write_line(&msg).is_err() {
+            // Ended here meanwhile (a stop, another cast): that is its failure. Otherwise the connection is gone: a
+            // new one, its wait no longer awaited here.
+            if let Ok(v) = rx.try_recv() {
+                if v["t"] == ENDED_HERE {
+                    return Some(Err(v["detail"].as_str().unwrap_or("").into()));
+                }
+            }
+            if let Some(x) = self.sessions.lock().unwrap().get_mut(&target.id) {
+                if x.answer.as_ref().is_some_and(|(n, _)| *n == mine) {
+                    x.answer = None;
+                }
+            }
+            return None;
+        }
         // The page switched the episode: a media_go waiting on it is answered now, however long the TV takes to be
         // ready. The same episode again (another quality) is no answer to it.
         if let Some(x) = self
@@ -2331,13 +2355,67 @@ mod tests {
         assert_eq!(again.join().unwrap(), Ok(json!("media")));
         let waiting = json!({"state": "waiting", "reason": "screen_not_shown"});
         until(|| host.sessions.lock().unwrap().get("tv").unwrap().state == waiting);
+        // Said twice: for the held show, then for the cast after it.
         until(|| {
             events(&out)
                 .iter()
-                .rev()
-                .find(|v| v["event"] == "state")
-                .is_some_and(|v| v["state"] == waiting)
+                .filter(|v| v["event"] == "state" && v["state"] == waiting)
+                .count()
+                == 2
         });
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// A stop on the TV (Back) while a cast on its open connection waits: that cast fails, it is not cast afresh.
+    #[test]
+    fn a_stop_on_the_tv_while_a_cast_again_waits_is_not_cast_afresh() {
+        let tv = episode_tv(false);
+        let host = Arc::new(episode_host(&tv, Out::default()));
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.slow.store(SILENT, std::sync::atomic::Ordering::SeqCst);
+        let again = cast_again_waiting(&host, &tv, "https://cdn.example/e6.mp4", 6);
+        tv.say
+            .send(json!({"t": "stop", "by": "receiver", "reason": "back"}))
+            .unwrap();
+        assert!(again.join().unwrap().is_err());
+        assert!(tv.next("media", Duration::from_millis(500)).is_none());
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A cast again whose links cannot be passed on fails before it is sent, and awaits no answer: the TV's next
+    /// word on that connection is the show's, as before.
+    #[test]
+    fn a_cast_again_that_could_not_pass_its_links_on_awaits_nothing() {
+        let tv = episode_tv(false);
+        let out = Out::default();
+        let host = episode_host(&tv, out.clone());
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        // An address of this PC's that nothing can listen on.
+        host.sessions.lock().unwrap().get_mut("tv").unwrap().me =
+            Some(std::net::Ipv4Addr::new(203, 0, 113, 1));
+        let r = host.handle(
+            &json!({"op": "cast", "receiver": "tv", "items": ["https://cdn.example/e6.mp4"],
+            "options": {"via": "sender", "nav": {"episode": 6}}}),
+        );
+        assert!(r.is_err(), "{r:?}");
+        assert!(host
+            .sessions
+            .lock()
+            .unwrap()
+            .get("tv")
+            .unwrap()
+            .answer
+            .is_none());
+        tv.say
+            .send(
+                json!({"t": "error", "code": "media_failed", "for": "media", "detail": "no codec"}),
+            )
+            .unwrap();
+        let failed = json!({"state": "error", "detail": "no codec"});
+        until(|| host.sessions.lock().unwrap().get("tv").unwrap().state == failed);
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
     }
