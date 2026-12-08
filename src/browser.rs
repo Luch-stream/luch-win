@@ -1110,8 +1110,16 @@ mod tests {
             for c in l.incoming().take(2) {
                 let Ok(mut c) = c else { return };
                 std::thread::spawn(move || {
+                    // The whole request, its body too: a socket closed with unread bytes resets, and the client
+                    // may lose the answer with it.
+                    let mut req = Vec::new();
                     let mut buf = [0u8; 8192];
-                    let _ = c.read(&mut buf);
+                    while !String::from_utf8_lossy(&req).contains("Envelope>") {
+                        match c.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(700));
                     let body = "<s:Envelope><s:Body><u:R><CurrentVolume>42</CurrentVolume>\
                         <CurrentMute>0</CurrentMute></u:R></s:Body></s:Envelope>";
