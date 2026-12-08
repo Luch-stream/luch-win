@@ -1566,6 +1566,12 @@ mod tests {
             json!([{"id": "tv-l", "levels": {"text": "🔊 35% · 🔋 80%", "volume": 35,
             "muted": false, "battery": 80, "charging": false}}])
         );
+        // Without an address of its own (macOS has only 127.0.0.1), whether the TV is asked again depends on the other
+        // tests' connections to that address at this moment (levels::connected): the rest is for Linux and Windows.
+        if to.ip().octets() == [127, 0, 0, 1] {
+            eprintln!("each_row_carries_the_tvs_levels: no 127.0.0.2 here, the second asking is not checked");
+            return;
+        }
         let until = std::time::Instant::now() + Duration::from_secs(5);
         let event = loop {
             let mut r = io::Cursor::new(out.0.lock().unwrap().clone());
