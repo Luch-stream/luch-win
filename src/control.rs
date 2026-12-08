@@ -681,10 +681,8 @@ impl Channel {
         watch_device: bool,
         waiting: &mut dyn FnMut(),
     ) -> io::Result<Ready> {
-        let mut start = control::start(video, audio);
         // The picture's colour, said rather than left to the TV to guess (PROTOCOL.md 4): SDR BT.709 from here.
-        crate::color::stamp(&mut start, &self.welcome);
-        control::watch_device(&mut start, watch_device);
+        let start = crate::color::mirror_start(video, audio, &self.welcome, watch_device);
         self.start_with(&start, waiting)
     }
 

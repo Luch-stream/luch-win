@@ -134,6 +134,21 @@ pub fn stamp(start: &mut Value, welcome: &Value) {
     start["video"]["color"] = choose(welcome, &codec, &Sender::SDR).color.json();
 }
 
+/// A mirror's `start` (PROTOCOL.md 4) as every way here sends one, the first, one again in another codec, a
+/// browser's: the streams, the colour for the receiver of `welcome` (SDR from this PC's screen today), the heat badge
+/// when asked for (`watch_device`). `video` None: sound only, no colour.
+pub fn mirror_start(
+    video: Option<&luch_proto::control::Video>,
+    audio: Option<&Value>,
+    welcome: &Value,
+    watch_device: bool,
+) -> Value {
+    let mut start = luch_proto::control::start(video, audio);
+    stamp(&mut start, welcome);
+    luch_proto::control::watch_device(&mut start, watch_device);
+    start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,13 +406,31 @@ mod tests {
                 false,
             ),
             ("no-hw-at-all", H, vec!["pq"], vec![H], json!({}), sdr, true),
+            (
+                "mixed-list-keeps-the-strings",
+                H,
+                vec!["pq"],
+                vec![H],
+                w(Some(json!(["hdr10", 5])), H, T),
+                pq,
+                false,
+            ),
+            (
+                "hlg-via-av1",
+                A,
+                vec!["hlg"],
+                vec![A],
+                w(l(&["hlg"]), A, T),
+                hlg,
+                false,
+            ),
         ]
     }
 
     #[test]
     fn every_row_of_the_parity_table() {
         let rows = rows();
-        assert_eq!(rows.len(), 25, "as many rows as spec/hdr.json");
+        assert_eq!(rows.len(), 27, "as many rows as spec/hdr.json");
         for (id, codec, hdr, ten, welcome, want, tone_map) in rows {
             let c = choose(
                 &welcome,
@@ -437,6 +470,35 @@ mod tests {
         assert_eq!(start["video"]["color"], Color::SDR.json());
         let mut sound = json!({"t": "start", "mode": "audio"});
         stamp(&mut sound, &welcome);
+        assert!(sound.get("video").is_none());
+    }
+
+    /// Every mirror start (the first, one again in another codec, a browser's) is made here: the colour is in it,
+    /// the heat badge only when asked for; a sound-only start has neither colour nor video.
+    #[test]
+    fn a_mirror_start_made_for_any_way_carries_the_colour() {
+        let welcome = w(l(&["hdr10"]), H, T);
+        let video = luch_proto::control::Video {
+            codec: H,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        };
+        let audio = json!({"codec": "audio/opus"});
+        let s = mirror_start(Some(&video), Some(&audio), &welcome, true);
+        assert_eq!(s["t"], "start");
+        assert_eq!(s["video"]["codec"], H);
+        assert_eq!(s["video"]["color"], Color::SDR.json());
+        assert_eq!(s["audio"], audio);
+        assert_eq!(s["watch_device"], true);
+        let plain = mirror_start(Some(&video), None, &Value::Null, false);
+        assert_eq!(
+            plain["video"]["color"],
+            Color::SDR.json(),
+            "a browser's welcome says nothing of HDR"
+        );
+        assert!(plain.get("watch_device").is_none());
+        let sound = mirror_start(None, Some(&audio), &welcome, false);
         assert!(sound.get("video").is_none());
     }
 }

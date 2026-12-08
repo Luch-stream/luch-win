@@ -190,7 +190,9 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     );
     // Opus: the page decodes it with WebCodecs, and the browser lists no other.
     let audio = crate::sound_format::start_block(crate::sound_format::OPUS);
-    let start = control::start(Some(&video), o.sound.then_some(&audio));
+    // The colour said, as to any receiver (PROTOCOL.md 4): the page's decoder reads it from the stream too.
+    let start =
+        crate::color::mirror_start(Some(&video), o.sound.then_some(&audio), &welcome, false);
     if let Err(e) = b.start(&start, signals.clone()) {
         // The browser left (its tab closed, the TV turned off) as the showing began: nothing went wrong.
         if b.is_gone() {
