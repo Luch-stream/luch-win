@@ -9,6 +9,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -207,6 +208,16 @@ type Files = Arc<Mutex<HashMap<String, Entry>>>;
 pub struct FileServer {
     addr: SocketAddrV4,
     files: Files,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for FileServer {
+    /// The port closes with the session (the tray runs many in one process); answers under way finish.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wakes the listener so that it sees the stop.
+        let _ = TcpStream::connect_timeout(&self.addr.into(), Duration::from_secs(1));
+    }
 }
 
 impl FileServer {
@@ -219,8 +230,13 @@ impl FileServer {
         };
         let files: Files = Arc::default();
         let served = files.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
                 if s.peer_addr().ok().map(|a| a.ip()) != Some(IpAddr::V4(client)) {
                     continue;
                 }
@@ -230,7 +246,7 @@ impl FileServer {
                 });
             }
         });
-        Ok(FileServer { addr, files })
+        Ok(FileServer { addr, files, stop })
     }
 
     /// The link the receiver fetches `path` by.
@@ -677,6 +693,26 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    /// A session's server ends with it: the tray runs session after session in one process, and each left a thread
+    /// waiting on its port, the port open to the TV and the session's links still served.
+    #[test]
+    fn a_dropped_server_lets_its_port_go() {
+        let f = temp("cover.jpg", b"jpeg");
+        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let url = srv.share(&f, "image/jpeg");
+        assert!(get(&url, "").0.starts_with("HTTP/1.1 200"));
+        let addr = srv.addr;
+        drop(srv);
+        let until = Instant::now() + Duration::from_secs(2);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(
+                Instant::now() < until,
+                "{addr} still listens after the server was dropped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
