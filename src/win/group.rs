@@ -272,6 +272,7 @@ pub fn run(
             video.as_ref().filter(|_| m.role.video()),
             sounds.then_some(&sound_block),
         );
+        crate::color::stamp(&mut start, &ch.welcome);
         start["group"] =
             sync::group_block(&gid, timeline, m.role.wire(), mode, sync::TOLERANCE_MS, 0.0);
         control::watch_device(&mut start, o.watch_device);

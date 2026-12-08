@@ -682,6 +682,8 @@ impl Channel {
         waiting: &mut dyn FnMut(),
     ) -> io::Result<Ready> {
         let mut start = control::start(video, audio);
+        // The picture's colour, said rather than left to the TV to guess (PROTOCOL.md 4): SDR BT.709 from here.
+        crate::color::stamp(&mut start, &self.welcome);
         control::watch_device(&mut start, watch_device);
         self.start_with(&start, waiting)
     }
@@ -986,6 +988,11 @@ mod tests {
         assert_eq!(kinds, ["hello", "start", "pong", "pong"]);
         assert_eq!(got[0]["name"], "Linux Laptop");
         assert_eq!(got[1]["video"]["fps"], 60);
+        assert_eq!(
+            got[1]["video"]["color"],
+            json!({"primaries": "bt709", "transfer": "bt709", "matrix": "bt709", "range": "limited", "bits": 8}),
+            "the picture's colour said: SDR BT.709, limited range"
+        );
         assert!(
             got[1].get("watch_device").is_none(),
             "off: as an older sender"

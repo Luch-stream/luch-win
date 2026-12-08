@@ -443,29 +443,47 @@ impl MfEncoder {
             };
             knobs(&codec);
 
-            let video = |sub: &GUID| -> windows::core::Result<IMFMediaType> {
+            let video = |sub: &GUID, color: bool| -> windows::core::Result<IMFMediaType> {
                 let t = MFCreateMediaType()?;
                 t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                 t.SetGUID(&MF_MT_SUBTYPE, sub)?;
                 t.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))?;
                 t.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps, 1))?;
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                // SDR BT.709, limited range, said on both types (PROTOCOL.md 4, start.video.color): the converter
+                // makes exactly that (convert.rs), and an encoder that writes the VUI from the type says so in the
+                // stream instead of leaving the TV to guess. A type it refuses with them goes again without.
+                if !color {
+                    return Ok(t);
+                }
+                let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 Ok(t)
             };
             // The output type goes first: encoders list their input types only once they know it.
-            let out = video(&subtype).map_err(at("output type"))?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)
-                .map_err(at("MF_MT_AVG_BITRATE"))?;
-            if s.baseline && s.codec == Codec::Avc {
-                // Constrained Baseline (eAVEncH264VProfile_ConstrainedBase); an older driver knows only Baseline
-                // (66), which without B-frames, FMO or ASO is the same stream.
-                let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_CONSTRAINED_BASELINE);
-                if mft.SetOutputType(0, &out, 0).is_err() {
-                    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_BASELINE);
+            let output = |color: bool| -> windows::core::Result<()> {
+                let out = video(&subtype, color)?;
+                out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)?;
+                if s.baseline && s.codec == Codec::Avc {
+                    // Constrained Baseline (eAVEncH264VProfile_ConstrainedBase); an older driver knows only Baseline
+                    // (66), which without B-frames, FMO or ASO is the same stream.
+                    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_CONSTRAINED_BASELINE);
+                    if mft.SetOutputType(0, &out, 0).is_err() {
+                        let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_BASELINE);
+                    }
                 }
-            }
-            mft.SetOutputType(0, &out, 0).map_err(at("SetOutputType"))?;
-            mft.SetInputType(0, &video(&MFVideoFormat_NV12).map_err(at("input type"))?, 0)
+                mft.SetOutputType(0, &out, 0)
+            };
+            output(true)
+                .or_else(|_| output(false))
+                .map_err(at("SetOutputType"))?;
+            let input = |color: bool| -> windows::core::Result<()> {
+                mft.SetInputType(0, &video(&MFVideoFormat_NV12, color)?, 0)
+            };
+            input(true)
+                .or_else(|_| input(false))
                 .map_err(at("SetInputType"))?;
             knobs(&codec);
 
