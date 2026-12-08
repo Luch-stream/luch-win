@@ -226,6 +226,22 @@ pub fn group_block(
            "tolerance_ms": tolerance_ms, "offset_ms": offset_ms})
 }
 
+/// A group member's `start` (PROTOCOL.md 4, 4k): the picture when its role shows it and there is one, the sound
+/// when it plays it (`sound`: None when it plays no format of the group's), its part of the group, and
+/// `watch_device` when asked for. The same as luchd's mirror::member_start; checked against protocol/schema.
+pub fn member_start(
+    video: Option<&luch_proto::control::Video>,
+    sound: Option<&Value>,
+    role: Role,
+    (id, timeline, mode): (&str, u32, Mode),
+    watch_device: bool,
+) -> Value {
+    let mut start = luch_proto::control::start(video.filter(|_| role.video()), sound);
+    start["group"] = group_block(id, timeline, role.wire(), mode, TOLERANCE_MS, 0.0);
+    luch_proto::control::watch_device(&mut start, watch_device);
+    start
+}
+
 // The calibration's arithmetic, as luchd's: used once a microphone is wired to luch-win (docs/parity.md).
 
 /// One receiver's acoustic calibration (docs: sync, 6.7): when it played each sweep and when the microphone heard it,
@@ -407,6 +423,45 @@ pub const TOLERANCE_MS: f64 = 20.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every start a member gets is protocol/schema's: a field start.json lacks fails here.
+    #[test]
+    fn a_members_start_is_the_schemas() {
+        let v = luch_proto::control::Video {
+            codec: "video/hevc",
+            width: 3840,
+            height: 2160,
+            fps: 60,
+        };
+        for codec in [crate::sound_format::OPUS, crate::sound_format::PCM] {
+            let sound = crate::sound_format::start_block(codec);
+            for role in [Role::Video, Role::Audio, Role::Both] {
+                for watch in [false, true] {
+                    let s = member_start(
+                        Some(&v),
+                        Some(&sound),
+                        role,
+                        ("g1", 7, Mode::Watching),
+                        watch,
+                    );
+                    luch_proto::schema::assert_valid("start", &s);
+                    assert_eq!(s["group"]["role"], role.wire());
+                }
+            }
+        }
+        // A picture-only member that plays no sound of the group's.
+        let s = member_start(
+            Some(&v),
+            None,
+            Role::Video,
+            ("g1", 7, Mode::Interactive),
+            false,
+        );
+        luch_proto::schema::assert_valid("start", &s);
+        let mut colored = s;
+        colored["video"]["color"] = json!("bt2020");
+        assert!(!luch_proto::schema::errors("start", &colored).is_empty());
+    }
 
     #[test]
     fn the_three_choices() {

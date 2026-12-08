@@ -268,13 +268,13 @@ pub fn run(
             }
             eprintln!("[luch-win] group: {tv} plays no {sound_codec}: no sound for it");
         }
-        let mut start = control::start(
-            video.as_ref().filter(|_| m.role.video()),
+        let start = sync::member_start(
+            video.as_ref(),
             sounds.then_some(&sound_block),
+            m.role,
+            (gid.as_str(), timeline, mode),
+            o.watch_device,
         );
-        start["group"] =
-            sync::group_block(&gid, timeline, m.role.wire(), mode, sync::TOLERANCE_MS, 0.0);
-        control::watch_device(&mut start, o.watch_device);
         let ready = match ch.start_with(&start, &mut || ui.asking_on_tv(&tv)) {
             Ok(r) => r,
             Err(e) => {
