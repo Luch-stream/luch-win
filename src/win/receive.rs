@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use luch_proto::msg::Welcome;
+use serde_json::Value;
 
 use super::announce::{self, Announced};
 use crate::receiver::{self, Answer, AudioOut, Config, Event, Host, Prompt, Start, VideoOut};
@@ -110,29 +111,11 @@ fn display_mode() -> (u32, u32, u32) {
 }
 
 /// What the welcome says (PROTOCOL.md 5): the codecs decoded (decode.rs), under `hw.video` only those the graphics
-/// card decodes, read from the card; no bench (it stays null, as on a TV that has not measured yet); the monitor as
-/// the display; the sound as Opus and raw PCM, PCM first when its person prefers it.
-pub fn caps(prefer_pcm: bool) -> Value {
+/// card decodes, read from the card; no bench (as on a TV that has not measured yet); the monitor as the display; the
+/// sound as Opus and raw PCM, PCM first when its person prefers it (receiver/caps.rs).
+pub fn caps(prefer_pcm: bool) -> Welcome {
     let (hw, sw) = super::decode::available();
-    let (decoders, video) = crate::codec::receiver_caps(&hw, &sw);
-    let (w, h, hz) = display_mode();
-    let current = format!("{w}x{h}@{hz}");
-    json!({
-        "decoders": decoders,
-        "max": format!("{}x{}", w.min(3840), h.min(2160)),
-        "hw": {
-            "video": video,
-            "audio": crate::sound_format::receiver_list(prefer_pcm),
-            // Copies of earlier sound frames in each packet are read (PROTOCOL.md 4, redundancy; red.rs).
-            "audio_red": true,
-            "display": {"modes": [current], "current": current, "rotation": 0, "refresh": hz,
-                "type": "desktop", "hdr": false, "game_mode": false},
-        },
-        "limits": {"audio_latency_ms": 30, "limits": []},
-        // The picture's window drives a sender that takes input (PROTOCOL.md 4i, view.rs).
-        "input": crate::receiver::input::offer()["input"],
-        "input_sealed": true,
-    })
+    crate::receiver::caps::of(&hw, &sw, display_mode(), prefer_pcm)
 }
 
 /// Tells the person what happened: who, and what.
@@ -140,7 +123,7 @@ pub type Say = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Windows' half of the receiver. `say` tells the person what happened (a console line, or the tray's notification).
 pub struct WinHost {
-    caps: Value,
+    caps: Welcome,
     say: Say,
     /// Wi-Fi in media streaming mode from a session's start to its end, as for the PC that sends.
     wlan: std::sync::Mutex<Option<super::sys::WlanStreaming>>,
@@ -157,7 +140,7 @@ impl WinHost {
 }
 
 impl Host for WinHost {
-    fn caps(&self) -> Value {
+    fn caps(&self) -> Welcome {
         self.caps.clone()
     }
 
@@ -254,15 +237,9 @@ pub fn start(o: &Options, say: Say) -> Result<Running, String> {
     let dir = crate::pair::config_dir().map_err(|e| e.to_string())?;
     let name = o.name.clone().unwrap_or_else(super::host_name);
     let host = Arc::new(WinHost::new(say, o.prefer_pcm));
-    let decoders: Vec<String> = host.caps["decoders"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|d| d.as_str())
-                .map(|d| d.trim_start_matches("video/").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+    let decoders: Vec<String> = (host.caps.decoders.iter().flatten())
+        .map(|d| d.trim_start_matches("video/").to_string())
+        .collect();
     if decoders.is_empty() {
         return Err("no video decoder on this PC".into());
     }

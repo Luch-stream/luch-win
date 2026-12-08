@@ -75,13 +75,11 @@ impl VideoOut for Screen {
 }
 
 impl Host for Fake {
-    fn caps(&self) -> Value {
-        let mut c = json!({"decoders": ["video/avc"], "max": "1920x1080",
-            "hw": {"display": {"current": "1920x1080@60"}}});
-        if self.offers_input {
-            for (k, v) in input::offer().as_object().unwrap() {
-                c[k] = v.clone();
-            }
+    fn caps(&self) -> Welcome {
+        // What Windows says on a PC that decodes H.264 on its processor only, its monitor at 1920x1080@60.
+        let mut c = caps::of(&[], &[crate::codec::Codec::Avc], (1920, 1080, 60), false);
+        if !self.offers_input {
+            (c.input, c.input_sealed) = (None, None);
         }
         c
     }
@@ -183,6 +181,7 @@ fn a_plain_sender_is_allowed_then_shows_its_screen() {
     assert_eq!(ch.welcome["v"], 0);
     assert_eq!(ch.welcome["tls_port"], rx.tls_port());
     assert_eq!(ch.welcome["decoders"], json!(["video/avc"]));
+    luch_proto::schema::assert_valid("welcome", &ch.welcome);
     let mut waited = 0;
     let ready = ch
         .start(Some(&video()), None, false, &mut || waited += 1)
@@ -203,6 +202,9 @@ fn a_plain_sender_is_allowed_then_shows_its_screen() {
     // The receiver asked for the keyframe after ready, and says its display.
     let mut saw = Vec::new();
     while let Ok(Some(v)) = ch.recv(Duration::from_millis(300)) {
+        if v["t"] == "display" {
+            luch_proto::schema::assert_valid("display", &v);
+        }
         saw.push(v["t"].as_str().unwrap_or("").to_string());
         if saw.contains(&"stats".to_string()) {
             break;
@@ -314,6 +316,7 @@ fn a_sender_pairs_over_tls_and_its_media_is_sealed() {
     .unwrap();
     assert!(ch.is_tls());
     assert_eq!(ch.welcome["v"], 1);
+    luch_proto::schema::assert_valid("welcome", &ch.welcome);
     assert!(
         host.code.lock().unwrap().is_none(),
         "the code is taken down"
@@ -507,6 +510,7 @@ fn this_pcs_keys_reach_the_sender_sealed_once_granted() {
     .unwrap();
     assert_eq!(ch.welcome["input"], json!(["keyboard", "mouse", "gamepad"]));
     assert_eq!(ch.welcome["input_sealed"], true);
+    luch_proto::schema::assert_valid("welcome", &ch.welcome);
     let ready = ch
         .start(Some(&video()), None, false, &mut || panic!("asked"))
         .unwrap();
@@ -713,4 +717,51 @@ fn a_sound_format_not_played_here_is_refused_by_name() {
     );
     rx.stop();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What this PC says of itself is a welcome by protocol/schema, whatever its card decodes and its monitor runs at;
+/// `hw.display.hdr` a list (0.6.4 said `false`, protocol/legacy).
+#[test]
+fn the_welcome_of_any_pc_is_the_schemas() {
+    use crate::codec::{Codec, HwDecoder};
+    let card = |codec, max, ten_bit| HwDecoder {
+        codec,
+        decoder: "D3D11VA NVIDIA GeForce RTX 4070 Ti".into(),
+        max,
+        ten_bit,
+    };
+    for (hw, sw, mode, pcm) in [
+        (
+            vec![
+                card(Codec::Av1, (7680, 4320), true),
+                card(Codec::Avc, (4096, 2304), false),
+            ],
+            vec![Codec::Avc, Codec::Hevc],
+            (2560, 1440, 144),
+            false,
+        ),
+        (vec![], vec![Codec::Avc], (1366, 768, 60), true),
+        (vec![], vec![], (3840, 2160, 30), false),
+    ] {
+        let c = caps::of(&hw, &sw, mode, pcm);
+        assert_eq!(c.display().hdr, Some(vec![]));
+        // hw.display.output is the Android receiver's alone (PROTOCOL.md 5): a sender reads its absence as current.
+        assert_eq!(c.display().output, None);
+        let cfg = Config {
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            name: "Windows PC".into(),
+            model: "Windows".into(),
+            port: 0,
+            tls_port: 0,
+            media_port: 0,
+            dir: PathBuf::new(),
+        };
+        for secure in [false, true] {
+            luch_proto::schema::assert_valid(
+                "welcome",
+                &welcome_of(c.clone(), &cfg, 47802, secure),
+            );
+        }
+    }
+    luch_proto::schema::assert_valid("display", &display_message("2560x1440@144".into(), None));
 }

@@ -3,6 +3,7 @@
 //! size, `kbps_for`) or a fixed number. `--size WxH` beats the preset.
 
 use crate::codec::Codec;
+use luch_proto::msg::{size_of, Message, VideoDecoder, Welcome};
 use luch_proto::session::{self, kbps_for, parse_size};
 use serde_json::Value;
 
@@ -78,6 +79,7 @@ impl Preset {
     /// `size` for a TV's screen as given (`screen`, or `current` alone).
     fn sized(self, welcome: &Value, codec: &str, screen: Option<(u32, u32)>) -> (u32, u32) {
         let max = decoder_max(welcome, codec);
+        let max = max.as_deref();
         let Some((sw, sh)) = screen else {
             return match self {
                 Preset::Auto => session::session_size(Some("auto"), max),
@@ -119,7 +121,7 @@ pub fn picture(welcomes: &[&Value], ask: &Ask, codec: Codec, software: bool) -> 
     let one = |wel: &Value| match (ask.size, ask.quality) {
         (None, Some(q)) if software => q.sized(wel, mime, current(wel)),
         (None, Some(q)) => q.size(wel, mime, ask.fps, ask.own),
-        (size, _) => session::session_size(size, decoder_max(wel, mime)),
+        (size, _) => session::session_size(size, decoder_max(wel, mime).as_deref()),
     };
     let size = welcomes
         .iter()
@@ -159,12 +161,14 @@ pub fn screen(
     fps: u32,
     own: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
-    let display = &welcome["hw"]["display"];
-    let current = current(welcome)?;
+    let w = Welcome::read(welcome);
+    let current = current_of(&w)?;
     let (cl, cs) = current;
-    let output = display["output"]
-        .as_str()
-        .and_then(mode)
+    let output = w
+        .display()
+        .output
+        .as_deref()
+        .and_then(size_of)
         .map(long_first)
         // The same shape within a percent: a mode of another shape would put bars into the picture.
         .filter(|&(ol, os)| {
@@ -177,7 +181,7 @@ pub fn screen(
         })
         .filter(|&(tl, ts)| tl > cl && ts > cs)
         .filter(|_| fps <= 60)
-        .filter(|&t| decodes(&welcome["hw"]["video"][codec], t, fps));
+        .filter(|&t| decodes(w.video_decoder(codec), t, fps));
     Some(output.unwrap_or(current))
 }
 
@@ -186,44 +190,44 @@ const UHD: (u32, u32) = (3840, 2160);
 
 /// The TV's `hw.display.current`, the long side first.
 fn current(welcome: &Value) -> Option<(u32, u32)> {
-    welcome["hw"]["display"]["current"]
-        .as_str()
-        .and_then(mode)
+    current_of(&Welcome::read(welcome))
+}
+
+fn current_of(w: &Welcome) -> Option<(u32, u32)> {
+    w.display()
+        .current
+        .as_deref()
+        .and_then(size_of)
         .map(long_first)
 }
 
 /// Whether a TV's hardware decoder (`hw.video[codec]`) says it takes `size` (long side first) at `fps`: within its
 /// `max` either way round, and above 1080p its `2160p60` (or `2160p30` up to 30 frames) is true, up to it its
 /// `1080p60` above 30 frames. A decoder that does not say (no `max`) is not taken to.
-fn decodes(decoder: &Value, (long, short): (u32, u32), fps: u32) -> bool {
-    let fits = decoder["max"]
-        .as_str()
-        .and_then(mode)
+fn decodes(decoder: Option<&VideoDecoder>, (long, short): (u32, u32), fps: u32) -> bool {
+    let Some(decoder) = decoder else {
+        return false;
+    };
+    let fits = decoder
+        .max
+        .as_deref()
+        .and_then(size_of)
         .map(long_first)
         .is_some_and(|(ml, ms)| ml >= long && ms >= short);
     let rate = match (u64::from(long) * u64::from(short) > 1920 * 1088, fps > 30) {
-        (true, true) => "2160p60",
-        (true, false) => "2160p30",
-        (false, true) => "1080p60",
+        (true, true) => decoder.p2160_60,
+        (true, false) => decoder.p2160_30,
+        (false, true) => decoder.p1080_60,
         (false, false) => return fits,
     };
-    fits && decoder[rate] == true
+    fits && rate == Some(true)
 }
 
 /// The biggest picture the TV's decoder for `codec` takes: its own `hw.video[codec].max`, else the welcome's `max`,
 /// which is the H.264 decoder's (PROTOCOL.md 3) and says nothing of HEVC's or AV1's.
-pub fn decoder_max<'a>(welcome: &'a Value, codec: &str) -> Option<&'a str> {
-    welcome["hw"]["video"][codec]["max"]
-        .as_str()
-        .or_else(|| welcome["max"].as_str())
-}
-
-/// A size or mode of the welcome (`current`, `output`, a decoder's `max`): "WxH" or "WxH@Hz", `x` or `X`, both sides
-/// above 0; the rate is not read. As luchd and the Mac read them.
-fn mode(text: &str) -> Option<(u32, u32)> {
-    let (w, h) = text.split('@').next()?.split_once(['x', 'X'])?;
-    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
+pub fn decoder_max(welcome: &Value, codec: &str) -> Option<String> {
+    let w = Welcome::read(welcome);
+    w.video_decoder(codec).and_then(|d| d.max.clone()).or(w.max)
 }
 
 /// The long side first.
@@ -424,8 +428,11 @@ mod tests {
         avc_small["hw"]["video"][AVC] = serde_json::json!({"max": "1920x1088", "1080p60": true});
         assert_eq!(Preset::Auto.size(&avc_small, HEVC, 60, None), (3840, 2160));
         assert_eq!(Preset::Max.size(&avc_small, AVC, 60, None), (1920, 1080));
-        assert_eq!(decoder_max(&avc_small, HEVC), Some("4096x2304"));
-        assert_eq!(decoder_max(&avc_small, "video/av01"), Some("1920x1088"));
+        assert_eq!(decoder_max(&avc_small, HEVC).as_deref(), Some("4096x2304"));
+        assert_eq!(
+            decoder_max(&avc_small, "video/av01").as_deref(),
+            Some("1920x1088")
+        );
     }
 
     /// A welcome with `current`, `output` (when given) and one decoder for `codec`.

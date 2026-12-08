@@ -52,8 +52,9 @@ impl Kind {
 }
 
 /// The welcome's fields for what this PC captures: a keyboard, a mouse and XInput gamepads, sealed when asked.
-pub fn offer() -> Value {
-    json!({"input": ["keyboard", "mouse", "gamepad"], "input_sealed": true})
+pub fn offer(w: &mut luch_proto::msg::Welcome) {
+    w.input = Some(["keyboard", "mouse", "gamepad"].map(String::from).to_vec());
+    w.input_sealed = Some(true);
 }
 
 /// One thing the person did in the picture's window.

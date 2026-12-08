@@ -2,7 +2,9 @@
 //! decodes in hardware (`hw.video`), its measured decode times (`bench`), and the encoders this PC has; and what this
 //! PC's receiver says it decodes. Windows-free, so it is tested everywhere.
 
-use serde_json::{json, Map, Value};
+use luch_proto::msg::VideoDecoder;
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Codec {
@@ -161,16 +163,27 @@ pub struct HwDecoder {
 
 /// The receiver's `decoders` and `hw.video` (PROTOCOL.md 5): every codec it decodes, on the card or on the processor,
 /// and, under `hw.video`, only those the card decodes.
-pub fn receiver_caps(hardware: &[HwDecoder], software: &[Codec]) -> (Vec<&'static str>, Value) {
-    let mut video = Map::new();
+pub fn receiver_caps(
+    hardware: &[HwDecoder],
+    software: &[Codec],
+) -> (Vec<&'static str>, BTreeMap<String, VideoDecoder>) {
+    let mut video = BTreeMap::new();
     for d in hardware {
         let (w, h) = d.max;
-        let fits = |fw: u32, fh: u32| w >= fw && h >= fh;
+        let fits = |fw: u32, fh: u32| Some(w >= fw && h >= fh);
         video.insert(
             d.codec.mime().to_string(),
-            json!({"decoder": d.decoder, "max": format!("{w}x{h}"), "1080p60": fits(1920, 1080),
-                "1080p120": fits(1920, 1080), "2160p30": fits(3840, 2160), "2160p60": fits(3840, 2160),
-                "10bit": d.ten_bit, "low_latency": true}),
+            VideoDecoder {
+                decoder: Some(d.decoder.clone()),
+                max: Some(format!("{w}x{h}")),
+                p1080_60: fits(1920, 1080),
+                p1080_120: fits(1920, 1080),
+                p2160_30: fits(3840, 2160),
+                p2160_60: fits(3840, 2160),
+                ten_bit: Some(d.ten_bit),
+                low_latency: Some(true),
+                ..Default::default()
+            },
         );
     }
     let decoders = BEST_FIRST
@@ -179,12 +192,13 @@ pub fn receiver_caps(hardware: &[HwDecoder], software: &[Codec]) -> (Vec<&'stati
         .filter(|c| hardware.iter().any(|d| d.codec == *c) || software.contains(c))
         .map(Codec::mime)
         .collect();
-    (decoders, Value::Object(video))
+    (decoders, video)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Map};
 
     const ALL: [Codec; 3] = [Codec::Avc, Codec::Hevc, Codec::Av1];
 
@@ -320,15 +334,15 @@ mod tests {
         let (decoders, video) = receiver_caps(&hw, &[Codec::Avc, Codec::Hevc]);
         assert_eq!(decoders, ["video/avc", "video/hevc", "video/av01"]);
         assert_eq!(
-            video.as_object().unwrap().keys().collect::<Vec<_>>(),
+            video.keys().collect::<Vec<_>>(),
             ["video/av01", "video/avc"]
         );
-        assert_eq!(video["video/av01"]["max"], "7680x4320");
-        assert_eq!(video["video/av01"]["2160p60"], true);
-        assert_eq!(video["video/av01"]["10bit"], true);
-        assert_eq!(video["video/avc"]["low_latency"], true);
+        assert_eq!(video["video/av01"].max.as_deref(), Some("7680x4320"));
+        assert_eq!(video["video/av01"].p2160_60, Some(true));
+        assert_eq!(video["video/av01"].ten_bit, Some(true));
+        assert_eq!(video["video/avc"].low_latency, Some(true));
         let (decoders, video) = receiver_caps(&[], &[Codec::Avc]);
         assert_eq!(decoders, ["video/avc"]);
-        assert!(video.as_object().unwrap().is_empty());
+        assert!(video.is_empty());
     }
 }

@@ -110,12 +110,9 @@ pub fn to_s16le(pcm: &[f32], out: &mut Vec<u8>) {
 
 /// The receiver's `hw.audio`: what it plays, best first. Opus first (fewer bits on Wi-Fi), unless its person
 /// prefers PCM (no decoding at all).
-pub fn receiver_list(prefer_pcm: bool) -> Value {
-    if prefer_pcm {
-        json!([PCM, OPUS])
-    } else {
-        json!([OPUS, PCM])
-    }
+pub fn receiver_list(prefer_pcm: bool) -> Vec<String> {
+    let list = if prefer_pcm { [PCM, OPUS] } else { [OPUS, PCM] };
+    list.map(String::from).to_vec()
 }
 
 #[cfg(test)]
@@ -223,7 +220,7 @@ mod tests {
 
     #[test]
     fn the_receiver_lists_opus_first_unless_pcm_is_preferred() {
-        assert_eq!(receiver_list(false), json!([OPUS, PCM]));
-        assert_eq!(receiver_list(true), json!([PCM, OPUS]));
+        assert_eq!(receiver_list(false), [OPUS, PCM]);
+        assert_eq!(receiver_list(true), [PCM, OPUS]);
     }
 }

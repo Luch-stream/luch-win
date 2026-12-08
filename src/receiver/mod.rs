@@ -5,6 +5,7 @@
 //! questions, the picture, the sound) is the platform's: `Host`. Everything here is plain sockets, so it is tested
 //! against this crate's own sender (control.rs, tx.rs) off Windows too.
 
+pub mod caps;
 pub mod gate;
 pub mod input;
 pub mod media;
@@ -19,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use luch_proto::msg::{DisplayMessage, Message, Welcome};
 use luch_proto::{VERSION, VERSION_TLS};
 use serde_json::{json, Value};
 
@@ -116,8 +118,8 @@ pub struct AudioFormat {
 
 /// The platform's half: what the welcome says this PC can do, the questions, the picture and the sound.
 pub trait Host: Send + Sync + 'static {
-    /// Fields merged into the welcome: `decoders`, `max`, `hw` (PROTOCOL.md 5).
-    fn caps(&self) -> Value;
+    /// What the welcome says this PC can do: `decoders`, `max`, `hw`, `limits`, `input` (PROTOCOL.md 5; `caps::of`).
+    fn caps(&self) -> Welcome;
     /// "<who> wants to show its screen here (not encrypted)": Allow or Deny.
     fn ask_allow(&self, who: &str) -> Box<dyn Prompt>;
     /// The pairing code, with Deny.
@@ -583,25 +585,38 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
 
 /// The welcome (PROTOCOL.md 3, 5): who this receiver is, what it can do; `v` 1 over TLS.
 fn welcome(srv: &Server, secure: bool) -> Value {
-    let mut w = json!({
-        "t": "welcome",
-        "v": if secure { VERSION_TLS } else { VERSION },
-        "tls_port": srv.tls_port,
-        "id": srv.cfg.id,
-        "name": srv.cfg.name,
-        "model": srv.cfg.model,
-        "decoders": [],
-        "max": "1920x1080",
-        "modes": ["mirror", "audio"],
-        "sleep": "no",
-        "bench": null,
-    });
-    if let Value::Object(more) = srv.host.caps() {
-        for (k, v) in more {
-            w[k] = v;
-        }
+    welcome_of(srv.host.caps(), &srv.cfg, srv.tls_port, secure)
+}
+
+/// The welcome of a receiver configured as `cfg` whose host says `caps`, its TLS port `tls_port`.
+fn welcome_of(caps: Welcome, cfg: &Config, tls_port: u16, secure: bool) -> Value {
+    Welcome {
+        v: if secure { VERSION_TLS } else { VERSION },
+        tls_port: Some(tls_port),
+        id: cfg.id.clone(),
+        name: cfg.name.clone(),
+        model: Some(cfg.model.clone()),
+        decoders: caps.decoders.clone().or(Some(Vec::new())),
+        max: caps.max.clone().or(Some("1920x1080".into())),
+        modes: caps
+            .modes
+            .clone()
+            .or(Some(vec!["mirror".into(), "audio".into()])),
+        // No way to put this PC to sleep for a sender; no bench: senders take it as not measured yet.
+        sleep: caps.sleep.clone().or(Some("no".into())),
+        ..caps
     }
-    w
+    .to_value()
+}
+
+/// The `display` message for a screen that stands as `current` and runs at `output` ("WxH@Hz") and never turns.
+fn display_message(current: String, output: Option<String>) -> Value {
+    DisplayMessage {
+        current,
+        output,
+        rotation: Some(0),
+    }
+    .to_value()
 }
 
 /// A plain connection is asked about on this PC (on a thread of its own, so pings go on); until Allow, everything
@@ -794,14 +809,7 @@ fn udp(local: IpAddr, port: u16) -> io::Result<UdpSocket> {
 /// `start`: the session's sockets on the address the sender came to, its threads, `ready`.
 fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     let caps = srv.host.caps();
-    let decoders: Vec<String> = caps["decoders"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|d| d.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let decoders: Vec<String> = caps.decoders.clone().unwrap_or_default();
     let failed = |detail: String| {
         c.stream.write_line(
             &json!({"t": "error", "code": "start_failed", "for": "start", "detail": detail}),
@@ -875,7 +883,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     let counts = Arc::new(Counts::default());
     // This PC drives the sender when the sender can be driven and the platform captures input (its welcome says
     // `input`); the picture's window feeds it, sealed with the session's key when the sender asks.
-    let input = (c.wants_input && !s.audio_only && caps["input"].is_array()).then(|| {
+    let input = (c.wants_input && !s.audio_only && caps.input.is_some()).then(|| {
         Arc::new(Mutex::new(input::Outgoing::new(
             key.as_ref().map(|k| &k[..]),
             Instant::now(),
@@ -987,9 +995,11 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     if let Some(go) = go_video {
         let _ = go.send(());
     }
-    if let Some(cur) = caps["hw"]["display"]["current"].as_str() {
+    // How this PC's screen stands (PROTOCOL.md 4, Turning): as the welcome said, and it never turns.
+    let display = caps.display();
+    if let Some(current) = display.current {
         c.stream
-            .write_line(&json!({"t": "display", "current": cur, "rotation": 0}))?;
+            .write_line(&display_message(current, display.output))?;
     }
     srv.host.event(Event::Showing {
         from: c.name.clone(),

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use luch_win::receiver::{
     Answer, AudioOut, Config, Event, Host, Prompt, Receiver, Start, VideoOut,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 
 struct Yes;
 
@@ -81,13 +81,22 @@ impl AudioOut for Count {
 }
 
 impl Host for Dump {
-    fn caps(&self) -> Value {
-        json!({"decoders": ["video/avc", "video/hevc", "video/av01"], "max": "1920x1080",
-            "hw": {"video": {"video/avc": {"max": "1920x1080", "1080p60": true},
-                             "video/hevc": {"max": "1920x1080", "1080p60": true},
-                             "video/av01": {"max": "1920x1080", "1080p60": true}},
-                   "audio": ["audio/opus"],
-                   "display": {"current": "1920x1080@60", "modes": ["1920x1080@60"], "type": "desktop"}}})
+    fn caps(&self) -> luch_proto::msg::Welcome {
+        // H.264, HEVC and AV1 decoded on a 1920x1080 card, sound as Opus (receiver/caps.rs).
+        use luch_win::codec::{Codec, HwDecoder};
+        let card = |codec| HwDecoder {
+            codec,
+            decoder: "dumprecv".into(),
+            max: (1920, 1080),
+            ten_bit: false,
+        };
+        let hw = [card(Codec::Avc), card(Codec::Hevc), card(Codec::Av1)];
+        let mut c = luch_win::receiver::caps::of(&hw, &[], (1920, 1080, 60), false);
+        (c.input, c.input_sealed) = (None, None);
+        if let Some(hw) = c.hw.as_mut() {
+            hw.audio = Some(vec!["audio/opus".into()]);
+        }
+        c
     }
     fn ask_allow(&self, who: &str) -> Box<dyn Prompt> {
         eprintln!("[dumprecv] {who} asks; allowed");
