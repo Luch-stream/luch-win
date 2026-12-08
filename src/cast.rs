@@ -212,11 +212,11 @@ pub struct FileServer {
 }
 
 impl Drop for FileServer {
-    /// The port closes with the session (the tray runs many in one process); answers under way finish.
+    /// The port closes with the session (the tray runs many in one process) within 50 ms; answers under way
+    /// finish. Nothing has to reach the listener to wake it, so it closes also when the network it is on went away
+    /// (often why the session ended).
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Wakes the listener so that it sees the stop.
-        let _ = TcpStream::connect_timeout(&self.addr.into(), Duration::from_secs(1));
     }
 }
 
@@ -232,12 +232,20 @@ impl FileServer {
         let served = files.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        // Not blocking: the thread looks at `stop` between connections, 50 ms apart at most (and a TV's new
+        // connection waits no longer).
+        l.set_nonblocking(true)?;
         std::thread::spawn(move || {
-            for s in l.incoming().flatten() {
-                if stopped.load(Ordering::Relaxed) {
-                    break;
-                }
-                if s.peer_addr().ok().map(|a| a.ip()) != Some(IpAddr::V4(client)) {
+            while !stopped.load(Ordering::Relaxed) {
+                let (s, peer) = match l.accept() {
+                    Ok(c) => c,
+                    // None yet, or an error that passes (a connection reset before it was taken): wait a little.
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                if peer.ip() != IpAddr::V4(client) || s.set_nonblocking(false).is_err() {
                     continue;
                 }
                 let files = served.clone();
