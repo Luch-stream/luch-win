@@ -10,7 +10,12 @@
 //!      {"id":4,"op":"state","receiver":R}  → {"id":4,"ok":{the last media_state, or {}}}
 //!      {"id":5,"op":"stop","receiver":R}   → {"id":5,"ok":true}
 //!      {"id":6,"op":"version"}             → {"id":6,"ok":"0.5.1"}
-//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end.
+//!      {"id":7,"op":"nav","receiver":R,"nav":{...}|null} → {"id":7,"ok":true}: media_nav to a Luch receiver
+//!      {"id":8,"op":"nav","receiver":R,"failed":"why"}   → {"id":8,"ok":true}: nav_failed for its media_go
+//! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end;
+//!      {"event":"go","receiver":R,"to":"next"|"prev"} when the TV asks for another episode (PROTOCOL.md 4b, Episodes).
+//!      The page answers with a cast (`options.nav` becomes media's `nav`) or a `failed`; after 30 s the host answers
+//!      nav_failed itself.
 //! A failure answers {"id":n,"error":"<reason>"}.
 //!
 //! The TV fetches what it plays itself (`via: direct`), or, for a link only this PC reaches (`via: sender`: a private
@@ -261,8 +266,20 @@ pub fn media_message(url: &str, o: &Value) -> Result<Value, String> {
     if !subs.is_empty() {
         msg["subs"] = json!(subs);
     }
+    // Where the video sits in a series (PROTOCOL.md 4b, Episodes): the receiver offers the other episodes.
+    if o["nav"].is_object() {
+        msg["nav"] = o["nav"].clone();
+    }
     Ok(msg)
 }
+
+/// What the TV is told when a media_go of its was not answered (PROTOCOL.md 4b, Episodes).
+fn nav_failed(detail: &str) -> Value {
+    json!({"t": "error", "code": "nav_failed", "for": "media_go", "detail": detail})
+}
+
+/// Each media_go's number, so that a wait for one is not taken for another's.
+static GOES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct Session {
     wr: Stream,
@@ -271,6 +288,14 @@ struct Session {
     stopped: bool,
     /// What passes the links on (`via: sender`); it stops with the session.
     _relay: Option<crate::relay::Relay>,
+    /// This PC's address as the TV sees it: a later cast on this connection passes its links on from there.
+    me: Option<std::net::Ipv4Addr>,
+    /// The TV answered media_nav `unknown` (a receiver from before episodes): it gets no more of it.
+    no_nav: bool,
+    /// The number of the TV's media_go waiting for the page to switch the episode; 0 when none waits.
+    going: u64,
+    /// A cast on this open connection waits here for the TV's media_ready or error.
+    answer: Option<std::sync::mpsc::Sender<Value>>,
 }
 
 /// One browser's host: the TVs it found and the casts it started.
@@ -292,6 +317,8 @@ pub struct Host<W: Write + Send + 'static> {
     known_others: Mutex<HashMap<String, crate::tvs::Device>>,
     /// What plays on them, made with the first cast to one.
     player: std::sync::OnceLock<Result<crate::tvs::media::Player, String>>,
+    /// How long a TV's media_go waits for the page to switch before the host answers nav_failed itself.
+    nav_wait: Duration,
 }
 
 impl<W: Write + Send + 'static> Host<W> {
@@ -314,6 +341,7 @@ impl<W: Write + Send + 'static> Host<W> {
             others: Arc::new(Vec::new),
             known_others: Mutex::new(HashMap::new()),
             player: std::sync::OnceLock::new(),
+            nav_wait: Duration::from_secs(30),
         }
     }
 
@@ -527,6 +555,11 @@ impl<W: Write + Send + 'static> Host<W> {
                         .map(|(_, d)| d);
                 }
                 if let Some(d) = other {
+                    // Episodes are Luch's alone: Cast, DLNA and AirPlay have no place for them.
+                    let mut msg = msg;
+                    if let Some(o) = msg.as_object_mut() {
+                        o.remove("nav");
+                    }
                     return self.cast_other(id, d, msg, fetch);
                 }
                 let target = self.target(req)?;
@@ -574,6 +607,32 @@ impl<W: Write + Send + 'static> Host<W> {
                     })
                     .unwrap_or(json!({})))
             }
+            "nav" => {
+                // The page's episodes (PROTOCOL.md 4b): told to a Luch receiver playing our cast, or the page could
+                // not switch the episode the TV asked for. Elsewhere (a TV without Luch, nothing cast) nothing to say.
+                let id = req["receiver"].as_str().ok_or("no receiver")?;
+                let failed = req["failed"].as_str();
+                let nav = &req["nav"];
+                if failed.is_none() && !(nav.is_object() || nav.is_null()) {
+                    return Err("nav must be an object or null".into());
+                }
+                let mut s = self.sessions.lock().unwrap();
+                let Some(x) = s.get_mut(id) else {
+                    return Ok(json!(true));
+                };
+                let m = match failed {
+                    Some(why) => {
+                        x.going = 0;
+                        nav_failed(why)
+                    }
+                    None if x.no_nav => return Ok(json!(true)),
+                    None => json!({"t": "media_nav", "nav": nav}),
+                };
+                let wr = x.wr.clone();
+                drop(s);
+                wr.write_line(&m).map_err(|e| e.to_string())?;
+                Ok(json!(true))
+            }
             "stop" => {
                 let id = req["receiver"].as_str().ok_or("no receiver")?;
                 if let Some(p) = self.playing_other(id) {
@@ -601,7 +660,14 @@ impl<W: Write + Send + 'static> Host<W> {
         relay: Option<Arc<dyn crate::relay::Fetch>>,
     ) -> Result<Value, String> {
         let id = target.id.clone();
-        // A new cast to the same TV replaces the one playing: the old connection goes.
+        // A new cast to a TV playing ours goes on the connection open to it, as luchd's does: the TV takes it in place
+        // of what plays, and a media_go it asked there is answered there (PROTOCOL.md 4b, Episodes).
+        if msg["t"] == "media" {
+            if let Some(r) = self.cast_again(&target, &msg, relay.clone()) {
+                return r;
+            }
+        }
+        // Otherwise a new cast to the same TV replaces the one playing: the old connection goes.
         if let Some(old) = self.sessions.lock().unwrap().remove(&id) {
             let _ = old.wr.write_line(&json!({"t": "bye"}));
         }
@@ -638,9 +704,13 @@ impl<W: Write + Send + 'static> Host<W> {
                 state: json!({}),
                 stopped: false,
                 _relay: relay,
+                me: ch.local_ip().ok(),
+                no_nav: false,
+                going: 0,
+                answer: None,
             },
         );
-        let (out, sessions) = (self.out.clone(), self.sessions.clone());
+        let (out, sessions, nav_wait) = (self.out.clone(), self.sessions.clone(), self.nav_wait);
         std::thread::spawn(move || {
             loop {
                 let line = ch.recv(Duration::from_secs(40));
@@ -665,6 +735,59 @@ impl<W: Write + Send + 'static> Host<W> {
                             &json!({"event": "state", "receiver": id, "state": state}),
                         );
                     }
+                    Ok(Some(v))
+                        if v["t"] == "media_go" && (v["to"] == "next" || v["to"] == "prev") =>
+                    {
+                        // The TV asks for the other episode: the page switches it (a new cast) or says it failed;
+                        // when neither came within nav_wait, the TV hears so from here.
+                        let n = GOES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut s = sessions.lock().unwrap();
+                        let Some(x) = s.get_mut(&id).filter(|x| x.wr.same(&wr)) else {
+                            return;
+                        };
+                        x.going = n;
+                        drop(s);
+                        let _ =
+                            Self::say(&out, &json!({"event": "go", "receiver": id, "to": v["to"]}));
+                        let (sessions, id, wr) = (sessions.clone(), id.clone(), wr.clone());
+                        std::thread::spawn(move || {
+                            std::thread::sleep(nav_wait);
+                            let mut s = sessions.lock().unwrap();
+                            if let Some(x) =
+                                s.get_mut(&id).filter(|x| x.wr.same(&wr) && x.going == n)
+                            {
+                                x.going = 0;
+                                drop(s);
+                                let _ = wr.write_line(&nav_failed(
+                                    "the browser did not switch the episode",
+                                ));
+                            }
+                        });
+                    }
+                    Ok(Some(v)) if v["t"] == "error" && v["for"] == "media_nav" => {
+                        if v["code"] == "unknown" {
+                            if let Some(x) = sessions.lock().unwrap().get_mut(&id) {
+                                if x.wr.same(&wr) {
+                                    x.no_nav = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(v))
+                        if v["t"] == "media_ready"
+                            || (v["t"] == "error"
+                                && (v["for"] == "media" || v["for"].is_null())) =>
+                    {
+                        // The answer to a cast on this connection (cast_again).
+                        let s = sessions.lock().unwrap();
+                        if let Some(a) = s
+                            .get(&id)
+                            .filter(|x| x.wr.same(&wr))
+                            .and_then(|x| x.answer.as_ref())
+                        {
+                            let _ = a.send(v);
+                        }
+                    }
                     Ok(Some(v)) if v["t"] != "stop" && v["t"] != "bye" => {}
                     Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                         if !mine(&sessions.lock().unwrap()) {
@@ -688,6 +811,56 @@ impl<W: Write + Send + 'static> Host<W> {
             }
         });
         Ok(json!("media"))
+    }
+
+    /// `msg` on the connection open to `target` for a cast of ours, if there is one: its answer, or None when there
+    /// is no such connection or it has gone (a new one is then made). The links are passed on from the same address.
+    fn cast_again(
+        &self,
+        target: &Target,
+        msg: &Value,
+        relay: Option<Arc<dyn crate::relay::Fetch>>,
+    ) -> Option<Result<Value, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (wr, me) = {
+            let mut s = self.sessions.lock().unwrap();
+            let x = s.get_mut(&target.id)?;
+            x.answer = Some(tx);
+            (x.wr.clone(), x.me)
+        };
+        let (msg, relay) = match relay {
+            Some(fetch) => match crate::relay::Relay::start(me?, *target.to.ip(), fetch) {
+                Ok(r) => (crate::relay::relayed(msg, &r), Some(r)),
+                Err(e) => return Some(Err(format!("passing the link on: {e}"))),
+            },
+            None => (msg.clone(), None),
+        };
+        wr.write_line(&msg).ok()?;
+        let answer = rx.recv_timeout(Duration::from_secs(10));
+        let mut s = self.sessions.lock().unwrap();
+        let x = s.get_mut(&target.id).filter(|x| x.wr.same(&wr));
+        let answer = match answer {
+            // The connection ended meanwhile (its session went): a new one.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(_) => Err("the receiver did not answer".to_string()),
+            Ok(v) if v["t"] == "media_ready" => Ok(v),
+            Ok(v) => Err(v["detail"]
+                .as_str()
+                .or(v["code"].as_str())
+                .unwrap_or("refused")
+                .to_string()),
+        };
+        let Some(x) = x else {
+            return Some(Err("the receiver went away".into()));
+        };
+        x.answer = None;
+        Some(answer.map(|_| {
+            // The new one plays: the old one's states and its links go, a media_go is answered.
+            x.state = json!({});
+            x.going = 0;
+            x._relay = relay;
+            json!("media")
+        }))
     }
 
     /// Until the browser closes stdin: each request on a thread of its own (a cast waits for Allow on the TV).
@@ -1055,6 +1228,291 @@ mod tests {
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
         rx.join().unwrap();
+    }
+
+    /// A TV that plays episodes: what it gets comes to `got`, what `say` is given it sends on the connection open now;
+    /// `old` answers media_nav as a receiver from before episodes does. Every connection it took is counted.
+    struct EpisodeTv {
+        target: Target,
+        got: std::sync::mpsc::Receiver<Value>,
+        say: std::sync::mpsc::Sender<Value>,
+        conns: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn episode_tv(old: bool) -> EpisodeTv {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let (got_tx, got) = std::sync::mpsc::channel();
+        let (say, said) = std::sync::mpsc::channel::<Value>();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let now: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::new(Mutex::new(None));
+        let write = |s: &Mutex<Option<std::net::TcpStream>>, v: &Value| {
+            if let Some(w) = s.lock().unwrap().as_mut() {
+                let _ = w.write_all(luch_proto::control::line(v).as_bytes());
+            }
+        };
+        let now2 = now.clone();
+        std::thread::spawn(move || {
+            for v in said {
+                write(&now2, &v);
+            }
+        });
+        let counted = conns.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(s) = s else { return };
+                counted.fetch_add(1, Ordering::SeqCst);
+                *now.lock().unwrap() = Some(s.try_clone().unwrap());
+                let (now, got_tx) = (now.clone(), got_tx.clone());
+                std::thread::spawn(move || {
+                    let mut rd = BufReader::new(s);
+                    let mut line = String::new();
+                    while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                        let v: Value = serde_json::from_str(&line).unwrap();
+                        line.clear();
+                        match v["t"].as_str().unwrap_or("") {
+                            "hello" => write(
+                                &now,
+                                &json!({"t": "welcome", "v": 0, "id": "tv",
+                                "name": "Den", "model": "Pixel", "modes": ["media"]}),
+                            ),
+                            "media" => {
+                                write(&now, &json!({"t": "media_ready"}));
+                                write(
+                                    &now,
+                                    &json!({"t": "media_state", "state": "playing", "pos": 0.0}),
+                                );
+                            }
+                            "media_nav" if old => write(
+                                &now,
+                                &json!({"t": "error", "code": "unknown", "for": "media_nav"}),
+                            ),
+                            _ => {}
+                        }
+                        let _ = got_tx.send(v);
+                    }
+                });
+            }
+        });
+        let target = Target {
+            to,
+            tls_port: 0,
+            id: "tv".into(),
+            name: "Den".into(),
+        };
+        EpisodeTv {
+            target,
+            got,
+            say,
+            conns,
+        }
+    }
+
+    impl EpisodeTv {
+        /// The next message of kind `t` the TV gets within `wait`, those before it passed over.
+        fn next(&self, t: &str, wait: Duration) -> Option<Value> {
+            let until = std::time::Instant::now() + wait;
+            loop {
+                let left = until.checked_duration_since(std::time::Instant::now())?;
+                match self.got.recv_timeout(left) {
+                    Ok(v) if v["t"] == t => return Some(v),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    fn episode_host(tv: &EpisodeTv, out: Out) -> Host<Out> {
+        let found = tv.target.clone();
+        Host::new(
+            out,
+            ("pc".into(), "PC".into()),
+            move || vec![found.clone()],
+            Arc::new(crate::relay::PlainHttp),
+        )
+    }
+
+    fn events(out: &Out) -> Vec<Value> {
+        let bytes = out.0.lock().unwrap().clone();
+        let mut r = io::Cursor::new(bytes);
+        let mut all = Vec::new();
+        while let Ok(Some(v)) = read_frame(&mut r) {
+            all.push(v);
+        }
+        all
+    }
+
+    fn nav5() -> Value {
+        json!({"show": "Show", "season": 1, "episode": 5, "title": "Five",
+            "prev": {"season": 1, "episode": 4, "title": "Four"}, "next": {"season": 1, "episode": 6},
+            "outro_at": 1280.0, "by": "kodik"})
+    }
+
+    fn cast_episode(host: &Host<Out>, url: &str, nav: Value) -> Result<Value, String> {
+        host.handle(&json!({"op": "cast", "receiver": "tv", "items": [url],
+            "options": {"title": "Ep", "via": "direct", "nav": nav}}))
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn nav_of_the_cast_goes_into_media() {
+        let m = media_message("https://cdn.example/e5.mp4", &json!({"nav": nav5()})).unwrap();
+        assert_eq!(m["nav"], nav5());
+        let plain = media_message("https://cdn.example/e5.mp4", &json!({"nav": "x"})).unwrap();
+        assert!(plain.get("nav").is_none(), "{plain}");
+        let app = media_message("https://youtu.be/dQw4w9WgXcQ", &json!({"nav": nav5()})).unwrap();
+        assert!(app.get("nav").is_none(), "{app}");
+        let tv = episode_tv(false);
+        let host = episode_host(&tv, Out::default());
+        assert_eq!(
+            cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap(),
+            "media"
+        );
+        let m = tv.next("media", SOON).unwrap();
+        assert_eq!(m["nav"], nav5());
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    #[test]
+    fn op_nav_is_media_nav_and_failed_is_nav_failed() {
+        let tv = episode_tv(false);
+        let host = episode_host(&tv, Out::default());
+        cast_episode(&host, "https://cdn.example/e5.mp4", Value::Null).unwrap();
+        assert_eq!(
+            host.handle(&json!({"id": 7, "op": "nav", "receiver": "tv", "nav": nav5()}))
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            tv.next("media_nav", SOON).unwrap(),
+            json!({"t": "media_nav", "nav": nav5()})
+        );
+        host.handle(&json!({"op": "nav", "receiver": "tv", "nav": null}))
+            .unwrap();
+        assert_eq!(
+            tv.next("media_nav", SOON).unwrap(),
+            json!({"t": "media_nav", "nav": null})
+        );
+        assert_eq!(
+            host.handle(&json!({"op": "nav", "receiver": "tv", "failed": "the page closed"}))
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            tv.next("error", SOON).unwrap(),
+            json!({"t": "error", "code": "nav_failed", "for": "media_go", "detail": "the page closed"})
+        );
+        // Nothing cast there, or a TV without Luch: nothing to tell, and no error for the page.
+        assert_eq!(
+            host.handle(&json!({"op": "nav", "receiver": "dlna:x", "nav": nav5()}))
+                .unwrap(),
+            true
+        );
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_tvs_media_go_reaches_the_browser_and_a_new_cast_answers_it() {
+        let tv = episode_tv(false);
+        let out = Out::default();
+        let mut host = episode_host(&tv, out.clone());
+        host.nav_wait = Duration::from_millis(600);
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.say.send(json!({"t": "media_go", "to": "next"})).unwrap();
+        let deadline = std::time::Instant::now() + SOON;
+        while !events(&out).iter().any(|v| v["event"] == "go") {
+            assert!(std::time::Instant::now() < deadline, "{:?}", events(&out));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let go = events(&out)
+            .into_iter()
+            .find(|v| v["event"] == "go")
+            .unwrap();
+        assert_eq!(go, json!({"event": "go", "receiver": "tv", "to": "next"}));
+        // The page switched: the next episode comes on the connection that asked, which the TV keeps.
+        assert_eq!(
+            cast_episode(&host, "https://cdn.example/e6.mp4", json!({"episode": 6})).unwrap(),
+            "media"
+        );
+        let m = tv.next("media", SOON).unwrap();
+        assert_eq!(m["src"][0]["url"], "https://cdn.example/e6.mp4");
+        assert_eq!(m["nav"], json!({"episode": 6}));
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // and no nav_failed after the wait
+        assert!(tv.next("error", Duration::from_millis(1200)).is_none());
+        // One passed on through this PC goes there too, its links this PC's.
+        let again = json!({"op": "cast", "receiver": "tv", "items": ["http://10.8.0.1/e7.mp4"],
+            "options": {"via": "sender", "nav": {"episode": 7}}});
+        assert_eq!(host.handle(&again).unwrap(), "media");
+        let m = tv.next("media", SOON).unwrap();
+        assert!(
+            m["src"][0]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("http://127.0.0.1:"),
+            "{m}"
+        );
+        assert_eq!(
+            (&m["via"], &m["nav"]),
+            (&json!("sender"), &json!({"episode": 7}))
+        );
+        assert_eq!(tv.conns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_media_go_nobody_answers_fails_by_itself() {
+        let tv = episode_tv(false);
+        let mut host = episode_host(&tv, Out::default());
+        host.nav_wait = Duration::from_millis(300);
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        tv.next("media", SOON).unwrap();
+        tv.say.send(json!({"t": "media_go", "to": "prev"})).unwrap();
+        let e = tv.next("error", SOON).unwrap();
+        assert_eq!(
+            (&e["code"], &e["for"]),
+            (&json!("nav_failed"), &json!("media_go"))
+        );
+        assert_eq!(e["detail"], "the browser did not switch the episode");
+        // The page's own failed answers it at once, and the wait then says nothing more.
+        tv.say.send(json!({"t": "media_go", "to": "next"})).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        host.handle(&json!({"op": "nav", "receiver": "tv", "failed": "no next episode"}))
+            .unwrap();
+        assert_eq!(tv.next("error", SOON).unwrap()["detail"], "no next episode");
+        assert!(tv.next("error", Duration::from_millis(800)).is_none());
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    #[test]
+    fn an_older_tv_gets_no_more_media_nav() {
+        let tv = episode_tv(true);
+        let host = episode_host(&tv, Out::default());
+        cast_episode(&host, "https://cdn.example/e5.mp4", nav5()).unwrap();
+        host.handle(&json!({"op": "nav", "receiver": "tv", "nav": nav5()}))
+            .unwrap();
+        assert!(tv.next("media_nav", SOON).is_some());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            host.handle(&json!({"op": "nav", "receiver": "tv", "nav": null}))
+                .unwrap(),
+            true
+        );
+        assert!(tv.next("media_nav", Duration::from_millis(500)).is_none());
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
     }
 
     /// A TV without Luch (luchd lists every row): listed by its best way for links, played, driven and stopped there,
