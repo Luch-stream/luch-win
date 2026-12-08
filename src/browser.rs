@@ -284,7 +284,7 @@ const FAILED_TEXT: usize = 300;
 /// `s` as one line the TV can show as it is (the rule shared with luchd, the Mac and the receiver, PROTOCOL.md 4b):
 /// control characters (C0, C1), line and paragraph separators, zero-width and invisible characters and direction
 /// marks (which would turn the text around or hide part of it) become spaces, runs of white space one space, the ends
-/// trimmed, then `cap` characters (code points) at most.
+/// trimmed, then `cap` characters (code points) at most, trimmed again after the cut.
 fn one_line(s: &str, cap: usize) -> String {
     let hidden = |c: char| {
         c.is_control()
@@ -305,7 +305,9 @@ fn one_line(s: &str, cap: usize) -> String {
         .join(" ")
         .chars()
         .take(cap)
-        .collect()
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }
 
 /// A text of the nav: one line of `NAV_TEXT` at most, or nothing when it is not text or nothing is left of it.
@@ -1906,6 +1908,26 @@ mod tests {
             tv.next("media_nav", SOON).unwrap()["nav"],
             json!({"episode": 5, "next": {"episode": 6}})
         );
+        host.handle(&json!({"op": "stop", "receiver": "tv"}))
+            .unwrap();
+    }
+
+    /// A text cut at its limit ends without a space: trimmed again after the cut, the nav's (200) and a failed's (300).
+    #[test]
+    fn a_cut_text_ends_without_a_space() {
+        let m = media_message(
+            "https://cdn.example/e5.mp4",
+            &json!({"nav": {"title": format!("{} b", "a".repeat(199)), "next": {"title": format!("{}\n\nb", "c".repeat(199))}}}),
+        )
+        .unwrap();
+        assert_eq!(m["nav"]["title"], "a".repeat(199));
+        assert_eq!(m["nav"]["next"]["title"], "c".repeat(199));
+        let tv = episode_tv(false);
+        let host = episode_host(&tv, Out::default());
+        cast_episode(&host, "https://cdn.example/e5.mp4", Value::Null).unwrap();
+        host.handle(&json!({"op": "nav", "receiver": "tv", "failed": format!("{}\u{202E} y", "x".repeat(299))}))
+            .unwrap();
+        assert_eq!(tv.next("error", SOON).unwrap()["detail"], "x".repeat(299));
         host.handle(&json!({"op": "stop", "receiver": "tv"}))
             .unwrap();
     }
