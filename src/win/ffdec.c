@@ -13,7 +13,9 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/buffer.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/macros.h>
 #include <libavutil/pixdesc.h>
 
 enum { LUCH_H264 = 0, LUCH_HEVC = 1, LUCH_AV1 = 2 };
@@ -25,6 +27,9 @@ typedef struct LuchDec {
     AVBufferRef *upload;
     AVFrame *frame;
     AVFrame *nv12;
+    /* The memory of `nv12`, a buffer per picture, of pictures pool_w x pool_h. */
+    AVBufferPool *pool;
+    int pool_w, pool_h;
     AVPacket *pkt;
     int hw;
     /* The hardware was asked for but the decoder chose the processor (get_format offered no D3D11). */
@@ -218,22 +223,36 @@ static int upload_pool(LuchDec *d, int w, int h, char *err, int errlen) {
     return 0;
 }
 
-/* The processor's picture (any 8-bit 4:2:0 layout) as NV12 in `d->nv12`. */
+/* The processor's picture (any 8-bit 4:2:0 layout) as NV12 in `d->nv12`. Its memory comes from a pool of buffers
+ * the picture's size: one still held (the previous picture kept in memory, luch_dec_receive) is let go and another
+ * taken, never copied first as av_frame_make_writable would (every byte is overwritten here), and a buffer let go is
+ * used again rather than allocated anew for each picture. */
 static int to_nv12(LuchDec *d, const AVFrame *f, char *err, int errlen) {
-    int r, x, y, cw, ch;
-    if (d->nv12->width != f->width || d->nv12->height != f->height || !d->nv12->buf[0]) {
+    int x, y, cw, ch;
+    if (!av_frame_is_writable(d->nv12) || d->nv12->width != f->width || d->nv12->height != f->height) {
+        /* Rows on 64 bytes, as av_frame_get_buffer would lay them out. */
+        int pitch = FFALIGN(f->width, 64);
+        size_t luma = (size_t)pitch * f->height;
         av_frame_unref(d->nv12);
+        if (!d->pool || d->pool_w != f->width || d->pool_h != f->height) {
+            /* Buffers still out stay valid: an uninitialised pool is freed once the last of them comes back. */
+            av_buffer_pool_uninit(&d->pool);
+            d->pool = av_buffer_pool_init(luma + (size_t)pitch * ((f->height + 1) / 2) + AV_INPUT_BUFFER_PADDING_SIZE,
+                                          NULL);
+            d->pool_w = f->width;
+            d->pool_h = f->height;
+        }
+        if (!d->pool || !(d->nv12->buf[0] = av_buffer_pool_get(d->pool))) {
+            say(err, errlen, "NV12 frame: out of memory", 0);
+            return AVERROR(ENOMEM);
+        }
         d->nv12->format = AV_PIX_FMT_NV12;
         d->nv12->width = f->width;
         d->nv12->height = f->height;
-        if ((r = av_frame_get_buffer(d->nv12, 0)) < 0) {
-            say(err, errlen, "NV12 frame", r);
-            return r;
-        }
-    }
-    if ((r = av_frame_make_writable(d->nv12)) < 0) {
-        say(err, errlen, "NV12 frame", r);
-        return r;
+        d->nv12->data[0] = d->nv12->buf[0]->data;
+        d->nv12->data[1] = d->nv12->buf[0]->data + luma;
+        d->nv12->linesize[0] = pitch;
+        d->nv12->linesize[1] = pitch;
     }
     cw = (f->width + 1) / 2;
     ch = (f->height + 1) / 2;
@@ -349,6 +368,7 @@ void luch_dec_close(LuchDec *d) {
     avcodec_free_context(&d->avctx);
     av_frame_free(&d->frame);
     av_frame_free(&d->nv12);
+    av_buffer_pool_uninit(&d->pool);
     av_packet_free(&d->pkt);
     av_buffer_unref(&d->upload);
     av_buffer_unref(&d->device);
