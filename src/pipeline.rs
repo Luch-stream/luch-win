@@ -177,6 +177,39 @@ where
     Ok(counts)
 }
 
+/// What a show sends on, made for one `start` (its ports and key): kept while `climb` hands the show to a rung that
+/// goes on in the same stream, so its numbers go on (a sealed stream never takes one twice under its key, and the
+/// receiver sees none go back: PROTOCOL.md 4); made anew after a new start (`renew`).
+pub struct PerStart<T>(std::cell::RefCell<Option<T>>);
+
+impl<T> Default for PerStart<T> {
+    fn default() -> Self {
+        PerStart(std::cell::RefCell::new(None))
+    }
+}
+
+impl<T> PerStart<T> {
+    /// The one made for this start, or one made now by `make`.
+    pub fn get(
+        &self,
+        make: impl FnOnce() -> Result<T, String>,
+    ) -> Result<std::cell::RefMut<'_, T>, String> {
+        let mut now = self.0.borrow_mut();
+        if now.is_none() {
+            *now = Some(make()?);
+        }
+        Ok(std::cell::RefMut::map(now, |n| {
+            n.as_mut().expect("made just now")
+        }))
+    }
+
+    /// A new start: what was made for the last one goes (its Drop ends it).
+    pub fn renew(&self) {
+        let old = self.0.borrow_mut().take();
+        drop(old);
+    }
+}
+
 /// An encoder on a rung of the ladder (ladder.rs), as `climb` needs it.
 pub trait OnRung: Encoder {
     fn rung(&self) -> crate::ladder::Rung;
@@ -555,9 +588,21 @@ mod tests {
         }
     }
 
+    /// Datagrams as their numbers on the wire.
+    struct Wire(Rc<std::cell::RefCell<Vec<u32>>>);
+    impl crate::tx::Datagram for Wire {
+        fn send(&self, b: &[u8]) -> std::io::Result<usize> {
+            let (h, _) = luch_proto::wire::Header::parse(b).unwrap();
+            self.0.borrow_mut().push(h.seq);
+            Ok(b.len())
+        }
+    }
+
     /// What a climbing show did: each picture sent (id, keyframe, encoder), and each new start's words.
     struct Climbed {
         result: Result<Counts, String>,
+        /// Each picture's number on the wire, and the encoder it came from.
+        seqs: Vec<(u32, String)>,
         sent: Vec<(u32, bool, String)>,
         starts: Vec<String>,
         tried: Vec<Vec<String>>,
@@ -593,10 +638,13 @@ mod tests {
                 .map(|i| Step::Frame(i, i as u64 * 16_667))
                 .collect::<VecDeque<_>>(),
         ));
-        let mut sent = Vec::new();
+        let mut sent: Vec<(u32, bool, String)> = Vec::new();
         let mut starts = Vec::new();
         let mut tried = Vec::new();
         let mut enc = make(0);
+        // The stream the pictures go out on: one per start, as a session's is.
+        let wire_seqs = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let stream = PerStart::default();
         let result = climb(
             &mut enc,
             size,
@@ -613,8 +661,15 @@ mod tests {
                         mode: Rc::new(Cell::new((1920, 1080))),
                     })
                 };
+                let mut tx = stream.get(|| {
+                    Ok(crate::tx::Tx::new(
+                        Wire(wire_seqs.clone()),
+                        luch_proto::wire::KIND_VIDEO,
+                    ))
+                })?;
                 pump(open, enc, &clock, 60, &signals, |p, _, _| {
                     let id = u32::from_be_bytes(p.data[..4].try_into().unwrap());
+                    tx.send_frame(&p.data, 0, 0, 0);
                     sent.push((id, p.idr, String::from_utf8_lossy(&p.data[4..]).into()));
                 })
             },
@@ -627,11 +682,19 @@ mod tests {
             },
             |enc, said| {
                 starts.push(format!("{} / {said}", enc.rung.name));
+                stream.renew();
                 Ok(())
             },
         );
+        let seqs = wire_seqs
+            .borrow()
+            .iter()
+            .zip(&sent)
+            .map(|(n, s)| (*n, s.2.clone()))
+            .collect();
         Climbed {
             result,
+            seqs,
             sent,
             starts,
             tried,
@@ -677,6 +740,36 @@ mod tests {
         );
         // What broke is left out of the rest of the session.
         assert_eq!(c.tried, [vec!["A HEVC"], vec!["A HEVC", "B HEVC"]]);
+    }
+
+    /// A rung that goes on in the same stream carries on its numbers: a sealed stream never takes one twice under
+    /// its key (PROTOCOL.md 4), and the receiver sees no number go back. After a new start they begin anew.
+    #[test]
+    fn a_handover_in_the_same_stream_keeps_its_numbers() {
+        use crate::codec::Codec::{Avc, Hevc};
+        let c = climbing(
+            &[
+                (Hevc, "A HEVC", Some(3)),
+                (Hevc, "B HEVC", Some(2)),
+                (Avc, "C H.264", None),
+            ],
+            10,
+        );
+        assert!(c.result.is_ok(), "{:?}", c.result);
+        let seqs: Vec<(u32, &str)> = c.seqs.iter().map(|(n, e)| (*n, e.as_str())).collect();
+        assert_eq!(
+            seqs,
+            [
+                (0, "A HEVC"),
+                (1, "A HEVC"),
+                (2, "A HEVC"),
+                (3, "B HEVC"),
+                (4, "B HEVC"),
+                (0, "C H.264"),
+                (1, "C H.264"),
+                (2, "C H.264"),
+            ]
+        );
     }
 
     /// The next rung of the same codec at another size (the software encoder's smaller picture): the receiver starts

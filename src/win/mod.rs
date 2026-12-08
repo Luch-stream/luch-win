@@ -575,8 +575,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         if window.is_some() { "window" } else { "mirror" },
         crate::latency::offered(&ch_welcome),
     );
+    // What this start sends on, until a new start or the end.
+    let live = crate::pipeline::PerStart::<Live>::default();
     // The show down its ladder (pipeline::climb): when its encoder refused its first picture or broke mid-show, the
-    // next rung goes on, after a new `start` when its codec is another.
+    // next rung goes on, after a new `start` when its codec or size is another.
     let run = |enc: &mut mf::MfEncoder| {
         let ready = ready.borrow().clone();
         let pic = pic.borrow();
@@ -584,60 +586,69 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             Some(c) => Ok(c),
             None => pic.open(),
         };
-        let sock = open_udp(o.from, SocketAddrV4::new(*o.to.ip(), ready.video_port))
-            .map_err(|e| format!("udp: {e}"))?;
-        let qos = sys::Qos::new();
-        if let Some(q) = &qos {
-            q.add(&sock, false);
-        }
-        eprintln!(
-            "[luch-win] the TV's input: {}",
-            match (tv_input, allowed) {
-                (Some(_), true) => "allowed",
-                (Some(_), false) => "offered, not allowed",
-                (None, _) => "not offered",
+        // The streams of this start, made with its first rung; a rung that goes on in the same stream sends on them.
+        let mut live = live.get(|| {
+            let sock = open_udp(o.from, SocketAddrV4::new(*o.to.ip(), ready.video_port))
+                .map_err(|e| format!("udp: {e}"))?;
+            let qos = sys::Qos::new();
+            if let Some(q) = &qos {
+                q.add(&sock, false);
             }
-        );
-        let input_link = match (tv_input, sock.try_clone()) {
-            (Some(g), Ok(rx)) => input::Link::start(
-                rx,
-                g,
-                pic.shown(),
-                signals.clone(),
-                ctl.clone(),
-                input::Shared {
-                    token,
-                    granted: granted.clone(),
-                    sealed: ready.key.clone().filter(|_| sealed_input),
-                    area: area_now.clone(),
-                },
-            )
-            .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
-            .ok(),
-            _ => None,
-        };
-        let mut video_tx = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());
-        let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sound = match (sound_codec, ready.audio_port) {
-            (Some(codec), port) if port > 0 => {
-                match sound::send(
-                    codec,
-                    sound_red,
-                    o.from,
-                    SocketAddrV4::new(*o.to.ip(), port),
-                    ready.key.clone(),
-                    base,
-                    sound_stop.clone(),
-                ) {
-                    Ok(t) => Some(t),
-                    Err(e) => {
-                        eprintln!("[luch-win] no sound: {e}");
-                        None
+            eprintln!(
+                "[luch-win] the TV's input: {}",
+                match (tv_input, allowed) {
+                    (Some(_), true) => "allowed",
+                    (Some(_), false) => "offered, not allowed",
+                    (None, _) => "not offered",
+                }
+            );
+            let input_link = match (tv_input, sock.try_clone()) {
+                (Some(g), Ok(rx)) => input::Link::start(
+                    rx,
+                    g,
+                    pic.shown(),
+                    signals.clone(),
+                    ctl.clone(),
+                    input::Shared {
+                        token,
+                        granted: granted.clone(),
+                        sealed: ready.key.clone().filter(|_| sealed_input),
+                        area: area_now.clone(),
+                    },
+                )
+                .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))
+                .ok(),
+                _ => None,
+            };
+            let video = Tx::new(sock, wire::KIND_VIDEO).sealed(ready.key.as_deref());
+            let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sound = match (sound_codec, ready.audio_port) {
+                (Some(codec), port) if port > 0 => {
+                    match sound::send(
+                        codec,
+                        sound_red,
+                        o.from,
+                        SocketAddrV4::new(*o.to.ip(), port),
+                        ready.key.clone(),
+                        base,
+                        sound_stop.clone(),
+                    ) {
+                        Ok(t) => Some((sound_stop, t)),
+                        Err(e) => {
+                            eprintln!("[luch-win] no sound: {e}");
+                            None
+                        }
                     }
                 }
-            }
-            _ => None,
-        };
+                _ => None,
+            };
+            Ok(Live {
+                video,
+                _qos: qos,
+                sound,
+                _input: input_link,
+            })
+        })?;
         // This rung's own picture (another codec's may be another size).
         let now = settings_of(&enc.rung());
         let (w, h) = (now.width, now.height);
@@ -646,7 +657,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             (std::time::Instant::now(), 0u64, 0u32, 0u64);
         let counts = pump(open, enc, &clock, session::FPS, &signals, |p, at, host| {
             let flags = if p.idr { wire::F_IDR } else { 0 };
-            video_tx.send_frame(&p.data, flags, at.saturating_sub(base), host);
+            live.video
+                .send_frame(&p.data, flags, at.saturating_sub(base), host);
             bytes += p.data.len() as u64;
             frames += 1;
             host_sum += host as u64;
@@ -662,11 +674,6 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                 (since, bytes, frames, host_sum) = (std::time::Instant::now(), 0, 0, 0);
             }
         });
-        sound_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = sound {
-            let _ = t.join();
-        }
-        drop(input_link);
         counts
     };
     // The next rung on the screen as it is now (its size may have changed since), on a new device when the GPU went
@@ -697,6 +704,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         )
     };
     let new_start = |enc: &mf::MfEncoder, _: &str| {
+        // The last start's streams end first (its sound stops): the next ones have new ports and a new key.
+        live.renew();
         *ready.borrow_mut() = restart(
             &ctl,
             &answers,
@@ -719,6 +728,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         next,
         new_start,
     );
+    // The sound stops, the TV's input ends.
+    live.renew();
     signals
         .latency
         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -780,6 +791,27 @@ pub(crate) fn pump_one_codec(
         },
         |_, _| Err(format!("no other {} encoder is left", codec.label())),
     )
+}
+
+/// What a session's start sends on (pipeline::PerStart): the picture's stream, the sound's and the TV's input, all
+/// under that start's key. The sound stops and the input ends with it.
+struct Live {
+    video: Tx<std::net::UdpSocket>,
+    _qos: Option<sys::Qos>,
+    sound: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
+    _input: Option<input::Link>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some((stop, t)) = self.sound.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = t.join();
+        }
+    }
 }
 
 /// `start` again on the follow()ed connection, with another codec (its line in the log is climb's): the receiver's
