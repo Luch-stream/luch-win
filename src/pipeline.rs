@@ -265,6 +265,8 @@ pub fn climb<E: OnRung>(
             return r;
         };
         let rung = enc.rung();
+        // The size the receiver was told, taken before `next` (which may find the screen another size since).
+        let was = size(&rung);
         let new = match &failed {
             Failed::AtStart(why) => {
                 let refusal = ladder::Refusal {
@@ -290,7 +292,7 @@ pub fn climb<E: OnRung>(
                 n.map_err(|e| format!("encoder: {e}"))?
             }
             Failed::MidShow(why) => {
-                let same = |n: &ladder::Rung| n.codec == rung.codec && size(n) == size(&rung);
+                let same = |n: &ladder::Rung| n.codec == rung.codec && size(n) == was;
                 let stepped = ladder::broke(&mut broken, &rung, why, same, |skip| {
                     next(&failed, skip).map(|e| {
                         let r = e.rung();
@@ -312,7 +314,7 @@ pub fn climb<E: OnRung>(
         };
         // Another codec, or a picture of another size (each rung is sized for its own codec's decoder, the software
         // encoder smaller): the receiver starts again.
-        let again = new.rung().codec != rung.codec || size(&new.rung()) != size(&rung);
+        let again = new.rung().codec != rung.codec || size(&new.rung()) != was;
         // The one that failed lets go of its GPU session before the receiver is asked to start again.
         drop(std::mem::replace(enc, new));
         if again {
@@ -755,6 +757,7 @@ mod tests {
                 })
             },
             |_, skip| {
+                NEXTS.with(|n| n.set(n.get() + 1));
                 tried.push(skip.iter().map(|r| r.name.clone()).collect());
                 (1..rungs.len())
                     .map(make)
@@ -857,6 +860,36 @@ mod tests {
         );
         // The pictures' times go on across every handover: one clock for the session, never back to 0.
         assert!(c.pts.windows(2).all(|p| p[0] < p[1]), "{:?}", c.pts);
+    }
+
+    thread_local! {
+        /// How many times the ladder asked for its next rung, in this test's thread.
+        static NEXTS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The next rung on a screen of another size (the picture on a new device after the GPU went away, onto another
+    /// monitor): sized by the screen as it is then, every rung is, the one that broke too. The receiver was told the
+    /// old size, so the next rung starts again at the new one, even of the same codec.
+    #[test]
+    fn a_screen_of_another_size_after_the_next_rung_starts_again() {
+        use crate::codec::Codec::Avc;
+        NEXTS.with(|n| n.set(0));
+        let c = climbing_sized(
+            &[(Avc, "A H.264", Some(2)), (Avc, "B H.264", None)],
+            5,
+            &|_| {
+                if NEXTS.with(|n| n.get()) == 0 {
+                    (1920, 1080)
+                } else {
+                    (1280, 720)
+                }
+            },
+        );
+        assert!(c.result.is_ok(), "{:?}", c.result);
+        assert_eq!(
+            c.starts,
+            ["B H.264 / start again with video/avc 1280x720: A H.264 broke mid-show"]
+        );
     }
 
     /// The next rung of the same codec at another size (the software encoder's smaller picture): the receiver starts
