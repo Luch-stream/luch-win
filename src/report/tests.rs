@@ -639,3 +639,31 @@ fn a_big_files_put_after_503_is_sent_again_without_asking_and_any_2xx_lets_it_go
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// On Windows: the same exchanges through WinHTTP (the event, the question, a PUT retried after its Retry-After).
+#[cfg(windows)]
+#[test]
+fn winhttp_sends_the_event_asks_and_puts() {
+    let video: Vec<u8> = (0..BIG as u32).map(|i| (i % 251) as u8).collect();
+    let (dir, m) = made(&[("a.mp4", video.clone())]);
+    let (port, got) = server(vec![
+        reply(200, "{}"),
+        reply(204, ""),
+        Do::Reply(
+            503,
+            r#"{"error":"busy"}"#.into(),
+            vec![("Retry-After", "3".into())],
+        ),
+        reply(201, "{}"),
+    ]);
+    let (pause, took) = pauses();
+    let s = send(&crate::win::http::Client, &dsn(port), &m, &pause).unwrap();
+    assert!(s.files[0].sent, "{s:?}");
+    assert_eq!(*took.lock().unwrap(), [3]);
+    let all: Vec<Got> = got.try_iter().collect();
+    assert_eq!(all[0].line, "POST /api/3/envelope/ HTTP/1.1");
+    assert_eq!(the_event(&all[0])["tags"]["report"], REPORT);
+    assert!(all[1].line.starts_with("OPTIONS ") && all[1].line.contains(&format!("?size={BIG} ")));
+    assert!(all[3].line.starts_with("PUT ") && all[3].body == video);
+    let _ = std::fs::remove_dir_all(dir);
+}
