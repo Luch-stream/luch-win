@@ -200,7 +200,8 @@ luchd's `tv/live.rs` (luch-linux commit `245a6acd`), with the same choices:
   the speaker's address: no length, `Accept-Ranges: none`, `transferMode.dlna.org: Streaming`, its
   `contentFeatures.dlna.org` when asked, CORS for a Cast receiver's page, 416 for a range that does not start at 0.
   Each fetch gets the sound from when it connected; one that falls about 2.5 s behind skips what it missed, and one
-  that stops reading for 5 s is let go. When the session ends, the stream ends and every fetch of it is closed.
+  that stops reading (a paused speaker) is waited for and plays from now when it reads again, until 60 s with
+  no byte taken, when it is let go. When the session ends, the stream ends and every fetch of it is closed.
 - **The end.** Stopped while the speaker is still being told, it gets 3 s to answer and is then stopped through its
   session; one that does not answer (a receiver may never load a stream with no more bytes) is let go of and
   stopped on a connection of its own (Cast's Default Media Receiver closed, DLNA's Stop). A LOAD that fails closes

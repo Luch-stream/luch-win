@@ -21,7 +21,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -272,6 +272,10 @@ impl Live {
         (head, rx)
     }
 
+    pub fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
     /// Connections open now.
     pub fn clients(&self) -> usize {
         self.clients.lock().unwrap().len()
@@ -391,8 +395,8 @@ fn serve(
     s.set_nonblocking(false)?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_nodelay(true)?;
-    // A speaker that stops reading (gone from the network) lets go of its connection rather than hold it forever.
-    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+    // Only to wake the writer: a speaker that stops reading may be paused (`send` waits for it).
+    s.set_write_timeout(Some(WRITE_WAKE))?;
     let mut rd = BufReader::new(s.try_clone()?);
     let mut wr = s;
     let mut request = String::new();
@@ -434,15 +438,70 @@ fn serve(
     }
     fetches.fetch_add(1, Ordering::Relaxed);
     let (first, rx) = live.join();
+    let mut last = Instant::now();
     if !first.is_empty() {
-        wr.write_all(&first)?;
+        send(&mut wr, &first, live, stop, &rx, &mut last)?;
     }
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(b) => wr.write_all(&b)?,
+            Ok(b) => send(&mut wr, &b, live, stop, &rx, &mut last)?,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+    Ok(())
+}
+
+/// How long a write waits before it looks again whether the stream ended (the socket's write timeout).
+const WRITE_WAKE: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(5)
+};
+/// How long a speaker may take no byte before its connection is let go: a paused one (a tap on a Nest, Pause on a
+/// renderer) comes back within it and finds the stream still there.
+const GIVE_UP: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(60)
+};
+
+/// Writes `b` whole to a speaker that may have stopped reading for a while: it is waited for while the stream goes on,
+/// up to `GIVE_UP` with no byte taken. What came meanwhile is dropped once it reads again, so it plays from now.
+fn send(
+    wr: &mut TcpStream,
+    b: &[u8],
+    live: &Live,
+    stop: &AtomicBool,
+    rx: &Receiver<Arc<Vec<u8>>>,
+    last: &mut Instant,
+) -> io::Result<()> {
+    let (mut at, mut stalled) = (0, false);
+    while at < b.len() {
+        match wr.write(&b[at..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                at += n;
+                *last = Instant::now();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                if live.is_ended() || stop.load(Ordering::Relaxed) || last.elapsed() >= GIVE_UP {
+                    return Err(e);
+                }
+                stalled = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if stalled {
+        while rx.try_recv().is_ok() {}
     }
     Ok(())
 }
@@ -605,6 +664,67 @@ mod tests {
         let other = Server::start(lo, "192.0.2.7".parse().unwrap(), live).unwrap();
         let (head, ended) = ask(other.url(), "");
         assert!(head.is_empty() && ended, "{head}");
+    }
+
+    /// A speaker paused for longer than a write waits (but less than `GIVE_UP`) still gets the stream when it reads
+    /// again; one that stops reading for longer is let go.
+    #[test]
+    fn a_paused_speaker_keeps_its_stream_and_a_gone_one_is_let_go() {
+        use std::io::Read;
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let live = Arc::new(Live::new(Format::of(Kind::L16)));
+        let srv = Server::start(lo, lo, live.clone()).unwrap();
+        // Pieces faster than anyone reads: the socket's buffers fill at once and the writer blocks.
+        let feeding = Arc::new(AtomicBool::new(true));
+        let feeder = {
+            let (live, feeding) = (live.clone(), feeding.clone());
+            std::thread::spawn(move || {
+                while feeding.load(Ordering::Relaxed) {
+                    live.push(vec![7u8; 64 * 1024]);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let open = || {
+            let (_, host, port, path) = crate::relay::split_url(srv.url()).unwrap();
+            let mut s = TcpStream::connect((host.as_str(), port)).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+                .unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s
+        };
+        // Reads all there is now (what the buffers held), then says whether more comes: bytes, the end, or neither.
+        let drain = |s: &mut TcpStream| -> (usize, bool) {
+            let (mut n, mut buf) = (0, vec![0u8; 256 * 1024]);
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => return (n, true),
+                    Ok(k) => n += k,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return (n, true),
+                    Err(_) => return (n, false),
+                }
+                if n > 64 << 20 {
+                    return (n, false);
+                }
+            }
+        };
+        let mut paused = open();
+        std::thread::sleep(WRITE_WAKE * 5);
+        let (got, ended) = drain(&mut paused);
+        assert!(
+            got > 0 && !ended,
+            "paused for {:?}: {got} bytes, ended {ended}",
+            WRITE_WAKE * 5
+        );
+        let mut gone = open();
+        std::thread::sleep(GIVE_UP + WRITE_WAKE * 4);
+        let (_, ended) = drain(&mut gone);
+        assert!(
+            ended,
+            "a speaker that took nothing for {GIVE_UP:?} is let go"
+        );
+        feeding.store(false, Ordering::Relaxed);
+        feeder.join().unwrap();
     }
 
     #[test]
