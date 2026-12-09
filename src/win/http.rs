@@ -300,6 +300,148 @@ pub fn post(
     }
 }
 
+/// A problem report's requests (report.rs: the event, luch-files' OPTIONS and PUT) with the system's proxy and
+/// certificates; a file's body is written as it is read. No progress for report::STALL is a network error.
+pub struct Client;
+
+impl crate::report::Http for Client {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, String)],
+        body: crate::report::Body<'_>,
+    ) -> Result<crate::report::Answer, String> {
+        use crate::report::Body as Out;
+        let (https, host, port, path) = split_url(url).ok_or("not a link")?;
+        let ms = crate::report::STALL.as_millis().min(i32::MAX as u128) as i32;
+        let total = match &body {
+            Out::None => 0,
+            Out::Bytes(b) => u32::try_from(b.len()).map_err(|_| "too big")?,
+            Out::Stream(_, n) => u32::try_from(*n).map_err(|_| "too big")?,
+        };
+        // SAFETY: WinHTTP calls on handles made here, each closed when dropped; the strings and the buffers live
+        // through each call.
+        unsafe {
+            let session = handle(
+                WinHttpOpen(
+                    w!("Luch"),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                ),
+                "WinHttpOpen",
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = WinHttpSetTimeouts(session.0, ms, ms, ms, ms);
+            let connect = handle(
+                WinHttpConnect(session.0, &HSTRING::from(host), port, 0),
+                "WinHttpConnect",
+            )
+            .map_err(|e| e.to_string())?;
+            let flags = if https {
+                WINHTTP_FLAG_SECURE
+            } else {
+                WINHTTP_OPEN_REQUEST_FLAGS(0)
+            };
+            let request = handle(
+                WinHttpOpenRequest(
+                    connect.0,
+                    &HSTRING::from(method),
+                    &HSTRING::from(path),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    flags | WINHTTP_FLAG_ESCAPE_DISABLE,
+                ),
+                "WinHttpOpenRequest",
+            )
+            .map_err(|e| e.to_string())?;
+            let mut all = String::new();
+            for (k, v) in headers {
+                all.push_str(&format!("{k}: {}\r\n", v.replace(['\r', '\n'], "")));
+            }
+            if !all.is_empty() {
+                let wide: Vec<u16> = all.encode_utf16().collect();
+                WinHttpAddRequestHeaders(
+                    request.0,
+                    &wide,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            match body {
+                Out::Bytes(b) => WinHttpSendRequest(
+                    request.0,
+                    None,
+                    Some(b.as_ptr() as *const c_void),
+                    total,
+                    total,
+                    0,
+                )
+                .map_err(|e| e.to_string())?,
+                Out::None => {
+                    WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(|e| e.to_string())?
+                }
+                Out::Stream(r, n) => {
+                    WinHttpSendRequest(request.0, None, None, 0, total, 0)
+                        .map_err(|e| e.to_string())?;
+                    let mut left = n;
+                    let mut buf = vec![0u8; 1 << 16];
+                    while left > 0 {
+                        let want = (left as usize).min(buf.len());
+                        let got = r.read(&mut buf[..want]).map_err(|e| e.to_string())?;
+                        if got == 0 {
+                            return Err("the file ended early".into());
+                        }
+                        let mut done = 0;
+                        while done < got {
+                            let mut wrote = 0u32;
+                            WinHttpWriteData(
+                                request.0,
+                                Some(buf[done..got].as_ptr() as *const c_void),
+                                (got - done) as u32,
+                                &mut wrote,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if wrote == 0 {
+                                return Err("the connection took nothing".into());
+                            }
+                            done += wrote as usize;
+                        }
+                        left -= got as u64;
+                    }
+                }
+            }
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| e.to_string())?;
+            let mut status = 0u32;
+            let mut size = 4u32;
+            WinHttpQueryHeaders(
+                request.0,
+                QUERY_STATUS_CODE | QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut c_void),
+                &mut size,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| e.to_string())?;
+            let retry_after = query_wide(&request, Some(WINHTTP_QUERY_RETRY_AFTER), None);
+            let mut text = Vec::new();
+            let mut reader = Body {
+                request,
+                _connect: connect,
+            };
+            let _ = (&mut reader).take(64 * 1024).read_to_end(&mut text);
+            Ok(crate::report::Answer {
+                status: status as u16,
+                retry_after,
+                body: String::from_utf8_lossy(&text).into_owned(),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
