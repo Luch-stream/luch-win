@@ -709,6 +709,8 @@ fn a_zips_central_directory_points_at_each_entry() {
             "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);assert z.testzip() is None;print('\\n'.join(z.namelist()))",
         ])
         .arg(&path)
+        // Windows' Python writes its stdout in the ANSI code page otherwise (cp1252 has no Cyrillic).
+        .env("PYTHONIOENCODING", "utf-8")
         .output()
     {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
