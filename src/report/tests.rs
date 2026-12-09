@@ -667,3 +667,52 @@ fn winhttp_sends_the_event_asks_and_puts() {
     assert!(all[3].line.starts_with("PUT ") && all[3].body == video);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_zips_central_directory_points_at_each_entry() {
+    let dir = std::env::temp_dir().join(format!("luch-win-zipdir-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("r.zip");
+    let names = ["about.txt", "receivers/Ж log.txt", "what happened.txt"];
+    let entries: Vec<(String, Vec<u8>)> = names
+        .iter()
+        .map(|n| (n.to_string(), format!("text of {n}").into_bytes()))
+        .collect();
+    write_zip(&path, &entries, 1_767_323_045).unwrap();
+    let b = std::fs::read(&path).unwrap();
+    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
+    let end = b.len() - 22;
+    assert_eq!(&b[end..end + 4], b"PK\x05\x06");
+    let (count, size, at) = (u16_at(end + 10), u32_at(end + 12), u32_at(end + 16));
+    assert_eq!(count, names.len());
+    assert_eq!(
+        at + size,
+        end,
+        "the central directory ends where the end record starts"
+    );
+    let mut i = at;
+    for name in names {
+        assert_eq!(&b[i..i + 4], b"PK\x01\x02", "an entry at {i}");
+        let (nlen, xlen, clen) = (u16_at(i + 28), u16_at(i + 30), u16_at(i + 32));
+        assert_eq!(&b[i + 46..i + 46 + nlen], name.as_bytes());
+        let local = u32_at(i + 42);
+        assert_eq!(&b[local..local + 4], b"PK\x03\x04", "{name}'s local header");
+        i += 46 + nlen + xlen + clen;
+    }
+    assert_eq!(i, end);
+    // Python's zipfile reads it, when there is one.
+    if let Ok(out) = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);assert z.testzip() is None;print('\\n'.join(z.namelist()))",
+        ])
+        .arg(&path)
+        .output()
+    {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), names.join("\n"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

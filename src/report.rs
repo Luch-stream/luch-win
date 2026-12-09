@@ -693,7 +693,7 @@ pub fn write_zip(path: &Path, entries: &[(String, Vec<u8>)], now: u64) -> io::Re
         central.extend(0x0201_4b50u32.to_le_bytes());
         central.extend(20u16.to_le_bytes()); // made by
         fixed(&mut central);
-        central.extend([0u8; 8]); // comment, disk, internal attributes
+        central.extend([0u8; 6]); // comment length, disk, internal attributes
         central.extend(0u32.to_le_bytes()); // external attributes
         central.extend(offset.to_le_bytes());
         central.extend(name.as_bytes());
