@@ -72,6 +72,9 @@ pub struct Tv {
     pub pings_from_sender: u32,
     /// Every LOAD's contentId, in order.
     pub loads: Vec<String>,
+    /// Every LOAD as it came, and the start of what a live one (streamType LIVE) gave when fetched.
+    pub loaded: Vec<Value>,
+    pub live_fetches: Vec<super::fake_dlna::Fetch>,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
@@ -371,18 +374,29 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
         let url = v["media"]["contentId"].as_str()?.to_string();
         let ok_stream =
             ["BUFFERED", "LIVE", "NONE"].contains(&v["media"]["streamType"].as_str().unwrap_or(""));
-        // The page's <video> asks for the start of the file.
-        let video = super::http::request(
-            "GET",
-            &url,
-            &[("Range", "bytes=0-")],
-            &[],
-            None,
-            Duration::from_secs(5),
-            64 << 20,
-        )
-        .await;
-        let fetched = video.as_ref().is_ok_and(|r| r.ok());
+        tv.lock().unwrap().loaded.push(v.clone());
+        let fetched = if v["media"]["streamType"] == "LIVE" {
+            // A live stream has no end: the page's <audio> plays what comes; the start of it is kept.
+            let f = super::fake_dlna::peek(&url).await;
+            let ok = f.as_ref().is_ok_and(|f| f.status == 200);
+            if let Ok(f) = f {
+                tv.lock().unwrap().live_fetches.push(f);
+            }
+            ok
+        } else {
+            // The page's <video> asks for the start of the file.
+            let video = super::http::request(
+                "GET",
+                &url,
+                &[("Range", "bytes=0-")],
+                &[],
+                None,
+                Duration::from_secs(5),
+                64 << 20,
+            )
+            .await;
+            video.as_ref().is_ok_and(|r| r.ok())
+        };
         if !ok_stream || !fetched || v["media"]["contentType"].as_str().is_none() {
             return Some(json!({"type": "LOAD_FAILED", "requestId": id}));
         }

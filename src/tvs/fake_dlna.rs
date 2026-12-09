@@ -55,6 +55,17 @@ pub const DESCRIPTION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 const AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const RC: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
+const CM: &str = "urn:schemas-upnp-org:service:ConnectionManager:1";
+/// What a TV says it plays (GetProtocolInfo's Sink): video, pictures and sound.
+pub const TV_SINK: &[&str] = &[
+    "http-get:*:video/mp2t:*",
+    "http-get:*:video/mp4:*",
+    "http-get:*:image/jpeg:*",
+    "http-get:*:audio/mpeg:DLNA.ORG_PN=MP3",
+    "http-get:*:audio/L16;rate=48000;channels=2:DLNA.ORG_PN=LPCM",
+];
+/// What a speaker says it plays: sound alone, WAV and MP3.
+pub const SPEAKER_SINK: &[&str] = &["http-get:*:audio/mpeg:*", "http-get:*:audio/x-wav:*"];
 const ENVELOPE: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const ENCODING: &str = "http://schemas.xmlsoap.org/soap/encoding/";
 
@@ -86,6 +97,9 @@ pub struct Av {
     pub fetches: Vec<Fetch>,
     /// MIME types this TV will not play (SetAVTransportURI answers 714): one that plays no endless MPEG-TS.
     pub refuse: Vec<String>,
+    /// GetProtocolInfo's Sink; GetProtocolInfo fails while `cm_down`.
+    pub sink: Vec<String>,
+    pub cm_down: bool,
 }
 
 impl Av {
@@ -137,6 +151,8 @@ impl FakeRenderer {
             actions: Vec::new(),
             fetches: Vec::new(),
             refuse: Vec::new(),
+            sink: TV_SINK.iter().map(|s| s.to_string()).collect(),
+            cm_down: false,
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
         tokio::spawn(async move {
@@ -245,6 +261,9 @@ async fn serve(s: tokio::net::TcpStream, desc: &str, av: &Mutex<Av>) -> std::io:
             ("POST", "/upnp/control/RenderingControl1") => {
                 soap(&h, &String::from_utf8_lossy(&body), RC, av).await
             }
+            ("POST", "/upnp/control/ConnectionManager1") => {
+                soap(&h, &String::from_utf8_lossy(&body), CM, av).await
+            }
             _ => (404, "text/plain", String::new()),
         };
         let head = format!(
@@ -281,6 +300,7 @@ fn arguments(action: &str) -> Option<&'static [&'static str]> {
         "GetVolume" | "GetMute" => &["InstanceID", "Channel"],
         "SetVolume" => &["InstanceID", "Channel", "DesiredVolume"],
         "SetMute" => &["InstanceID", "Channel", "DesiredMute"],
+        "GetProtocolInfo" => &[],
         _ => return None,
     })
 }
@@ -325,10 +345,18 @@ async fn soap(
         at += i;
         args.insert(*name, xml::text(&inner[at..], name).unwrap_or_default());
     }
-    if args["InstanceID"] != "0" {
-        return fault((718, "Invalid InstanceID"));
-    }
-    let result = act(&action, &args, av).await;
+    let result = if action == "GetProtocolInfo" {
+        let a = av.lock().unwrap();
+        if service != CM || a.cm_down {
+            return fault((501, "Action Failed"));
+        }
+        Ok(vec![("Source", String::new()), ("Sink", a.sink.join(","))])
+    } else {
+        if args.get("InstanceID").map(String::as_str) != Some("0") {
+            return fault((718, "Invalid InstanceID"));
+        }
+        act(&action, &args, av).await
+    };
     match result {
         Ok(out) => {
             let mut o = String::new();
@@ -350,7 +378,7 @@ async fn soap(
 
 /// GET `uri` as a TV does before it plays it (DLNA's features, streaming, from the start), reading the head and at
 /// most `PEEK` bytes of the body, or what comes within 3 s.
-async fn peek(uri: &str) -> Result<Fetch, String> {
+pub(crate) async fn peek(uri: &str) -> Result<Fetch, String> {
     let (_, host, port, path) = crate::relay::split_url(uri).ok_or("not a link")?;
     let mut s = tokio::net::TcpStream::connect((host.trim_matches(['[', ']']), port))
         .await

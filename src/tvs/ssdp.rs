@@ -18,6 +18,7 @@ pub const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 2
 pub const RENDERER: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport:";
 const RENDERING: &str = "urn:schemas-upnp-org:service:RenderingControl:";
+const CONNECTION: &str = "urn:schemas-upnp-org:service:ConnectionManager:";
 const MAX_DESCRIPTION: usize = 256 * 1024;
 
 /// Where to search and how far: the real group with the TTL the spec asks for (2), or, in tests, TTL 0 (the packet
@@ -127,10 +128,55 @@ pub async fn describe(location: &str, local: Option<IpAddr>) -> Result<Option<De
     if !res.ok() {
         return Err(format!("{location}: HTTP {}", res.status));
     }
-    Ok(device(location, &res.text()).map(|mut d| {
-        d.local = local.or_else(|| super::local_near(d.address));
-        d
-    }))
+    let desc = res.text();
+    let Some(mut d) = device(location, &desc) else {
+        return Ok(None);
+    };
+    d.local = local.or_else(|| super::local_near(d.address));
+    // What it plays: the format of this PC's sound for it, and whether it is a speaker (live_sound.rs). A renderer
+    // that does not say is taken as it was before.
+    if let (Some((url, ty)), Control::Dlna { sink, .. }) =
+        (connection_manager(location, &desc), &mut d.control)
+    {
+        // What it said before stays when it does not answer now: a speaker is not a TV for a minute.
+        static KNOWN: std::sync::Mutex<Vec<(String, Vec<String>)>> =
+            std::sync::Mutex::new(Vec::new());
+        let soap = super::dlna::Soap::new(&url, &ty, d.local);
+        match soap.call("GetProtocolInfo", &[]).await {
+            Ok(r) => {
+                *sink = xml::text(&r, "Sink")
+                    .map(|t| {
+                        t.split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut k = KNOWN.lock().unwrap();
+                k.retain(|(id, _)| *id != d.id);
+                k.push((d.id.clone(), sink.clone()));
+            }
+            Err(_) => {
+                if let Some((_, s)) = KNOWN.lock().unwrap().iter().find(|(id, _)| *id == d.id) {
+                    *sink = s.clone();
+                }
+            }
+        }
+    }
+    Ok(Some(d))
+}
+
+/// The ConnectionManager's control URL (absolute) and service type, when the description has one.
+fn connection_manager(location: &str, desc: &str) -> Option<(String, String)> {
+    let base = xml::text(desc, "URLBase")
+        .filter(|b| b.starts_with("http"))
+        .unwrap_or_else(|| location.to_string());
+    xml::all(desc, "service").into_iter().find_map(|s| {
+        let ty = xml::text(s, "serviceType")?;
+        let url = xml::text(s, "controlURL")?;
+        ty.starts_with(CONNECTION)
+            .then(|| (crate::relay::resolve(&base, &url), ty))
+    })
 }
 
 /// Every renderer that answers a search out of `lans` within `wait`, described (luchd's `search_renderers`, one
@@ -211,6 +257,7 @@ pub fn device(location: &str, desc: &str) -> Option<Device> {
             av_transport,
             av_type,
             rendering,
+            sink: Vec::new(),
         },
     })
 }

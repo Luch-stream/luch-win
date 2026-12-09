@@ -119,7 +119,7 @@ pub type CastWay = Arc<dyn Fn(&Device) -> Option<Device> + Send + Sync>;
 pub fn cast_way_in(devices: &[Device], d: &Device) -> Option<Device> {
     devices
         .iter()
-        .find(|c| c.kind == super::Kind::Cast && c.address == d.address)
+        .find(|c| c.control == super::Control::Cast && c.address == d.address)
         .cloned()
 }
 
@@ -935,6 +935,7 @@ mod tests {
                 av_transport: String::new(),
                 av_type: String::new(),
                 rendering: None,
+                sink: Vec::new(),
             },
             crate::tvs::Kind::Miracast => crate::tvs::Control::Mice,
             _ => crate::tvs::Control::Cast,

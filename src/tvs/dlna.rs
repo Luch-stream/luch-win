@@ -236,10 +236,54 @@ pub async fn play(
     d: &Device,
     m: Media,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let meta = didl(&m);
+    play_with(d, m, meta).await
+}
+
+/// The DIDL-Lite of this PC's sound as a live stream (live_sound.rs): a music item whose protocolInfo names the
+/// format as the renderer listed it, its DLNA profile, and no seeking.
+pub fn didl_sound(url: &str, title: &str, f: &super::live_sound::Format) -> String {
+    let e = xml::escape;
+    format!(
+        "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"luch-sound\" parentID=\"0\" restricted=\"1\">\
+         <dc:title>{}</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class>\
+         <res protocolInfo=\"http-get:*:{}:{}\">{}</res></item></DIDL-Lite>",
+        e(title),
+        e(&f.mime),
+        e(&f.dlna_features()),
+        e(url)
+    )
+}
+
+/// Has the renderer play this PC's sound from the live stream at `url` (format `f`); its session, as `play` gives.
+pub async fn play_sound(
+    d: &Device,
+    url: &str,
+    title: &str,
+    f: &super::live_sound::Format,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    let m = Media {
+        url: url.into(),
+        mime: f.mime.clone(),
+        title: title.into(),
+        ours: true,
+        ..Default::default()
+    };
+    let meta = didl_sound(url, title, f);
+    play_with(d, m, meta).await
+}
+
+async fn play_with(
+    d: &Device,
+    m: Media,
+    meta: String,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Control::Dlna {
         av_transport,
         av_type,
         rendering,
+        ..
     } = &d.control
     else {
         return Err("not a DLNA renderer".into());
@@ -254,7 +298,7 @@ pub async fn play(
         &[
             ("InstanceID", "0"),
             ("CurrentURI", &m.url),
-            ("CurrentURIMetaData", &didl(&m)),
+            ("CurrentURIMetaData", &meta),
         ],
     )
     .await?;
@@ -275,6 +319,7 @@ pub async fn show_photos(
         av_transport,
         av_type,
         rendering,
+        ..
     } = &d.control
     else {
         return Err("not a DLNA renderer".into());

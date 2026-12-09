@@ -15,11 +15,12 @@ asked is used, and *Other ways…* lets the person pick another:
 | Asked | Order |
 |---|---|
 | Show the screen | Luch, Google Cast, Miracast, AirPlay, then DLNA (a live video, seconds late: the last resort, below) |
-| This PC's sound alone | Luch, Google Cast, AirPlay |
+| This PC's sound alone | Luch, Google Cast, AirPlay, then DLNA (a live stream of sound, seconds late: *Speakers* below) |
 | A file, photos or a link | Luch, Google Cast, AirPlay, DLNA, then an AirPlay of the old way (XGIMI's: its unpaired `/play` tells nothing of what plays or when it ends, which DLNA does). The same order as luchd and the Mac |
 
 Rows come in the same order: Luch receivers first, then TVs whose best way is Cast, then Miracast, then AirPlay,
-then speakers (AirPlay devices with no screen). A way found at a Luch receiver's address is one of that row's
+then speakers (AirPlay devices, Google Cast speakers and speaker groups, and DLNA renderers of sound alone: every
+row with no screen), under a *Speakers* heading. A way found at a Luch receiver's address is one of that row's
 *Other ways…*. A TV with DLNA alone shows the screen too, several seconds late, and says so wherever it is offered:
 its item is *Screen (DLNA): several seconds late* («Экран (DLNA): задержка несколько секунд»), its row carries the
 *Seconds late* badge, and `luch-win tvs` lists its `mirror` as `mirror(slow)`. A TV that has DLNA and any other way that
@@ -177,6 +178,36 @@ What luchd and the Mac must do the same way, for the parity scenario `dlna_mirro
 4. The HTTP answer and the DIDL-Lite byte for byte as above (the tests here check them: `live_ts::tests`,
    `dlna::tests::the_screen_is_a_live_mpeg_ts_item`, `show::tests::a_dlna_tv_*` against the fake renderer).
 5. The end and the errors as above, in words.
+
+## Speakers: this PC's sound to Google Cast speakers, groups and DLNA renderers (`src/tvs/live_sound.rs`)
+
+luchd's `tv/live.rs` (luch-linux commit `245a6acd`), with the same choices:
+
+- **Which rows.** A `_googlecast._tcp` entry without the video bit in `ca` is a speaker (`Control::CastSpeaker`);
+  one whose model is `Google Cast Group` is a speaker group, announced at its leader's address on a port of its own,
+  and is always a row of its own (never a way of the speaker or TV at that address). A DLNA renderer whose
+  `GetProtocolInfo` Sink lists sound and no video or pictures is a speaker too (it plays music files and this PC's
+  sound). A renderer that stops answering `GetProtocolInfo` keeps the Sink it gave before.
+- **How.** A Cast speaker plays through Cast Streaming's audio app first (about 0.3 s behind). Only when that app is
+  missing (`NOT_FOUND`) or takes none of the streams does it fall back, as a group always does, to the Default Media
+  Receiver given a `LIVE` LOAD (metadataType 3) of a live HTTP stream from this PC: AAC in ADTS (Media Foundation's
+  encoder), or WAV where there is none. A speaker that fell back is said to be about 3 s behind from then on. A DLNA
+  renderer gets the same kind of stream through `SetAVTransportURI` and `Play`, as a `musicTrack` whose
+  protocolInfo names the format: LPCM (`audio/L16;rate=48000;channels=2`, `DLNA.ORG_PN=LPCM`) first, then WAV
+  (`audio/wav`, `x-wav`, `wave`), then AAC ADTS. A renderer that lists only MP3 is told this PC sends none of its
+  formats; one that says nothing, `*` or `audio/*` gets LPCM.
+- **The stream.** `http://<this PC on the speaker's network>:<port>/<token>/sound.{pcm,wav,aac}`, answered only to
+  the speaker's address: no length, `Accept-Ranges: none`, `transferMode.dlna.org: Streaming`, its
+  `contentFeatures.dlna.org` when asked, CORS for a Cast receiver's page, 416 for a range that does not start at 0.
+  Each fetch gets the sound from when it connected; one that falls about 2.5 s behind skips what it missed. When the
+  session ends, the stream ends and every fetch of it is closed. Stopped while the speaker was still being told,
+  the speaker is stopped again rather than left on a dead link.
+- **The tray.** Speaker rows come last under *Speakers*. A way that plays seconds behind says so in its item: *Play
+  This PC's Sound (about 3 s behind)*. While the sound plays, the row has *Louder*, *Quieter* and *Mute*, which go to
+  the speaker's own volume (Cast's receiver volume, DLNA's RenderingControl).
+- **Several speakers at once.** A Cast speaker group is one row and plays in step on its own. Several DLNA renderers
+  are not grouped: each would fetch the same stream with its own buffer, so they would not play in step, and the
+  menu plays to one row at a time.
 
 ## What is still Windows-only and needs a real PC and TV
 

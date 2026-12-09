@@ -47,10 +47,10 @@
     },
     "dlna": {
       "name": {"en": "DLNA", "ru": "DLNA"},
-      "line": {"en": "Almost any smart TV: videos and photos; the screen too, but several seconds late (a last resort)", "ru": "Почти любой умный ТВ: видео и фото; экран тоже, но с задержкой в несколько секунд (крайний случай)"},
-      "line_no_mirror": {"en": "Almost any smart TV: videos and photos", "ru": "Почти любой умный ТВ: видео и фото"},
+      "line": {"en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; the screen too, but several seconds late (a last resort)", "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; экран тоже, но с задержкой в несколько секунд (крайний случай)"},
+      "line_no_mirror": {"en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; seconds late", "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; с опозданием в секунды"},
       "screen_ms": [2000, 5000],
-      "can": ["mirror", "media", "photo", "doc", "volume", "subs"],
+      "can": ["mirror", "media", "photo", "doc", "volume", "subs", "audio"],
       "color": "#A0662B"
     }
   },

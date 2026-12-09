@@ -28,6 +28,7 @@ pub mod cast_stream;
 pub mod castv2;
 pub mod dlna;
 pub mod http;
+pub mod live_sound;
 pub mod live_ts;
 pub mod mdns;
 pub mod media;
@@ -123,7 +124,11 @@ pub const RANKING: &[(&str, &[Kind])] = &[
             Kind::Dlna,
         ],
     ),
-    ("audio", &[Kind::Luch, Kind::Cast, Kind::AirPlay]),
+    // This PC's sound: a DLNA renderer plays it as a live HTTP stream (live_sound.rs), seconds behind.
+    (
+        "audio",
+        &[Kind::Luch, Kind::Cast, Kind::AirPlay, Kind::Dlna],
+    ),
     // A link, a file, photos: the TV fetches them itself.
     (
         "media",
@@ -166,7 +171,7 @@ impl Kind {
             ],
             Kind::Miracast => &["mirror"],
             // The screen too, but seconds late: the last resort (RANKING), marked slow wherever it is offered.
-            Kind::Dlna => &["mirror", "media", "photo", "volume", "subs"],
+            Kind::Dlna => &["mirror", "media", "photo", "volume", "subs", "audio"],
             Kind::AirPlay => &["mirror", "media", "photo", "audio", "volume", "rate"],
         }
     }
@@ -202,8 +207,15 @@ pub enum Control {
         /// The service type as announced (AVTransport:1 or :2): SOAP actions are named with it.
         av_type: String,
         rendering: Option<(String, String)>,
+        /// What it says it plays (ConnectionManager's GetProtocolInfo Sink), empty when it said nothing.
+        sink: Vec<String>,
     },
     Cast,
+    /// A Google Cast device without a screen: a speaker, or a speaker group (`group`, its own `_googlecast` entry
+    /// at its leader's address). This PC's sound only.
+    CastSpeaker {
+        group: bool,
+    },
     /// Its announcements, merged: `_airplay._tcp` and `_raop._tcp` come apart.
     AirPlay(airplay::Info),
     /// MS-MICE: told on TCP 7250 to connect to our RTSP port.
@@ -285,9 +297,19 @@ impl From<&Device> for Entry {
                     .filter(|c| Kind::AirPlay.can().contains(c))
                     .filter(|c| *c != "mirror" || !info.speaker(&d.model))
                     .collect(),
+                Control::CastSpeaker { .. } => vec!["audio", "volume"],
+                // A renderer of sound alone: music files and this PC's sound.
+                Control::Dlna { sink, .. } if live_sound::sink_is_speaker(sink) => {
+                    vec!["media", "volume", "audio"]
+                }
                 _ => d.kind.can().to_vec(),
             },
-            screen: !matches!(&d.control, Control::AirPlay(info) if info.speaker(&d.model)),
+            screen: match &d.control {
+                Control::AirPlay(info) => !info.speaker(&d.model),
+                Control::CastSpeaker { .. } => false,
+                Control::Dlna { sink, .. } => !live_sound::sink_is_speaker(sink),
+                _ => true,
+            },
             old_way: matches!(&d.control, Control::AirPlay(info) if info.old_way()),
         }
     }
@@ -337,16 +359,39 @@ pub fn group(entries: impl IntoIterator<Item = Entry>) -> Vec<Group> {
     all.sort_by(|a, b| (rank(a), a.kind, &a.id).cmp(&(rank(b), b.kind, &b.id)));
     let mut groups: Vec<Group> = Vec::new();
     for e in all {
-        match groups
-            .iter_mut()
-            .find(|g| g.ways[0].address == e.address && g.ways.iter().all(|w| w.kind != e.kind))
-        {
+        // A Cast speaker group is announced from its leader's address: a row of its own, never a way to that device.
+        match groups.iter_mut().find(|g| {
+            !cast_group(&e)
+                && !cast_group(&g.ways[0])
+                && g.ways[0].address == e.address
+                && g.ways.iter().all(|w| w.kind != e.kind)
+        }) {
             Some(g) => g.ways.push(e),
             None => groups.push(Group { ways: vec![e] }),
         }
     }
     groups.sort_by_key(|g| g.order());
     groups
+}
+
+/// A Google Cast speaker group's entry.
+pub fn cast_group(e: &Entry) -> bool {
+    e.kind == Kind::Cast && e.model == live_sound::CAST_GROUP_MODEL
+}
+
+/// About how far behind this PC a way plays its sound alone (ms), for a way of seconds: a Cast speaker through Cast
+/// Streaming, a Cast group or a DLNA renderer through a live HTTP stream (live_sound.rs). None for the rest.
+pub fn sound_ms(e: &Entry) -> Option<u32> {
+    if !e.can.contains(&"audio") {
+        return None;
+    }
+    match e.kind {
+        Kind::Cast if cast_group(e) => Some(live_sound::CAST_HTTP_MS),
+        Kind::Cast if !e.screen && live_sound::fell_back(&e.id) => Some(live_sound::CAST_HTTP_MS),
+        Kind::Cast if !e.screen => Some(live_sound::CAST_STREAM_MS),
+        Kind::Dlna => Some(live_sound::DLNA_MS),
+        _ => None,
+    }
 }
 
 /// The TV's best way that does `need`, by `RANKING`: one whose own `can` has it (an AirPlay speaker shows no screen),
@@ -759,7 +804,7 @@ pub fn levels_now(ds: &[Device], within: Duration) -> Vec<Option<crate::levels::
 pub async fn levels(d: &Device, within: Duration) -> Option<crate::levels::Levels> {
     let ask = async {
         match &d.control {
-            Control::Cast => castv2::levels(d, within).await.ok(),
+            Control::Cast | Control::CastSpeaker { .. } => castv2::levels(d, within).await.ok(),
             Control::Dlna { .. } => dlna::levels(d).await.ok(),
             _ => None,
         }
@@ -774,7 +819,7 @@ pub async fn play(
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     match &d.control {
         Control::Dlna { .. } => dlna::play(d, m).await,
-        Control::Cast => castv2::play(d, m).await,
+        Control::Cast | Control::CastSpeaker { .. } => castv2::play(d, m).await,
         Control::AirPlay(_) => Err(format!(
             "{}: an AirPlay device plays links through its pairing",
             d.name
@@ -794,6 +839,7 @@ pub async fn show_photos(
     match &d.control {
         Control::Dlna { .. } => dlna::show_photos(d, a).await,
         Control::Cast => castv2::show_photos(d, a).await,
+        Control::CastSpeaker { .. } => Err(format!("{} is a speaker: it has no screen", d.name)),
         Control::AirPlay(_) => Err(format!(
             "{}: an AirPlay device shows pictures through its pairing",
             d.name

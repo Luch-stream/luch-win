@@ -517,11 +517,246 @@ async fn a_dlna_tv_that_will_not_play_the_stream_says_so_in_words() {
     assert!(e.starts_with(&name), "{e}");
     assert!(e.contains(crate::tvs::dlna::LIVE_REFUSED), "{e}");
     assert!(crate::pair::persons_answer(&e), "{e}");
-    // The sound alone is not a DLNA thing either.
-    let (_fake, d) = dlna_tv().await;
-    let mut o = options(&temp_dir("dlna-sound"));
-    o.sound_only = true;
-    let (_s, _src, run) = start(d, o, Arc::default());
-    let e = run.await.unwrap().unwrap_err();
-    assert!(crate::pair::persons_answer(&e), "{e}");
+}
+
+// ---------- speakers: this PC's sound as a live HTTP stream ----------
+
+fn sound_only(dir: &std::path::Path) -> Options {
+    Options {
+        sound_only: true,
+        ..options(dir)
+    }
+}
+
+fn cast_speaker(fake: &FakeCast, id: &str, model: &str) -> Device {
+    let txt = txt_map(&[
+        format!("id={id}").into_bytes(),
+        b"fn=Kitchen".to_vec(),
+        format!("md={model}").into_bytes(),
+        b"ca=199172".to_vec(),
+    ]);
+    crate::tvs::mdns::device("127.0.0.1", fake.port, &txt).unwrap()
+}
+
+/// Reads a live link as a speaker does, from another thread: what came, and whether it ended (EOF) by `within`.
+fn listen(url: &str, within: Duration) -> std::thread::JoinHandle<(usize, bool)> {
+    use std::io::{Read, Write};
+    let (_, host, port, path) = crate::relay::split_url(url).unwrap();
+    let mut s = std::net::TcpStream::connect((host.as_str(), port)).unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .unwrap();
+    s.set_read_timeout(Some(within)).unwrap();
+    std::thread::spawn(move || {
+        let (mut n, mut buf) = (0, [0u8; 4096]);
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => return (n, true),
+                Ok(k) => n += k,
+                Err(_) => return (n, false),
+            }
+        }
+    })
+}
+
+/// A Cast speaker group plays only what it fetches: the Default Media Receiver gets a LIVE load of this PC's sound
+/// (AAC in ADTS here), whose start is the encoder's frames; stopped here, the receiver is stopped and every fetch
+/// of the stream ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_speaker_group_plays_the_sound_as_a_live_stream() {
+    let fake = FakeCast::start(600.0).await;
+    let d = cast_speaker(&fake, "9a8b", crate::tvs::live_sound::CAST_GROUP_MODEL);
+    assert_eq!(d.control, Control::CastSpeaker { group: true });
+    let id = d.id.clone();
+    let ui = Arc::new(TestUi::default());
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("group")), ui.clone());
+    until("the group plays", || {
+        fake.tv.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    assert!(fake.mirrored().is_none(), "no Cast Streaming for a group");
+    let url = {
+        let t = fake.tv.lock().unwrap();
+        assert_eq!(t.app_id, crate::tvs::castv2::DEFAULT_MEDIA_RECEIVER);
+        let m = &t.loaded[0]["media"];
+        assert_eq!(m["streamType"], "LIVE");
+        assert_eq!(m["contentType"], "audio/aac");
+        assert_eq!(m["metadata"]["metadataType"], 3);
+        let f = &t.live_fetches[0];
+        assert_eq!(f.headers["content-type"], "audio/aac");
+        assert!(!f.headers.contains_key("content-length"));
+        assert_eq!(f.start[..2], [0xff, 0xf1], "ADTS frames");
+        t.loads[0].clone()
+    };
+    until("its volume reachable", || {
+        crate::tvs::live_sound::is_playing(&id)
+    })
+    .await;
+    let v = {
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::tvs::live_sound::volume(&id, serde_json::json!({"t": "volume", "level": 30}))
+        })
+        .await
+        .unwrap()
+    };
+    assert!(v.is_some_and(|r| r.is_ok()), "the group's volume");
+    assert!((fake.tv.lock().unwrap().volume - 0.3).abs() < 0.01);
+    let fetch = listen(&url, Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    let (got, ended) = tokio::task::spawn_blocking(move || fetch.join().unwrap())
+        .await
+        .unwrap();
+    assert!(got > 0 && ended, "{got} bytes, ended: {ended}");
+    assert!(!crate::tvs::live_sound::is_playing(&id));
+    until("the group's player closed", || {
+        fake.tv.lock().unwrap().app.is_none()
+    })
+    .await;
+    assert!(ui.steps.lock().unwrap().contains(&Step::Showing {
+        way: Kind::Cast,
+        sound_only: true
+    }));
+}
+
+/// A Cast speaker with the audio mirroring app plays through Cast Streaming, a fraction of a second behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_speaker_plays_through_cast_streaming() {
+    let fake = FakeCast::start(600.0).await;
+    let d = cast_speaker(&fake, "5e1", "Google Nest Mini");
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("nest")), Arc::default());
+    until("the audio app", || fake.mirrored().is_some()).await;
+    assert_eq!(fake.tv.lock().unwrap().app_id, cast_stream::AUDIO_APP);
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    assert!(fake.tv.lock().unwrap().loaded.is_empty());
+}
+
+/// A Cast speaker without either mirroring app takes the live stream instead, and from then on is said to play
+/// seconds behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_speaker_without_cast_streaming_takes_the_live_stream() {
+    let fake = FakeCast::start(600.0).await;
+    fake.tv.lock().unwrap().lacks = vec![cast_stream::AUDIO_APP, cast_stream::MIRRORING_APP];
+    let d = cast_speaker(&fake, "6f2", "Google Home");
+    let e = crate::tvs::Entry::from(&d);
+    assert_eq!(
+        crate::tvs::sound_ms(&e),
+        Some(crate::tvs::live_sound::CAST_STREAM_MS)
+    );
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("home")), Arc::default());
+    until("the live stream plays", || {
+        fake.tv.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    assert_eq!(
+        fake.tv.lock().unwrap().loaded[0]["media"]["streamType"],
+        "LIVE"
+    );
+    assert_eq!(
+        crate::tvs::sound_ms(&e),
+        Some(crate::tvs::live_sound::CAST_HTTP_MS)
+    );
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+}
+
+/// A DLNA speaker (sound alone in its Sink) gets the format it lists, here WAV: a music item whose protocolInfo
+/// names it, and a stream that starts with the WAV header. Stopped here, the renderer is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_speaker_plays_the_sound_in_the_format_it_takes() {
+    let fake = FakeRenderer::start(36_000.0).await;
+    fake.av.lock().unwrap().sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let e = crate::tvs::Entry::from(&d);
+    assert!(!e.screen && e.can.contains(&"audio"), "{e:?}");
+    assert_eq!(
+        crate::tvs::sound_ms(&e),
+        Some(crate::tvs::live_sound::DLNA_MS)
+    );
+    let ui = Arc::new(TestUi::default());
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("dlna-spk")), ui.clone());
+    until("the speaker plays", || {
+        fake.av.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    {
+        let av = fake.av.lock().unwrap();
+        assert!(av.uri.ends_with("/sound.wav"), "{}", av.uri);
+        assert!(av.meta.contains("http-get:*:audio/x-wav:"), "{}", av.meta);
+        assert!(av.meta.contains("object.item.audioItem.musicTrack"));
+        let f = &av.fetches[0];
+        assert_eq!(f.headers["content-type"], "audio/x-wav");
+        assert_eq!(&f.start[..4], b"RIFF");
+    }
+    assert!(ui.steps.lock().unwrap().contains(&Step::Showing {
+        way: Kind::Dlna,
+        sound_only: true
+    }));
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    assert_eq!(fake.actions().last().map(String::as_str), Some("Stop"));
+}
+
+/// "Sound only" to a DLNA TV: LPCM (big-endian 16-bit), DLNA's own audio format, rather than the screen's MPEG-TS.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_tv_plays_the_sound_alone_as_lpcm() {
+    let (fake, d) = dlna_tv().await;
+    assert!(crate::tvs::Entry::from(&d).screen);
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("dlna-lpcm")), Arc::default());
+    until("the TV plays", || {
+        fake.av.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    {
+        let av = fake.av.lock().unwrap();
+        assert!(
+            av.meta
+                .contains("audio/L16;rate=48000;channels=2:DLNA.ORG_PN=LPCM"),
+            "{}",
+            av.meta
+        );
+        assert!(av.fetches[0].headers["content-type"].starts_with("audio/L16"));
+    }
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+}
+
+/// A renderer that does not answer GetProtocolInfo later keeps what it said before: a speaker stays a speaker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speaker_that_stops_saying_what_it_plays_stays_a_speaker() {
+    let fake = FakeRenderer::start(36_000.0).await;
+    fake.av.lock().unwrap().sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    assert!(!crate::tvs::Entry::from(&d).screen);
+    fake.av.lock().unwrap().cm_down = true;
+    let again = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    assert!(!crate::tvs::Entry::from(&again).screen);
+}
+
+/// The sound breaking off while the speaker is still being told: the speaker is stopped, not left on a stream that
+/// is gone, and the session ends with the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sound_that_breaks_off_while_the_speaker_starts_stops_it() {
+    let fake = FakeRenderer::start(36_000.0).await;
+    fake.av.lock().unwrap().sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let signals = Arc::new(Signals::default());
+    let src = Arc::new(Synthetic {
+        sound_fails_after: Some(5),
+        ..Default::default()
+    });
+    let (s, o) = (signals.clone(), sound_only(&temp_dir("dlna-fail")));
+    let run = tokio::spawn(async move { show(&d, &o, src, Arc::new(TestUi::default()), s).await });
+    let end = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    assert_eq!(
+        end,
+        Err("Sound capture stopped: the audio device was removed".to_string())
+    );
+    let a = fake.actions();
+    assert!(a.contains(&"Play".to_string()), "{a:?}");
+    assert_eq!(a.last().map(String::as_str), Some("Stop"), "{a:?}");
+}
+
+fn ssdp_sink(s: &[&str]) -> Vec<String> {
+    s.iter().map(|x| x.to_string()).collect()
 }

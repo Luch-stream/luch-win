@@ -152,6 +152,10 @@ struct Words {
     sound: &'static str,
     show_screen: &'static str,
     sound_only: &'static str,
+    /// The section of the rows without a screen, and their item for this PC's sound with how far behind it plays
+    /// ("{}": seconds).
+    speakers: &'static str,
+    play_sound_late: &'static str,
     louder: &'static str,
     quieter: &'static str,
     mute: &'static str,
@@ -241,6 +245,8 @@ const EN: Words = Words {
     sound: "Send This PC's Sound",
     show_screen: "Show the Screen",
     sound_only: "Sound Only (as a Speaker)",
+    speakers: "Speakers",
+    play_sound_late: "Play This PC's Sound (about {} s behind)",
     louder: "Louder",
     quieter: "Quieter",
     mute: "Mute",
@@ -356,6 +362,8 @@ const RU: Words = Words {
     sound: "Передавать звук ПК",
     show_screen: "Показать экран",
     sound_only: "Только звук (как колонка)",
+    speakers: "Колонки",
+    play_sound_late: "Играть звук этого ПК (отставание около {} с)",
     louder: "Громче",
     quieter: "Тише",
     mute: "Без звука",
@@ -1561,6 +1569,7 @@ fn levels_way(d: &crate::tvs::Device) -> bool {
     matches!(
         d.control,
         crate::tvs::Control::Cast
+            | crate::tvs::Control::CastSpeaker { .. }
             | crate::tvs::Control::Dlna {
                 rendering: Some(_),
                 ..
@@ -1645,6 +1654,7 @@ fn refresh_levels(opening: bool) {
 fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Option<&str>) {
     let (w, tw, ru) = (words(), crate::tvs::words::get(ru()), ru());
     let paired = airplay_paired();
+    let mut speakers_said = false;
     for (k, row) in rows
         .iter()
         .enumerate()
@@ -1658,6 +1668,15 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
         let audio = crate::tvs::best_for(&g, "audio");
         let on = showing.is_some_and(|id| row.iter().any(|d| d.id == id));
         let base = ID_OTHER + k * PER_OTHER;
+        // Rows without a screen come last (Group::order): a "Speakers" heading above them.
+        if mirror.is_none() && !speakers_said {
+            speakers_said = true;
+            separator(menu);
+            add(menu, 0, w.speakers, false, false);
+        }
+        let sound_live = row
+            .iter()
+            .any(|d| crate::tvs::live_sound::is_playing(&d.id));
         // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
         unsafe {
             let Ok(sub) = CreatePopupMenu() else { continue };
@@ -1669,8 +1688,14 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
                 Some(_) => add(sub, base + OTHER_SHOW, w.show_screen, false, true),
                 None => {}
             }
-            if audio.is_some() {
-                add(sub, base + OTHER_SOUND, w.sound_only, false, true);
+            // A way seconds behind (a speaker group, DLNA) says so in its item.
+            match audio.and_then(crate::tvs::sound_ms) {
+                Some(ms) if ms >= 1000 => {
+                    let s = w.play_sound_late.replace("{}", &(ms / 1000).to_string());
+                    add(sub, base + OTHER_SOUND, &s, false, true)
+                }
+                _ if audio.is_some() => add(sub, base + OTHER_SOUND, w.sound_only, false, true),
+                _ => {}
             }
             // Files played by the TV itself, and what plays there now.
             let media = crate::tvs::best_for(&g, "media");
@@ -1685,6 +1710,11 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
                     add(sub, base + OTHER_QUIETER, w.quieter, false, true);
                     add(sub, base + OTHER_MUTE, w.mute, false, true);
                 }
+            } else if sound_live {
+                // This PC's sound on a speaker: its own volume (Cast's, DLNA's RenderingControl).
+                add(sub, base + OTHER_LOUDER, w.louder, false, true);
+                add(sub, base + OTHER_QUIETER, w.quieter, false, true);
+                add(sub, base + OTHER_MUTE, w.mute, false, true);
             }
             // Wi-Fi Direct is Windows' own: its Connect panel, honestly named, for a Miracast TV.
             if row.iter().any(|d| d.kind == crate::tvs::Kind::Miracast) {
@@ -1744,16 +1774,16 @@ fn other_command(at: usize, rows: &[Vec<crate::tvs::Device>]) {
                 play_file_other(row[0].id.clone(), d);
             }
         }
-        OTHER_TOGGLE => other_ask(&row[0], serde_json::json!({"do": "toggle"})),
+        OTHER_TOGGLE => other_ask(row, serde_json::json!({"do": "toggle"})),
         OTHER_STOP_PLAYING => {
             if let Some(p) = player() {
                 let id = row[0].id.clone();
                 std::thread::spawn(move || p.stop(&id));
             }
         }
-        OTHER_LOUDER => other_ask(&row[0], serde_json::json!({"t": "volume", "step": 1})),
-        OTHER_QUIETER => other_ask(&row[0], serde_json::json!({"t": "volume", "step": -1})),
-        OTHER_MUTE => other_ask(&row[0], serde_json::json!({"t": "volume", "muted": true})),
+        OTHER_LOUDER => other_ask(row, serde_json::json!({"t": "volume", "step": 1})),
+        OTHER_QUIETER => other_ask(row, serde_json::json!({"t": "volume", "step": -1})),
+        OTHER_MUTE => other_ask(row, serde_json::json!({"t": "volume", "muted": true})),
         OTHER_FORGET => {
             if let Ok(dir) = crate::pair::config_dir() {
                 for d in row {
@@ -1855,16 +1885,25 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
     });
 }
 
-/// A command or a volume message to what plays on a row; the volume after it said.
-fn other_ask(d: &crate::tvs::Device, v: serde_json::Value) {
-    let Some(p) = player() else { return };
-    let (id, name) = (d.id.clone(), d.name.clone());
+/// A command or a volume message to what plays on a row (a file, or this PC's sound on a speaker); the volume
+/// after it said.
+fn other_ask(row: &[crate::tvs::Device], v: serde_json::Value) {
+    let live = row
+        .iter()
+        .find(|d| v["t"] == "volume" && crate::tvs::live_sound::is_playing(&d.id))
+        .map(|d| d.id.clone());
+    let p = if live.is_some() { None } else { player() };
+    if live.is_none() && p.is_none() {
+        return;
+    }
+    let (id, name) = (row[0].id.clone(), row[0].name.clone());
     std::thread::spawn(move || {
         let w = words();
-        let r = if v["t"] == "volume" {
-            p.volume(&id, v)
-        } else {
-            p.cmd(&id, v)
+        let r = match (&live, p) {
+            (Some(l), _) => crate::tvs::live_sound::volume(l, v),
+            (None, Some(p)) if v["t"] == "volume" => p.volume(&id, v),
+            (None, Some(p)) => p.cmd(&id, v),
+            _ => None,
         };
         match r {
             Some(Ok(v)) if v["level"].is_number() => {
@@ -1997,7 +2036,7 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
                 dir: crate::pair::config_dir().map_err(|e| e.to_string())?,
                 cast_way: others_now()
                     .into_iter()
-                    .find(|c| c.kind == crate::tvs::Kind::Cast && c.address == d.address),
+                    .find(|c| c.control == crate::tvs::Control::Cast && c.address == d.address),
             };
             let ui = Arc::new(TvUi {
                 name: d.name.clone(),

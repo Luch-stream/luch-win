@@ -155,6 +155,42 @@ pub async fn show(
     ui.step(Step::Connecting);
     let r = match &d.control {
         Control::Cast => cast(d, o, &src, &ui, &signals).await,
+        // A speaker group plays only what it fetches: this PC's sound as a live HTTP stream (live_sound.rs).
+        Control::CastSpeaker { group: true } => speaker(d, o, &src, &ui, &signals).await,
+        // A speaker: Cast Streaming's audio when it has the app (a fraction of a second), the live stream when not.
+        Control::CastSpeaker { group: false } => {
+            let streamed = if super::live_sound::fell_back(&d.id) {
+                None
+            } else {
+                Some(
+                    cast(
+                        d,
+                        &Options {
+                            sound_only: true,
+                            ..o.clone()
+                        },
+                        &src,
+                        &ui,
+                        &signals,
+                    )
+                    .await,
+                )
+            };
+            match streamed {
+                Some(Err(e)) if super::live_sound::worth_the_stream(&e) => {
+                    eprintln!(
+                        "[luch-win] {}: no Cast Streaming ({e}), the live stream instead",
+                        d.name
+                    );
+                    super::live_sound::falls_back(&d.id);
+                    speaker(d, o, &src, &ui, &signals).await
+                }
+                Some(r) => r,
+                None => speaker(d, o, &src, &ui, &signals).await,
+            }
+        }
+        // A DLNA renderer's sound alone: the live stream of sound, not the MPEG-TS of the screen.
+        Control::Dlna { .. } if o.sound_only => speaker(d, o, &src, &ui, &signals).await,
         Control::Mice => miracast(d, o, &src, &ui, &signals).await,
         Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
         // The last resort: the screen as a live MPEG-TS video, seconds late (live_ts.rs).
@@ -384,6 +420,118 @@ fn opus() -> Result<OpusFn, String> {
     }
     #[cfg(not(any(windows, test)))]
     Err("no Opus encoder in this build".into())
+}
+
+// ---------- a speaker: this PC's sound as a live HTTP stream ----------
+
+/// How often a speaker's session is looked at.
+const SPEAKER_LOOK: Duration = Duration::from_millis(200);
+
+/// This PC's sound to a renderer that fetches it (a Cast speaker or group, a DLNA renderer), as live_sound.rs
+/// serves it, until it is stopped here or on the speaker. The sound runs before the speaker is told, so its first
+/// fetch finds a stream; the stream ends with the session, so every fetch of it ends too.
+async fn speaker(
+    d: &Device,
+    o: &Options,
+    src: &Arc<dyn Source>,
+    ui: &Arc<dyn Ui>,
+    signals: &Arc<Signals>,
+) -> Result<String, String> {
+    use super::live_sound::{self as ls, Kind as Form};
+    let aac_ok = aac::available();
+    let (format, way) = match &d.control {
+        Control::Dlna { sink, .. } => (
+            ls::for_dlna(sink, aac_ok).map_err(|e| format!("{}: {e}", d.name))?,
+            Kind::Dlna,
+        ),
+        _ => (ls::for_cast(aac_ok), Kind::Cast),
+    };
+    let local =
+        super::local_of(d).ok_or_else(|| format!("{}: {}", d.name, super::dlna::NOT_ON_LAN))?;
+    let live = Arc::new(ls::Live::new(format.clone()));
+    let server = ls::Server::start(local, d.address, live.clone())
+        .map_err(|e| format!("{}: {e}", d.name))?;
+    eprintln!(
+        "[luch-win] {}: this PC's sound as a live stream at {} ({})",
+        d.name,
+        server.url(),
+        format.mime
+    );
+    let mut threads = Threads::default();
+    let l = live.clone();
+    let mut raw = Vec::new();
+    let on: OnPcm = if format.kind == Form::Adts {
+        let mut enc = aac::Encoder::new()?;
+        let clock = src.clone();
+        Box::new(move |pcm: &[f32], at: u64| {
+            crate::sound_format::to_s16le(pcm, &mut raw);
+            for (f, _, _) in enc.push(&raw, at, instant_of(&*clock, at)) {
+                l.push(f);
+            }
+        })
+    } else {
+        let kind = format.kind;
+        Box::new(move |pcm: &[f32], _at: u64| {
+            crate::sound_format::to_s16le(pcm, &mut raw);
+            l.push(ls::pcm_out(kind, &raw));
+        })
+    };
+    if let Err(e) = threads.add(src.sound(signals.clone(), on), "the sound") {
+        live.end();
+        return Err(e);
+    }
+    let title = format!("Luch: {}", o.host);
+    let played = match way {
+        Kind::Dlna => super::dlna::play_sound(d, server.url(), &title, &format).await,
+        _ => {
+            let m = super::Media {
+                url: server.url().into(),
+                mime: format.mime.clone(),
+                title: title.clone(),
+                ours: true,
+                ..Default::default()
+            };
+            super::castv2::play_live(d, m).await
+        }
+    };
+    let session = match played {
+        // Stopped here, or the sound broke off, while the speaker was being told: it is not left on a link that is
+        // gone. A sound that broke off is the error `show` tells; a stop asked here is a stop.
+        Ok((s, _)) if signals.stop.load(Ordering::Relaxed) => {
+            let _ = s.ask(super::Ask::Stop).await;
+            live.end();
+            threads.end(signals).await;
+            return Ok("stopped".into());
+        }
+        Ok((s, _)) => s,
+        Err(e) => {
+            live.end();
+            threads.end(signals).await;
+            return Err(format!("{}: {e}", d.name));
+        }
+    };
+    ls::playing(&d.id, Some(session.clone()));
+    ui.step(Step::Showing {
+        way,
+        sound_only: true,
+    });
+    let end = loop {
+        tokio::select! {
+            _ = stopped_here(signals) => break None,
+            _ = tokio::time::sleep(SPEAKER_LOOK) => {}
+        }
+        if session.ended() {
+            break Some("stopped on the TV".to_string());
+        }
+    };
+    if end.is_none() {
+        let _ = session.ask(super::Ask::Stop).await;
+    }
+    ls::playing(&d.id, None);
+    live.end();
+    threads.end(signals).await;
+    drop(server);
+    Ok(end.unwrap_or_else(|| "stopped".into()))
 }
 
 // ---------- Miracast (MS-MICE) ----------
@@ -911,6 +1059,8 @@ pub struct Synthetic {
     pub asked: Mutex<Vec<Encode>>,
     /// The picture breaks off after this many frames, as a lost GPU or a failed encoder would.
     pub fail_after: Option<u64>,
+    /// The sound breaks off after this many 10 ms blocks, as a lost audio device would.
+    pub sound_fails_after: Option<u64>,
 }
 
 impl Default for Synthetic {
@@ -919,6 +1069,7 @@ impl Default for Synthetic {
             start: Instant::now(),
             asked: Mutex::new(Vec::new()),
             fail_after: None,
+            sound_fails_after: None,
         }
     }
 }
@@ -979,10 +1130,14 @@ impl Source for Synthetic {
     }
 
     fn sound(&self, signals: Arc<Signals>, mut on: OnPcm) -> Result<JoinHandle<()>, String> {
-        let start = self.start;
+        let (start, fails_after) = (self.start, self.sound_fails_after);
         Ok(std::thread::spawn(move || {
             let mut i = 0u64;
             while !signals.stop.load(Ordering::Relaxed) {
+                if fails_after == Some(i / 480) {
+                    signals.fail("Sound capture stopped: the audio device was removed".into());
+                    return;
+                }
                 let at = start.elapsed().as_micros() as u64;
                 let block: Vec<f32> = (0..480)
                     .flat_map(|k| {
