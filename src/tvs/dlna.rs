@@ -256,6 +256,22 @@ pub fn didl_sound(url: &str, title: &str, f: &super::live_sound::Format) -> Stri
     )
 }
 
+/// Stops whatever the renderer plays (a session let go of, or one that failed).
+pub async fn stop(d: &Device) -> Result<(), String> {
+    let Control::Dlna {
+        av_transport,
+        av_type,
+        ..
+    } = &d.control
+    else {
+        return Err("not a DLNA renderer".into());
+    };
+    Soap::new(av_transport, av_type, super::local_of(d))
+        .call("Stop", &[("InstanceID", "0")])
+        .await
+        .map(|_| ())
+}
+
 /// Has the renderer play this PC's sound from the live stream at `url` (format `f`); its session, as `play` gives.
 pub async fn play_sound(
     d: &Device,

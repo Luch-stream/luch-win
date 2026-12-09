@@ -190,7 +190,10 @@ pub async fn show(
             }
         }
         // A DLNA renderer's sound alone: the live stream of sound, not the MPEG-TS of the screen.
-        Control::Dlna { .. } if o.sound_only => speaker(d, o, &src, &ui, &signals).await,
+        // A DLNA speaker gets it even when the screen was asked: it is never sent a video.
+        Control::Dlna { sink, .. } if o.sound_only || super::live_sound::sink_is_speaker(sink) => {
+            speaker(d, o, &src, &ui, &signals).await
+        }
         Control::Mice => miracast(d, o, &src, &ui, &signals).await,
         Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
         // The last resort: the screen as a live MPEG-TS video, seconds late (live_ts.rs).
@@ -424,9 +427,6 @@ fn opus() -> Result<OpusFn, String> {
 
 // ---------- a speaker: this PC's sound as a live HTTP stream ----------
 
-/// How often a speaker's session is looked at.
-const SPEAKER_LOOK: Duration = Duration::from_millis(200);
-
 /// This PC's sound to a renderer that fetches it (a Cast speaker or group, a DLNA renderer), as live_sound.rs
 /// serves it, until it is stopped here or on the speaker. The sound runs before the speaker is told, so its first
 /// fetch finds a stream; the stream ends with the session, so every fetch of it ends too.
@@ -462,10 +462,18 @@ async fn speaker(
     let mut raw = Vec::new();
     let on: OnPcm = if format.kind == Form::Adts {
         let mut enc = aac::Encoder::new()?;
-        let clock = src.clone();
+        let (clock, fails) = (src.clone(), signals.clone());
+        // An encoder that takes the sound and gives nothing back has failed: the session ends with that.
+        let mut dry = 0u32;
         Box::new(move |pcm: &[f32], at: u64| {
             crate::sound_format::to_s16le(pcm, &mut raw);
-            for (f, _, _) in enc.push(&raw, at, instant_of(&*clock, at)) {
+            let frames = enc.push(&raw, at, instant_of(&*clock, at));
+            dry = if frames.is_empty() { dry + 1 } else { 0 };
+            if dry == AAC_DRY_BLOCKS {
+                eprintln!("[luch-win] the AAC encoder gives nothing for the live stream");
+                fails.fail("The AAC encoder stopped giving sound".into());
+            }
+            for (f, _, _) in frames {
                 l.push(f);
             }
         })
@@ -481,33 +489,51 @@ async fn speaker(
         return Err(e);
     }
     let title = format!("Luch: {}", o.host);
-    let played = match way {
-        Kind::Dlna => super::dlna::play_sound(d, server.url(), &title, &format).await,
-        _ => {
-            let m = super::Media {
-                url: server.url().into(),
-                mime: format.mime.clone(),
-                title: title.clone(),
-                ours: true,
-                ..Default::default()
-            };
-            super::castv2::play_live(d, m).await
+    let url = server.url().to_string();
+    let play = async {
+        match way {
+            Kind::Dlna => super::dlna::play_sound(d, &url, &title, &format).await,
+            _ => {
+                let m = super::Media {
+                    url: url.clone(),
+                    mime: format.mime.clone(),
+                    title: title.clone(),
+                    ours: true,
+                    ..Default::default()
+                };
+                super::castv2::play_live(d, m).await
+            }
         }
     };
-    let session = match played {
-        // Stopped here, or the sound broke off, while the speaker was being told: it is not left on a link that is
-        // gone. A sound that broke off is the error `show` tells; a stop asked here is a stop.
-        Ok((s, _)) if signals.stop.load(Ordering::Relaxed) => {
+    tokio::pin!(play);
+    // Stopped here (or the sound broke off) while the speaker is being told: it gets a moment to answer, so its
+    // session can be stopped; one that does not answer (a stream with no more bytes may never load) is let go of
+    // and stopped on a connection of its own. Either way it is not left on a link that is gone.
+    let played = tokio::select! {
+        r = &mut play => Some(r),
+        _ = stopped_here(signals) => tokio::time::timeout(SPEAKER_GRACE, &mut play).await.ok(),
+    };
+    let ended = |live: &ls::Live| live.end();
+    let (session, mut states) = match played {
+        Some(Ok((s, _))) if signals.stop.load(Ordering::Relaxed) => {
             let _ = s.ask(super::Ask::Stop).await;
-            live.end();
+            ended(&live);
             threads.end(signals).await;
             return Ok("stopped".into());
         }
-        Ok((s, _)) => s,
-        Err(e) => {
-            live.end();
+        Some(Ok(x)) => x,
+        Some(Err(e)) => {
+            ended(&live);
             threads.end(signals).await;
             return Err(format!("{}: {e}", d.name));
+        }
+        None => {
+            if let Err(e) = stop_speaker(d).await {
+                eprintln!("[luch-win] {}: could not stop it: {e}", d.name);
+            }
+            ended(&live);
+            threads.end(signals).await;
+            return Ok("stopped".into());
         }
     };
     ls::playing(&d.id, Some(session.clone()));
@@ -515,23 +541,62 @@ async fn speaker(
         way,
         sound_only: true,
     });
-    let end = loop {
+    // Its states until it ends: an error it tells (it could not play, did not start) ends the session as an error.
+    let mut failed: Option<String> = None;
+    let end: Option<String> = loop {
         tokio::select! {
             _ = stopped_here(signals) => break None,
-            _ = tokio::time::sleep(SPEAKER_LOOK) => {}
-        }
-        if session.ended() {
-            break Some("stopped on the TV".to_string());
+            v = states.recv() => match v {
+                Some(v) if v["state"] == "error" => {
+                    failed = Some(v["detail"].as_str().unwrap_or("it could not play the stream").to_string());
+                }
+                Some(v) if v["state"] == "stopped" => {
+                    break Some(v["reason"].as_str().unwrap_or("").to_string());
+                }
+                Some(_) => {}
+                None => break Some("gone".into()),
+            },
         }
     };
-    if end.is_none() {
-        let _ = session.ask(super::Ask::Stop).await;
-    }
+    let r = match (end.as_deref(), failed) {
+        (None, _) => {
+            let _ = session.ask(super::Ask::Stop).await;
+            Ok("stopped".to_string())
+        }
+        (Some(_), Some(why)) => {
+            let _ = stop_speaker(d).await;
+            Err(format!("{}: {why}", d.name))
+        }
+        (Some("receiver"), None) => Ok("stopped on the TV".into()),
+        (Some("replaced"), None) => Ok("something else plays on it now".into()),
+        (Some("gone"), None) => Err(format!("{}: the speaker went away", d.name)),
+        (Some(_), None) => {
+            // A live stream has no end: one that "ended" was cut off.
+            let _ = stop_speaker(d).await;
+            Err(format!(
+                "{}: the speaker stopped playing the stream",
+                d.name
+            ))
+        }
+    };
     ls::playing(&d.id, None);
-    live.end();
+    ended(&live);
     threads.end(signals).await;
     drop(server);
-    Ok(end.unwrap_or_else(|| "stopped".into()))
+    r
+}
+
+/// How long a speaker still being told when the session is stopped gets to answer before it is let go of.
+const SPEAKER_GRACE: Duration = Duration::from_secs(3);
+/// 10 ms blocks of sound the AAC encoder may take without giving a frame before it counts as failed (2 s).
+const AAC_DRY_BLOCKS: u32 = 200;
+
+/// Stops a speaker on a connection of its own: Cast's Default Media Receiver closed, a DLNA renderer stopped.
+async fn stop_speaker(d: &Device) -> Result<(), String> {
+    match &d.control {
+        Control::Dlna { .. } => super::dlna::stop(d).await,
+        _ => super::castv2::close_receiver(d).await,
+    }
 }
 
 // ---------- Miracast (MS-MICE) ----------

@@ -74,6 +74,8 @@ pub struct Tv {
     pub loads: Vec<String>,
     /// Every LOAD as it came, and the start of what a live one (streamType LIVE) gave when fetched.
     pub loaded: Vec<Value>,
+    /// How long a LOAD takes to answer (a receiver buffering a live stream that has stopped).
+    pub load_takes: Duration,
     pub live_fetches: Vec<super::fake_dlna::Fetch>,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
@@ -374,7 +376,12 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
         let url = v["media"]["contentId"].as_str()?.to_string();
         let ok_stream =
             ["BUFFERED", "LIVE", "NONE"].contains(&v["media"]["streamType"].as_str().unwrap_or(""));
-        tv.lock().unwrap().loaded.push(v.clone());
+        let wait = {
+            let mut t = tv.lock().unwrap();
+            t.loaded.push(v.clone());
+            t.load_takes
+        };
+        tokio::time::sleep(wait).await;
         let fetched = if v["media"]["streamType"] == "LIVE" {
             // A live stream has no end: the page's <audio> plays what comes; the start of it is kept.
             let f = super::fake_dlna::peek(&url).await;

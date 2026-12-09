@@ -467,7 +467,7 @@ pub fn rows(luch: &[IpAddr], devices: &[Device]) -> (Vec<Vec<Device>>, Vec<Vec<D
             ranked(
                 devices
                     .iter()
-                    .filter(|d| d.address == *a)
+                    .filter(|d| d.address == *a && !cast_group(&Entry::from(*d)))
                     .cloned()
                     .collect(),
             )
@@ -475,7 +475,8 @@ pub fn rows(luch: &[IpAddr], devices: &[Device]) -> (Vec<Vec<Device>>, Vec<Vec<D
         .collect();
     let rest: Vec<&Device> = devices
         .iter()
-        .filter(|d| !luch.contains(&d.address))
+        // A Cast speaker group at a Luch receiver's address (its leader) is a row of its own all the same.
+        .filter(|d| !luch.contains(&d.address) || cast_group(&Entry::from(*d)))
         .collect();
     let others = group(rest.iter().map(|d| Entry::from(*d)))
         .into_iter()

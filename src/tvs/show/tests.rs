@@ -730,16 +730,39 @@ async fn a_speaker_that_stops_saying_what_it_plays_stays_a_speaker() {
     assert!(!crate::tvs::Entry::from(&again).screen);
 }
 
-/// The sound breaking off while the speaker is still being told: the speaker is stopped, not left on a stream that
-/// is gone, and the session ends with the reason.
+async fn slow_dlna_speaker() -> (FakeRenderer, Device) {
+    let fake = FakeRenderer::start(36_000.0).await;
+    {
+        let mut av = fake.av.lock().unwrap();
+        av.sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
+        av.play_takes = Duration::from_millis(1500);
+    }
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    (fake, d)
+}
+
+/// Stopped here while a slow renderer is still answering Play: it is given a moment, and once it answers it is
+/// stopped, not left playing a stream that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speaker_stopped_while_it_starts_is_stopped_when_it_answers() {
+    let (fake, d) = slow_dlna_speaker().await;
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("dlna-slow")), Arc::default());
+    until("the link given", || !fake.av.lock().unwrap().uri.is_empty()).await;
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    let a = fake.actions();
+    let play = a.iter().position(|x| x == "Play").expect("Play answered");
+    assert_eq!(a[play + 1..], ["Stop".to_string()], "{a:?}");
+    assert_ne!(fake.av.lock().unwrap().state, "PLAYING");
+}
+
+/// The sound breaking off while the speaker is still being told: the speaker is stopped as above, and the session
+/// ends with the reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sound_that_breaks_off_while_the_speaker_starts_stops_it() {
-    let fake = FakeRenderer::start(36_000.0).await;
-    fake.av.lock().unwrap().sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
-    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let (fake, d) = slow_dlna_speaker().await;
     let signals = Arc::new(Signals::default());
     let src = Arc::new(Synthetic {
-        sound_fails_after: Some(5),
+        sound_fails_after: Some(40),
         ..Default::default()
     });
     let (s, o) = (signals.clone(), sound_only(&temp_dir("dlna-fail")));
@@ -753,8 +776,67 @@ async fn a_sound_that_breaks_off_while_the_speaker_starts_stops_it() {
         Err("Sound capture stopped: the audio device was removed".to_string())
     );
     let a = fake.actions();
-    assert!(a.contains(&"Play".to_string()), "{a:?}");
-    assert_eq!(a.last().map(String::as_str), Some("Stop"), "{a:?}");
+    let play = a.iter().position(|x| x == "Play").expect("Play answered");
+    assert_eq!(a[play + 1..], ["Stop".to_string()], "{a:?}");
+}
+
+/// A Cast group whose receiver does not answer the LOAD (a stream with no more bytes may never load) when the
+/// session is stopped: it is let go of after a moment and its player closed on a connection of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_group_that_does_not_answer_the_load_is_closed_when_stopped() {
+    let fake = FakeCast::start(600.0).await;
+    fake.tv.lock().unwrap().load_takes = Duration::from_secs(8);
+    let d = cast_speaker(&fake, "77", crate::tvs::live_sound::CAST_GROUP_MODEL);
+    let (signals, _src, run) = start(d, sound_only(&temp_dir("group-slow")), Arc::default());
+    until("the LOAD", || !fake.tv.lock().unwrap().loaded.is_empty()).await;
+    let asked = std::time::Instant::now();
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    assert!(
+        asked.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        asked.elapsed()
+    );
+    until("the player closed", || {
+        fake.tv.lock().unwrap().app.is_none()
+    })
+    .await;
+}
+
+/// A renderer that fails while it plays (ERROR) ends the session as an error with its words, and is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_speaker_that_fails_while_it_plays_ends_as_an_error() {
+    let fake = FakeRenderer::start(36_000.0).await;
+    fake.av.lock().unwrap().sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let name = d.name.clone();
+    let (_signals, _src, run) = start(d, sound_only(&temp_dir("dlna-err")), Arc::default());
+    until("the speaker plays", || {
+        fake.av.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    fake.av.lock().unwrap().state = "ERROR";
+    let end = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    let e = end.unwrap_err();
+    assert!(e.starts_with(&name) && e.contains("could not play"), "{e}");
+    assert_eq!(fake.actions().last().map(String::as_str), Some("Stop"));
+}
+
+/// A DLNA speaker asked for the screen gets the sound: it is never sent a video.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_speaker_asked_for_the_screen_gets_the_sound() {
+    let fake = FakeRenderer::start(36_000.0).await;
+    fake.av.lock().unwrap().sink = ssdp_sink(crate::tvs::fake_dlna::SPEAKER_SINK);
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let (signals, _src, run) = start(d, options(&temp_dir("dlna-spk-screen")), Arc::default());
+    until("the speaker plays", || {
+        fake.av.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    assert!(fake.av.lock().unwrap().uri.ends_with("/sound.wav"));
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
 }
 
 fn ssdp_sink(s: &[&str]) -> Vec<String> {

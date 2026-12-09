@@ -625,6 +625,33 @@ pub async fn wake(d: &Device) -> Result<(), String> {
     Ok(())
 }
 
+/// Closes the Default Media Receiver on `d` if it runs there, on a connection of its own: what a session that was
+/// let go of, or that failed, left launched.
+pub async fn close_receiver(d: &Device) -> Result<(), String> {
+    timeout(Duration::from_secs(5), async {
+        let mut ch = Channel::open(d).await.map_err(|e| e.to_string())?;
+        ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = ch
+            .request(PLATFORM, NS_RECEIVER, json!({"type": "GET_STATUS"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let v = ch.answer(id, Duration::from_secs(3)).await?;
+        match app_in(&v, DEFAULT_MEDIA_RECEIVER) {
+            Some((app, transport)) => ch.close_app(&app, &transport).await,
+            None => {
+                let _ = ch
+                    .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+                    .await;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "the Chromecast did not answer".to_string())?
+}
+
 /// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
 pub async fn play(
     d: &Device,
@@ -673,17 +700,25 @@ async fn play_with(
             },
         )
         .await
-        .map_err(io)?;
-    let first = ch.answer(id, Duration::from_secs(30)).await?;
-    if first["type"] != "MEDIA_STATUS" {
-        return Err(format!(
+        .map_err(io);
+    let first = match id {
+        Ok(id) => ch.answer(id, Duration::from_secs(30)).await,
+        Err(e) => Err(e),
+    };
+    let why = match &first {
+        Ok(v) if v["type"] == "MEDIA_STATUS" => None,
+        Ok(v) => Some(format!(
             "the Chromecast could not play it: {}",
-            first["reason"]
-                .as_str()
-                .or(first["type"].as_str())
-                .unwrap_or("?")
-        ));
+            v["reason"].as_str().or(v["type"].as_str()).unwrap_or("?")
+        )),
+        Err(e) => Some(e.clone()),
+    };
+    // A load that failed leaves nothing launched behind it.
+    if let Some(why) = why {
+        ch.close_app(&app_session, &transport).await;
+        return Err(why);
     }
+    let first = first.unwrap_or_default();
     let (s, mut ends, states) = session();
     let mut p = Player {
         ch,

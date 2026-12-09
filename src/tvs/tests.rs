@@ -1471,6 +1471,11 @@ fn cast_speakers_and_groups_are_rows_of_their_own_and_say_their_delay() {
     let tv = cast("tv", "Chromecast", "4101", 8009);
     let group = cast("grp", live_sound::CAST_GROUP_MODEL, "199172", 32100);
     let mini = cast("mini", "Google Nest Mini", "199172", 8009);
+    // A Luch receiver at the group's leader's address takes the TV's ways, never the group.
+    let (luch, rest) = rows(&[group.address], &[group.clone(), tv.clone()]);
+    assert_eq!(luch[0].iter().map(|d| &d.id).collect::<Vec<_>>(), [&tv.id]);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0][0].id, group.id);
     let (_, rows) = rows(&[], &[group.clone(), tv.clone()]);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0][0].id, tv.id, "the TV first");

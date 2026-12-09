@@ -100,6 +100,8 @@ pub struct Av {
     /// GetProtocolInfo's Sink; GetProtocolInfo fails while `cm_down`.
     pub sink: Vec<String>,
     pub cm_down: bool,
+    /// How long Play takes to answer (a slow renderer).
+    pub play_takes: Duration,
 }
 
 impl Av {
@@ -153,6 +155,7 @@ impl FakeRenderer {
             refuse: Vec::new(),
             sink: TV_SINK.iter().map(|s| s.to_string()).collect(),
             cm_down: false,
+            play_takes: Duration::ZERO,
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
         tokio::spawn(async move {
@@ -354,6 +357,10 @@ async fn soap(
     } else {
         if args.get("InstanceID").map(String::as_str) != Some("0") {
             return fault((718, "Invalid InstanceID"));
+        }
+        if action == "Play" {
+            let wait = av.lock().unwrap().play_takes;
+            tokio::time::sleep(wait).await;
         }
         act(&action, &args, av).await
     };

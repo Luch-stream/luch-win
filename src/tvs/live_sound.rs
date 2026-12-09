@@ -204,12 +204,16 @@ pub fn sink_is_speaker(sink: &[String]) -> bool {
             .any(|m| m.starts_with("video/") || m.starts_with("image/"))
 }
 
+/// The data size a WAV header with no end gives: the largest whole number of stereo 16-bit samples a RIFF size can
+/// hold with the header (some players read the size as samples and want whole ones).
+const ENDLESS_DATA: u32 = (u32::MAX - 36) & !3;
+
 /// A WAV header for a stream with no end: the sizes at their largest, as live WAV streams have them.
 pub fn wav_header() -> Vec<u8> {
     let mut h = Vec::with_capacity(44);
     let block = CHANNELS * 2;
     h.extend_from_slice(b"RIFF");
-    h.extend_from_slice(&u32::MAX.to_le_bytes());
+    h.extend_from_slice(&(ENDLESS_DATA + 36).to_le_bytes());
     h.extend_from_slice(b"WAVEfmt ");
     h.extend_from_slice(&16u32.to_le_bytes());
     h.extend_from_slice(&1u16.to_le_bytes());
@@ -219,7 +223,7 @@ pub fn wav_header() -> Vec<u8> {
     h.extend_from_slice(&block.to_le_bytes());
     h.extend_from_slice(&16u16.to_le_bytes());
     h.extend_from_slice(b"data");
-    h.extend_from_slice(&(u32::MAX - 36).to_le_bytes());
+    h.extend_from_slice(&ENDLESS_DATA.to_le_bytes());
     h
 }
 
@@ -239,6 +243,7 @@ pub fn pcm_out(kind: Kind, le: &[u8]) -> Vec<u8> {
 pub struct Live {
     pub format: Format,
     clients: Mutex<Vec<SyncSender<Arc<Vec<u8>>>>>,
+    ended: AtomicBool,
     pub bytes: AtomicU64,
 }
 
@@ -247,14 +252,19 @@ impl Live {
         Live {
             format,
             clients: Mutex::new(Vec::new()),
+            ended: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
         }
     }
 
-    /// A new connection: its first bytes (WAV's header), then everything pushed from now on.
+    /// A new connection: its first bytes (WAV's header), then everything pushed from now on; after the end, nothing
+    /// (the receiver is ended at once).
     pub fn join(&self) -> (Vec<u8>, Receiver<Arc<Vec<u8>>>) {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
-        self.clients.lock().unwrap().push(tx);
+        let mut clients = self.clients.lock().unwrap();
+        if !self.ended.load(Ordering::Relaxed) {
+            clients.push(tx);
+        }
         let head = match self.format.kind {
             Kind::Wav => wav_header(),
             _ => Vec::new(),
@@ -267,12 +277,14 @@ impl Live {
         self.clients.lock().unwrap().len()
     }
 
-    /// A piece of the stream, to every connection; one that is too far behind skips it, one that is gone is dropped.
-    /// The end: every connection is let go (its fetch ends), and nothing more is taken.
+    /// The end: every connection is let go (its fetch ends), and none is taken after it.
     pub fn end(&self) {
-        self.clients.lock().unwrap().clear();
+        let mut clients = self.clients.lock().unwrap();
+        self.ended.store(true, Ordering::Relaxed);
+        clients.clear();
     }
 
+    /// A piece of the stream, to every connection; one that is too far behind skips it, one that is gone is dropped.
     pub fn push(&self, b: Vec<u8>) {
         let b = Arc::new(b);
         self.clients
@@ -379,6 +391,8 @@ fn serve(
     s.set_nonblocking(false)?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_nodelay(true)?;
+    // A speaker that stops reading (gone from the network) lets go of its connection rather than hold it forever.
+    s.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut rd = BufReader::new(s.try_clone()?);
     let mut wr = s;
     let mut request = String::new();
@@ -535,11 +549,62 @@ mod tests {
         assert_eq!(&h[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes([h[24], h[25], h[26], h[27]]), 48_000);
         assert_eq!(&h[36..40], b"data");
+        let data = u32::from_le_bytes([h[40], h[41], h[42], h[43]]);
+        assert_eq!(data % 4, 0, "whole samples");
+        assert_eq!(u32::from_le_bytes([h[4], h[5], h[6], h[7]]), data + 36);
         assert_eq!(pcm_out(Kind::L16, &[1, 2, 3, 4]), [2, 1, 4, 3]);
         assert_eq!(pcm_out(Kind::Wav, &[1, 2, 3, 4]), [1, 2, 3, 4]);
         let f = Format::of(Kind::L16).dlna_features();
         assert!(f.starts_with("DLNA.ORG_PN=LPCM;DLNA.ORG_OP=00;"), "{f}");
         assert!(from_start("bytes=0-") && !from_start("bytes=100-"));
+    }
+
+    /// One request to `url` from loopback: the head of its answer, and whether the body ended within 3 s.
+    fn ask(url: &str, extra: &str) -> (String, bool) {
+        use std::io::Read;
+        let (_, host, port, path) = crate::relay::split_url(url).unwrap();
+        let mut s = TcpStream::connect((host.as_str(), port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").as_bytes())
+            .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (mut all, mut buf) = (Vec::new(), [0u8; 4096]);
+        let ended = loop {
+            match s.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+                // Closed without reading what was asked: the end too.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break true,
+                Err(_) => break false,
+            }
+        };
+        let text = String::from_utf8_lossy(&all);
+        (
+            text.split("\r\n\r\n").next().unwrap_or("").to_string(),
+            ended,
+        )
+    }
+
+    #[test]
+    fn the_link_answers_the_speaker_alone_from_the_start_and_ends_with_the_stream() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let live = Arc::new(Live::new(Format::of(Kind::L16)));
+        let srv = Server::start(lo, lo, live.clone()).unwrap();
+        let (head, ended) = ask(srv.url(), "Range: bytes=100-\r\n");
+        assert!(head.starts_with("HTTP/1.1 416"), "{head}");
+        assert!(ended);
+        let (head, _) = ask(&srv.url().replace("/sound", "x/sound"), "");
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+        let (head, ended) = ask(srv.url(), "getcontentFeatures.dlna.org: 1\r\n");
+        assert!(head.contains("audio/L16;rate=48000;channels=2"), "{head}");
+        assert!(head.contains("DLNA.ORG_PN=LPCM"), "{head}");
+        assert!(!ended, "the stream goes on");
+        live.end();
+        let (_, ended) = ask(srv.url(), "");
+        assert!(ended, "after the end a fetch ends at once");
+        // Another address than the speaker's is not answered.
+        let other = Server::start(lo, "192.0.2.7".parse().unwrap(), live).unwrap();
+        let (head, ended) = ask(other.url(), "");
+        assert!(head.is_empty() && ended, "{head}");
     }
 
     #[test]
@@ -557,5 +622,13 @@ mod tests {
         drop(a);
         live.push(vec![3]);
         assert_eq!(live.clients(), 1);
+        live.end();
+        assert!(
+            b.recv().is_ok(),
+            "what was sent before the end is still read"
+        );
+        assert!(b.recv().is_err(), "then it ends");
+        let (_, c) = live.join();
+        assert!(c.recv().is_err(), "joined after the end: ended at once");
     }
 }

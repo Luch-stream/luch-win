@@ -199,9 +199,14 @@ luchd's `tv/live.rs` (luch-linux commit `245a6acd`), with the same choices:
 - **The stream.** `http://<this PC on the speaker's network>:<port>/<token>/sound.{pcm,wav,aac}`, answered only to
   the speaker's address: no length, `Accept-Ranges: none`, `transferMode.dlna.org: Streaming`, its
   `contentFeatures.dlna.org` when asked, CORS for a Cast receiver's page, 416 for a range that does not start at 0.
-  Each fetch gets the sound from when it connected; one that falls about 2.5 s behind skips what it missed. When the
-  session ends, the stream ends and every fetch of it is closed. Stopped while the speaker was still being told,
-  the speaker is stopped again rather than left on a dead link.
+  Each fetch gets the sound from when it connected; one that falls about 2.5 s behind skips what it missed, and one
+  that stops reading for 5 s is let go. When the session ends, the stream ends and every fetch of it is closed.
+- **The end.** Stopped while the speaker is still being told, it gets 3 s to answer and is then stopped through its
+  session; one that does not answer (a receiver may never load a stream with no more bytes) is let go of and
+  stopped on a connection of its own (Cast's Default Media Receiver closed, DLNA's Stop). A LOAD that fails closes
+  the receiver too. A speaker that fails while it plays (Cast IDLE/ERROR, DLNA ERROR, never started) ends the
+  session as an error in its own words and is stopped; one that goes away is an error; one stopped on the speaker
+  is a stop. A DLNA speaker is never sent the screen's video: asked for the screen, it plays the sound.
 - **The tray.** Speaker rows come last under *Speakers*. A way that plays seconds behind says so in its item: *Play
   This PC's Sound (about 3 s behind)*. While the sound plays, the row has *Louder*, *Quieter* and *Mute*, which go to
   the speaker's own volume (Cast's receiver volume, DLNA's RenderingControl).
