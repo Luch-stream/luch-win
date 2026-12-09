@@ -716,3 +716,24 @@ fn a_zips_central_directory_points_at_each_entry() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_servers_words_are_one_short_line() {
+    let long = format!("bad\nline {}", "x".repeat(5000));
+    let body = json!({"detail": long}).to_string();
+    let e = event_answer(&Answer {
+        status: 400,
+        retry_after: None,
+        body,
+    })
+    .unwrap_err();
+    assert!(!e.contains('\n') && e.chars().count() < 300, "{e}");
+    let (dir, m) = made(&[("a.mp4", vec![7; 300_000])]);
+    let refusal = json!({"error": format!("odd\nerror{}", "y".repeat(5000))}).to_string();
+    let (port, _got) = server(vec![reply(200, "{}"), reply(418, &refusal)]);
+    let (pause, _) = pauses();
+    let s = send(&Plain::default(), &dsn(port), &m, &pause).unwrap();
+    let why = s.files[0].error.clone().unwrap();
+    assert!(!why.contains('\n') && why.chars().count() <= 200, "{why}");
+    let _ = std::fs::remove_dir_all(dir);
+}

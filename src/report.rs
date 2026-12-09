@@ -332,11 +332,7 @@ pub fn event_answer(a: &Answer) -> Result<(), String> {
         return Ok(());
     }
     let detail = match serde_json::from_str::<Value>(&a.body) {
-        Ok(v) => v["detail"]
-            .as_str()
-            .or(v["error"].as_str())
-            .unwrap_or("")
-            .to_string(),
+        Ok(v) => tag(v["detail"].as_str().or(v["error"].as_str()).unwrap_or("")),
         Err(_) => tag(&a.body),
     };
     Err(match status {
@@ -443,7 +439,8 @@ pub fn upload(
                 pause(s);
                 retries += 1;
             }
-            Next::Failed { stop_rest } => return Err((rules::why(&r), stop_rest)),
+            // The server's words as one short line, for the log and the person.
+            Next::Failed { stop_rest } => return Err((tag(&rules::why(&r)), stop_rest)),
         }
     }
 }
