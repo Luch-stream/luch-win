@@ -200,9 +200,10 @@ luchd's `tv/live.rs` (luch-linux commit `245a6acd`), with the same choices:
   the speaker's address: no length, `Accept-Ranges: none`, `transferMode.dlna.org: Streaming`, its
   `contentFeatures.dlna.org` when asked, CORS for a Cast receiver's page, 416 for a range that does not start at 0.
   Each fetch gets the sound from when it connected; one that falls about 2.5 s behind skips what it missed, and one
-  that stops reading (a paused speaker) is waited for and plays from now when it reads again, until one write
-  has been blocked for 60 s, when it is let go. Writes block with no timeout (a timed-out send on Windows may have
-  sent part of its bytes, and a retry would misalign the samples); a watch thread shuts the socket down instead. A
+  that stops reading (a paused speaker) is waited for and plays from now when it reads again, until one piece
+  has waited 60 s, when it is let go. The socket does not block once the stream starts: a send that would block
+  sent nothing and one that sent part says how much (unlike a send that timed out on Windows), so pieces go whole and
+  in step; between tries the writer looks whether the stream ended or a stop was asked, and returns by itself. A
   WAV header says 0xFFFFFFFF for both sizes: unknown, endless. When the session ends, the stream ends and every fetch of it is closed.
 - **The end.** Stopped while the speaker is still being told, it gets 3 s to answer and is then stopped through its
   session; one that does not answer (a receiver may never load a stream with no more bytes) is let go of and

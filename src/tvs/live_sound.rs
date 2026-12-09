@@ -436,100 +436,66 @@ fn serve(
     }
     fetches.fetch_add(1, Ordering::Relaxed);
     let (first, rx) = live.join();
-    let watch = Watch::start(&wr, live.clone(), stop.clone())?;
-    let r = (|| {
-        if !first.is_empty() {
-            send(&mut wr, &first, &watch, &rx)?;
+    // From here on writes never block: a speaker that takes nothing (paused, or gone) is waited for by `send`, which
+    // looks at the stream's end and the stop between tries, so this thread always returns by itself.
+    wr.set_nonblocking(true)?;
+    if !first.is_empty() {
+        send(&mut wr, &first, live, stop, &rx)?;
+    }
+    while !stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(b) => send(&mut wr, &b, live, stop, &rx)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
-        while !stop.load(Ordering::Relaxed) {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(b) => send(&mut wr, &b, &watch, &rx)?,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        Ok(())
-    })();
-    watch.done.store(true, Ordering::Relaxed);
-    r
+    }
+    Ok(())
 }
 
-/// How often the watch looks at a connection.
-const WATCH_EVERY: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_millis(500)
-};
-/// How long a write may stay blocked (the speaker taking nothing) before its connection is let go: a paused one (a
+/// How long one piece may wait for a speaker that takes nothing before its connection is let go: a paused one (a
 /// tap on a Nest, Pause on a renderer) comes back within it and finds the stream still there.
 const GIVE_UP: Duration = if cfg!(test) {
     Duration::from_secs(2)
 } else {
     Duration::from_secs(60)
 };
-/// A write that took longer than this was a stall: what queued meanwhile is dropped so the speaker plays from now.
+/// A piece that took longer than this was a stall: what queued meanwhile is dropped so the speaker plays from now.
 const STALL: Duration = Duration::from_secs(1);
+/// How long a write that would block waits before it tries again.
+const RETRY: Duration = Duration::from_millis(10);
 
-/// Watches one connection's writes from a thread of its own. Writes stay blocking, with no timeout (one that timed
-/// out on Windows loses how much it wrote, and a retry could send bytes twice: samples misaligned for good); the
-/// watch shuts the socket down instead, so a blocked write returns, when the stream ends, a stop is asked, or one
-/// write has been blocked for `GIVE_UP`.
-struct Watch {
-    /// When the write going on now started (ms after `base`, plus 1), 0 when none is.
-    writing: Arc<AtomicU64>,
-    base: Instant,
-    done: Arc<AtomicBool>,
-}
-
-impl Watch {
-    fn start(s: &TcpStream, live: Arc<Live>, stop: Arc<AtomicBool>) -> io::Result<Watch> {
-        let sock = s.try_clone()?;
-        let (writing, done, base) = (
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicBool::new(false)),
-            Instant::now(),
-        );
-        let (w, d) = (writing.clone(), done.clone());
-        std::thread::Builder::new()
-            .name("luch-live-sound-watch".into())
-            .spawn(move || {
-                while !d.load(Ordering::Relaxed) {
-                    let since = w.load(Ordering::Relaxed);
-                    let stalled = since > 0
-                        && base.elapsed().as_millis() as u64 + 1
-                            >= since + GIVE_UP.as_millis() as u64;
-                    if live.is_ended() || stop.load(Ordering::Relaxed) || stalled {
-                        let _ = sock.shutdown(std::net::Shutdown::Both);
-                        return;
-                    }
-                    std::thread::sleep(WATCH_EVERY);
-                }
-            })?;
-        Ok(Watch {
-            writing,
-            base,
-            done,
-        })
-    }
-}
-
-/// Writes `b` whole, blocking for as long as the speaker takes nothing (paused) unless the watch lets it go. After
-/// a stall, what came meanwhile is dropped so it plays from now; the queue drops what does not fit meanwhile.
+/// Writes the piece `b` whole on a non-blocking socket. A send that would block sent nothing and one that sent part
+/// says how much (on Windows too, unlike a send that timed out), so no byte goes twice and none is lost: a piece is
+/// finished or the connection ended, never cut. Between tries it looks whether the stream ended, a stop was asked,
+/// or this piece has waited `GIVE_UP` since it first could not go. After a stall, what came meanwhile is dropped so
+/// the speaker plays from now; the queue drops what does not fit meanwhile.
 fn send(
     wr: &mut TcpStream,
     b: &[u8],
-    watch: &Watch,
+    live: &Live,
+    stop: &AtomicBool,
     rx: &Receiver<Arc<Vec<u8>>>,
 ) -> io::Result<()> {
-    let started = Instant::now();
-    watch.writing.store(
-        watch.base.elapsed().as_millis() as u64 + 1,
-        Ordering::Relaxed,
-    );
-    let r = wr.write_all(b);
-    watch.writing.store(0, Ordering::Relaxed);
-    r?;
-    if started.elapsed() >= STALL {
+    let (mut at, mut blocked) = (0, None::<Instant>);
+    while at < b.len() {
+        match wr.write(&b[at..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => at += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let since = *blocked.get_or_insert_with(Instant::now);
+                std::thread::sleep(RETRY);
+                if live.is_ended() || stop.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if since.elapsed() >= GIVE_UP {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if blocked.is_some_and(|t| t.elapsed() >= STALL) {
         while rx.try_recv().is_ok() {}
     }
     Ok(())
@@ -745,9 +711,33 @@ mod tests {
             got > 0 && !ended,
             "paused for {pause:?}: {got} bytes, ended {ended}"
         );
+        // Each wait below polls the stream's connections every 50 ms, up to `limit`.
+        let wait_for = |what: &str, ok: &dyn Fn(usize) -> bool, limit: Duration| -> Duration {
+            let mut waited = Duration::ZERO;
+            while !ok(live.clients()) {
+                assert!(
+                    waited < limit,
+                    "never: {what} ({} connections)",
+                    live.clients()
+                );
+                std::thread::sleep(Duration::from_millis(50));
+                waited += Duration::from_millis(50);
+            }
+            waited
+        };
+        drop(paused);
+        wait_for("the paused one closed", &|n| n == 0, GIVE_UP * 3);
         let mut gone = open();
-        std::thread::sleep(GIVE_UP + WATCH_EVERY * 10);
+        wait_for("the new one joined", &|n| n == 1, Duration::from_secs(3));
+        // The writer lets go by itself while this one still reads nothing: its receiver is dropped, and the next
+        // piece pushed drops it from the stream.
+        let waited = wait_for("the writer let go of it", &|n| n == 0, GIVE_UP * 3);
+        assert!(
+            waited >= GIVE_UP / 2,
+            "let go after {waited:?}, before GIVE_UP"
+        );
         let (_, ended) = drain(&mut gone);
+
         assert!(
             ended,
             "a speaker that took nothing for {GIVE_UP:?} is let go"
