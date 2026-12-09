@@ -422,15 +422,23 @@ impl Board {
 
     /// The short query's answer (`ask_luch`): the welcome, and whether what it says of the show counts. When it does
     /// not (a paired TV answered only on its plain port: its TLS refused this PC, which a forgotten pairing or
-    /// another certificate does), its levels are taken and what it showed is forgotten: it is not known any more,
-    /// and its buttons would go nowhere.
+    /// another certificate does), its levels are taken and what it showed is forgotten (its buttons would go
+    /// nowhere): it shows as to an unpaired sender, busy or none at most.
     pub fn asked(&self, key: &str, w: &Value, show_counts: bool) -> bool {
         if show_counts {
             self.welcome(key, w)
         } else {
+            // Taken as an unpaired sender sees it, as the phone, the Mac and luchd do: busy or none at most, so its
+            // last show and buttons are not kept.
+            let kind = match w["show"]["kind"].as_str() {
+                Some(k @ ("busy" | "none")) => k,
+                Some(_) => "busy",
+                None => "none",
+            };
+            let only = serde_json::json!({"t": "welcome", "show": {"kind": kind}});
             self.change(key, |l, s| {
                 l.apply_welcome(w);
-                *s = crate::show::Show::default();
+                s.apply_welcome(&only);
             })
         }
     }
@@ -794,9 +802,10 @@ mod tests {
     }
 
     /// A paired TV that answers only on its plain port (its TLS refused this PC): its levels are taken, and what it
-    /// showed is forgotten, not kept for ever with buttons that go nowhere; the plain port's busy is not taken either.
+    /// showed is forgotten, not kept for ever with buttons that go nowhere; it shows as to an unpaired sender, busy at
+    /// most, whatever more its plain port says.
     #[test]
-    fn a_paired_tv_heard_only_on_its_plain_port_shows_nothing() {
+    fn a_paired_tv_heard_only_on_its_plain_port_shows_busy_at_most() {
         let b = Board::default();
         let key = "10.0.0.4:47800";
         b.welcome(
@@ -809,7 +818,14 @@ mod tests {
             &json!({"t": "welcome", "volume": {"level": 40, "muted": false}, "show": {"kind": "busy"}}),
             false
         ));
-        assert_eq!(b.row_text(key, "pc"), "🔊 40%");
+        assert_eq!(b.row_text(key, "pc"), "🔊 40% · ▶ busy");
+        assert!(b.show(key).buttons().is_empty());
+        b.asked(
+            key,
+            &json!({"t": "welcome", "show": {"kind": "media", "title": "Film", "can": ["stop"]}}),
+            false,
+        );
+        assert_eq!(b.row_text(key, "pc"), "🔊 40% · ▶ busy");
         assert!(b.show(key).buttons().is_empty());
     }
 
