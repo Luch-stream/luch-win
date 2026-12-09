@@ -737,3 +737,27 @@ fn a_servers_words_are_one_short_line() {
     assert!(!why.contains('\n') && why.chars().count() <= 200, "{why}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_file_that_cannot_be_attached_is_a_row_not_sent_and_the_report_goes() {
+    let (dir, mut m) = made(&[("ok.txt", b"note".to_vec())]);
+    std::fs::write(dir.join("empty.txt"), b"").unwrap();
+    m.attached = attach_each(&[
+        dir.join("empty.txt"),
+        dir.join("ok.txt"),
+        dir.join("gone.mp4"),
+    ]);
+    assert_eq!(m.attached.len(), 3, "every file is kept, with its problem");
+    let (port, got) = server(vec![reply(200, "{}")]);
+    let (pause, _) = pauses();
+    let s = send(&Plain::default(), &dsn(port), &m, &pause).unwrap();
+    assert_eq!(not_sent(&s), ["empty.txt", "gone.mp4"]);
+    assert!(s.files[0].error.as_deref().unwrap().contains("is empty"));
+    assert!(s.files[2].error.as_deref().unwrap().contains("not a file"));
+    assert!(
+        s.files[1].sent && s.files[3].sent,
+        "the note and the zip, in the event"
+    );
+    assert_eq!(lines(&got).len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -293,10 +293,8 @@ pub fn send_report(
     if !luch_proto::report_files::is_report_id(report) {
         return Err(format!("not a report id: {report}"));
     }
-    let attached = files
-        .iter()
-        .map(|f| crate::report::attach(f))
-        .collect::<Result<Vec<_>, _>>()?;
+    // A file that cannot go is a row not sent: the report and what the person wrote still go.
+    let attached = crate::report::attach_each(files);
     let dir = reports_dir().ok_or("no %APPDATA%")?;
     let tvs: Vec<crate::control::Target> = sys::find_receivers(false)
         .into_iter()

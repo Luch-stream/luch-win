@@ -213,6 +213,27 @@ pub struct Attached {
     pub name: String,
     pub bytes: u64,
     pub mtime: Option<SystemTime>,
+    /// Why it cannot go (empty, not a file, gone): it stays a row of the report, not sent.
+    pub problem: Option<String>,
+}
+
+/// The files picked, each attached or kept with its problem, so one bad file never stops the report.
+pub fn attach_each(paths: &[PathBuf]) -> Vec<Attached> {
+    paths
+        .iter()
+        .map(|p| {
+            attach(p).unwrap_or_else(|why| Attached {
+                path: p.clone(),
+                name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into()),
+                bytes: 0,
+                mtime: None,
+                problem: Some(why),
+            })
+        })
+        .collect()
 }
 
 /// Whether a file may be attached: a plain file (not a folder, not a link), not empty. Its facts as of now.
@@ -234,6 +255,7 @@ pub fn attach(path: &Path) -> Result<Attached, String> {
         name,
         bytes: md.len(),
         mtime: md.modified().ok(),
+        problem: None,
     })
 }
 
@@ -447,6 +469,9 @@ pub fn upload(
 
 /// A file as it is now, if it is the one attached: its size, else why it is not sent.
 fn still(a: &Attached) -> Result<u64, String> {
+    if let Some(why) = &a.problem {
+        return Err(why.clone());
+    }
     let md = std::fs::symlink_metadata(&a.path).map_err(|e| format!("cannot read it: {e}"))?;
     if !md.file_type().is_file() {
         return Err("cannot read it: not a file any more".into());
