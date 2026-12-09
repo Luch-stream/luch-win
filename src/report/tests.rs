@@ -761,3 +761,21 @@ fn a_file_that_cannot_be_attached_is_a_row_not_sent_and_the_report_goes() {
     assert_eq!(lines(&got).len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// On Windows: a redirect is an answer, never followed (a POST or PUT followed would become a GET, its 200 taken for
+/// success, and the key sent elsewhere).
+#[cfg(windows)]
+#[test]
+fn winhttp_takes_a_redirect_as_the_answer() {
+    let (dir, m) = made(&[]);
+    let (port, got) = server(vec![Do::Reply(
+        307,
+        String::new(),
+        vec![("Location", "/elsewhere".into())],
+    )]);
+    let (pause, _) = pauses();
+    let e = send(&crate::win::http::Client, &dsn(port), &m, &pause).unwrap_err();
+    assert!(e.contains("HTTP 307"), "{e}");
+    assert_eq!(got.try_iter().count(), 1, "not followed");
+    let _ = std::fs::remove_dir_all(dir);
+}

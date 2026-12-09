@@ -358,6 +358,14 @@ impl crate::report::Http for Client {
                 "WinHttpOpenRequest",
             )
             .map_err(|e| e.to_string())?;
+            // A redirect is the answer: followed, a POST or PUT would become a GET whose 200 counts as taken, and the
+            // event's key would go to wherever it pointed.
+            WinHttpSetOption(
+                Some(request.0 as *const c_void),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&WINHTTP_DISABLE_REDIRECTS.to_ne_bytes()),
+            )
+            .map_err(|e| e.to_string())?;
             let mut all = String::new();
             for (k, v) in headers {
                 all.push_str(&format!("{k}: {}\r\n", v.replace(['\r', '\n'], "")));
