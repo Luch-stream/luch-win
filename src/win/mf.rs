@@ -233,10 +233,17 @@ pub(super) fn software_h264() -> windows::core::Result<IMFActivate> {
     }
 }
 
+/// Whether this PC encodes H.264 only on the processor: no hardware H.264 encoder (a virtual machine, a PC with no
+/// graphics driver) or `LUCH_ENCODER=software`. A show that tells its size before its encoder starts (AirPlay's)
+/// keeps it within 1080p then (quality::software_cap).
+pub fn software_only(vendor: Vendor) -> bool {
+    ladder::forced_software(std::env::var(ladder::ENV).ok().as_deref())
+        || hardware_mfts(subtype(Codec::Avc), vendor).map_or(true, |l| l.is_empty())
+}
+
 impl MfEncoder {
     /// An encoder of `s.codec`: the GPU's own hardware encoders, then any other GPU's, then for H.264 Microsoft's
-    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D), that one within 1080p
-    /// (quality::rung_settings). `first_of` with one codec.
+    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D). `first_of` with one codec.
     pub fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
@@ -248,7 +255,10 @@ impl MfEncoder {
             dev,
             ctx,
             capture,
-            &|r| crate::quality::rung_settings(s, r.codec, r.software),
+            &|r| LowLatency {
+                codec: r.codec,
+                ..*s
+            },
             vendor,
             &[s.codec],
             &[],

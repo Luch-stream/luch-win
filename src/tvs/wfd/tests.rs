@@ -516,27 +516,19 @@ fn knobs() -> Knobs {
 
 /// Plays `secs` of a session into `s`: 60 pictures a second (the first an IDR) and PCM in 5 ms frames, as the
 /// capture hands them out, with the capture's clock starting at `t0_us`. The sender's clock (`clock`) moves on with
-/// them, a millisecond a step from where it is, whatever the test machine does meanwhile; each step waits a
-/// millisecond of real time too, so that the sink reads the stream as it comes.
+/// them a millisecond a step from where it is, each step's media reaching it up to 8 ms late (a fixed pattern, as a
+/// capture thread's come), whatever the test machine does meanwhile; each step waits a millisecond of real time too,
+/// so that the sink reads the stream as it comes.
 pub(crate) fn play(s: &Sender, clock: &std::sync::atomic::AtomicU64, secs: f64, t0_us: u64) {
-    play_stalling(s, clock, secs, t0_us, None)
-}
-
-/// The same, the test's thread held up once, at `stall.0` µs of it, for `stall.1` (a machine under load).
-fn play_stalling(
-    s: &Sender,
-    clock: &std::sync::atomic::AtomicU64,
-    secs: f64,
-    t0_us: u64,
-    stall: Option<(u64, Duration)>,
-) {
-    let base = clock.load(std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = clock.load(Relaxed);
     let (mut frame, mut pcm_at) = (0u64, 0u64);
     let five_ms = vec![0x34u8; 48 * 5 * 4];
     let end = (secs * 1e6) as u64;
-    let mut now = 0u64;
+    let (mut now, mut step) = (0u64, 0u64);
     while now < end {
-        clock.store(base + now, std::sync::atomic::Ordering::Relaxed);
+        let late = (step * 7_919 % 9) * 1_000;
+        clock.fetch_max(base + now + late, Relaxed);
         while pcm_at <= now {
             s.audio(&five_ms, t0_us + pcm_at);
             pcm_at += 5_000;
@@ -549,31 +541,20 @@ fn play_stalling(
             );
             frame += 1;
         }
-        if let Some((_, long)) = stall.filter(|(at, _)| *at == now) {
-            std::thread::sleep(long);
-        }
         std::thread::sleep(Duration::from_millis(1));
         now += 1_000;
+        step += 1;
     }
 }
 
+/// The rules are the stream's, on the sender's own clock, which the test moves (`play`): a test thread a loaded
+/// machine holds up neither breaks them nor hides a break.
 #[test]
 fn a_second_of_a_session_keeps_every_timing_rule() {
-    keeps_every_timing_rule(None);
-}
-
-/// The rules are the stream's, on its own clock: a test thread held up by a loaded machine (here 120 ms at once)
-/// does not break them, nor is it taken for the sender's fault.
-#[test]
-fn a_second_of_a_session_keeps_every_timing_rule_on_a_loaded_machine() {
-    keeps_every_timing_rule(Some((300_000, Duration::from_millis(120))));
-}
-
-fn keeps_every_timing_rule(stall: Option<(u64, Duration)>) {
     let (s, clock, rx) = sender_on_test_clock(knobs());
     let t = std::thread::scope(|sc| {
         let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play_stalling(&s, &clock, 1.0, 5_000_000, stall);
+        play(&s, &clock, 1.0, 5_000_000);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);

@@ -103,6 +103,24 @@ fn a_screen_fits_in_the_largest_picture_with_its_shape() {
 }
 
 /// A Chromecast fills its screen with the picture: it gets 16:9, with the screen whole inside it.
+/// An AirPlay device is told its picture's size in every codec packet: the screen fitted into the device's, and on a
+/// PC that encodes H.264 only on the processor (no hardware encoder, LUCH_ENCODER=software) within 1080p, as every
+/// other show's software encoder is (quality::software_cap), so what is told is what is encoded.
+#[test]
+fn an_airplay_picture_is_within_1080p_when_only_the_processor_encodes() {
+    assert_eq!(
+        airplay_size((3840, 2160), (3840, 2160), false),
+        (3840, 2160)
+    );
+    assert_eq!(airplay_size((3840, 2160), (3840, 2160), true), (1920, 1080));
+    assert_eq!(airplay_size((1920, 1200), (3840, 2160), true), (1728, 1080));
+    assert_eq!(
+        airplay_size((2560, 1440), (1920, 1080), false),
+        (1920, 1080)
+    );
+    assert_eq!(airplay_size((1280, 720), (3840, 2160), true), (1280, 720));
+}
+
 #[test]
 fn a_cast_tv_gets_a_16_by_9_picture_the_screen_fits_in() {
     assert_eq!(widened((1920, 1200)), (2134, 1200));

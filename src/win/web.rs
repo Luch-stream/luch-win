@@ -171,9 +171,18 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     };
     let mut settings = LowLatency::new(w, h, session::FPS, crate::codec::Codec::Avc);
     settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-    let mut enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
-        .map_err(|e| format!("encoder: {e}"))?;
-    // The processor's encoder within 1080p, as in a mirror: the page is told the size it encodes at.
+    // The processor's encoder within 1080p, as in a mirror (quality::rung_settings): the page is told the size the
+    // encoder that started encodes at.
+    let mut enc = mf::MfEncoder::first_of(
+        &pic.dev,
+        &pic.ctx,
+        screen,
+        &|r| crate::quality::rung_settings(&settings, r.codec, r.software),
+        pic.vendor,
+        &[settings.codec],
+        &[],
+    )
+    .map_err(|e| format!("encoder: {e}"))?;
     let settings = crate::quality::rung_settings(&settings, settings.codec, enc.rung().software);
     let (w, h) = (settings.width, settings.height);
     let video = control::Video {

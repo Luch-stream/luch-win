@@ -432,24 +432,29 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     crate::levels::board().update(&levels_key, |l| l.apply_welcome(&ch.welcome));
     // What the TV decodes in hardware and this GPU encodes (codec.rs): AV1, HEVC, then H.264; then what it takes
     // only from another GPU's encoders. The first of them whose encoder starts (ladder.rs).
-    let codecs = crate::ladder::codecs(
-        crate::codec::ranked(&ch.welcome, &o.codec, &mf::encoders(vendor)),
-        crate::codec::ranked(
-            &ch.welcome,
-            &o.codec,
-            &mf::encoders(crate::settings::Vendor::Other),
-        ),
-    );
+    // Ranked again, with the screen's size below, when the picture moves to a new device (the GPU went away).
+    let codecs_for = |vendor| {
+        crate::ladder::codecs(
+            crate::codec::ranked(&ch_welcome, &o.codec, &mf::encoders(vendor)),
+            crate::codec::ranked(
+                &ch_welcome,
+                &o.codec,
+                &mf::encoders(crate::settings::Vendor::Other),
+            ),
+        )
+    };
+    let codecs = RefCell::new(codecs_for(vendor));
+    let own = std::cell::Cell::new(screen);
     // Each rung of the ladder sized for its own codec's decoder (the software encoder smaller), never more pixels
     // than this PC's screen has; a window at its own size and aspect, within that.
-    let ask = crate::quality::Ask {
-        size: o.size.as_deref(),
-        quality: o.quality,
-        fps: session::FPS,
-        own: Some(screen),
-        window: window.map(|_| screen),
-    };
     let settings_of = |r: &crate::ladder::Rung| {
+        let ask = crate::quality::Ask {
+            size: o.size.as_deref(),
+            quality: o.quality,
+            fps: session::FPS,
+            own: Some(own.get()),
+            window: window.map(|_| own.get()),
+        };
         let (w, h) = crate::quality::picture(&[&ch_welcome], &ask, r.codec, r.software);
         let mut s = LowLatency::new(w, h, session::FPS, r.codec);
         s.kbps = crate::quality::kbps(o.kbps, (w, h));
@@ -461,7 +466,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         screen,
         &settings_of,
         vendor,
-        &codecs,
+        &codecs.borrow(),
         &[],
     )
     .map_err(|e| format!("encoder: {e}"))?;
@@ -693,12 +698,16 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                 pic.vendor
             );
             *shown.lock().unwrap_or_else(|p| p.into_inner()) = pic.shown();
+            *codecs.borrow_mut() = codecs_for(pic.vendor);
         }
         let capture = match first.borrow_mut().take() {
             Some(c) => c,
             None => pic.open()?,
         };
         let size = crate::pipeline::Capture::size(&capture);
+        if renewed {
+            own.set(size);
+        }
         *first.borrow_mut() = Some(capture);
         mf::MfEncoder::first_of(
             &pic.dev,
@@ -706,7 +715,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             size,
             &settings_of,
             pic.vendor,
-            &codecs,
+            &codecs.borrow(),
             broken,
         )
     };
@@ -768,8 +777,8 @@ pub(crate) fn pump_one_codec(
     let codec = enc.codec();
     crate::pipeline::climb(
         enc,
-        // One codec, one stream: every rung goes on in it, at the size the show started with, but the processor's
-        // encoder within 1080p (quality::rung_settings), its smaller picture from its first keyframe on.
+        // One codec, one stream: every rung at the size the show started with, which its receivers were told and
+        // take no new start for (the processor's encoder was kept within 1080p where that size was decided).
         &|_| (settings.width, settings.height),
         &|| format!("{:?}", pic.vendor),
         &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
@@ -788,7 +797,10 @@ pub(crate) fn pump_one_codec(
                 &pic.dev,
                 &pic.ctx,
                 at,
-                &|r| crate::quality::rung_settings(settings, r.codec, r.software),
+                &|r| LowLatency {
+                    codec: r.codec,
+                    ..*settings
+                },
                 pic.vendor,
                 &[codec],
                 broken,

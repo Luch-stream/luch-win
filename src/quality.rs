@@ -147,10 +147,10 @@ pub fn software_cap(size: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// The settings a show of one size (a group's, a web page's, another make of TV's: `s`, what it started with) gives a
-/// rung of its ladder: in the rung's `codec`, and for Microsoft's software H.264 encoder (`software`) never more than
-/// 1080p (`software_cap`), as a mirror's rung gets (`picture`), at the start and when it takes over mid-show; an
-/// automatic rate (the size's own, `kbps`) follows the smaller picture, one chosen stays.
+/// The settings a show whose size is decided as its encoder starts (a web page's: `s`, what it asks for) gives a rung
+/// of its ladder: in the rung's `codec`, and for Microsoft's software H.264 encoder (`software`) never more than
+/// 1080p (`software_cap`), as a mirror's rung gets (`picture`); an automatic rate (the size's own, `kbps`) follows the
+/// smaller picture, one chosen stays. The size told is then the encoder's.
 pub fn rung_settings(s: &LowLatency, codec: Codec, software: bool) -> LowLatency {
     let (width, height) = if software {
         software_cap((s.width, s.height))
@@ -685,9 +685,8 @@ mod tests {
         assert_eq!(software_cap((1280, 720)), (1280, 720));
     }
 
-    /// A show of one size (a group's, a web page's, another make of TV's) gives each rung of its ladder the show's
-    /// settings in the rung's codec, but the processor's encoder no more than 1080p, as a mirror does (`picture`): at
-    /// the start and when it takes over mid-show. An automatic rate follows the smaller picture; one chosen stays.
+    /// A show whose size is decided as its encoder starts (a web page's) gives the processor's encoder no more than
+    /// 1080p, as a mirror does (`picture`). An automatic rate follows the smaller picture; one chosen stays.
     #[test]
     fn a_show_of_one_size_gives_the_processors_encoder_at_most_1080p_too() {
         let uhd = LowLatency::new(3840, 2160, 60, Codec::Avc);

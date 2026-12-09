@@ -67,6 +67,11 @@ pub trait Source: Send + Sync {
     fn now_us(&self) -> u64;
     /// The size of what is shown (the screen, or the window).
     fn screen(&self) -> (u32, u32);
+    /// Whether H.264 is encoded only on the processor here (no hardware encoder, LUCH_ENCODER=software): a size
+    /// decided before the encoder starts is kept within 1080p then.
+    fn software_only(&self) -> bool {
+        false
+    }
     fn picture(&self, e: Encode, signals: Arc<Signals>, on: OnAu)
         -> Result<JoinHandle<()>, String>;
     fn sound(&self, signals: Arc<Signals>, on: OnPcm) -> Result<JoinHandle<()>, String>;
@@ -174,6 +179,18 @@ pub fn fit(screen: (u32, u32), max: (u32, u32)) -> (u32, u32) {
 }
 
 /// The smallest 16:9 size `screen` fits in whole.
+/// An AirPlay picture's size, told to the device in every codec packet: the screen fitted into the device's
+/// (`device`), within 1080p when this PC encodes H.264 only on the processor (`software_only`, quality::software_cap):
+/// decided before the encoder starts, as the stream keeps it.
+pub fn airplay_size(screen: (u32, u32), device: (u32, u32), software_only: bool) -> (u32, u32) {
+    let size = fit(screen, device);
+    if software_only {
+        crate::quality::software_cap(size)
+    } else {
+        size
+    }
+}
+
 pub fn widened(screen: (u32, u32)) -> (u32, u32) {
     let (w, h) = screen;
     if w as u64 * 9 >= h as u64 * 16 {
@@ -727,7 +744,7 @@ async fn airplay(
         let mut s = Screen::start(&t, link, &opt)
             .await
             .map_err(|f| refusal(&d.name, f))?;
-        s.size = fit(src.screen(), s.size);
+        s.size = airplay_size(src.screen(), s.size, src.software_only());
         eprintln!(
             "[luch-win] {}: AirPlay mirroring ({}, {}x{} on a {}x{} screen, {} ms ahead)",
             d.name, s.how, s.size.0, s.size.1, s.canvas.width, s.canvas.height, s.latency.video_ms

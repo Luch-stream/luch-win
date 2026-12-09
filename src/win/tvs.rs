@@ -23,6 +23,7 @@ pub fn init() {
 pub struct WinSource {
     o: Options,
     screen: (u32, u32),
+    software_only: bool,
     clock: sys::Qpc,
 }
 
@@ -32,10 +33,12 @@ impl WinSource {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let screen = Picture::new(o)?.open()?.size();
+        let pic = Picture::new(o)?;
+        let screen = pic.open()?.size();
         Ok(WinSource {
             o: o.clone(),
             screen,
+            software_only: mf::software_only(pic.vendor),
             clock: sys::Qpc::new(),
         })
     }
@@ -48,6 +51,10 @@ impl Source for WinSource {
 
     fn screen(&self) -> (u32, u32) {
         self.screen
+    }
+
+    fn software_only(&self) -> bool {
+        self.software_only
     }
 
     fn picture(
@@ -74,16 +81,14 @@ impl Source for WinSource {
                     s.baseline = e.baseline;
                     let enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, first.size(), &s, pic.vendor)
                         .map_err(|e| format!("encoder: {e}"))?;
-                    // The processor's encoder within 1080p (quality::rung_settings): its own size said.
-                    let at = crate::quality::rung_settings(&s, s.codec, enc.rung().software);
                     eprintln!(
                         "[luch-win] TV picture: {}x{} -> {}x{} H.264{} {} kbit/s with {}",
                         first.size().0,
                         first.size().1,
-                        at.width,
-                        at.height,
+                        e.width,
+                        e.height,
                         if e.baseline { " baseline" } else { "" },
-                        at.kbps,
+                        e.kbps,
                         enc.name()
                     );
                     Ok((pic, first, enc, s))
