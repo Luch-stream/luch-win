@@ -63,6 +63,8 @@ const ID_UPDATE_CHECK: usize = 23;
 const ID_UPDATE_AUTO: usize = 24;
 /// Receive on This PC asks senders for the sound uncompressed (PCM before Opus in its welcome).
 const ID_RECEIVE_PCM: usize = 25;
+/// Report a Problem… (report_form.rs).
+const ID_REPORT_PROBLEM: usize = 26;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -457,7 +459,7 @@ const RU: Words = Words {
 };
 
 /// The menu in Russian (words(), crate::ways): Windows shown in Russian.
-fn ru() -> bool {
+pub(super) fn ru() -> bool {
     // SAFETY: no arguments.
     let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
     lang & 0x3FF == 0x19
@@ -619,10 +621,11 @@ fn show_failed(component: &str, tv: &str, e: &str) {
 }
 
 /// Says something in a notification, from any thread.
-fn note(title: &str, text: &str, warn: bool) {
-    // A notification shown since is not the update's (an empty one only redraws the icon).
+pub(super) fn note(title: &str, text: &str, warn: bool) {
+    // A notification shown since is not the update's, nor a TV's report (an empty one only redraws the icon).
     if !text.is_empty() {
         UPDATE_NOTE.store(false, Ordering::Relaxed);
+        *REPORT_NOTE.lock().unwrap() = None;
     }
     shared()
         .lock()
@@ -2406,6 +2409,13 @@ fn show_menu() {
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
         }
+        add(
+            menu,
+            ID_REPORT_PROBLEM,
+            super::report_form::words().menu,
+            false,
+            true,
+        );
         add(menu, ID_UPDATE_CHECK, w.update_check, false, true);
         let auto_update = shared().lock().unwrap().auto_update;
         add(menu, ID_UPDATE_AUTO, w.update_auto, auto_update, true);
@@ -2605,6 +2615,16 @@ fn clipboard_text() -> Option<String> {
 /// "Show File…": photos, a video, a sound or a PDF picked here, shown on `tv` as from Explorer's menu.
 /// The files chosen in Windows' Open window, several at once; None when it was cancelled.
 fn pick_files(title: &str, kind: &str, patterns: &str) -> Option<Vec<std::path::PathBuf>> {
+    pick_files_for(hwnd(), title, kind, patterns)
+}
+
+/// [`pick_files`] over the window `owner`.
+pub(super) fn pick_files_for(
+    owner: HWND,
+    title: &str,
+    kind: &str,
+    patterns: &str,
+) -> Option<Vec<std::path::PathBuf>> {
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW,
     };
@@ -2615,7 +2635,7 @@ fn pick_files(title: &str, kind: &str, patterns: &str) -> Option<Vec<std::path::
     let title = HSTRING::from(title);
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd(),
+        hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
@@ -2842,6 +2862,7 @@ fn run_command(
                 }
             });
         }
+        ID_REPORT_PROBLEM => super::report_form::open(None),
         ID_REPORTS_FOLDER => {
             if let Some(d) = super::reports_dir() {
                 let _ = std::fs::create_dir_all(&d);
@@ -3268,6 +3289,27 @@ fn web_menu(menu: HMENU) -> Vec<Arc<crate::web::Browser>> {
 static CASTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The notification last shown is the update's: a click on it updates.
 static UPDATE_NOTE: AtomicBool = AtomicBool::new(false);
+/// The TV whose report the last notification offered to join (its name and report id): a click opens the form.
+static REPORT_NOTE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// A paired TV's report_started (ask.rs, PROTOCOL.md 6d): a notification whose click opens the report form joined to
+/// the TV's report.
+struct JoinReports;
+
+impl crate::ask::Host for JoinReports {
+    fn report_started(&self, _tv: &str, name: &str, report: &str) {
+        crate::crash::private(name);
+        note(
+            "Luch",
+            &super::report_form::words().tv.replace("{tv}", name),
+            false,
+        );
+        *REPORT_NOTE.lock().unwrap() = Some((name.to_string(), report.to_string()));
+    }
+}
+
+/// This PC's `_luchsrc._tcp` while the tray runs.
+static ASKS: Mutex<Option<super::announce::Announced>> = Mutex::new(None);
 
 /// One cast running while this lives.
 struct Casting;
@@ -3534,8 +3576,12 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             } else if event == WM_LBUTTONUP || event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                 refresh_levels(true);
                 show_menu();
-            } else if event == NIN_BALLOONUSERCLICK && UPDATE_NOTE.swap(false, Ordering::Relaxed) {
-                update_clicked();
+            } else if event == NIN_BALLOONUSERCLICK {
+                if UPDATE_NOTE.swap(false, Ordering::Relaxed) {
+                    update_clicked();
+                } else if let Some(joined) = REPORT_NOTE.lock().unwrap().take() {
+                    super::report_form::open(Some(joined));
+                }
             }
             LRESULT(0)
         }
@@ -3656,6 +3702,11 @@ pub fn run() -> Result<(), String> {
         show_icon(true);
         std::thread::spawn(search_loop);
         std::thread::spawn(update_loop);
+        // The ask port: a paired TV's report offered here (only with a report address).
+        std::thread::spawn(|| match super::start_asks(Arc::new(JoinReports)) {
+            Ok(a) => *ASKS.lock().unwrap() = Some(a),
+            Err(e) => eprintln!("[luch] no ask port: {e}"),
+        });
         tell_if_updated();
         if shared().lock().unwrap().at_start {
             std::thread::spawn(mirror_at_start);

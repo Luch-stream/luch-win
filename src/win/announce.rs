@@ -1,4 +1,5 @@
-//! This PC as a receiver in mDNS (PROTOCOL.md 1a): `_luch._tcp` with its TXT record, through Windows' own DNS-SD
+//! This PC in mDNS (PROTOCOL.md 1a): as a receiver `_luch._tcp`, as a sender `_luchsrc._tcp` (its ask port, ask.rs),
+//! each with its TXT record, through Windows' own DNS-SD
 //! (DnsServiceRegister, Windows 10 1809 and later). Windows' responder already owns port 5353 and is allowed through
 //! the firewall on private networks, so answering there ourselves would mean sharing its socket and a firewall rule
 //! for this program; the system service needs neither.
@@ -56,8 +57,18 @@ fn label(name: &str) -> String {
 /// Announces `_luch._tcp` on `port` with the TXT record `txt` (v, id, name, model, dec, tls). Waits a moment for
 /// Windows to say whether it took it.
 pub fn announce(name: &str, port: u16, txt: &[(&str, String)]) -> Result<Announced, String> {
+    announce_as("_luch._tcp", name, port, txt)
+}
+
+/// Announces a service of type `kind` (`_luch._tcp`, `_luchsrc._tcp`) on `port` with the TXT record `txt`.
+pub fn announce_as(
+    kind: &str,
+    name: &str,
+    port: u16,
+    txt: &[(&str, String)],
+) -> Result<Announced, String> {
     let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "windows-pc".into());
-    let service = HSTRING::from(format!("{}._luch._tcp.local", label(name)));
+    let service = HSTRING::from(format!("{}.{kind}.local", label(name)));
     let host = HSTRING::from(format!("{host}.local"));
     let keys: Vec<HSTRING> = txt.iter().map(|(k, _)| HSTRING::from(*k)).collect();
     let values: Vec<HSTRING> = txt.iter().map(|(_, v)| HSTRING::from(v.as_str())).collect();

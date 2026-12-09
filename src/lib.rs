@@ -10,6 +10,7 @@
 // for one on each of them (it does not on Linux or macOS).
 #![cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
 
+pub mod ask;
 pub mod browser;
 pub mod browser_way;
 pub mod calibrate;
@@ -44,6 +45,7 @@ pub mod quality;
 pub mod receiver;
 pub mod red;
 pub mod relay;
+pub mod report;
 pub mod reports;
 pub mod settings;
 pub mod shell;

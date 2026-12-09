@@ -23,6 +23,7 @@ pub mod play;
 pub mod present;
 pub mod prompt;
 pub mod receive;
+pub mod report_form;
 pub mod shell;
 pub mod sound;
 pub mod speakers;
@@ -270,6 +271,106 @@ pub fn fetch_logs(
         }
     }
     Ok((files, errors))
+}
+
+/// What came of a report made here.
+pub enum ReportDone {
+    /// Sent: its number, its event, the files that did not go.
+    Sent(crate::report::Sent),
+    /// Only saved (a build without a report address): the zip.
+    Saved(std::path::PathBuf),
+}
+
+/// Makes a problem report (PROTOCOL.md 6b) of `what`, the files at `files` and the paired TVs' logs and kept reports,
+/// as `report` (a new id, or a TV's with `tv` its name, 6d), then sends it, or only saves the zip in a build without a
+/// report address. Addresses and names in the texts are replaced, as in the TVs' logs.
+pub fn send_report(
+    what: &str,
+    report: &str,
+    tv: Option<&str>,
+    files: &[std::path::PathBuf],
+) -> Result<ReportDone, String> {
+    if !luch_proto::report_files::is_report_id(report) {
+        return Err(format!("not a report id: {report}"));
+    }
+    // A file that cannot go is a row not sent: the report and what the person wrote still go.
+    let attached = crate::report::attach_each(files);
+    let dir = reports_dir().ok_or("no %APPDATA%")?;
+    let tvs: Vec<crate::control::Target> = sys::find_receivers(false)
+        .into_iter()
+        .map(|(f, _)| crate::control::Target {
+            to: f.to,
+            tls_port: f.tls_port,
+            id: f.id,
+            name: f.name,
+        })
+        .collect();
+    let (id, name) = (sender_id(), host_name());
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let mk = crate::report::Maker {
+        me: crate::logs::Me {
+            id: &id,
+            name: &name,
+            user: &user,
+            home: &home,
+            hide: true,
+        },
+        app: format!("luch-win/{}", env!("CARGO_PKG_VERSION")),
+        system: crate::crash::System::here(),
+        stamp: stamp(),
+    };
+    let made = crate::report::make(&dir, &mk, what, report, tv, &tvs, attached)?;
+    let Some(dsn) = crate::crash::dsn() else {
+        return Ok(ReportDone::Saved(made.zip));
+    };
+    let http = crate::report::http();
+    crate::report::send(http.as_ref(), &dsn, &made, &|s| {
+        std::thread::sleep(std::time::Duration::from_secs(s))
+    })
+    .map(ReportDone::Sent)
+}
+
+/// `report`: the same as the form, from the command line.
+pub fn report_command(r: &crate::cli::Report) -> Result<(), String> {
+    let report = r.join.clone().unwrap_or_else(crate::report::new_report_id);
+    let files: Vec<std::path::PathBuf> = r.files.iter().map(Into::into).collect();
+    eprintln!("making {}…", luch_proto::report_files::number(&report));
+    match send_report(&r.text, &report, r.joins(), &files)? {
+        ReportDone::Sent(s) => {
+            println!("{}", s.words());
+            Ok(())
+        }
+        ReportDone::Saved(p) => {
+            println!(
+                "saved {} (this build has no report address: send it yourself)",
+                p.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The ask port (ask.rs: a TV's report_started, PROTOCOL.md 6d) and this PC's `_luchsrc._tcp` saying it, while the
+/// tray runs; only in a build with a report address. `host` offers the person to join a TV's report.
+pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced, String> {
+    if crate::crash::dsn().is_none() {
+        return Err("no report address in this build".into());
+    }
+    let dir = crate::pair::config_dir().map_err(|e| e.to_string())?;
+    let ident = crate::pair::Identity::load(&dir).map_err(|e| e.to_string())?;
+    let asks = crate::ask::Asks::new(dir, &ident, host).map_err(|e| e.to_string())?;
+    let listener = crate::ask::Asks::bind().map_err(|e| format!("the ask port: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    std::thread::spawn(move || asks.serve(listener));
+    let (id, name) = (sender_id(), host_name());
+    // The sender listens on no control port; 9 (discard) stands in, the TXT is what matters (as luchd).
+    announce::announce_as(
+        luch_proto::SENDER_TYPE,
+        &name,
+        9,
+        &crate::ask::txt(&id, &name, port),
+    )
 }
 
 /// `reports`: asks the TVs found for their reports (`log`: and their logs), then lists what is kept, newest first,

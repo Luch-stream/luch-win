@@ -21,6 +21,11 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win reports [--log [--keep-names]]   the TVs' problem reports: asked of the paired TVs found, then
                                 listed; --log: each paired TV's own log too, saved as a text file (addresses and
                                 names replaced unless --keep-names)
+       luch-win report [--file FILE]... [--join REPORT_ID] TEXT   report a problem to the developers: TEXT (what
+                                went wrong), this PC's facts and the paired TVs' logs and reports in a zip, and the
+                                files given; --join: add to a TV's report (its id, 32 hex digits). Says the number
+                                (LUCH-...) and the files that did not go; a build without a report address only
+                                saves the zip
        luch-win wake [TV [set mac|ble VALUE]]   turn a TV on (its name, id or last address); alone: the TVs known
        luch-win [mirror] --to IP[:PORT] [--from LOCAL_IP] [--output N] [--codec avc|hevc|av1] [--quality auto|720p|1080p|2k|4k] [--bitrate KBPS|NM] [--size WxH|auto] [--window TITLE|HWND] [--latency] [--watch-device] [--input] [--guest] [--no-sound] [--sound-format auto|opus|pcm]
        luch-win group IP[=video|audio|both] IP[=ROLE]... [--airplay NAME|ID]... [--music] [--mode watch|interactive] [--calibrate] [--here] [mirror options]
@@ -56,6 +61,50 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
   The first time, the TV shows a code to type here (pairing); then it lets this PC in by itself. --guest: no
   pairing, the TV asks its person to Allow this PC each time. install-shell adds a receiver
   each time it is run with --to; without, it writes the menus again (after luch-win.exe was moved).";
+
+/// `report`: what went wrong, the files attached, the TV's report joined.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    pub text: String,
+    pub files: Vec<String>,
+    /// A TV's report id (32 lowercase hex digits).
+    pub join: Option<String>,
+}
+
+impl Report {
+    /// What the report says of the TV it joins (its name is not known here, nor written): Some with `--join`.
+    pub fn joins(&self) -> Option<&'static str> {
+        self.join.as_ref().map(|_| "a TV")
+    }
+}
+
+fn report(args: &[String]) -> Result<Report, String> {
+    let mut r = Report::default();
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--file" => r
+                .files
+                .push(it.next().ok_or("--file needs a file")?.clone()),
+            "--join" => {
+                let id = it.next().ok_or("--join needs a report id")?.to_lowercase();
+                if !luch_proto::report_files::is_report_id(&id) {
+                    return Err(format!("not a report id (32 hex digits): {id}"));
+                }
+                r.join = Some(id);
+            }
+            "--" => words.extend(it.by_ref().cloned()),
+            o if o.starts_with("--") => return Err(format!("unknown option {o}\n{USAGE}")),
+            o => words.push(o.to_string()),
+        }
+    }
+    r.text = words.join(" ");
+    if r.text.trim().is_empty() {
+        return Err(format!("say what went wrong\n{USAGE}"));
+    }
+    Ok(r)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cast {
@@ -284,6 +333,9 @@ pub enum Command {
         log: bool,
         keep_names: bool,
     },
+    /// A problem report sent to the developers (PROTOCOL.md 6b): what went wrong, the files attached, and the TV's
+    /// report it joins (6d) if any.
+    Report(Report),
     /// The windows `--window` can show.
     Windows,
     /// The newest release installed, or (`check`) only said.
@@ -489,6 +541,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             }
             Ok(Command::Reports { log, keep_names })
         }
+        Some("report") => report(&args[1..]).map(Command::Report),
         Some("windows") if args.len() == 1 => Ok(Command::Windows),
         Some("update") if args.len() == 1 => Ok(Command::Update { check: false }),
         Some("update") if args.len() == 2 && args[1] == "--check" => {
@@ -1040,6 +1093,42 @@ mod tests {
             }
         );
         assert!(command(args("reports --keep-names")).is_err());
+        assert_eq!(
+            command(args("report --file a.mp4 --file b.png the picture froze")).unwrap(),
+            Command::Report(Report {
+                text: "the picture froze".into(),
+                files: vec!["a.mp4".into(), "b.png".into()],
+                join: None
+            })
+        );
+        assert_eq!(
+            command(args(
+                "report --join 7F3C0A1B2C3D4E5F6A7B8C9D0E1F2A3B no sound"
+            ))
+            .unwrap(),
+            Command::Report(Report {
+                text: "no sound".into(),
+                files: vec![],
+                join: Some("7f3c0a1b2c3d4e5f6a7b8c9d0e1f2a3b".into())
+            })
+        );
+        assert!(command(args("report --join LUCH-7F3C0A1B text")).is_err());
+        let Command::Report(joined) =
+            command(args("report --join 7f3c0a1b2c3d4e5f6a7b8c9d0e1f2a3b x")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            joined.joins(),
+            Some("a TV"),
+            "made as joining a TV's report"
+        );
+        let Command::Report(own) = command(args("report x")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(own.joins(), None);
+        assert!(command(args("report --file a.mp4")).is_err(), "no text");
+        assert!(command(args("report --file")).is_err());
         assert_eq!(command(args("windows")).unwrap(), Command::Windows);
         assert_eq!(
             command(args("update --check")).unwrap(),

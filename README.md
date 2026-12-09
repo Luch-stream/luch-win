@@ -112,6 +112,14 @@ Started, Luch goes into the notification area.
   asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
   *Save the TVs' Logs* there asks each paired TV for its own Luch log and opens it as a text file, addresses and
   names replaced (`luch-win reports --log`; `--keep-names` keeps them), for a problem report made by hand.
+- *Report a Problem…* (in a build with a report address): what went wrong, Attach Files… and Send. The report is
+  one event in the developers' GlitchTip with this PC's facts and, in a zip, the paired TVs' logs (addresses and
+  names replaced) and kept reports; small files go in the event, the others to luch-files next to it, as every Luch
+  device sends them (luch-android PROTOCOL.md 6b). The number (`LUCH-` and 8 letters and digits) is shown at the
+  end, with the files that did not go. Without a report address it only saves the zip. When a paired TV's person
+  starts a report there, a notification here ("The TV ... is reporting a problem") opens the form joined to it:
+  one number for both (6d; the TV reaches this PC on its ask port, TLS on 47804 or any free one, announced as
+  `_luchsrc._tcp` with `ask=` and `asks=report`). `luch-win report [--file F]... [--join ID] TEXT` does the same.
 - *Send Crash Reports Automatically* (on by default, in a build with a report address): when luch-win crashes (a
   panic, a fatal exception) or a session or feature fails (the screen could not be shown, receiving or the web
   receiver did not start), one short report goes to the developers' GlitchTip by itself: what failed, where in the
@@ -171,6 +179,8 @@ luch-win volume up|down|mute|unmute|0..100 --to IP
 luch-win sleep --to IP                 turn the TV off
 luch-win reports [--log [--keep-names]]   the paired TVs' problem reports, asked for and listed; --log: their
                                        own logs too, saved as text (addresses and names replaced)
+luch-win report [--file F]... [--join ID] TEXT   a problem report to the developers, with these files; --join:
+                                       a TV's report (its id); without a report address only the zip is saved
 luch-win browser install|uninstall [--all-users]   the Luch browser extension's link to luch-win (Chrome, Edge,
                                        Firefox...); --all-users (as an administrator) for every user, as the installer
 luch-win update [--check]              install the newest release (the installed copy), or only say if there is one

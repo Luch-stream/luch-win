@@ -455,7 +455,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "luch-proto"
 version = "0.6.2"
-source = "git+https://github.com/Luch-stream/luch-linux.git?rev=c59471f3e7ad1ae65fa32fef42403fbb53fb3453#c59471f3e7ad1ae65fa32fef42403fbb53fb3453"
+source = "git+https://github.com/Luch-stream/luch-linux.git?rev=f7aa855ef4ac98763a9f7e511d5ed1d4ea5c400c#f7aa855ef4ac98763a9f7e511d5ed1d4ea5c400c"
 dependencies = [
  "jsonschema",
  "serde",

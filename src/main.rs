@@ -73,6 +73,8 @@ fn main() {
             cli::BrowserOp::Host => luch_win::win::browser::host(),
         },
         #[cfg(windows)]
+        Command::Report(r) => luch_win::win::report_command(&r),
+        #[cfg(windows)]
         Command::Reports { log, keep_names } => luch_win::win::reports_command(log, !keep_names),
         #[cfg(windows)]
         Command::Group(g) => luch_win::win::group_command(&g),
