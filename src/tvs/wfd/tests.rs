@@ -1,11 +1,7 @@
 //! The Miracast source against real sinks' answers (golden M3s), its transport stream taken apart, and whole sessions
 //! with the strict fake sink on localhost (fake_sink.rs).
 
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
@@ -495,6 +491,19 @@ fn sender(knobs: Knobs) -> (Arc<Sender>, std::net::UdpSocket) {
     (Arc::new(s), rx)
 }
 
+/// A sender on a clock the test moves (`play` moves it), and the sink's socket.
+fn sender_on_test_clock(
+    knobs: Knobs,
+) -> (
+    Arc<Sender>,
+    Arc<std::sync::atomic::AtomicU64>,
+    std::net::UdpSocket,
+) {
+    let (s, rx) = sender(knobs);
+    let (s, clock) = Arc::into_inner(s).unwrap().with_test_clock();
+    (Arc::new(s), clock, rx)
+}
+
 fn knobs() -> Knobs {
     Knobs {
         video: video_info(),
@@ -506,13 +515,28 @@ fn knobs() -> Knobs {
 }
 
 /// Plays `secs` of a session into `s`: 60 pictures a second (the first an IDR) and PCM in 5 ms frames, as the
-/// capture hands them out, with the capture's clock starting at `t0_us`.
-pub(crate) fn play(s: &Sender, secs: f64, t0_us: u64) {
-    let start = Instant::now();
+/// capture hands them out, with the capture's clock starting at `t0_us`. The sender's clock (`clock`) moves on with
+/// them, a millisecond a step from where it is, whatever the test machine does meanwhile; each step waits a
+/// millisecond of real time too, so that the sink reads the stream as it comes.
+pub(crate) fn play(s: &Sender, clock: &std::sync::atomic::AtomicU64, secs: f64, t0_us: u64) {
+    play_stalling(s, clock, secs, t0_us, None)
+}
+
+/// The same, the test's thread held up once, at `stall.0` µs of it, for `stall.1` (a machine under load).
+fn play_stalling(
+    s: &Sender,
+    clock: &std::sync::atomic::AtomicU64,
+    secs: f64,
+    t0_us: u64,
+    stall: Option<(u64, Duration)>,
+) {
+    let base = clock.load(std::sync::atomic::Ordering::Relaxed);
     let (mut frame, mut pcm_at) = (0u64, 0u64);
     let five_ms = vec![0x34u8; 48 * 5 * 4];
-    while start.elapsed().as_secs_f64() < secs {
-        let now = start.elapsed().as_micros() as u64;
+    let end = (secs * 1e6) as u64;
+    let mut now = 0u64;
+    while now < end {
+        clock.store(base + now, std::sync::atomic::Ordering::Relaxed);
         while pcm_at <= now {
             s.audio(&five_ms, t0_us + pcm_at);
             pcm_at += 5_000;
@@ -525,16 +549,31 @@ pub(crate) fn play(s: &Sender, secs: f64, t0_us: u64) {
             );
             frame += 1;
         }
+        if let Some((_, long)) = stall.filter(|(at, _)| *at == now) {
+            std::thread::sleep(long);
+        }
         std::thread::sleep(Duration::from_millis(1));
+        now += 1_000;
     }
 }
 
 #[test]
 fn a_second_of_a_session_keeps_every_timing_rule() {
-    let (s, rx) = sender(knobs());
+    keeps_every_timing_rule(None);
+}
+
+/// The rules are the stream's, on its own clock: a test thread held up by a loaded machine (here 120 ms at once)
+/// does not break them, nor is it taken for the sender's fault.
+#[test]
+fn a_second_of_a_session_keeps_every_timing_rule_on_a_loaded_machine() {
+    keeps_every_timing_rule(Some((300_000, Duration::from_millis(120))));
+}
+
+fn keeps_every_timing_rule(stall: Option<(u64, Duration)>) {
+    let (s, clock, rx) = sender_on_test_clock(knobs());
     let t = std::thread::scope(|sc| {
         let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play(&s, 1.0, 5_000_000);
+        play_stalling(&s, &clock, 1.0, 5_000_000, stall);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);
@@ -586,12 +625,12 @@ fn a_second_of_a_session_keeps_every_timing_rule() {
 
 #[test]
 fn a_capture_started_again_does_not_start_the_stream_over() {
-    let (s, rx) = sender(knobs());
+    let (s, clock, rx) = sender_on_test_clock(knobs());
     let t = std::thread::scope(|sc| {
         let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play(&s, 0.3, 50_000_000);
+        play(&s, &clock, 0.3, 50_000_000);
         // The capture's running time starts at zero again (mirror.rs restarted the pipeline).
-        play(&s, 0.3, 0);
+        play(&s, &clock, 0.3, 0);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);
@@ -715,7 +754,8 @@ async fn a_samsung_over_mice_plays_asks_for_a_keyframe_and_is_torn_down() {
     let ts = fake_sink::capture_in_background(rtp);
     let feeding = tokio::task::spawn_blocking({
         let media = media.clone();
-        move || play(&media, 0.4, 1_000_000)
+        // The session's sender is on the wall clock: the clock moved here is no one's.
+        move || play(&media, &Default::default(), 0.4, 1_000_000)
     });
     sink.todo.send(Do::IdrRequest).unwrap();
     event(&mut ev, |v| v["t"] == "keyframe").await;

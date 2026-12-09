@@ -63,7 +63,7 @@ pub struct Knobs {
 struct State {
     mux: Mux,
     rtp: Rtp,
-    /// Capture time + `offset` = our clock (µs since `epoch`).
+    /// Capture time + `offset` = our clock (µs since the sender opened, `Clock`).
     offset: Option<i64>,
     last_psi: Option<u64>,
     last_pcr: Option<u64>,
@@ -76,10 +76,18 @@ struct State {
     out: Vec<u8>,
 }
 
+/// The sender's clock, µs since it opened: the wall clock, or in a test one the test moves (`with_test_clock`), so
+/// that the stream's timing rules are checked on the stream's own time, not on how a loaded machine runs the test.
+enum Clock {
+    Wall(Instant),
+    #[cfg(test)]
+    Test(std::sync::Arc<AtomicU64>),
+}
+
 pub struct Sender {
     sock: UdpSocket,
     knobs: Knobs,
-    epoch: Instant,
+    clock: Clock,
     st: Mutex<State>,
     pub counters: Counters,
     /// The sink's PAUSE: nothing goes out until its PLAY.
@@ -108,7 +116,7 @@ impl Sender {
         Ok(Sender {
             sock,
             knobs,
-            epoch: Instant::now(),
+            clock: Clock::Wall(Instant::now()),
             st: Mutex::new(State {
                 mux: if knobs.aac {
                     Mux::new(knobs.video, false).with_aac()
@@ -167,7 +175,19 @@ impl Sender {
     }
 
     fn now(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
+        match &self.clock {
+            Clock::Wall(epoch) => epoch.elapsed().as_micros() as u64,
+            #[cfg(test)]
+            Clock::Test(t) => t.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The same sender on a clock the test moves (µs, from 0), given back with it.
+    #[cfg(test)]
+    pub fn with_test_clock(mut self) -> (Sender, std::sync::Arc<AtomicU64>) {
+        let t = std::sync::Arc::new(AtomicU64::new(0));
+        self.clock = Clock::Test(t.clone());
+        (self, t)
     }
 
     /// The capture time `pts` on our clock; the clock is set at the first frame and again after a jump.
