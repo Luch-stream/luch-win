@@ -244,6 +244,70 @@ pub fn welcome_of(addr: SocketAddr, timeout: Duration, me: (&str, &str)) -> Opti
     (w["t"] == "welcome").then_some(w)
 }
 
+/// The short query of a Luch receiver, all of it within `timeout`: a TV paired with this PC over TLS (`tls`: its TLS
+/// address, this PC's certificate and the TV's pin), so that its welcome says what it shows (PROTOCOL.md 4o); any
+/// other on its `plain` address, as `welcome_of`. A TLS answer that is no welcome, or a TLS failure that is not the
+/// time running out (another certificate, a TV that asks to pair again), falls back to the plain port in the time
+/// left: its welcome then tells the levels, not the show (to an unpaired sender a show is only busy). The welcome,
+/// and whether its show counts.
+pub fn ask_luch(
+    plain: SocketAddr,
+    tls: Option<(
+        SocketAddrV4,
+        &crate::pair::Identity,
+        crate::pair::Fingerprint,
+    )>,
+    timeout: Duration,
+    me: (&str, &str),
+) -> Option<(Value, bool)> {
+    let end = std::time::Instant::now() + timeout;
+    if let Some((at, ident, pin)) = tls {
+        let mut hello = luch_proto::control::hello(me.0, me.1, &[]);
+        hello["probe"] = serde_json::json!(true);
+        match crate::control::open_pinned(at, None, ident, pin, &hello, timeout) {
+            Ok((wr, _, w)) => {
+                let _ = wr.write_line(&serde_json::json!({"t": "bye"}));
+                wr.shutdown();
+                if w["t"] == "welcome" {
+                    return Some((w, true));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return None,
+            Err(_) => {}
+        }
+    }
+    let left = end
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|d| !d.is_zero())?;
+    let w = welcome_of(plain, left, me)?;
+    Some((w, tls.is_none()))
+}
+
+/// The short query of the Luch receiver at `to` whose TLS port is `tls_port` (0: none) and id `id`: over TLS with its
+/// pin when this PC is paired with it (`ask_luch`), else on its plain port. The welcome, and whether its show counts.
+pub fn ask_tv(
+    to: SocketAddrV4,
+    tls_port: u16,
+    id: &str,
+    timeout: Duration,
+    me: (&str, &str),
+) -> Option<(Value, bool)> {
+    let dir = crate::pair::config_dir().ok();
+    let pin = dir
+        .as_deref()
+        .filter(|_| tls_port > 0 && !id.is_empty())
+        .and_then(|d| crate::pair::pinned_fp(d, id));
+    let ident = match (&dir, pin) {
+        (Some(d), Some(_)) => crate::pair::Identity::load(d).ok(),
+        _ => None,
+    };
+    let tls = match (&ident, pin) {
+        (Some(i), Some(p)) => Some((SocketAddrV4::new(*to.ip(), tls_port), i, p)),
+        _ => None,
+    };
+    ask_luch(to.into(), tls, timeout, me)
+}
+
 /// `query` of every one of `addrs` at once (a menu asks all its TVs together), each within `timeout`: the answers in
 /// the order asked, None where nothing came.
 pub fn query_all(addrs: &[SocketAddr], timeout: Duration) -> Vec<Option<Levels>> {
@@ -265,6 +329,8 @@ pub fn query_all(addrs: &[SocketAddr], timeout: Duration) -> Vec<Option<Levels>>
 #[derive(Default)]
 struct Entry {
     levels: Levels,
+    /// What it shows (PROTOCOL.md 4o), kept as its levels are.
+    show: crate::show::Show,
     heard: Option<std::time::Instant>,
     asked: Option<std::time::Instant>,
     owner: String,
@@ -292,14 +358,43 @@ impl Board {
         self.get(key).map(|l| l.text_here()).unwrap_or_default()
     }
 
+    /// What `key` shows (PROTOCOL.md 4o), as far as is known.
+    pub fn show(&self, key: &str) -> crate::show::Show {
+        self.known
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|e| e.show.clone())
+            .unwrap_or_default()
+    }
+
+    /// The levels and the line of what `key` shows, as its menu row has them after its name; `own_id` is this PC's
+    /// hello id (its own show is "from this device").
+    pub fn row_text(&self, key: &str, own_id: &str) -> String {
+        crate::show::with_levels(&self.text(key), &self.show(key).text(own_id))
+    }
+
     /// Changes what is known of `key` (a pushed line, a welcome), heard now; true when its text changed.
     pub fn update(&self, key: &str, f: impl FnOnce(&mut Levels)) -> bool {
+        self.change(key, |l, _| f(l))
+    }
+
+    /// Changes the levels and the show of `key`, heard now; true when either changed.
+    fn change(&self, key: &str, f: impl FnOnce(&mut Levels, &mut crate::show::Show)) -> bool {
         let mut k = self.known.lock().unwrap();
         let e = k.entry(key.to_string()).or_default();
-        let before = e.levels.text();
-        f(&mut e.levels);
+        let before = (e.levels.text(), e.show.clone());
+        f(&mut e.levels, &mut e.show);
         e.heard = Some(std::time::Instant::now());
-        e.levels.text() != before
+        (e.levels.text(), e.show.clone()) != before
+    }
+
+    /// A line a connected receiver pushed: its levels (`volume`, `device`, `stats`) and what it shows (`show_state`).
+    pub fn heard(&self, key: &str, v: &Value) -> bool {
+        self.change(key, |l, s| {
+            l.apply(v);
+            s.apply(v);
+        })
     }
 
     /// An answer of a Cast or DLNA TV: the values it tells replace those known, the others stay.
@@ -316,21 +411,37 @@ impl Board {
         })
     }
 
-    /// A Luch receiver's welcome (a probe's): read as any welcome is.
+    /// A Luch receiver's welcome (a session's, a probe's): its levels and what it shows; one without `show` (an older
+    /// receiver) clears that.
     pub fn welcome(&self, key: &str, w: &Value) -> bool {
-        self.update(key, |l| l.apply_welcome(w))
+        self.change(key, |l, s| {
+            l.apply_welcome(w);
+            s.apply_welcome(w);
+        })
     }
 
-    /// A query of `key` failed: its values stay while young, older ones are cleared. True when its text changed.
+    /// The short query's answer (`ask_luch`): the welcome, and whether what it says of the show counts (not the plain
+    /// port's answer to a paired TV, which says only busy).
+    pub fn asked(&self, key: &str, w: &Value, show_counts: bool) -> bool {
+        if show_counts {
+            self.welcome(key, w)
+        } else {
+            self.update(key, |l| l.apply_welcome(w))
+        }
+    }
+
+    /// A query of `key` failed: its values and its show stay while young, older ones are cleared. True when its text
+    /// changed.
     pub fn failed(&self, key: &str) -> bool {
         let mut k = self.known.lock().unwrap();
         let Some(e) = k.get_mut(key) else {
             return false;
         };
-        let before = e.levels.text();
+        let before = (e.levels.text(), e.show.clone());
         let ago = e.heard.map(|h| h.elapsed()).unwrap_or(STALE);
         e.levels.query_failed(ago);
-        e.levels.text() != before
+        e.show.query_failed(ago);
+        (e.levels.text(), e.show.clone()) != before
     }
 
     /// Whether `key` is asked now (`should_ask`); when it is, it counts as asked from now.
@@ -622,6 +733,132 @@ mod tests {
             !b.failed("10.0.0.9:47800"),
             "nothing known, nothing changes"
         );
+    }
+
+    /// What the TV shows (PROTOCOL.md 4o) is kept with its levels: from a welcome, a show_state push, and gone with
+    /// them after a failed query 2 minutes on; a welcome without a show clears it, a push without one changes nothing.
+    #[test]
+    fn the_board_keeps_what_the_tv_shows_with_its_levels() {
+        let b = Board::default();
+        let key = "10.0.0.3:47800";
+        let film = json!({"kind": "media", "title": "Film", "state": "playing", "can": ["play", "pause", "stop"],
+            "from": {"id": "phone", "name": "Phone"}});
+        assert!(b.welcome(
+            key,
+            &json!({"t": "welcome", "volume": {"level": 35, "muted": false}, "show": film})
+        ));
+        assert_eq!(b.row_text(key, "pc"), "🔊 35% · ▶ showing Film from Phone");
+        assert_eq!(
+            b.row_text(key, "phone"),
+            "🔊 35% · ▶ showing Film from this device"
+        );
+        assert!(
+            !b.heard(key, &json!({"t": "show_state"})),
+            "no show: nothing"
+        );
+        let mut paused = film.clone();
+        paused["state"] = json!("paused");
+        assert!(b.heard(key, &json!({"t": "show_state", "show": paused})));
+        assert_eq!(b.row_text(key, "pc"), "🔊 35% · ⏸ paused Film from Phone");
+        assert_eq!(b.show(key).buttons()[0].label, "Play");
+        // The plain port's answer to a paired TV: its levels count, its show (busy, to a stranger) does not.
+        assert!(b.asked(
+            key,
+            &json!({"t": "welcome", "volume": {"level": 40, "muted": false}, "show": {"kind": "busy"}}),
+            false
+        ));
+        assert_eq!(b.row_text(key, "pc"), "🔊 40% · ⏸ paused Film from Phone");
+        // Young: a failed query keeps it; older than 2 minutes: gone with the levels.
+        assert!(!b.failed(key));
+        b.known.lock().unwrap().get_mut(key).unwrap().heard =
+            std::time::Instant::now().checked_sub(Duration::from_secs(121));
+        assert!(b.failed(key));
+        assert_eq!(b.row_text(key, "pc"), "");
+        b.welcome(key, &json!({"t": "welcome", "show": {"kind": "busy"}}));
+        assert_eq!(b.row_text(key, "pc"), "▶ busy");
+        b.welcome(key, &json!({"t": "welcome"}));
+        assert_eq!(
+            b.row_text(key, "pc"),
+            "",
+            "an older receiver's welcome clears it"
+        );
+    }
+
+    /// A paired TV is asked over TLS with its pin: a probe (nothing shown on the TV, nothing to pair), and its welcome
+    /// says what it shows.
+    #[test]
+    fn a_paired_tv_is_asked_over_tls_and_tells_its_show() {
+        let dir = std::env::temp_dir().join(format!("luch-ask-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = crate::pair::Identity::load(&dir).unwrap();
+        let (at, pin, tv) = crate::show::tests::tls_tv(|hello, next, say| {
+            say(
+                json!({"t": "welcome", "v": 1, "volume": {"level": 35, "muted": false},
+                "show": {"kind": "media", "from": {"id": "x", "name": "Phone"}, "title": "Film",
+                "state": "paused", "can": ["play"]}}),
+            );
+            (hello, next())
+        });
+        // Its plain port is never asked: nothing listens there.
+        let plain: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (w, counts) =
+            ask_luch(plain, Some((at, &me, pin)), QUERY, ("s", "Windows PC")).unwrap();
+        assert!(counts);
+        let b = Board::default();
+        b.asked("tv", &w, counts);
+        assert_eq!(b.row_text("tv", "s"), "🔊 35% · ⏸ paused Film from Phone");
+        let (hello, bye) = tv.join().unwrap().unwrap();
+        assert_eq!(
+            (hello["v"].as_u64(), hello["probe"].as_bool()),
+            (Some(1), Some(true))
+        );
+        assert!(hello.get("pair").is_none(), "pinned: nothing to pair");
+        assert_eq!(bye.unwrap()["t"], "bye");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A paired TV whose TLS port shows another certificate is still asked on its plain port, within the one
+    /// deadline: its levels count, the show it tells an unpaired sender does not. Unpaired: the plain port, whose
+    /// show counts.
+    #[test]
+    fn a_failed_tls_query_falls_back_to_the_plain_port_for_the_levels() {
+        let dir = std::env::temp_dir().join(format!("luch-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = crate::pair::Identity::load(&dir).unwrap();
+        let (tls_at, _, tv) = crate::show::tests::tls_tv(|_, _, _| ());
+        let plain_tv = |w: Value| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            let h = std::thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                (&s).write_all(format!("{w}\n").as_bytes()).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            });
+            (at, h)
+        };
+        let (plain, h) = plain_tv(
+            json!({"t": "welcome", "v": 0, "volume": {"level": 35, "muted": false},
+            "show": {"kind": "busy"}}),
+        );
+        let t = std::time::Instant::now();
+        let (w, counts) = ask_luch(
+            plain,
+            Some((tls_at, &me, [7; 32])),
+            QUERY,
+            ("s", "Windows PC"),
+        )
+        .unwrap();
+        assert!(t.elapsed() < QUERY);
+        assert_eq!((w["volume"]["level"].as_u64(), counts), (Some(35), false));
+        assert_eq!(h.join().unwrap()["probe"], true);
+        assert!(tv.join().unwrap().is_none());
+        let (plain, h) = plain_tv(json!({"t": "welcome", "v": 0, "show": {"kind": "busy"}}));
+        let (_, counts) = ask_luch(plain, None, QUERY, ("s", "Windows PC")).unwrap();
+        assert!(counts);
+        h.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

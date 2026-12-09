@@ -336,12 +336,16 @@ pub fn run(
         let r = report.clone();
         let probe = ch.welcome["sync"]["probe"] == true;
         let (inbox, who) = (inbox.clone(), member_id.clone());
+        // Its levels and what it shows for the tray (PROTOCOL.md 4e, 4o).
+        let levels_key = crate::levels::key(&m.target.to);
+        crate::levels::board().welcome(&levels_key, &ch.welcome);
         let ctl = match ch.follow(member_signals.clone(), move |v: &Value| {
             match v["t"].as_str() {
                 Some("stats") => *r.lock().unwrap() = sync::Report::from_stats(v),
                 Some("media_key") => media::press(v["key"].as_str().unwrap_or("")),
-                Some("probe_done") | Some("error") => inbox.put(&who, v),
-                _ => {}
+                Some("probe_done") => inbox.put(&who, v),
+                Some("error") if v["for"] != "media_cmd" => inbox.put(&who, v),
+                _ => crate::show::session_heard(&levels_key, v),
             }
         }) {
             Ok(c) => c,

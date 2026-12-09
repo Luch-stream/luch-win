@@ -428,8 +428,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
     let ch_welcome = ch.welcome.clone();
     // The TV's levels next to its name in the tray (PROTOCOL.md 4e): from this welcome, then from what it pushes.
+    // And what it shows (PROTOCOL.md 4o): the hello wants `show`, so the TV pushes `show_state` on this connection.
     let levels_key = crate::levels::key(&o.to);
-    crate::levels::board().update(&levels_key, |l| l.apply_welcome(&ch.welcome));
+    crate::levels::board().welcome(&levels_key, &ch.welcome);
+    let own_key = levels_key.clone();
     // What the TV decodes in hardware and this GPU encodes (codec.rs): AV1, HEVC, then H.264; then what it takes
     // only from another GPU's encoders. The first of them whose encoder starts (ladder.rs).
     // Ranked again, with the screen's size below, when the picture moves to a new device (the GPU went away).
@@ -549,19 +551,23 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             Some("input_request") => {
                 let _ = w.write_line(&crate::input::refuse());
             }
-            // The answer to a `start` sent again mid-show, with another codec (`restart`).
-            Some("ready") | Some("error") => {
+            // The answer to a `start` sent again mid-show, with another codec (`restart`): not another request's
+            // refusal on this connection (a `media_cmd` for this show, PROTOCOL.md 4o).
+            Some("ready") => {
                 let _ = answers_tx.send(v.clone());
             }
-            // `volume`, `device` and `stats` keep the levels in the tray current.
-            _ => {
-                crate::levels::board().update(&levels_key, |l| l.apply(v));
+            Some("error") if crate::control::refuses(v, "start") => {
+                let _ = answers_tx.send(v.clone());
             }
+            // `volume`, `device` and `stats` keep the levels in the tray current, `show_state` what it shows.
+            _ => crate::show::session_heard(&levels_key, v),
         }
     };
     let ctl = ch
         .follow(signals.clone(), answer)
         .map_err(|e| e.to_string())?;
+    // The tray's buttons for this show go on this connection while it lasts.
+    let _own = crate::show::Own::new(own_key, ctl.clone());
     let playing = now_playing(&ctl, local, *o.to.ip());
 
     let clock = sys::Qpc::new();
@@ -1021,6 +1027,10 @@ pub fn run_sound_only(
     }
     .map_err(|e| format!("control channel: {e}"))?;
     let tv = ch.welcome["name"].as_str().unwrap_or("the TV").to_string();
+    // Its levels and what it shows for the tray (PROTOCOL.md 4e, 4o), from this welcome and what it pushes.
+    let levels_key = crate::levels::key(&o.to);
+    crate::levels::board().welcome(&levels_key, &ch.welcome);
+    let own_key = levels_key.clone();
     if !ch.welcome["modes"]
         .as_array()
         .is_some_and(|m| m.iter().any(|x| x == "audio"))
@@ -1044,12 +1054,15 @@ pub fn run_sound_only(
     // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
     let local = ch.local_ip().ok();
     let ctl = ch
-        .follow(signals.clone(), |v| {
+        .follow(signals.clone(), move |v| {
             if v["t"] == "media_key" {
                 media::press(v["key"].as_str().unwrap_or(""));
+            } else {
+                crate::show::session_heard(&levels_key, v);
             }
         })
         .map_err(|e| e.to_string())?;
+    let _own = crate::show::Own::new(own_key, ctl.clone());
     let playing = now_playing(&ctl, local, *o.to.ip());
     let clock = sys::Qpc::new();
     let base = crate::pipeline::Clock::now_us(&clock);

@@ -47,6 +47,7 @@ pub mod relay;
 pub mod reports;
 pub mod settings;
 pub mod shell;
+pub mod show;
 pub mod sound_format;
 pub mod speakers;
 pub mod sync;

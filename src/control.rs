@@ -400,12 +400,21 @@ pub fn local_for(to: Ipv4Addr, local: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
 }
 
 fn tcp(to: SocketAddrV4, local: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    tcp_within(to, local, ANSWER)
+}
+
+/// `tcp`, the connection given `within`.
+fn tcp_within(
+    to: SocketAddrV4,
+    local: Option<Ipv4Addr>,
+    within: Duration,
+) -> io::Result<TcpStream> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     if let Some(ip) = local_for(*to.ip(), local) {
         s.bind(&SocketAddrV4::new(ip, 0).into())?;
     }
-    s.connect_timeout(&to.into(), ANSWER)
+    s.connect_timeout(&to.into(), within.max(Duration::from_millis(1)))
         .map_err(not_answering)?;
     s.set_tcp_nodelay(true)?;
     Ok(s.into())
@@ -456,7 +465,7 @@ impl Channel {
         let s = tcp(to, local)?;
         let wr = Stream::Plain(Arc::new(s));
         let mut rd = Reader::new(wr.clone());
-        wr.write_line(&control::hello(id, name, want))?;
+        wr.write_line(&control::hello(id, name, &with_show(want)))?;
         let welcome = rd
             .next(Some(ANSWER))
             .map_err(|e| no_welcome(e, to))?
@@ -585,7 +594,7 @@ impl Channel {
             .ok_or_else(|| bad("no receiver certificate".into()))?;
         let wr = Stream::tls(Box::new(tls))?;
         let mut rd = Reader::new(wr.clone());
-        let mut hello = control::hello(id, name, want);
+        let mut hello = control::hello(id, name, &with_show(want));
         hello["v"] = json!(VERSION_TLS);
         if expected.is_none() {
             hello["pair"] = json!(true);
@@ -723,7 +732,9 @@ impl Channel {
                     .next(Some(ANSWER))?
                     .ok_or_else(|| bad("closed before ready".into()))?;
                 match v["t"].as_str() {
-                    Some("ready") | Some("error") | Some("stop") => break v,
+                    Some("ready") | Some("stop") => break v,
+                    // Not a refusal of another request on this connection (a `media_cmd`, PROTOCOL.md 4o).
+                    Some("error") if refuses(&v, "start") => break v,
                     Some("ping") => self.send(&json!({"t": "pong", "n": v["n"]}))?,
                     _ => {}
                 }
@@ -782,6 +793,11 @@ impl Channel {
                         if let Some(r) = v["reason"].as_str() {
                             *signals.stop_reason.lock().unwrap() = Some(r.to_string());
                         }
+                        // Who stopped it from another device (PROTOCOL.md 4o), for the end to name them.
+                        if v["reason"] == "stopped_elsewhere" {
+                            *signals.stopped_by.lock().unwrap() =
+                                Some(crate::show::who_stopped(&v));
+                        }
                         break;
                     }
                     Some("ping") => {
@@ -831,6 +847,102 @@ pub fn command(
             return Ok(v);
         }
     }
+}
+
+/// Whether `v` is an error that refuses `request` (`start`, `media`…): one for it, or for nothing named (older
+/// receivers). One for another request on the same connection (a `media_cmd` of PROTOCOL.md 4o, a `volume`) is not
+/// its answer.
+pub fn refuses(v: &Value, request: &str) -> bool {
+    v["t"] == "error" && (v["for"].is_null() || v["for"] == request)
+}
+
+/// A session's `want` with `show` added when it shows something (a screen, sound, media, photos, a document): the TV
+/// then pushes `show_state` on it (PROTOCOL.md 4o), which keeps the tray's line of what it shows current. An errand's
+/// (reports, a log, a command) stays as it is: it is let in quietly.
+pub fn with_show<'a>(want: &[&'a str]) -> Vec<&'a str> {
+    let mut w = want.to_vec();
+    let shows = want
+        .iter()
+        .any(|x| matches!(*x, "mirror" | "audio" | "media" | "photo" | "doc"));
+    if shows && !w.contains(&"show") {
+        w.push("show");
+    }
+    w
+}
+
+/// `hello` on the plain port at `to`, and its first answer, all within `within`: what `open_pinned` does, without TLS,
+/// for luch-parity's fake receiver (which has none). A TimedOut error when the time ran out.
+pub fn open_plain(
+    to: SocketAddrV4,
+    local: Option<Ipv4Addr>,
+    hello: &Value,
+    within: Duration,
+) -> io::Result<(Stream, Reader, Value)> {
+    let until = Instant::now() + within;
+    let s = tcp_within(to, local, within)?;
+    let wr = Stream::Plain(Arc::new(s));
+    let mut rd = Reader::new(wr.clone());
+    wr.write_line(hello)?;
+    let left = until
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(timed_out)?;
+    let first = rd
+        .next(Some(left))?
+        .ok_or_else(|| bad("the receiver closed the connection".into()))?;
+    Ok((wr, rd, first))
+}
+
+/// A connection over TLS to a receiver paired with this PC (`me`, and its pin `pin`) at its TLS address `tls_to`,
+/// `hello` said (as version 1), and its first answer, all within `within`: the short query of a paired TV
+/// (PROTOCOL.md 4e, 4o) and a show's control. Nothing is paired here: another certificate fails the handshake with
+/// `pair::PIN_MISMATCH`, and a TV that asks to pair answers `pair`. A TimedOut error when the time ran out.
+pub fn open_pinned(
+    tls_to: SocketAddrV4,
+    local: Option<Ipv4Addr>,
+    me: &pair::Identity,
+    pin: pair::Fingerprint,
+    hello: &Value,
+    within: Duration,
+) -> io::Result<(Stream, Reader, Value)> {
+    let until = Instant::now() + within;
+    let left = || {
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(timed_out)
+    };
+    let sock = tcp_within(tls_to, local, within)?;
+    let (config, _) = me.config(Some(pin))?;
+    let server = rustls::pki_types::ServerName::try_from("luch-receiver")
+        .map_err(io::Error::other)?
+        .to_owned();
+    let conn = rustls::ClientConnection::new(config, server).map_err(io::Error::other)?;
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    while tls.conn.is_handshaking() {
+        tls.sock.set_read_timeout(Some(left()?))?;
+        tls.sock.set_write_timeout(Some(left()?))?;
+        tls.conn.complete_io(&mut tls.sock).map_err(|e| {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                timed_out()
+            } else {
+                e
+            }
+        })?;
+    }
+    tls.sock.set_write_timeout(Some(left()?))?;
+    let wr = Stream::tls(Box::new(tls))?;
+    let mut rd = Reader::new(wr.clone());
+    let mut hello = hello.clone();
+    hello["v"] = json!(VERSION_TLS);
+    wr.write_line(&hello)?;
+    let first = rd
+        .next(Some(left()?))?
+        .ok_or_else(|| bad("the receiver closed the connection".into()))?;
+    Ok((wr, rd, first))
 }
 
 /// `{"t":"error","code":"codec","detail":"audio/…"}`: the receiver refuses the sound, not the show.
@@ -1027,6 +1139,62 @@ mod tests {
             "off: as an older sender"
         );
         assert_eq!(got[3]["n"], 2, "the follower answers pings too");
+    }
+
+    /// A session's hello wants `show` too (PROTOCOL.md 4o): the TV pushes what it shows on it. Its start is answered
+    /// by its ready, not by another request's refusal on the same connection (a `media_cmd`), nor a show_state; and
+    /// another device's stop of the show leaves who it was for the end to say.
+    #[test]
+    fn a_session_hears_the_show_and_its_start_is_not_answered_by_another_refusal() {
+        let (addr, rx) = receiver(vec![
+            json!({"t": "show_state", "show": {"kind": "mirror"}}),
+            json!({"t": "error", "code": "cannot", "for": "media_cmd"}),
+            json!({"t": "ping", "n": 1}),
+            json!({"t": "ready", "video_port": 47802, "audio_port": 47803}),
+            json!({"t": "ping", "n": 2}),
+            json!({"t": "stop", "by": "receiver", "reason": "stopped_elsewhere", "who": "Tom's\nPhone"}),
+        ]);
+        let mut ch =
+            Channel::open(addr, None, "id-1", "Windows PC", &["mirror", "reports"]).unwrap();
+        assert_eq!(
+            ch.start(Some(&video()), None, false, &mut || {})
+                .unwrap()
+                .video_port,
+            47802
+        );
+        let signals = Arc::new(Signals::default());
+        let _wr = ch.follow(signals.clone(), |_| {}).unwrap();
+        let got = rx.join().unwrap();
+        for _ in 0..200 {
+            if signals.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got[0]["want"], json!(["mirror", "reports", "show"]));
+        assert_eq!(
+            signals.stop_reason.lock().unwrap().as_deref(),
+            Some("stopped_elsewhere")
+        );
+        assert_eq!(
+            signals.stopped_by.lock().unwrap().as_deref(),
+            Some("Tom's Phone")
+        );
+    }
+
+    #[test]
+    fn only_a_show_wants_show_and_only_its_own_error_answers_a_request() {
+        assert_eq!(with_show(&["media", "photo"]), ["media", "photo", "show"]);
+        assert_eq!(with_show(&["audio"]), ["audio", "show"]);
+        assert_eq!(with_show(&["reports"]), ["reports"]);
+        assert_eq!(with_show(&[]), Vec::<&str>::new());
+        assert!(refuses(&json!({"t": "error", "code": "busy"}), "start"));
+        assert!(refuses(&json!({"t": "error", "for": "start"}), "start"));
+        assert!(!refuses(
+            &json!({"t": "error", "for": "media_cmd"}),
+            "start"
+        ));
+        assert!(!refuses(&json!({"t": "ready"}), "start"));
     }
 
     /// Not allowed yet: `start` goes again until the person presses Allow, and says once that it waits.

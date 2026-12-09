@@ -73,6 +73,9 @@ pub struct Signals {
     pub failed: std::sync::Mutex<Option<String>>,
     /// The reason of the TV's `stop` that ended the session, for the end to be told in (cast::ended_words).
     pub stop_reason: std::sync::Mutex<Option<String>>,
+    /// Who stopped the show from another device (`stopped_elsewhere`, PROTOCOL.md 4o): their name as one short plain
+    /// line, empty when the TV did not say.
+    pub stopped_by: std::sync::Mutex<Option<String>>,
 }
 
 impl Signals {

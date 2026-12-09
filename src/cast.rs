@@ -476,6 +476,24 @@ pub fn ended_words(reason: Option<&str>, ru: bool) -> Option<&'static str> {
     (reason == Some("screen_not_shown")).then(|| crate::tvs::words::get(ru).nobody_opened)
 }
 
+/// A show's end as the person is told it when the TV said why: nobody opened it (`ended_words`), or another device
+/// stopped it (`stopped_elsewhere`, PROTOCOL.md 4o), named by `by` (`Signals::stopped_by`).
+pub fn ended_text(reason: Option<&str>, by: Option<&str>, ru: bool) -> Option<String> {
+    if reason == Some("stopped_elsewhere") {
+        return Some(crate::show::stopped_text(by.unwrap_or(""), ru));
+    }
+    ended_words(reason, ru).map(String::from)
+}
+
+/// The end of a cast that another device stopped (PROTOCOL.md 4o), as `run_to` says it: this, ": ", and who.
+pub const STOPPED_ELSEWHERE: &str = "another device stopped the show";
+
+/// Who stopped a cast from another device, when `e` (a cast's end) says so: their name, empty when the TV did not
+/// say.
+pub fn stopped_elsewhere(e: &str) -> Option<&str> {
+    e.strip_prefix(STOPPED_ELSEWHERE)?.strip_prefix(": ")
+}
+
 /// The TV's refusal of a show (an `error` for it) in words: the same whether it comes as the first answer or late.
 fn refusal(answer: &Value) -> String {
     match answer["code"].as_str() {
@@ -552,7 +570,7 @@ pub fn taken(
         ch.send(msg).map_err(|e| e.to_string())?;
         let answer = loop {
             match ch.recv(FIRST_ANSWER) {
-                Ok(Some(v)) if v["t"] == ready || v["t"] == "error" => break v,
+                Ok(Some(v)) if v["t"] == ready || crate::control::refuses(&v, &kind) => break v,
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(crate::pair::REFUSED_ON_TV.into()),
                 Err(e) if timed_out(&e) => return Err("the receiver did not answer".into()),
@@ -700,6 +718,13 @@ pub fn run_to(
     shown(&mut ch, &msg, step)?;
     loop {
         match ch.recv(Duration::from_secs(35)) {
+            // Another device stopped it (PROTOCOL.md 4o): the person is told who.
+            Ok(Some(v)) if v["t"] == "stop" && v["reason"] == "stopped_elsewhere" => {
+                return Err(format!(
+                    "{STOPPED_ELSEWHERE}: {}",
+                    crate::show::who_stopped(&v)
+                ))
+            }
             Ok(Some(v)) if v["t"] == "stop" || v["t"] == "bye" => return Ok(()),
             Ok(Some(_)) => {}
             Ok(None) => return Ok(()),
@@ -995,6 +1020,66 @@ mod tests {
         (addr, h)
     }
 
+    /// Another device stops the cast (PROTOCOL.md 4o): the end names who; a refusal of another request on the
+    /// connection (a media_cmd) meanwhile is not the show's answer.
+    #[test]
+    fn a_cast_stopped_from_another_device_says_who() {
+        let f = temp("IMG_2.jpg", b"jpeg bytes");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut say = |v: Value| wr.write_all(control::line(&v).as_bytes()).unwrap();
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                match v["t"].as_str() {
+                    Some("hello") => say(json!({"t": "welcome", "v": 0, "modes": ["photo"]})),
+                    Some("photo") => {
+                        say(json!({"t": "error", "code": "cannot", "for": "media_cmd"}));
+                        say(json!({"t": "photo_ready"}));
+                        say(
+                            json!({"t": "stop", "by": "receiver", "reason": "stopped_elsewhere",
+                                   "who": " Phone\n"}),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut steps = Vec::new();
+        let e = run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "Windows PC",
+            &mut Nobody,
+            &mut |s| steps.push(s),
+        )
+        .unwrap_err();
+        assert_eq!(steps, [Step::Showing("photo".into())]);
+        assert_eq!(stopped_elsewhere(&e), Some("Phone"));
+        assert!(crate::pair::persons_answer(&e), "no error report: {e}");
+        assert_eq!(stopped_elsewhere("the TV refused"), None);
+        assert_eq!(
+            ended_text(Some("stopped_elsewhere"), Some("Phone"), false).as_deref(),
+            Some("Phone stopped the show")
+        );
+        assert_eq!(
+            ended_text(Some("stopped_elsewhere"), None, false).as_deref(),
+            Some("Another device stopped the show")
+        );
+        assert_eq!(ended_text(Some("back"), None, false), None);
+        tv.join().unwrap();
+    }
+
     #[test]
     fn a_cast_waits_for_allow_shows_and_ends_with_back() {
         let f = temp("IMG_1.jpg", b"jpeg bytes");
@@ -1017,7 +1102,8 @@ mod tests {
         let (got, body) = rx.join().unwrap();
         let kinds: Vec<_> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["hello", "photo", "photo", "pong"]);
-        assert_eq!(got[0]["want"], json!(["media", "photo"]));
+        // `show`: the TV's show_state on it, for the tray's line of what it shows (PROTOCOL.md 4o).
+        assert_eq!(got[0]["want"], json!(["media", "photo", "show"]));
         assert_eq!(got[0]["name"], "Windows PC");
         assert_eq!(body, b"jpeg bytes");
     }

@@ -66,7 +66,7 @@ const LEVELS_FOR: Duration = Duration::from_millis(2500);
 fn ask_levels<W: Write + Send + 'static>(
     out: Arc<Mutex<W>>,
     me: (String, String),
-    luch: Vec<(String, std::net::SocketAddrV4)>,
+    luch: Vec<Target>,
     others: Vec<(String, crate::tvs::Device)>,
 ) {
     let since = std::time::Instant::now();
@@ -81,19 +81,22 @@ fn ask_levels<W: Write + Send + 'static>(
         }
     };
     std::thread::scope(|s| {
-        for (id, to) in &luch {
+        for t in &luch {
             let (me, tell) = (&me, &tell);
             s.spawn(move || {
-                let key = crate::levels::key(to);
-                let changed = match crate::levels::welcome_of(
-                    (*to).into(),
+                let key = crate::levels::key(&t.to);
+                // A paired TV over TLS with its pin: its welcome says what it shows too (PROTOCOL.md 4o).
+                let changed = match crate::levels::ask_tv(
+                    t.to,
+                    t.tls_port,
+                    &t.id,
                     crate::levels::QUERY,
                     (&me.0, &me.1),
                 ) {
-                    Some(w) => board.welcome(&key, &w),
+                    Some((w, show)) => board.asked(&key, &w, show),
                     None => board.failed(&key),
                 };
-                tell(id, &key, changed);
+                tell(&t.id, &key, changed);
             });
         }
         for (id, d) in &others {
@@ -123,7 +126,8 @@ fn luch_levels(t: &Target, w: &Value) -> Value {
     let key = crate::levels::key(&t.to);
     crate::levels::board().owner(&key, &t.id);
     if w["t"] == "welcome" {
-        crate::levels::board().welcome(&key, w);
+        // The plain port's: what it says of the show is for a stranger (busy); a paired TV's query tells the rest.
+        crate::levels::board().update(&key, |l| l.apply_welcome(w));
     }
     levels_json(&key)
 }
@@ -642,14 +646,13 @@ impl<W: Write + Send + 'static> Host<W> {
     /// as events.
     fn ask_after(&self, luch: Vec<Target>) {
         let board = crate::levels::board();
-        let luch: Vec<(String, std::net::SocketAddrV4)> = luch
+        let luch: Vec<Target> = luch
             .into_iter()
             .filter(|t| {
                 let busy = self.sessions.lock().unwrap().contains_key(&t.id)
                     || crate::levels::connected((*t.to.ip()).into());
                 board.claim(&crate::levels::key(&t.to), t.tls_port > 0, busy)
             })
-            .map(|t| (t.id, t.to))
             .collect();
         let others: Vec<(String, crate::tvs::Device)> = self
             .known_others

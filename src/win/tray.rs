@@ -125,6 +125,12 @@ const ID_FORGET: usize = 9000;
 /// One Window in a TV's submenu: TV i's window j is ID_WINDOW + i * PER_TV_WINDOWS + j.
 const ID_WINDOW: usize = 20_000;
 const PER_TV_WINDOWS: usize = 200;
+/// The controls of what Luch TV i shows (PROTOCOL.md 4o): ID_SHOW + i * PER_SHOW + the button's place, after the
+/// windows' ids (which end before 60 000).
+const ID_SHOW: usize = 60_000;
+const PER_SHOW: usize = 8;
+/// So many Luch TVs get the controls: their ids stay within 16 bits.
+const SHOW_TVS: usize = 600;
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
 const KEEP: Duration = Duration::from_secs(70);
@@ -602,6 +608,11 @@ fn show_failed(component: &str, tv: &str, e: &str) {
     }
     if e == crate::cast::NOBODY_OPENED {
         note(tv, crate::tvs::words::get(ru()).nobody_opened, false);
+        return;
+    }
+    // Another device stopped it (PROTOCOL.md 4o): who, not a failure.
+    if let Some(who) = crate::cast::stopped_elsewhere(e) {
+        note(tv, &crate::show::stopped_text(who, ru()), false);
         return;
     }
     failed(component, words().failed, tv, e);
@@ -1230,12 +1241,15 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             super::run_with(&o, signals.clone(), &mut TrayUi)
         };
         shared().lock().unwrap().session = None;
-        // The TV ended it because nobody opened it there (screen_not_shown): said so, not "ended".
+        // The TV ended it because nobody opened it there (screen_not_shown), or another device stopped it
+        // (stopped_elsewhere, PROTOCOL.md 4o: who did): said so, not "ended".
         let reason = signals.stop_reason.lock().unwrap().clone();
+        let by = signals.stopped_by.lock().unwrap().clone();
         match r {
             Ok(()) => note(
                 &name,
-                crate::cast::ended_words(reason.as_deref(), ru()).unwrap_or(w.ended),
+                &crate::cast::ended_text(reason.as_deref(), by.as_deref(), ru())
+                    .unwrap_or_else(|| w.ended.to_string()),
                 false,
             ),
             Err(e) => failed("session", w.failed, &name, &e.to_string()),
@@ -1617,12 +1631,15 @@ fn refresh_levels(opening: bool) {
                 let me = &me;
                 s.spawn(move || {
                     let key = crate::levels::key(&t.to);
-                    match crate::levels::welcome_of(
-                        t.to.into(),
+                    // A paired TV over TLS with its pin: its welcome says what it shows too (PROTOCOL.md 4o).
+                    match crate::levels::ask_tv(
+                        t.to,
+                        t.tls_port,
+                        &t.id,
                         crate::levels::QUERY,
                         (&me.0, &me.1),
                     ) {
-                        Some(w) => board.welcome(&key, &w),
+                        Some((w, show)) => board.asked(&key, &w, show),
                         None => board.failed(&key),
                     };
                 });
@@ -2054,6 +2071,19 @@ fn show_menu() {
     };
     let addresses: Vec<std::net::IpAddr> = list.iter().map(|t| (*t.to.ip()).into()).collect();
     let (luch_ways, other_rows) = crate::tvs::rows(&addresses, &others_now());
+    // What each Luch TV shows (PROTOCOL.md 4o): its line after the levels, and its controls for a paired one.
+    let own_id = super::sender_id();
+    let paired_now: Vec<String> = paired_list().into_iter().map(|p| p.0).collect();
+    let show_rows: Vec<(String, Vec<crate::show::Button>)> = list
+        .iter()
+        .map(|t| {
+            crate::show::row(
+                &crate::levels::key(&t.to),
+                &own_id,
+                paired_now.contains(&t.id),
+            )
+        })
+        .collect();
     let showing_tv = shared()
         .lock()
         .unwrap()
@@ -2091,7 +2121,7 @@ fn show_menu() {
         if list.is_empty() && sleeping.is_empty() && other_rows.is_empty() {
             add(menu, 0, w.none_yet, false, false);
         }
-        let paired_ids: Vec<String> = paired_list().into_iter().map(|p| p.0).collect();
+        let paired_ids = &paired_now;
         for (i, tv) in list.iter().enumerate() {
             let on = showing.as_ref().filter(|(_, t, _)| *t == tv.to);
             let Ok(sub) = CreatePopupMenu() else { continue };
@@ -2133,6 +2163,22 @@ fn show_menu() {
             if on.is_some_and(|o| !o.2) {
                 add(sub, base + TV_LATENCY, w.latency, lab_on, true);
             }
+            // What the TV shows, whoever shows it, and its controls (PROTOCOL.md 4o).
+            if let Some((text, buttons)) = show_rows.get(i).filter(|r| !r.1.is_empty()) {
+                if i < SHOW_TVS {
+                    if let Ok(ctl) = CreatePopupMenu() {
+                        for (j, b) in buttons.iter().take(PER_SHOW).enumerate() {
+                            add(ctl, ID_SHOW + i * PER_SHOW + j, b.label, false, true);
+                        }
+                        let _ = AppendMenuW(
+                            sub,
+                            MF_POPUP,
+                            ctl.0 as usize,
+                            &HSTRING::from(text.as_str()),
+                        );
+                    }
+                }
+            }
             separator(sub);
             add(sub, base + TV_LOUDER, w.louder, false, true);
             add(sub, base + TV_QUIETER, w.quieter, false, true);
@@ -2159,7 +2205,7 @@ fn show_menu() {
             let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
             let name = crate::levels::with_name(
                 &tv.name,
-                &crate::levels::board().text(&crate::levels::key(&tv.to)),
+                &crate::levels::board().row_text(&crate::levels::key(&tv.to), &own_id),
             );
             let label = if on.is_some() {
                 format!("● {name}\t{note}")
@@ -2391,6 +2437,13 @@ fn show_menu() {
             return;
         }
         let cmd_id = cmd.0 as usize;
+        if cmd_id >= ID_SHOW {
+            let (i, j) = ((cmd_id - ID_SHOW) / PER_SHOW, (cmd_id - ID_SHOW) % PER_SHOW);
+            if let (Some(tv), Some(b)) = (list.get(i), show_rows.get(i).and_then(|r| r.1.get(j))) {
+                show_button(tv.clone(), b.clone());
+            }
+            return;
+        }
         if (ID_OTHER..ID_WINDOW).contains(&cmd_id) {
             other_command(cmd_id - ID_OTHER, &other_rows);
             return;
@@ -2420,6 +2473,23 @@ fn show_menu() {
             &windows,
         );
     }
+}
+
+/// A control of what a Luch TV shows (PROTOCOL.md 4o), pressed in its menu, on a thread of its own: this PC's own
+/// show on its session, any other on a quiet connection of its own as a paired device. Silence is a yes (the TV's
+/// next show_state says what it did); a refusal is said in a notification.
+fn show_button(tv: Tv, b: crate::show::Button) {
+    std::thread::spawn(move || {
+        let r = crate::pair::config_dir()
+            .map_err(|e| e.to_string())
+            .and_then(|dir| {
+                let me = (super::sender_id(), super::host_name());
+                crate::show::press(&dir, tv.to, tv.tls_port, &tv.id, (&me.0, &me.1), &b)
+            });
+        if let Err(e) = r {
+            note(&tv.name, &format!("{}: {e}", b.label), true);
+        }
+    });
 }
 
 /// One command to a TV (volume, sleep) on a thread of its own; its answer said in a notification.
