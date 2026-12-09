@@ -204,16 +204,16 @@ pub fn sink_is_speaker(sink: &[String]) -> bool {
             .any(|m| m.starts_with("video/") || m.starts_with("image/"))
 }
 
-/// The data size a WAV header with no end gives: the largest whole number of stereo 16-bit samples a RIFF size can
-/// hold with the header (some players read the size as samples and want whole ones).
-const ENDLESS_DATA: u32 = (u32::MAX - 36) & !3;
+/// The size a WAV header with no end gives (RIFF and data both): 0xFFFFFFFF, "unknown", which FFmpeg and the others
+/// take as endless; any real size ends after about 6 hours.
+const ENDLESS: u32 = u32::MAX;
 
 /// A WAV header for a stream with no end: the sizes at their largest, as live WAV streams have them.
 pub fn wav_header() -> Vec<u8> {
     let mut h = Vec::with_capacity(44);
     let block = CHANNELS * 2;
     h.extend_from_slice(b"RIFF");
-    h.extend_from_slice(&(ENDLESS_DATA + 36).to_le_bytes());
+    h.extend_from_slice(&ENDLESS.to_le_bytes());
     h.extend_from_slice(b"WAVEfmt ");
     h.extend_from_slice(&16u32.to_le_bytes());
     h.extend_from_slice(&1u16.to_le_bytes());
@@ -223,7 +223,7 @@ pub fn wav_header() -> Vec<u8> {
     h.extend_from_slice(&block.to_le_bytes());
     h.extend_from_slice(&16u16.to_le_bytes());
     h.extend_from_slice(b"data");
-    h.extend_from_slice(&ENDLESS_DATA.to_le_bytes());
+    h.extend_from_slice(&ENDLESS.to_le_bytes());
     h
 }
 
@@ -388,15 +388,13 @@ fn from_start(range: &str) -> bool {
 fn serve(
     s: TcpStream,
     token: &str,
-    live: &Live,
-    stop: &AtomicBool,
+    live: &Arc<Live>,
+    stop: &Arc<AtomicBool>,
     fetches: &AtomicU64,
 ) -> io::Result<()> {
     s.set_nonblocking(false)?;
     s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_nodelay(true)?;
-    // Only to wake the writer: a speaker that stops reading may be paused (`send` waits for it).
-    s.set_write_timeout(Some(WRITE_WAKE))?;
     let mut rd = BufReader::new(s.try_clone()?);
     let mut wr = s;
     let mut request = String::new();
@@ -438,69 +436,100 @@ fn serve(
     }
     fetches.fetch_add(1, Ordering::Relaxed);
     let (first, rx) = live.join();
-    let mut last = Instant::now();
-    if !first.is_empty() {
-        send(&mut wr, &first, live, stop, &rx, &mut last)?;
-    }
-    while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(b) => send(&mut wr, &b, live, stop, &rx, &mut last)?,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+    let watch = Watch::start(&wr, live.clone(), stop.clone())?;
+    let r = (|| {
+        if !first.is_empty() {
+            send(&mut wr, &first, &watch, &rx)?;
         }
-    }
-    Ok(())
+        while !stop.load(Ordering::Relaxed) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(b) => send(&mut wr, &b, &watch, &rx)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    })();
+    watch.done.store(true, Ordering::Relaxed);
+    r
 }
 
-/// How long a write waits before it looks again whether the stream ended (the socket's write timeout).
-const WRITE_WAKE: Duration = if cfg!(test) {
-    Duration::from_millis(200)
+/// How often the watch looks at a connection.
+const WATCH_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
 } else {
-    Duration::from_secs(5)
+    Duration::from_millis(500)
 };
-/// How long a speaker may take no byte before its connection is let go: a paused one (a tap on a Nest, Pause on a
-/// renderer) comes back within it and finds the stream still there.
+/// How long a write may stay blocked (the speaker taking nothing) before its connection is let go: a paused one (a
+/// tap on a Nest, Pause on a renderer) comes back within it and finds the stream still there.
 const GIVE_UP: Duration = if cfg!(test) {
     Duration::from_secs(2)
 } else {
     Duration::from_secs(60)
 };
+/// A write that took longer than this was a stall: what queued meanwhile is dropped so the speaker plays from now.
+const STALL: Duration = Duration::from_secs(1);
 
-/// Writes `b` whole to a speaker that may have stopped reading for a while: it is waited for while the stream goes on,
-/// up to `GIVE_UP` with no byte taken. What came meanwhile is dropped once it reads again, so it plays from now.
+/// Watches one connection's writes from a thread of its own. Writes stay blocking, with no timeout (one that timed
+/// out on Windows loses how much it wrote, and a retry could send bytes twice: samples misaligned for good); the
+/// watch shuts the socket down instead, so a blocked write returns, when the stream ends, a stop is asked, or one
+/// write has been blocked for `GIVE_UP`.
+struct Watch {
+    /// When the write going on now started (ms after `base`, plus 1), 0 when none is.
+    writing: Arc<AtomicU64>,
+    base: Instant,
+    done: Arc<AtomicBool>,
+}
+
+impl Watch {
+    fn start(s: &TcpStream, live: Arc<Live>, stop: Arc<AtomicBool>) -> io::Result<Watch> {
+        let sock = s.try_clone()?;
+        let (writing, done, base) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Instant::now(),
+        );
+        let (w, d) = (writing.clone(), done.clone());
+        std::thread::Builder::new()
+            .name("luch-live-sound-watch".into())
+            .spawn(move || {
+                while !d.load(Ordering::Relaxed) {
+                    let since = w.load(Ordering::Relaxed);
+                    let stalled = since > 0
+                        && base.elapsed().as_millis() as u64 + 1
+                            >= since + GIVE_UP.as_millis() as u64;
+                    if live.is_ended() || stop.load(Ordering::Relaxed) || stalled {
+                        let _ = sock.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    std::thread::sleep(WATCH_EVERY);
+                }
+            })?;
+        Ok(Watch {
+            writing,
+            base,
+            done,
+        })
+    }
+}
+
+/// Writes `b` whole, blocking for as long as the speaker takes nothing (paused) unless the watch lets it go. After
+/// a stall, what came meanwhile is dropped so it plays from now; the queue drops what does not fit meanwhile.
 fn send(
     wr: &mut TcpStream,
     b: &[u8],
-    live: &Live,
-    stop: &AtomicBool,
+    watch: &Watch,
     rx: &Receiver<Arc<Vec<u8>>>,
-    last: &mut Instant,
 ) -> io::Result<()> {
-    let (mut at, mut stalled) = (0, false);
-    while at < b.len() {
-        match wr.write(&b[at..]) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                at += n;
-                *last = Instant::now();
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                if live.is_ended() || stop.load(Ordering::Relaxed) || last.elapsed() >= GIVE_UP {
-                    return Err(e);
-                }
-                stalled = true;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    if stalled {
+    let started = Instant::now();
+    watch.writing.store(
+        watch.base.elapsed().as_millis() as u64 + 1,
+        Ordering::Relaxed,
+    );
+    let r = wr.write_all(b);
+    watch.writing.store(0, Ordering::Relaxed);
+    r?;
+    if started.elapsed() >= STALL {
         while rx.try_recv().is_ok() {}
     }
     Ok(())
@@ -608,9 +637,9 @@ mod tests {
         assert_eq!(&h[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes([h[24], h[25], h[26], h[27]]), 48_000);
         assert_eq!(&h[36..40], b"data");
-        let data = u32::from_le_bytes([h[40], h[41], h[42], h[43]]);
-        assert_eq!(data % 4, 0, "whole samples");
-        assert_eq!(u32::from_le_bytes([h[4], h[5], h[6], h[7]]), data + 36);
+        // Endless: both sizes 0xFFFFFFFF.
+        assert_eq!(u32::from_le_bytes([h[4], h[5], h[6], h[7]]), u32::MAX);
+        assert_eq!(u32::from_le_bytes([h[40], h[41], h[42], h[43]]), u32::MAX);
         assert_eq!(pcm_out(Kind::L16, &[1, 2, 3, 4]), [2, 1, 4, 3]);
         assert_eq!(pcm_out(Kind::Wav, &[1, 2, 3, 4]), [1, 2, 3, 4]);
         let f = Format::of(Kind::L16).dlna_features();
@@ -666,8 +695,8 @@ mod tests {
         assert!(head.is_empty() && ended, "{head}");
     }
 
-    /// A speaker paused for longer than a write waits (but less than `GIVE_UP`) still gets the stream when it reads
-    /// again; one that stops reading for longer is let go.
+    /// A speaker paused for a while (less than `GIVE_UP`) still gets the stream when it reads again; one that stops
+    /// reading for longer is let go.
     #[test]
     fn a_paused_speaker_keeps_its_stream_and_a_gone_one_is_let_go() {
         use std::io::Read;
@@ -709,15 +738,15 @@ mod tests {
             }
         };
         let mut paused = open();
-        std::thread::sleep(WRITE_WAKE * 5);
+        let pause = GIVE_UP / 2;
+        std::thread::sleep(pause);
         let (got, ended) = drain(&mut paused);
         assert!(
             got > 0 && !ended,
-            "paused for {:?}: {got} bytes, ended {ended}",
-            WRITE_WAKE * 5
+            "paused for {pause:?}: {got} bytes, ended {ended}"
         );
         let mut gone = open();
-        std::thread::sleep(GIVE_UP + WRITE_WAKE * 4);
+        std::thread::sleep(GIVE_UP + WATCH_EVERY * 10);
         let (_, ended) = drain(&mut gone);
         assert!(
             ended,

@@ -842,3 +842,41 @@ async fn a_dlna_speaker_asked_for_the_screen_gets_the_sound() {
 fn ssdp_sink(s: &[&str]) -> Vec<String> {
     s.iter().map(|x| x.to_string()).collect()
 }
+
+/// A live LOAD the receiver answers as already over: its player is closed (nothing left launched on the speaker),
+/// unless another sender's LOAD took it ("replaced"), whose media it plays now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_load_over_at_once_closes_the_player_unless_another_sender_took_it() {
+    use crate::tvs::live_sound::{self as ls, Kind as Form};
+    for (reason, closed) in [("ERROR", true), ("INTERRUPTED", false)] {
+        let fake = FakeCast::start(600.0).await;
+        fake.tv.lock().unwrap().load_ends = Some(reason);
+        let d = cast_speaker(&fake, "88", ls::CAST_GROUP_MODEL);
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let live = Arc::new(ls::Live::new(ls::Format::of(Form::Wav)));
+        let feeding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let feeder = {
+            let (live, feeding) = (live.clone(), feeding.clone());
+            std::thread::spawn(move || {
+                while feeding.load(Ordering::Relaxed) {
+                    live.push(vec![0u8; 1920]);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let srv = ls::Server::start(lo, lo, live.clone()).unwrap();
+        let m = crate::tvs::Media {
+            url: srv.url().into(),
+            mime: "audio/wav".into(),
+            ours: true,
+            ..Default::default()
+        };
+        let (s, _) = crate::tvs::castv2::play_live(&d, m).await.unwrap();
+        until("the session over", || s.ended()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fake.tv.lock().unwrap().app.is_none(), closed, "{reason}");
+        feeding.store(false, Ordering::Relaxed);
+        live.end();
+        feeder.join().unwrap();
+    }
+}

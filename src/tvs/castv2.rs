@@ -713,9 +713,13 @@ async fn play_with(
         )),
         Err(e) => Some(e.clone()),
     };
-    // A load that failed leaves nothing launched behind it.
+    // A load that failed leaves nothing launched behind it; not one another sender's LOAD cancelled (the app plays
+    // theirs now).
     if let Some(why) = why {
-        ch.close_app(&app_session, &transport).await;
+        let taken = first.as_ref().is_ok_and(|v| v["type"] == "LOAD_CANCELLED");
+        if !taken {
+            ch.close_app(&app_session, &transport).await;
+        }
         return Err(why);
     }
     let first = first.unwrap_or_default();
@@ -735,7 +739,14 @@ async fn play_with(
     };
     match p.status(&first, &mut ends.tell) {
         // Over before it began (a picture shown and done, an error): the session ends with this.
-        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::Yes(why) => {
+            // A live stream the receiver could not play: its app is closed, as for a refused LOAD; not when another
+            // sender's LOAD took it ("replaced"), whose media the app now plays.
+            if live && why != "replaced" {
+                p.ch.close_app(&p.app_session, &p.transport).await;
+            }
+            ends.tell.stopped(why)
+        }
         Ending::No => {
             tokio::spawn(p.run(ends));
         }

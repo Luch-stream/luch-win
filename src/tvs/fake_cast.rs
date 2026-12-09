@@ -76,6 +76,8 @@ pub struct Tv {
     pub loaded: Vec<Value>,
     /// How long a LOAD takes to answer (a receiver buffering a live stream that has stopped).
     pub load_takes: Duration,
+    /// Set: a LOAD is answered as already over, IDLE with this reason (a receiver that cannot play it).
+    pub load_ends: Option<&'static str>,
     pub live_fetches: Vec<super::fake_dlna::Fetch>,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
@@ -458,7 +460,11 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        if v["autoplay"].as_bool().unwrap_or(true) {
+        if let Some(r) = t.load_ends {
+            t.state = "IDLE";
+            t.idle_reason = Some(r);
+            t.since = None;
+        } else if v["autoplay"].as_bool().unwrap_or(true) {
             t.state = "PLAYING";
             t.since = Some(Instant::now());
         } else {

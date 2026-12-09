@@ -200,12 +200,14 @@ luchd's `tv/live.rs` (luch-linux commit `245a6acd`), with the same choices:
   the speaker's address: no length, `Accept-Ranges: none`, `transferMode.dlna.org: Streaming`, its
   `contentFeatures.dlna.org` when asked, CORS for a Cast receiver's page, 416 for a range that does not start at 0.
   Each fetch gets the sound from when it connected; one that falls about 2.5 s behind skips what it missed, and one
-  that stops reading (a paused speaker) is waited for and plays from now when it reads again, until 60 s with
-  no byte taken, when it is let go. When the session ends, the stream ends and every fetch of it is closed.
+  that stops reading (a paused speaker) is waited for and plays from now when it reads again, until one write
+  has been blocked for 60 s, when it is let go. Writes block with no timeout (a timed-out send on Windows may have
+  sent part of its bytes, and a retry would misalign the samples); a watch thread shuts the socket down instead. A
+  WAV header says 0xFFFFFFFF for both sizes: unknown, endless. When the session ends, the stream ends and every fetch of it is closed.
 - **The end.** Stopped while the speaker is still being told, it gets 3 s to answer and is then stopped through its
   session; one that does not answer (a receiver may never load a stream with no more bytes) is let go of and
-  stopped on a connection of its own (Cast's Default Media Receiver closed, DLNA's Stop). A LOAD that fails closes
-  the receiver too. A speaker that fails while it plays (Cast IDLE/ERROR, DLNA ERROR, never started) ends the
+  stopped on a connection of its own (Cast's Default Media Receiver closed, DLNA's Stop). A LOAD that fails, or is
+  answered as already over, closes the receiver too, unless another sender's LOAD took it. A speaker that fails while it plays (Cast IDLE/ERROR, DLNA ERROR, never started) ends the
   session as an error in its own words and is stopped; one that goes away is an error; one stopped on the speaker
   is a stop. A DLNA speaker is never sent the screen's video: asked for the screen, it plays the sound.
 - **The tray.** Speaker rows come last under *Speakers*. A way that plays seconds behind says so in its item: *Play
