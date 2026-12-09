@@ -336,7 +336,7 @@ pub fn report_command(r: &crate::cli::Report) -> Result<(), String> {
     let report = r.join.clone().unwrap_or_else(crate::report::new_report_id);
     let files: Vec<std::path::PathBuf> = r.files.iter().map(Into::into).collect();
     eprintln!("making {}…", luch_proto::report_files::number(&report));
-    match send_report(&r.text, &report, None, &files)? {
+    match send_report(&r.text, &report, r.joins(), &files)? {
         ReportDone::Sent(s) => {
             println!("{}", s.words());
             Ok(())

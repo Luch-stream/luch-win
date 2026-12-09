@@ -71,6 +71,13 @@ pub struct Report {
     pub join: Option<String>,
 }
 
+impl Report {
+    /// What the report says of the TV it joins (its name is not known here, nor written): Some with `--join`.
+    pub fn joins(&self) -> Option<&'static str> {
+        self.join.as_ref().map(|_| "a TV")
+    }
+}
+
 fn report(args: &[String]) -> Result<Report, String> {
     let mut r = Report::default();
     let mut words = Vec::new();
@@ -1106,6 +1113,20 @@ mod tests {
             })
         );
         assert!(command(args("report --join LUCH-7F3C0A1B text")).is_err());
+        let Command::Report(joined) =
+            command(args("report --join 7f3c0a1b2c3d4e5f6a7b8c9d0e1f2a3b x")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            joined.joins(),
+            Some("a TV"),
+            "made as joining a TV's report"
+        );
+        let Command::Report(own) = command(args("report x")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(own.joins(), None);
         assert!(command(args("report --file a.mp4")).is_err(), "no text");
         assert!(command(args("report --file")).is_err());
         assert_eq!(command(args("windows")).unwrap(), Command::Windows);
