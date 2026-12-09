@@ -761,7 +761,8 @@ pub(crate) fn pump_one_codec(
     let codec = enc.codec();
     crate::pipeline::climb(
         enc,
-        // One codec, one stream: every rung at the size the show started with.
+        // One codec, one stream: every rung goes on in it, at the size the show started with, but the processor's
+        // encoder within 1080p (quality::rung_settings), its smaller picture from its first keyframe on.
         &|_| (settings.width, settings.height),
         &format!("{:?}", pic.vendor),
         &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
@@ -780,10 +781,7 @@ pub(crate) fn pump_one_codec(
                 &pic.dev,
                 &pic.ctx,
                 at,
-                &|r| LowLatency {
-                    codec: r.codec,
-                    ..*settings
-                },
+                &|r| crate::quality::rung_settings(settings, r.codec, r.software),
                 pic.vendor,
                 &[codec],
                 broken,

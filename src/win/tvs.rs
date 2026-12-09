@@ -74,14 +74,16 @@ impl Source for WinSource {
                     s.baseline = e.baseline;
                     let enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, first.size(), &s, pic.vendor)
                         .map_err(|e| format!("encoder: {e}"))?;
+                    // The processor's encoder within 1080p (quality::rung_settings): its own size said.
+                    let at = crate::quality::rung_settings(&s, s.codec, enc.rung().software);
                     eprintln!(
                         "[luch-win] TV picture: {}x{} -> {}x{} H.264{} {} kbit/s with {}",
                         first.size().0,
                         first.size().1,
-                        e.width,
-                        e.height,
+                        at.width,
+                        at.height,
                         if e.baseline { " baseline" } else { "" },
-                        e.kbps,
+                        at.kbps,
                         enc.name()
                     );
                     Ok((pic, first, enc, s))

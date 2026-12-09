@@ -235,7 +235,8 @@ pub(super) fn software_h264() -> windows::core::Result<IMFActivate> {
 
 impl MfEncoder {
     /// An encoder of `s.codec`: the GPU's own hardware encoders, then any other GPU's, then for H.264 Microsoft's
-    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D). `first_of` with one codec.
+    /// software encoder (a virtual machine, a PC with no graphics driver: LUCH-2D), that one within 1080p
+    /// (quality::rung_settings). `first_of` with one codec.
     pub fn new(
         dev: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
@@ -247,10 +248,7 @@ impl MfEncoder {
             dev,
             ctx,
             capture,
-            &|r| LowLatency {
-                codec: r.codec,
-                ..*s
-            },
+            &|r| crate::quality::rung_settings(s, r.codec, r.software),
             vendor,
             &[s.codec],
             &[],

@@ -169,16 +169,19 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     } else {
         (w, h)
     };
+    let mut settings = LowLatency::new(w, h, session::FPS, crate::codec::Codec::Avc);
+    settings.kbps = crate::quality::kbps(o.kbps, (w, h));
+    let mut enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
+        .map_err(|e| format!("encoder: {e}"))?;
+    // The processor's encoder within 1080p, as in a mirror: the page is told the size it encodes at.
+    let settings = crate::quality::rung_settings(&settings, settings.codec, enc.rung().software);
+    let (w, h) = (settings.width, settings.height);
     let video = control::Video {
         codec: "video/avc",
         width: w,
         height: h,
         fps: session::FPS,
     };
-    let mut settings = LowLatency::new(w, h, session::FPS, crate::codec::Codec::Avc);
-    settings.kbps = crate::quality::kbps(o.kbps, (w, h));
-    let mut enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, screen, &settings, pic.vendor)
-        .map_err(|e| format!("encoder: {e}"))?;
     eprintln!(
         "[luch-win] web {}: {}x{} -> {w}x{h} video/avc {} kbit/s with {}",
         b.label(),

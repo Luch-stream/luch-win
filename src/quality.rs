@@ -3,6 +3,7 @@
 //! size, `kbps_for`) or a fixed number. `--size WxH` beats the preset.
 
 use crate::codec::Codec;
+use crate::settings::LowLatency;
 use luch_proto::msg::{size_of, Message, VideoDecoder, Welcome};
 use luch_proto::session::{self, kbps_for, parse_size};
 use serde_json::Value;
@@ -143,6 +144,30 @@ pub fn software_cap(size: (u32, u32)) -> (u32, u32) {
         fitted
     } else {
         (fitted.1, fitted.0)
+    }
+}
+
+/// The settings a show of one size (a group's, a web page's, another make of TV's: `s`, what it started with) gives a
+/// rung of its ladder: in the rung's `codec`, and for Microsoft's software H.264 encoder (`software`) never more than
+/// 1080p (`software_cap`), as a mirror's rung gets (`picture`), at the start and when it takes over mid-show; an
+/// automatic rate (the size's own, `kbps`) follows the smaller picture, one chosen stays.
+pub fn rung_settings(s: &LowLatency, codec: Codec, software: bool) -> LowLatency {
+    let (width, height) = if software {
+        software_cap((s.width, s.height))
+    } else {
+        (s.width, s.height)
+    };
+    let kbps = if (width, height) != (s.width, s.height) && s.kbps == kbps_for(s.width, s.height) {
+        kbps_for(width, height)
+    } else {
+        s.kbps
+    };
+    LowLatency {
+        width,
+        height,
+        kbps,
+        codec,
+        ..*s
     }
 }
 
@@ -658,6 +683,53 @@ mod tests {
         assert_eq!(software_cap((2160, 3840)), (1080, 1920));
         assert_eq!(software_cap((2992, 1344)), (1920, 862));
         assert_eq!(software_cap((1280, 720)), (1280, 720));
+    }
+
+    /// A show of one size (a group's, a web page's, another make of TV's) gives each rung of its ladder the show's
+    /// settings in the rung's codec, but the processor's encoder no more than 1080p, as a mirror does (`picture`): at
+    /// the start and when it takes over mid-show. An automatic rate follows the smaller picture; one chosen stays.
+    #[test]
+    fn a_show_of_one_size_gives_the_processors_encoder_at_most_1080p_too() {
+        let uhd = LowLatency::new(3840, 2160, 60, Codec::Avc);
+        let hw = rung_settings(&uhd, Codec::Hevc, false);
+        assert_eq!(
+            (hw.width, hw.height, hw.codec, hw.kbps),
+            (3840, 2160, Codec::Hevc, uhd.kbps)
+        );
+        let sw = rung_settings(&uhd, Codec::Avc, true);
+        assert_eq!(
+            (sw.width, sw.height, sw.fps, sw.codec),
+            (1920, 1080, 60, Codec::Avc)
+        );
+        assert_eq!(
+            sw.kbps,
+            kbps_for(1920, 1080),
+            "the automatic rate of the smaller picture"
+        );
+        let chosen = LowLatency {
+            kbps: 50_000,
+            ..uhd
+        };
+        assert_eq!(
+            rung_settings(&chosen, Codec::Avc, true).kbps,
+            50_000,
+            "a rate chosen stays"
+        );
+        let portrait = rung_settings(
+            &LowLatency::new(2160, 3840, 60, Codec::Avc),
+            Codec::Avc,
+            true,
+        );
+        assert_eq!((portrait.width, portrait.height), (1080, 1920));
+        let baseline = LowLatency {
+            baseline: true,
+            ..LowLatency::new(1280, 720, 30, Codec::Avc)
+        };
+        assert_eq!(
+            rung_settings(&baseline, Codec::Avc, true),
+            baseline,
+            "within 1080p: as it was"
+        );
     }
 
     #[test]
