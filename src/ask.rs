@@ -234,10 +234,20 @@ impl Asks {
             // Nothing is answered: the TV is told nothing of what this PC does with it.
             None
         } else if first["t"] == ScreenRequest::T {
-            Some(
-                json!({"t": "screen_answer", "answer": "no", "reason": "unavailable",
-                        "detail": "This computer does not show its screen when a TV asks"}),
-            )
+            // As 4n says: not_paired unless the certificate is the one pinned under the request's id, which then
+            // learns that this PC takes no requests for its screen.
+            let req = ScreenRequest::read(&first);
+            if pair::pinned_fp(&self.dir, &req.id).as_ref() == Some(&fp) {
+                Some(
+                    json!({"t": "screen_answer", "answer": "no", "reason": "unavailable",
+                            "detail": "This computer does not show its screen when a TV asks"}),
+                )
+            } else {
+                Some(
+                    json!({"t": "screen_answer", "answer": "no", "reason": "not_paired",
+                            "detail": "Not paired with this computer: show something on the TV from it once"}),
+                )
+            }
         } else {
             let mut e = json!({"t": "error", "code": "unknown"});
             // The schema's form only: anything else a stranger sent is not echoed.

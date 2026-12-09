@@ -145,19 +145,23 @@ fn at_most_five_reports_of_a_tv_in_ten_minutes() {
 }
 
 #[test]
-fn a_screen_request_is_answered_unavailable() {
+fn a_screen_request_is_unavailable_from_a_pinned_tv_and_not_paired_from_any_other() {
     let r = rig();
+    let ask = |id: &str| {
+        let got = say(
+            &r,
+            &json!({"t": "screen_request", "id": id, "name": "Living room TV"}).to_string(),
+        );
+        let v: Value = serde_json::from_str(got.trim()).unwrap();
+        luch_proto::schema::assert_valid("screen_answer", &v);
+        assert_eq!(v["answer"], "no");
+        v["reason"].as_str().unwrap().to_string()
+    };
+    assert_eq!(ask(TV), "not_paired");
+    pair::pin(&r.dir, "another-tv", &r.tv.fp, "Kitchen TV").unwrap();
+    assert_eq!(ask(TV), "not_paired", "pinned under another id");
     pair::pin(&r.dir, TV, &r.tv.fp, "Living room TV").unwrap();
-    let got = say(
-        &r,
-        &json!({"t": "screen_request", "id": TV, "name": "Living room TV"}).to_string(),
-    );
-    let v: Value = serde_json::from_str(got.trim()).unwrap();
-    luch_proto::schema::assert_valid("screen_answer", &v);
-    assert_eq!(
-        (v["answer"].as_str(), v["reason"].as_str()),
-        (Some("no"), Some("unavailable"))
-    );
+    assert_eq!(ask(TV), "unavailable");
     assert!(reported(&r).is_empty());
 }
 
