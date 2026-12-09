@@ -178,6 +178,17 @@ impl Asks {
             }
         };
         let _ = s.set_nodelay(true);
+        // The handshake and the line within one deadline however slowly their bytes come (each read's timeout alone
+        // lets a TV sending a byte at a time hold its place): a watchdog shuts the socket at the deadline unless the
+        // line is in by then.
+        let (in_time, deadline) = std::sync::mpsc::channel::<()>();
+        let dog = s.try_clone()?;
+        let hello = self.hello;
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = deadline.recv_timeout(hello) {
+                let _ = dog.shutdown(std::net::Shutdown::Both);
+            }
+        });
         let mut conn =
             rustls::ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
         while conn.is_handshaking() {
@@ -216,6 +227,7 @@ impl Asks {
                 "a line too long",
             ));
         }
+        drop(in_time);
         let first: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
         let answer = if first["t"] == ReportStarted::T {
             self.report_started(&fp, &ReportStarted::read(&first));

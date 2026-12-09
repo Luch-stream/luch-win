@@ -311,3 +311,39 @@ fn report_started_rule_rows() {
     assert!(started(true, false, &[10, 100, 200, 300, 600]));
     assert!(started(true, false, &[10, 20, 30, 40]));
 }
+
+#[test]
+fn a_tv_dribbling_its_handshake_is_closed_at_the_deadline() {
+    let r = rig_with(Duration::from_millis(400));
+    let s = TcpStream::connect(("127.0.0.1", r.port)).unwrap();
+    let mut w = s.try_clone().unwrap();
+    // A handshake record of 512 bytes, its bytes one at a time every 100 ms: each read gets something in time.
+    std::thread::spawn(move || {
+        if w.write_all(&[0x16, 0x03, 0x01, 0x02, 0x00]).is_err() {
+            return;
+        }
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(100));
+            if w.write_all(&[0x01]).is_err() {
+                return;
+            }
+        }
+    });
+    let start = Instant::now();
+    let mut rd = s;
+    rd.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut b = [0u8; 64];
+    let got = loop {
+        match rd.read(&mut b) {
+            Ok(0) => break Ok(()),
+            Ok(_) => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    let took = start.elapsed();
+    assert!(
+        !matches!(&got, Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+        "still open after {took:?}"
+    );
+    assert!(took < Duration::from_millis(1500), "closed after {took:?}");
+}
