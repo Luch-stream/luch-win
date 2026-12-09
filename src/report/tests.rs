@@ -716,7 +716,7 @@ fn a_zips_central_directory_points_at_each_entry() {
         .output()
     {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), names.join("\n"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim(), names.join("\n"));
     }
     let _ = std::fs::remove_dir_all(dir);
 }
