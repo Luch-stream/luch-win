@@ -564,6 +564,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let base = crate::pipeline::Clock::now_us(&clock);
     // The picture's device and its capture, made again when the GPU goes away mid-show; the session's `ready`, new
     // with each new start.
+    // What is shown, for the TV's input to follow: another monitor's once the picture is on a new device.
+    let shown = Arc::new(std::sync::Mutex::new(pic.shown()));
     let (pic, first) = (RefCell::new(pic), RefCell::new(Some(first)));
     let ready = RefCell::new(ready);
     // The session's numbers, once a second: to the receiver (`sender_stats`, PROTOCOL.md 4) and to the latency lab.
@@ -606,7 +608,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                 (Some(g), Ok(rx)) => input::Link::start(
                     rx,
                     g,
-                    pic.shown(),
+                    shown.clone(),
                     signals.clone(),
                     ctl.clone(),
                     input::Shared {
@@ -677,16 +679,21 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         counts
     };
     // The next rung on the screen as it is now (its size may have changed since), on a new device when the GPU went
-    // away (a reset, a driver update): nothing made on the old one works again.
+    // away (a reset, a driver update, an eGPU unplugged): nothing made on the old one works again, and its maker and
+    // where the screen is are the new device's from then on (pipeline::renew_lost).
     let next = |failed: &crate::ladder::Failed, broken: &[crate::ladder::Rung]| {
-        if let crate::ladder::Failed::MidShow(why) = failed {
-            if crate::ladder::device_lost(why) {
-                eprintln!("[luch-win] the GPU went away ({why}): the picture starts again on a new device");
-                *first.borrow_mut() = None;
-                *pic.borrow_mut() = Picture::new(o)?;
-            }
-        }
+        let renewed = crate::pipeline::renew_lost(failed, &pic, || {
+            *first.borrow_mut() = None;
+            Picture::new(o)
+        })?;
         let pic = pic.borrow();
+        if renewed {
+            eprintln!(
+                "[luch-win] the GPU went away: the picture starts again on a new device ({:?})",
+                pic.vendor
+            );
+            *shown.lock().unwrap_or_else(|p| p.into_inner()) = pic.shown();
+        }
         let capture = match first.borrow_mut().take() {
             Some(c) => c,
             None => pic.open()?,
@@ -698,7 +705,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             &pic.ctx,
             size,
             &settings_of,
-            vendor,
+            pic.vendor,
             &codecs,
             broken,
         )
@@ -722,7 +729,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             let s = settings_of(r);
             (s.width, s.height)
         },
-        &format!("{vendor:?}"),
+        &|| format!("{:?}", pic.borrow().vendor),
         &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
         run,
         next,
@@ -764,7 +771,7 @@ pub(crate) fn pump_one_codec(
         // One codec, one stream: every rung goes on in it, at the size the show started with, but the processor's
         // encoder within 1080p (quality::rung_settings), its smaller picture from its first keyframe on.
         &|_| (settings.width, settings.height),
-        &format!("{:?}", pic.vendor),
+        &|| format!("{:?}", pic.vendor),
         &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
         |enc| {
             let open = || match first.borrow_mut().take() {

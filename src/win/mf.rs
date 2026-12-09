@@ -1374,7 +1374,7 @@ mod tests {
         let r = crate::pipeline::climb(
             &mut enc,
             &|_| (640, 368),
-            "test",
+            &|| "test".into(),
             &|| false,
             |enc| {
                 for k in 0..4 {

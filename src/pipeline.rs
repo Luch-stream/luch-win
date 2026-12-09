@@ -210,6 +210,24 @@ impl<T> PerStart<T> {
     }
 }
 
+/// The picture's device `pic` made again (`remake`) when a mid-show failure says the GPU went away
+/// (ladder::device_lost: a driver reset, DXGI_ERROR_DEVICE_REMOVED, an eGPU unplugged): nothing made on the old one
+/// works again, and what the start read off it (the GPU's maker, where the screen is) is the new one's from now on,
+/// for every part of the show that reads it from `pic`. Whether it was made again; an error when it could not be.
+pub fn renew_lost<P>(
+    failed: &crate::ladder::Failed,
+    pic: &std::cell::RefCell<P>,
+    remake: impl FnOnce() -> Result<P, String>,
+) -> Result<bool, String> {
+    match failed {
+        crate::ladder::Failed::MidShow(why) if crate::ladder::device_lost(why) => {
+            *pic.borrow_mut() = remake()?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// An encoder on a rung of the ladder (ladder.rs), as `climb` needs it.
 pub trait OnRung: Encoder {
     fn rung(&self) -> crate::ladder::Rung;
@@ -225,10 +243,11 @@ pub trait OnRung: Encoder {
 /// new `start` (`restart`, given the log's words for it). A refusal at the start is kept for the process
 /// (ladder::refusals), a break for the session; each is said in the log and reported (`gpu`: the screen's GPU).
 /// Anything else, or a stop, ends the show as before. `size`: each rung's picture; another size also needs a new start.
+/// `gpu` is asked when a report is made, after the next rung started: a GPU that went away is said as the new one.
 pub fn climb<E: OnRung>(
     enc: &mut E,
     size: &dyn Fn(&crate::ladder::Rung) -> (u32, u32),
-    gpu: &str,
+    gpu: &dyn Fn() -> String,
     stopped: &dyn Fn() -> bool,
     mut run: impl FnMut(&mut E) -> Result<Counts, String>,
     mut next: impl FnMut(&crate::ladder::Failed, &[crate::ladder::Rung]) -> Result<E, String>,
@@ -263,7 +282,10 @@ pub fn climb<E: OnRung>(
                     ladder::refused_line(&refusal, took.as_ref())
                 );
                 if first_time {
-                    crate::crash::warning("encoder", &ladder::told(&refusal, gpu, took.as_ref()));
+                    crate::crash::warning(
+                        "encoder",
+                        &ladder::told(&refusal, &gpu(), took.as_ref()),
+                    );
                 }
                 n.map_err(|e| format!("encoder: {e}"))?
             }
@@ -280,7 +302,7 @@ pub fn climb<E: OnRung>(
                 }
                 crate::crash::warning(
                     "encoder",
-                    &format!("{} (the screen from the {gpu} GPU)", stepped.said[0]),
+                    &format!("{} (the screen from the {} GPU)", stepped.said[0], gpu()),
                 );
                 match stepped.next {
                     Next::Same(e) | Next::NewStart(e) => e,
@@ -306,6 +328,63 @@ pub fn climb<E: OnRung>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The GPU went away mid-show (a driver reset, DXGI_ERROR_DEVICE_REMOVED, an eGPU unplugged): the picture's device
+    /// is made again, and what the start read off it (the GPU's maker, where the screen is) is read again with it, so
+    /// the next rung, the reports and the TV's input go by the new one. Any other failure keeps the device as it is.
+    #[test]
+    fn a_lost_gpu_is_read_again_with_its_new_device() {
+        #[derive(Debug, PartialEq)]
+        struct Pic {
+            vendor: &'static str,
+            geo: (i32, i32, i32, i32),
+        }
+        let pic = std::cell::RefCell::new(Pic {
+            vendor: "Nvidia",
+            geo: (0, 0, 3840, 2160),
+        });
+        let unplugged = || {
+            Ok(Pic {
+                vendor: "Intel",
+                geo: (-1920, 0, 1920, 1080),
+            })
+        };
+        let broke = |why: &str| crate::ladder::Failed::MidShow(why.to_string());
+        let never = || -> Result<Pic, String> { panic!("not made again") };
+        assert_eq!(
+            renew_lost(&broke("encode: 0x80004005 unspecified"), &pic, never),
+            Ok(false)
+        );
+        assert_eq!(
+            renew_lost(
+                &crate::ladder::Failed::AtStart("0x887A0005".into()),
+                &pic,
+                never
+            ),
+            Ok(false)
+        );
+        assert_eq!(pic.borrow().vendor, "Nvidia");
+        assert_eq!(
+            renew_lost(&broke("ProcessInput: 0x887A0005 removed"), &pic, unplugged),
+            Ok(true)
+        );
+        assert_eq!(
+            *pic.borrow(),
+            Pic {
+                vendor: "Intel",
+                geo: (-1920, 0, 1920, 1080)
+            }
+        );
+        // No device to be had: the show ends with why, the old one is not kept as if it worked.
+        assert_eq!(
+            renew_lost(
+                &broke("0x887A0007 reset"),
+                &pic,
+                || Err("no monitor".into())
+            ),
+            Err("no monitor".to_string())
+        );
+    }
     use std::collections::VecDeque;
     use std::rc::Rc;
 
@@ -650,7 +729,7 @@ mod tests {
         let result = climb(
             &mut enc,
             size,
-            "Nvidia",
+            &|| "Nvidia".into(),
             &|| false,
             |enc| {
                 let (c, s, st) = (clock.clone(), signals.clone(), steps.clone());
@@ -865,7 +944,7 @@ mod tests {
         let r = climb(
             &mut enc,
             &|_| (1920, 1080),
-            "Nvidia",
+            &|| "Nvidia".into(),
             &|| signals.stop.load(Ordering::Relaxed),
             |_| Err("AcquireNextFrame: (0x887A0026)".to_string()),
             |_, _| {

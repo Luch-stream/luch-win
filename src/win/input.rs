@@ -330,11 +330,12 @@ pub struct Shared {
 impl Link {
     /// Reads input off (a clone of) the video socket. Every 100 ms it follows `signals.allow_input` (the person's
     /// switch in the menu): granted when it is on, taken back (`grant: off`) when it goes off, told to the TV over
-    /// `ctl`. `geo` is where `shown` was at the start; it is followed from there.
+    /// `ctl`. `geo` is where `shown` was at the start; it is followed from there, and `shown` itself when the show
+    /// sets another (its picture on a new device after the GPU went away).
     pub fn start(
         sock: UdpSocket,
         geo: Geometry,
-        shown: Shown,
+        shown: Arc<std::sync::Mutex<Shown>>,
         signals: Arc<crate::pipeline::Signals>,
         ctl: Stream,
         shared: Shared,
@@ -399,7 +400,8 @@ impl Link {
                     if tick.elapsed() >= Duration::from_millis(100) {
                         tick = Instant::now();
                         // A new resolution or place: positions go there from now on, and the TV hears the size.
-                        if let Some(now) = shown.geometry().filter(|n| *n != geo) {
+                        let now = *shown.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(now) = now.geometry().filter(|n| *n != geo) {
                             eprintln!("[luch-win] the TV's input goes to {now:?} now");
                             geo = now;
                             inj.geometry = Some(now);
