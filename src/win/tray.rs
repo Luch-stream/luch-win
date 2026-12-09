@@ -2168,13 +2168,19 @@ fn show_menu() {
                 if i < SHOW_TVS {
                     if let Ok(ctl) = CreatePopupMenu() {
                         for (j, b) in buttons.iter().take(PER_SHOW).enumerate() {
-                            add(ctl, ID_SHOW + i * PER_SHOW + j, b.label, false, true);
+                            add(
+                                ctl,
+                                ID_SHOW + i * PER_SHOW + j,
+                                crate::show::label(b, ru()),
+                                false,
+                                true,
+                            );
                         }
                         let _ = AppendMenuW(
                             sub,
                             MF_POPUP,
                             ctl.0 as usize,
-                            &HSTRING::from(text.as_str()),
+                            &HSTRING::from(crate::show::menu_text(text)),
                         );
                     }
                 }
@@ -2203,10 +2209,11 @@ fn show_menu() {
             separator(sub);
             other_ways(sub, base + TV_WAY, &ways, way);
             let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
-            let name = crate::levels::with_name(
+            // `&` as itself: a TV's name and the show's title are made up elsewhere.
+            let name = crate::show::menu_text(&crate::levels::with_name(
                 &tv.name,
                 &crate::levels::board().row_text(&crate::levels::key(&tv.to), &own_id),
-            );
+            ));
             let label = if on.is_some() {
                 format!("● {name}\t{note}")
             } else {
@@ -2487,7 +2494,11 @@ fn show_button(tv: Tv, b: crate::show::Button) {
                 crate::show::press(&dir, tv.to, tv.tls_port, &tv.id, (&me.0, &me.1), &b)
             });
         if let Err(e) = r {
-            note(&tv.name, &format!("{}: {e}", b.label), true);
+            note(
+                &tv.name,
+                &format!("{}: {e}", crate::show::label(&b, ru())),
+                true,
+            );
         }
     });
 }

@@ -1190,8 +1190,10 @@ impl<W: Write + Send + 'static> Host<W> {
                             // A cast waiting on this connection fails when its person stopped the show on the TV
                             // (Back, its screen closed). The old show's own end (ended, its error) crossing that cast,
                             // or the TV gone: it is cast again on a new connection.
+                            // Another paired device stopping it (PROTOCOL.md 4o) is a person's stop too.
                             if matches!(&line, Ok(Some(v)) if v["t"] == "stop"
-                                && (v["reason"] == "back" || v["reason"] == "screen_closed"))
+                                && (v["reason"] == "back" || v["reason"] == "screen_closed"
+                                    || v["reason"] == "stopped_elsewhere"))
                             {
                                 if let Some(x) = x.as_mut() {
                                     x.end_wait("stopped on the TV");
@@ -1203,6 +1205,10 @@ impl<W: Write + Send + 'static> Host<W> {
                             if let Ok(Some(v)) = &line {
                                 if v["reason"].is_string() {
                                     end["reason"] = v["reason"].clone();
+                                }
+                                // Who stopped it from another device, one short plain line.
+                                if v["reason"] == "stopped_elsewhere" {
+                                    end["who"] = json!(crate::show::who_stopped(v));
                                 }
                             }
                             let _ = Self::say(

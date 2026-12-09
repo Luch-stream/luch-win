@@ -34,13 +34,15 @@ pub fn command(b: &Button) -> Value {
 /// with; None (the plain port) is for luch-parity's fake receiver, which has no TLS. Its hello wants only `control`,
 /// so the TV lets it in quietly (no toast, not listed as connected); then the command, 1.5 s for the TV's refusal (a
 /// `show_state` meanwhile only says what it shows now: a refusal may still follow), and bye. `who`: this PC's id and
-/// name. Err: why it was not done, in words.
+/// name. `key`: the TV's key on the levels' board, where what it says it shows goes (its welcome over TLS, each
+/// `show_state`): the menu shows the command's effect at once. Err: why it was not done, in words.
 pub fn control(
     to: SocketAddrV4,
     local: Option<Ipv4Addr>,
     tls: Option<(&pair::Identity, pair::Fingerprint)>,
     who: (&str, &str),
     cmd: &Value,
+    key: Option<&str>,
 ) -> Result<(), String> {
     let hello = luch_proto::control::hello(who.0, who.1, &["control"]);
     let opened = match tls {
@@ -62,9 +64,16 @@ pub fn control(
             _ => refusal(&first),
         });
     }
+    // A paired welcome says what it shows (the plain port's only busy, to a stranger).
+    if let (Some(k), Some(_)) = (key, tls) {
+        crate::levels::board().welcome(k, &first);
+    }
     wr.write_line(cmd)
         .map_err(|e| format!("the TV could not be reached: {e}"))?;
     let until = Instant::now() + ANSWER;
+    // The show as last told, and whether it changed since the command: the TV tells a newcomer what it shows at
+    // once, so a show_state alone is no sign the command arrived.
+    let mut last = first.get("show").cloned();
     let mut heard = false;
     let answer = loop {
         let Some(left) = until.checked_duration_since(Instant::now()) else {
@@ -72,15 +81,23 @@ pub fn control(
         };
         match rd.next(Some(left)) {
             Ok(Some(v)) if v["t"] == "error" && v["for"] == "media_cmd" => break Err(refusal(&v)),
-            // What it shows now: the command went through, unless a refusal follows.
-            Ok(Some(v)) if v["t"] == "show_state" => heard = true,
+            // What it shows now: a change is the command done, unless a refusal follows.
+            Ok(Some(v)) if v["t"] == "show_state" => {
+                if let Some(k) = key {
+                    crate::levels::board().heard(k, &v);
+                }
+                if v.get("show") != last.as_ref() {
+                    heard = true;
+                    last = v.get("show").cloned();
+                }
+            }
             Ok(Some(v)) if v["t"] == "ping" => {
                 let _ = wr.write_line(&json!({"t": "pong", "n": v["n"]}));
             }
             // Anything else pushed meanwhile (volume, device) is not the answer.
             Ok(Some(_)) => {}
             Err(e) if e.kind() == io::ErrorKind::TimedOut => break Ok(()),
-            // Gone without a word: the command may never have arrived.
+            // Gone without a word (or a change): the command may never have arrived.
             Ok(None) | Err(_) if !heard => {
                 break Err("the TV closed the connection before it answered".to_string())
             }
@@ -176,7 +193,30 @@ pub fn press(
         Some((&me, pin)),
         who,
         &cmd,
+        Some(&key),
     )
+}
+
+/// A button's label in the tray's language: luch-proto's English, or Russian.
+pub fn label(b: &Button, ru: bool) -> &'static str {
+    if !ru {
+        return b.label;
+    }
+    match b.label {
+        "Previous" => "Предыдущее",
+        "Play" => "Воспроизвести",
+        "Pause" => "Пауза",
+        "Back 10 s" => "Назад на 10 с",
+        "Forward 10 s" => "Вперёд на 10 с",
+        "Next" => "Следующее",
+        "Stop the show" => "Остановить показ",
+        other => other,
+    }
+}
+
+/// Text for a Windows menu item: `&` is shown as itself, not as the next letter's shortcut.
+pub fn menu_text(s: &str) -> String {
+    s.replace('&', "&&")
 }
 
 /// A line the TV sent on a session that the session itself does not take: its levels and what it shows go on the
@@ -196,16 +236,18 @@ fn own() -> &'static Mutex<HashMap<String, Stream>> {
     O.get_or_init(Default::default)
 }
 
-/// A show of this PC's on the connection `wr` to the TV at board key `key`, known while this lives.
+/// A show of this PC's (its hello id `own_id`) on the connection `wr` to the TV at board key `key`, known while this
+/// lives; when it goes, what the board says this PC shows there goes with it.
 pub struct Own {
     key: String,
     wr: Stream,
+    own_id: String,
 }
 
 impl Own {
-    pub fn new(key: String, wr: Stream) -> Own {
+    pub fn new(key: String, wr: Stream, own_id: String) -> Own {
         own().lock().unwrap().insert(key.clone(), wr.clone());
-        Own { key, wr }
+        Own { key, wr, own_id }
     }
 }
 
@@ -215,6 +257,8 @@ impl Drop for Own {
         if o.get(&self.key).is_some_and(|w| w.same(&self.wr)) {
             o.remove(&self.key);
         }
+        drop(o);
+        crate::levels::board().own_show_ended(&self.key, &self.own_id);
     }
 }
 
@@ -320,7 +364,10 @@ pub(crate) mod tests {
             let (at, pin, tv) = tls_tv(move |hello, next, say| {
                 say(json!({"t": "welcome", "v": 1}));
                 let cmd = next().unwrap();
-                say(json!({"t": "show_state", "show": {"kind": "none"}}));
+                say(
+                    json!({"t": "show_state", "show": {"kind": "media", "title": "Film",
+                    "from": {"id": "x", "name": "Phone"}}}),
+                );
                 if refuse {
                     say(json!({"t": "error", "code": "cannot", "for": "media_cmd"}));
                 }
@@ -338,12 +385,18 @@ pub(crate) mod tests {
                 Some((&me, pin)),
                 ("s", "Windows PC"),
                 &command(&forward),
+                Some("10.8.8.8:47800"),
             );
             let (hello, sent, bye) = tv.join().unwrap().unwrap();
             assert_eq!(hello["want"], json!(["control"]));
             assert_eq!((hello["v"].as_u64(), hello.get("probe")), (Some(1), None));
             assert_eq!(sent, json!({"t": "media_cmd", "do": "skip", "by": 10.0}));
             assert_eq!(bye["t"], "bye");
+            // What it showed after the command is in the menu at once.
+            assert_eq!(
+                crate::levels::board().row_text("10.8.8.8:47800", "s"),
+                "▶ showing Film from Phone"
+            );
             if refuse {
                 assert_eq!(r, Err("the show cannot do that now".to_string()));
             } else {
@@ -381,7 +434,10 @@ pub(crate) mod tests {
             got
         });
         let cmd = json!({"t": "media_cmd", "do": "stop"});
-        assert_eq!(control(at, None, None, ("s", "Windows PC"), &cmd), Ok(()));
+        assert_eq!(
+            control(at, None, None, ("s", "Windows PC"), &cmd, None),
+            Ok(())
+        );
         let got = tv.join().unwrap();
         let kinds: Vec<_> = got.iter().map(|v| v["t"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["hello", "media_cmd", "bye"]);
@@ -401,10 +457,47 @@ pub(crate) mod tests {
             by: None,
             label: "Stop the show",
         });
-        let r = control(at, None, Some((&me, pin)), ("s", "Windows PC"), &stop);
+        let r = control(at, None, Some((&me, pin)), ("s", "Windows PC"), &stop, None);
         tv.join().unwrap();
         assert!(r.unwrap_err().contains("closed"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The TV tells a newcomer what it shows at once: that same show again, then a hang-up, is no sign the command
+    /// arrived.
+    #[test]
+    fn the_same_show_then_a_hang_up_is_not_a_yes() {
+        let (me, dir) = sender();
+        let film = json!({"kind": "media", "title": "Film", "state": "playing"});
+        let (at, pin, tv) = tls_tv(move |_, next, say| {
+            say(json!({"t": "welcome", "v": 1, "show": film}));
+            say(json!({"t": "show_state", "show": film}));
+            let _ = next();
+        });
+        let pause = json!({"t": "media_cmd", "do": "pause"});
+        let r = control(
+            at,
+            None,
+            Some((&me, pin)),
+            ("s", "Windows PC"),
+            &pause,
+            None,
+        );
+        tv.join().unwrap();
+        assert!(r.unwrap_err().contains("closed"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn labels_in_russian_and_menu_text() {
+        let b = Button {
+            do_: "stop",
+            by: None,
+            label: "Stop the show",
+        };
+        assert_eq!(label(&b, false), "Stop the show");
+        assert_eq!(label(&b, true), "Остановить показ");
+        assert_eq!(menu_text("Tom & Jerry"), "Tom && Jerry");
     }
 
     /// Another certificate than the pinned one: nothing is sent, and the person is told why.
@@ -418,6 +511,7 @@ pub(crate) mod tests {
             Some((&me, [7; 32])),
             ("s", "Windows PC"),
             &json!({"t": "media_cmd"}),
+            None,
         );
         assert!(r.unwrap_err().contains(pair::PIN_MISMATCH));
         assert!(tv.join().unwrap().is_none(), "nothing said");
@@ -525,7 +619,11 @@ pub(crate) mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
-        let own = Own::new(key.clone(), Stream::Plain(std::sync::Arc::new(c)));
+        let own = Own::new(
+            key.clone(),
+            Stream::Plain(std::sync::Arc::new(c)),
+            "pc".into(),
+        );
         assert_eq!(
             press(&dir, to, 0, "tv-1", ("pc", "Windows PC"), &pause),
             Ok(())
@@ -533,7 +631,6 @@ pub(crate) mod tests {
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["do"], "pause");
-        drop(own);
 
         let (text, buttons) = row(&key, "other", true);
         assert_eq!(text, "▶ showing Film from Windows PC");
@@ -543,6 +640,9 @@ pub(crate) mod tests {
             row(&key, "pc", false),
             ("▶ showing Film from this device".into(), vec![])
         );
+        // The session's end takes this PC's show off the row.
+        drop(own);
+        assert_eq!(row(&key, "pc", true), (String::new(), vec![]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -563,7 +663,11 @@ pub(crate) mod tests {
         let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (s, _) = l.accept().unwrap();
         let key = "10.1.2.3:47800";
-        let own = Own::new(key.into(), Stream::Plain(std::sync::Arc::new(c)));
+        let own = Own::new(
+            key.into(),
+            Stream::Plain(std::sync::Arc::new(c)),
+            "me".into(),
+        );
         assert!(send_own(key, &json!({"t": "media_cmd", "do": "pause"})));
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).unwrap();

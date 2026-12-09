@@ -234,6 +234,24 @@ pub struct Channel {
     pub welcome: Value,
     /// Marks the TV as connected while the channel lasts: the levels' short query leaves it alone (PROTOCOL.md 4e).
     busy: crate::levels::Busy,
+    /// The TV's key on the levels' board (levels::key): what it says of its levels and its show goes there, as the
+    /// short query leaves it alone meanwhile.
+    key: String,
+}
+
+impl Channel {
+    /// A channel to the TV at `to` with its first answer `welcome`: its levels and its show on the board.
+    fn new(rd: Reader, wr: Stream, welcome: Value, to: SocketAddrV4) -> Channel {
+        let key = crate::levels::key(&to);
+        crate::levels::board().welcome(&key, &welcome);
+        Channel {
+            rd,
+            wr,
+            welcome,
+            busy: crate::levels::Busy::new((*to.ip()).into()),
+            key,
+        }
+    }
 }
 
 fn bad(what: String) -> io::Error {
@@ -473,12 +491,7 @@ impl Channel {
         if welcome["t"] != "welcome" {
             return Err(bad(format!("expected welcome, got {welcome}")));
         }
-        Ok(Channel {
-            rd,
-            wr,
-            welcome,
-            busy: crate::levels::Busy::new((*to.ip()).into()),
-        })
+        Ok(Channel::new(rd, wr, welcome, to))
     }
 
     /// The receiver as a probe hello sees it on its plain port: its id, name and TLS port (0 on an older one).
@@ -622,14 +635,7 @@ impl Channel {
                         ),
                     ));
                 }
-                "welcome" => {
-                    return Ok(Channel {
-                        rd,
-                        wr,
-                        welcome: v,
-                        busy: crate::levels::Busy::new((*t.to.ip()).into()),
-                    })
-                }
+                "welcome" => return Ok(Channel::new(rd, wr, v, t.to)),
                 "pair" if unpaired == Unpaired::Leave => {
                     // Paired here, forgotten there: it asks again, and an errand does not answer that.
                     let _ = wr.write_line(&json!({"t": "bye"}));
@@ -688,6 +694,8 @@ impl Channel {
                 self.send(&json!({"t": "pong", "n": v["n"]}))?;
                 continue;
             }
+            // Its levels and what it shows, for the tray's row (a cast's `show_state`, PROTOCOL.md 4o).
+            crate::show::session_heard(&self.key, &v);
             return Ok(Some(v));
         }
     }
@@ -781,7 +789,11 @@ impl Channel {
         mut other: impl FnMut(&Value) + Send + 'static,
     ) -> io::Result<Stream> {
         let Channel {
-            mut rd, wr, busy, ..
+            mut rd,
+            wr,
+            busy,
+            key,
+            ..
         } = self;
         let pong = wr.clone();
         std::thread::spawn(move || {
@@ -803,7 +815,10 @@ impl Channel {
                     Some("ping") => {
                         let _ = pong.write_line(&json!({"t": "pong", "n": v["n"]}));
                     }
-                    _ => other(&v),
+                    _ => {
+                        crate::show::session_heard(&key, &v);
+                        other(&v)
+                    }
                 }
             }
             signals.stop.store(true, Ordering::Relaxed);

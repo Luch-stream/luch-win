@@ -567,7 +567,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         .follow(signals.clone(), answer)
         .map_err(|e| e.to_string())?;
     // The tray's buttons for this show go on this connection while it lasts.
-    let _own = crate::show::Own::new(own_key, ctl.clone());
+    let _own = crate::show::Own::new(own_key, ctl.clone(), id.clone());
     let playing = now_playing(&ctl, local, *o.to.ip());
 
     let clock = sys::Qpc::new();
@@ -1062,7 +1062,7 @@ pub fn run_sound_only(
             }
         })
         .map_err(|e| e.to_string())?;
-    let _own = crate::show::Own::new(own_key, ctl.clone());
+    let _own = crate::show::Own::new(own_key, ctl.clone(), id.clone());
     let playing = now_playing(&ctl, local, *o.to.ip());
     let clock = sys::Qpc::new();
     let base = crate::pipeline::Clock::now_us(&clock);

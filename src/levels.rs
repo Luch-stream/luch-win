@@ -420,13 +420,29 @@ impl Board {
         })
     }
 
-    /// The short query's answer (`ask_luch`): the welcome, and whether what it says of the show counts (not the plain
-    /// port's answer to a paired TV, which says only busy).
+    /// The short query's answer (`ask_luch`): the welcome, and whether what it says of the show counts. When it does
+    /// not (a paired TV answered only on its plain port: its TLS refused this PC, which a forgotten pairing or
+    /// another certificate does), its levels are taken and what it showed is forgotten: it is not known any more,
+    /// and its buttons would go nowhere.
     pub fn asked(&self, key: &str, w: &Value, show_counts: bool) -> bool {
         if show_counts {
             self.welcome(key, w)
         } else {
-            self.update(key, |l| l.apply_welcome(w))
+            self.change(key, |l, s| {
+                l.apply_welcome(w);
+                *s = crate::show::Show::default();
+            })
+        }
+    }
+
+    /// This PC's own show on `key` ended here (its session closed): what it showed, when it was this PC's
+    /// (`own_id`), is forgotten; the TV's next welcome or push says what it shows now.
+    pub fn own_show_ended(&self, key: &str, own_id: &str) {
+        let mut k = self.known.lock().unwrap();
+        if let Some(e) = k.get_mut(key) {
+            if crate::show::is_own(&e.show, own_id) {
+                e.show = crate::show::Show::default();
+            }
         }
     }
 
@@ -761,13 +777,6 @@ mod tests {
         assert!(b.heard(key, &json!({"t": "show_state", "show": paused})));
         assert_eq!(b.row_text(key, "pc"), "🔊 35% · ⏸ paused Film from Phone");
         assert_eq!(b.show(key).buttons()[0].label, "Play");
-        // The plain port's answer to a paired TV: its levels count, its show (busy, to a stranger) does not.
-        assert!(b.asked(
-            key,
-            &json!({"t": "welcome", "volume": {"level": 40, "muted": false}, "show": {"kind": "busy"}}),
-            false
-        ));
-        assert_eq!(b.row_text(key, "pc"), "🔊 40% · ⏸ paused Film from Phone");
         // Young: a failed query keeps it; older than 2 minutes: gone with the levels.
         assert!(!b.failed(key));
         b.known.lock().unwrap().get_mut(key).unwrap().heard =
@@ -782,6 +791,39 @@ mod tests {
             "",
             "an older receiver's welcome clears it"
         );
+    }
+
+    /// A paired TV that answers only on its plain port (its TLS refused this PC): its levels are taken, and what it
+    /// showed is forgotten, not kept for ever with buttons that go nowhere; the plain port's busy is not taken either.
+    #[test]
+    fn a_paired_tv_heard_only_on_its_plain_port_shows_nothing() {
+        let b = Board::default();
+        let key = "10.0.0.4:47800";
+        b.welcome(
+            key,
+            &json!({"t": "welcome", "show": {"kind": "media", "title": "Film", "can": ["stop"]}}),
+        );
+        assert!(!b.show(key).buttons().is_empty());
+        assert!(b.asked(
+            key,
+            &json!({"t": "welcome", "volume": {"level": 40, "muted": false}, "show": {"kind": "busy"}}),
+            false
+        ));
+        assert_eq!(b.row_text(key, "pc"), "🔊 40%");
+        assert!(b.show(key).buttons().is_empty());
+    }
+
+    /// This PC's own show is forgotten when its session ends here; another's stays.
+    #[test]
+    fn its_own_show_goes_with_its_session() {
+        let b = Board::default();
+        let mine =
+            json!({"t": "welcome", "show": {"kind": "mirror", "from": {"id": "pc", "name": "PC"}}});
+        b.welcome("a", &mine);
+        b.own_show_ended("a", "other");
+        assert_eq!(b.row_text("a", "other"), "▶ showing screen from PC");
+        b.own_show_ended("a", "pc");
+        assert_eq!(b.row_text("a", "pc"), "");
     }
 
     /// A paired TV is asked over TLS with its pin: a probe (nothing shown on the TV, nothing to pair), and its welcome

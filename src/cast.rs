@@ -1020,6 +1020,57 @@ mod tests {
         (addr, h)
     }
 
+    /// A cast's connection keeps the tray's row of its TV current (PROTOCOL.md 4e, 4o): the welcome's levels and each
+    /// show_state, as the short query leaves a TV alone while this PC is connected to it.
+    #[test]
+    fn a_cast_keeps_its_tvs_row_current() {
+        let f = temp("IMG_3.jpg", b"jpeg bytes");
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut say = |v: Value| wr.write_all(control::line(&v).as_bytes()).unwrap();
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                match v["t"].as_str() {
+                    Some("hello") => say(json!({"t": "welcome", "v": 0, "modes": ["photo"],
+                        "volume": {"level": 30, "muted": false}})),
+                    Some("photo") => {
+                        say(
+                            json!({"t": "show_state", "show": {"kind": "photo", "at": 0, "of": 1,
+                            "from": {"id": "id-cast", "name": "Windows PC"}}}),
+                        );
+                        say(json!({"t": "photo_ready"}));
+                        say(json!({"t": "stop", "by": "receiver", "reason": "back"}));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-cast",
+            "Windows PC",
+            &mut Nobody,
+            &mut |_| {},
+        )
+        .unwrap();
+        tv.join().unwrap();
+        assert_eq!(
+            crate::levels::board().row_text(&crate::levels::key(&addr), "id-cast"),
+            "🔊 30% · ▶ showing photos 1/1 from this device"
+        );
+    }
+
     /// Another device stops the cast (PROTOCOL.md 4o): the end names who; a refusal of another request on the
     /// connection (a media_cmd) meanwhile is not the show's answer.
     #[test]
