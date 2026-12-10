@@ -254,6 +254,12 @@ impl Player {
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = Media::from_message(&msg)?;
         m.fmp4 = converted;
+        // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
+        if let (true, Control::Dlna { sink, .. }) = (converted, &d.control) {
+            if let Some(name) = hls_name(sink) {
+                m.mime = name;
+            }
+        }
         if let Serves::Files(srv) = &serves {
             match d.control {
                 Control::Dlna { .. } => dlna::prepare(srv, &m),
@@ -416,6 +422,17 @@ pub fn welcome_of(d: &Device) -> Option<Value> {
         Control::CastSpeaker { .. } | Control::Mice | Control::WifiDirect { .. } => return None,
     };
     Some(luch_proto::convert::tv_welcome(way, &d.model, sink))
+}
+
+/// How a DLNA sink names HLS, among `http-get` entries: Apple's name or one of the x-mpegurl ones.
+fn hls_name(sink: &[String]) -> Option<String> {
+    sink.iter()
+        .filter_map(|e| {
+            let mut f = e.split(':');
+            (f.next()? == "http-get").then_some(())?;
+            f.nth(1).map(str::to_ascii_lowercase)
+        })
+        .find(|m| m.ends_with("mpegurl"))
 }
 
 /// The Luch message for `what` and what serves its links to `tv` from `me`.
@@ -885,6 +902,28 @@ mod tests {
         );
         assert!(welcome_of(&dev(Control::Mice, "")).is_none());
         assert!(welcome_of(&dev(Control::CastSpeaker { group: false }, "")).is_none());
+    }
+
+    /// A DLNA TV is told a converted playlist under its own name for HLS.
+    #[test]
+    fn a_dlna_tv_names_hls_its_own_way() {
+        let sink = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hls_name(&sink(&[
+                "http-get:*:video/mp4:*",
+                "http-get:*:application/x-mpegURL:*"
+            ]))
+            .as_deref(),
+            Some("application/x-mpegurl")
+        );
+        assert_eq!(
+            hls_name(&sink(&["http-get:*:application/vnd.apple.mpegurl:*"])).as_deref(),
+            Some("application/vnd.apple.mpegurl")
+        );
+        assert_eq!(
+            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"])),
+            None
+        );
     }
 
     /// A film a Cast TV cannot play as it is (DTS sound) goes converted, as fMP4 pieces of a playlist served here;

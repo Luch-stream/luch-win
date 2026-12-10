@@ -132,9 +132,10 @@ pub fn didl(m: &Media) -> String {
     };
     let features = if m.photo {
         cast::DLNA_PHOTO
-    } else if m.ours {
+    } else if m.ours && !m.fmp4 {
         cast::DLNA_STREAM
     } else {
+        // A playlist converted here (PROTOCOL.md 4b) is made as it is asked for: no byte seeking in it.
         "*"
     };
     let e = xml::escape;
