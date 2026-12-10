@@ -94,9 +94,11 @@
   },
   "gnome": {
    "ids": [
-    "tray-receiving"
+    "tray-receiving",
+    "tray-paused",
+    "state-paused"
    ],
-   "why": "the top bar does not know when luch-recv shows a sender"
+   "why": "the top bar does not know when luch-recv shows a sender, and luchd's Devices tells no show's paused state; busy is only a show's steps over Wi-Fi Direct"
   },
   "kde-widget": {
    "ids": [
