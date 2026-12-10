@@ -385,7 +385,7 @@ pub fn follow_input_desktop() -> bool {
         };
         FOLLOWED.with(|f| {
             let mut f = f.borrow_mut();
-            if f.home.is_none() {
+            if f.opened.is_none() {
                 f.home = GetThreadDesktop(GetCurrentThreadId()).ok();
             }
             if SetThreadDesktop(d).is_err() {
@@ -415,6 +415,10 @@ impl Drop for Followed {
             if let (Some(home), Some(opened)) = (self.home, self.opened.take()) {
                 if SetThreadDesktop(home).is_ok() {
                     let _ = CloseDesktop(opened);
+                } else {
+                    eprintln!(
+                        "a thread that followed the input desktop could not go back to its own"
+                    );
                 }
             }
         }
