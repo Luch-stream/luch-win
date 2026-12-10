@@ -106,6 +106,7 @@ extern "C" {
     ) -> c_int;
     fn luch_conv_close(c: *mut CConv);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
+    fn luch_conv_encoder_opens(name: *const c_char) -> c_int;
     #[cfg(test)]
     fn luch_conv_threads(n: c_int);
 }
@@ -199,6 +200,37 @@ pub fn has_encoder(name: &str) -> bool {
     unsafe { luch_conv_has_encoder(n.as_ptr()) == 1 }
 }
 
+/// Whether the encoder `name` opens on this PC: Media Foundation's are built in whether or not the graphics driver
+/// has one behind them. Opened and let go on this thread, COM held meanwhile (see `Com`).
+pub fn encoder_opens(name: &str) -> bool {
+    let _com = Com::here();
+    let n = CString::new(name).unwrap_or_default();
+    // SAFETY: a valid C string.
+    unsafe { luch_conv_encoder_opens(n.as_ptr()) == 1 }
+}
+
+/// COM (multithreaded) held by a thread that opens or closes a converter: Media Foundation's encoders take it as they
+/// open and let it go as they close, so the converter is opened, reopened (each seek) and closed on one thread, its
+/// worker, which holds COM of its own throughout.
+struct Com(bool);
+
+impl Com {
+    fn here() -> Com {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // SAFETY: paired with CoUninitialize in Drop, on this thread, when it took.
+        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: this thread's own CoInitializeEx above.
+            unsafe { windows::Win32::System::Com::CoUninitialize() }
+        }
+    }
+}
+
 /// Where the pieces start: every PIECE_S seconds for a re-encoded picture (cut there exactly), else at the first
 /// keyframe at least PIECE_S after the last start (a copied picture can only be cut at its keyframes). Also the
 /// tolerance conv.c cuts a copied picture with: half the closest keyframes' distance, at most a quarter second.
@@ -259,13 +291,13 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// Media Foundation's hardware encoders built in, the best codec first. Whether the graphics driver has one shows
-    /// when it opens: `prepare` leaves one that will not for the next.
+    /// Media Foundation's hardware encoders that open on this PC (the graphics driver has one behind it), the best
+    /// codec first; `prepare` still leaves one that will not open for a file for the next.
     pub fn here() -> Tools {
         Tools {
             hw: [(AV1, "av1_mf"), (HEVC, "hevc_mf"), (AVC, "h264_mf")]
                 .into_iter()
-                .filter(|(_, n)| has_encoder(n))
+                .filter(|(_, n)| encoder_opens(n))
                 .collect(),
             soft: None,
             device: String::new(),
@@ -291,6 +323,19 @@ pub fn answer(job: &Job, what: &str, head: bool) -> (u16, &'static str, Arc<Vec<
     let none = || (404, "", Arc::new(Vec::new()));
     if what == "index.m3u8" {
         return (200, HLS_MIME, Arc::new(job.playlist().into_bytes()));
+    }
+    if what == "master.m3u8" {
+        if head {
+            return (200, HLS_MIME, Arc::new(Vec::new()));
+        }
+        // Its codecs are read from the init piece, made first.
+        return match job.master(WAIT) {
+            Ok(m) => (200, HLS_MIME, Arc::new(m.into_bytes())),
+            Err(e) => {
+                eprintln!("[luch-win] conversion: {what}: {e}");
+                (503, "", Arc::new(Vec::new()))
+            }
+        };
     }
     let piece = what
         .strip_suffix(".m4s")
@@ -343,11 +388,30 @@ pub fn src(url: &str, probed: &Probed, plan: &Plan) -> Value {
     s
 }
 
+/// The peak rate a conversion of `path` is told at in a master playlist: what it is re-encoded at, else the file's
+/// own mean rate with room for its peaks (half as much again). luchd's conv::bandwidth.
+fn bandwidth(path: &Path, probed: &Probed, plan: &Plan) -> u64 {
+    let sound = plan.sound.as_ref().map_or(192, |s| s.kbps.max(96)) as u64 * 1000;
+    if let Some(v) = &plan.video {
+        return v.kbps as u64 * 1000 + sound;
+    }
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let dur = probed.probe.dur;
+    if dur > 0.0 && bytes > 0 {
+        (bytes as f64 * 8.0 / dur * 1.5) as u64
+    } else {
+        8_000_000
+    }
+}
+
 /// A file's conversion, made piece by piece on its own thread as the TV asks.
 pub struct Job {
     shared: Arc<(Mutex<State>, Condvar)>,
     starts: Vec<f64>,
     dur: f64,
+    /// Its peak rate in bits a second and its picture's size, as a master playlist says them.
+    bandwidth: u64,
+    size: Option<(u32, u32)>,
     /// Made pieces and bytes, for the log and tests.
     pub plan: Plan,
 }
@@ -448,30 +512,56 @@ impl Job {
         let (starts, tol) = starts(probed.probe.dur, k.as_deref());
         cfg.tol = tol;
         let p = c_path(path)?;
-        let mut err = [0 as c_char; 256];
-        // SAFETY: valid pointers; the converter is closed by Conv's Drop.
-        let c = unsafe { luch_conv_open(p.as_ptr(), &cfg, err.as_mut_ptr(), err.len()) };
-        if c.is_null() {
-            return Err(text(&err));
-        }
-        let conv = Conv(c);
         let job = Arc::new(Job {
             shared: Arc::default(),
             starts: starts.clone(),
             dur: probed.probe.dur,
+            bandwidth: bandwidth(path, probed, &plan),
+            size: plan.video.as_ref().map(|v| (v.w, v.h)).or(probed
+                .probe
+                .v
+                .as_ref()
+                .map(|v| (v.w, v.h))),
             plan,
         });
         let shared = job.shared.clone();
         let dur = probed.probe.dur;
+        // Opened, reopened and closed on its worker, which holds COM throughout (L7: Media Foundation's encoders take
+        // and let go of COM on the thread that opens and closes them).
+        let (opened, open) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("luch-conv".into())
-            .spawn(move || work(conv, shared, starts, dur))
+            .spawn(move || {
+                let _com = Com::here();
+                let mut err = [0 as c_char; 256];
+                // SAFETY: valid pointers; the converter is closed by Conv's Drop, on this thread.
+                let c = unsafe { luch_conv_open(p.as_ptr(), &cfg, err.as_mut_ptr(), err.len()) };
+                if c.is_null() {
+                    let _ = opened.send(Err(text(&err)));
+                    return;
+                }
+                let _ = opened.send(Ok(()));
+                work(Conv(c), shared, starts, dur)
+            })
             .map_err(|e| e.to_string())?;
+        open.recv().map_err(|e| e.to_string())??;
         Ok(job)
     }
 
     pub fn playlist(&self) -> String {
         playlist(&self.starts, self.dur)
+    }
+
+    /// The master playlist naming `index.m3u8` with its codecs (from the init piece, made first if need be), its
+    /// rate and size: what a Cast TV is given (PROTOCOL.md 4b).
+    pub fn master(&self, wait: Duration) -> Result<String, String> {
+        let init = self.init(wait)?;
+        Ok(luch_proto::convert::master_playlist(
+            "index.m3u8",
+            &luch_proto::convert::init_codecs(&init),
+            self.bandwidth,
+            self.size,
+        ))
     }
 
     pub fn pieces(&self) -> usize {

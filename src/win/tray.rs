@@ -2082,7 +2082,7 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
     let Some(files) = pick_files(
         &format!("{} {}", w.show_file, d.name),
         w.show_file,
-        "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.pdf;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav",
+        "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.pdf;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.flv;*.wmv;*.asf;*.mpg;*.mpeg;*.vob;*.mp3;*.m4a;*.flac;*.ogg;*.wav",
     ) else {
         return;
     };
@@ -3428,7 +3428,7 @@ fn show_files(tv: Tv) {
     let Some(files) = pick_files(
         &format!("{} {}", w.show_file, tv.name),
         w.show_file,
-        "*.jpg;*.jpeg;*.png;*.webp;*.heic;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.m4a;*.flac;*.ogg;*.wav;*.opus;*.pdf",
+        "*.jpg;*.jpeg;*.png;*.webp;*.heic;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi;*.flv;*.wmv;*.asf;*.mpg;*.mpeg;*.vob;*.mp3;*.m4a;*.flac;*.ogg;*.wav;*.opus;*.pdf",
     ) else {
         return;
     };

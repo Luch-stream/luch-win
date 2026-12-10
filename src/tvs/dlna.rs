@@ -132,10 +132,12 @@ pub fn didl(m: &Media) -> String {
     };
     let features = if m.photo {
         cast::DLNA_PHOTO
-    } else if m.ours && !m.fmp4 {
+    } else if m.fmp4 {
+        // A playlist converted here (PROTOCOL.md 4b) is made as it is asked for: no byte seeks in it.
+        cast::DLNA_MADE
+    } else if m.ours {
         cast::DLNA_STREAM
     } else {
-        // A playlist converted here (PROTOCOL.md 4b) is made as it is asked for: no byte seeking in it.
         "*"
     };
     let e = xml::escape;
@@ -867,6 +869,21 @@ mod tests {
         });
         assert!(
             song.contains("object.item.audioItem.musicTrack") && song.contains("audio/mpeg:*\"")
+        );
+        // A playlist converted here, under the name its sink gives HLS: made as asked for, so no byte seeks.
+        let made = didl(&Media {
+            url: "http://192.168.1.20:47810/t/index.m3u8".into(),
+            mime: "application/x-mpegurl".into(),
+            ours: true,
+            fmp4: true,
+            ..Default::default()
+        });
+        assert!(
+            made.contains(&format!(
+                "protocolInfo=\"http-get:*:application/x-mpegurl:{}\"",
+                cast::DLNA_MADE
+            )) && cast::DLNA_MADE.starts_with("DLNA.ORG_OP=00;"),
+            "{made}"
         );
     }
 

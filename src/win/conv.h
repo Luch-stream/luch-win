@@ -53,4 +53,5 @@ void luch_conv_close(LuchConv *c);
 // Threads each decoder and software encoder takes from now on; 0 (the default): as many as suit the machine.
 void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
+int luch_conv_encoder_opens(const char *name);
 #endif

@@ -34,6 +34,11 @@ pub fn mime(p: &Path) -> &'static str {
         "webm" => "video/webm",
         "ts" | "m2ts" => "video/mp2t",
         "3gp" => "video/3gpp",
+        // Containers few TVs list: offered as video all the same, the plan converts them (PROTOCOL.md 4b).
+        "avi" => "video/x-msvideo",
+        "flv" => "video/x-flv",
+        "wmv" | "asf" => "video/x-ms-asf",
+        "mpg" | "mpeg" | "vob" => "video/mpeg",
         "mp3" => "audio/mpeg",
         "m4a" | "m4b" => "audio/mp4",
         "aac" => "audio/aac",
@@ -186,6 +191,9 @@ fn bytes(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
 /// 1.5 (luchd's cast.rs).
 pub const DLNA_STREAM: &str =
     "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+/// The same for a playlist converted here (PROTOCOL.md 4b): made as it is asked for, so no byte seeks; converted.
+pub const DLNA_MADE: &str =
+    "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 /// The same for a picture: no seeking, interactive transfer.
 pub const DLNA_PHOTO: &str =
     "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00D00000000000000000000000000000";
@@ -300,6 +308,11 @@ impl FileServer {
         url
     }
 
+    /// Ends the conversion shared by `share_made`: its job let go, its links answered no more.
+    pub fn end_made(&self) {
+        self.files.lock().unwrap().retain(|_, e| e.made.is_none());
+    }
+
     /// The token of one of our links.
     fn token_of(&self, url: &str) -> Option<String> {
         let rest = url.strip_prefix(&format!("http://{}/", self.addr))?;
@@ -404,6 +417,8 @@ fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
     if dlna_features {
         let f = if e.mime.starts_with("image/") {
             DLNA_PHOTO
+        } else if e.made.is_some() {
+            DLNA_MADE
         } else {
             DLNA_STREAM
         };
@@ -673,6 +688,18 @@ pub fn late(
     step: &mut dyn FnMut(Step),
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    late_why(ch, msg, ready, step, stop, &mut None)
+}
+
+/// `late`, with the late refusal kept in `refused` (a `cannot_decode` there is tried once more, converted to fit).
+pub fn late_why(
+    ch: &mut Channel,
+    msg: &Value,
+    ready: &str,
+    step: &mut dyn FnMut(Step),
+    stop: &AtomicBool,
+    refused: &mut Option<Value>,
+) -> Result<(), String> {
     let kind = msg["t"].as_str().unwrap_or("").to_string();
     let until = Instant::now() + SCREEN_WAIT;
     loop {
@@ -701,7 +728,9 @@ pub fn late(
                     && v["code"] != "screen_not_shown"
                     && (v["for"] == kind.as_str() || v["for"].is_null()) =>
             {
-                return Err(refusal(&v))
+                let said = refusal(&v);
+                *refused = Some(v);
+                return Err(said);
             }
             Ok(Some(_)) => {}
             Ok(None) => return Err(crate::pair::REFUSED_ON_TV.into()),
@@ -759,6 +788,12 @@ pub fn tv_plan_json(tv: &Value, probe: &Value, hw: &[&str], ten_bit: &[&str]) ->
     plan_json(&w, probe, 0, hw, ten_bit, None)
 }
 
+/// The RFC 6381 names of an fMP4 init piece's tracks, as a converted playlist's master playlist gives them in its
+/// CODECS (luch-proto's init_codecs; for the parity runner's driver, spec/codecs.json).
+pub fn init_codecs(init: &[u8]) -> Vec<String> {
+    luch_proto::convert::init_codecs(init)
+}
+
 /// The local file a cast's `media` plays: the first video or sound among `files`, as `message` picks it.
 pub(crate) fn media_file(files: &[PathBuf]) -> Option<PathBuf> {
     files
@@ -806,6 +841,17 @@ pub(crate) fn converted(
             eprintln!("[luch-win] {}: not converted: {e}", file.display());
             None
         }
+    }
+}
+
+/// A moved show's `start` (where the old TV was when it was asked) moved on by `took`, the time its conversion took
+/// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning.
+pub fn started_later(msg: &mut Value, took: Duration) {
+    if msg["paused"] == true {
+        return;
+    }
+    if let Some(at) = msg["start"].as_f64().filter(|s| *s > 0.0) {
+        msg["start"] = json!(at + took.as_secs_f64() * msg["rate"].as_f64().unwrap_or(1.0));
     }
 }
 
@@ -965,28 +1011,34 @@ pub fn run_media(
     let mut msg = base.clone();
     let mut tried = false;
     if let Some(f) = &file {
+        let began = Instant::now();
         if let (Some(m), _) = converting(&mut ch, &base, f, None, &server) {
             (msg, tried) = (m, true);
+            started_later(&mut msg, began.elapsed());
         }
     }
     let ready = format!("{}_ready", msg["t"].as_str().unwrap_or(""));
+    // Its refusal, at once or late (after screen_not_shown, once Luch is opened there), may say it cannot decode it.
     let mut refused = None;
-    let first = match taken_why(&mut ch, &msg, &ready, step, &mut refused) {
-        Err(e) => match (&file, cannot_decode(refused.as_ref())) {
+    let shown = match taken_why(&mut ch, &msg, &ready, step, &mut refused) {
+        Ok(Taken::NotShown) => late_why(&mut ch, &msg, &ready, step, stop, &mut refused),
+        Ok(Taken::Ready) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = shown {
+        match (&file, cannot_decode(refused.as_ref())) {
             (Some(f), Some(codec)) if !tried => {
                 let m = converting(&mut ch, &base, f, Some(&codec), &server)
                     .0
                     .ok_or(e)?;
                 tried = true;
                 msg = m;
-                taken(&mut ch, &msg, &ready, step)
+                if taken(&mut ch, &msg, &ready, step)? == Taken::NotShown {
+                    late(&mut ch, &msg, &ready, step, stop)?;
+                }
             }
-            _ => Err(e),
-        },
-        r => r,
-    }?;
-    if first == Taken::NotShown {
-        late(&mut ch, &msg, &ready, step, stop)?;
+            _ => return Err(e),
+        }
     }
     watch(Heard::Taken(ch.writer()));
     // The TV pings while it shows something: 35 s of silence is a TV gone (PROTOCOL.md 3).
@@ -1639,6 +1691,84 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(10));
     }
 
+    /// A TV that held the show (screen_not_shown) and, once Luch is opened there, says it cannot decode the file gets
+    /// it once more, converted to fit (PROTOCOL.md 4b), as one that says so at once does.
+    #[cfg(windows)]
+    #[test]
+    fn a_late_cannot_decode_is_tried_once_more_converted() {
+        let dir = std::env::temp_dir().join(format!("luch-win-late-{}", token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("clip-hevc.mkv");
+        std::fs::write(&f, include_bytes!("../tests/media/clip-hevc.mkv")).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut rd = BufReader::new(s.try_clone().unwrap());
+            let mut wr = s;
+            let mut got = Vec::new();
+            let mut say = |v: Value| wr.write_all(control::line(&v).as_bytes()).unwrap();
+            let mut line = String::new();
+            while rd.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                match v["t"].as_str() {
+                    Some("hello") => say(json!({"t": "welcome", "v": 0, "modes": ["media"],
+                        "media_types": ["video/mp4", "video/x-matroska", "application/vnd.apple.mpegurl"],
+                        "hw": {"display": {"current": "1920x1080@60"}, "play": {"v": 1, "video": {
+                            "video/avc": {"decoder": "a", "hw": true, "max": "1920x1080", "max_fps": 60,
+                                "fps": {"1080": 60, "720": 60, "480": 60}},
+                            "video/hevc": {"decoder": "h", "hw": true, "max": "1920x1080", "max_fps": 60,
+                                "fps": {"1080": 60, "720": 60, "480": 60}}},
+                            "audio": {"audio/mp4a-latm": {"by": "decoder"}, "audio/opus": {"by": "decoder"}}}}})),
+                    Some("media") if got.is_empty() => {
+                        got.push(v);
+                        say(json!({"t": "error", "code": "screen_not_shown", "for": "media"}));
+                        say(
+                            json!({"t": "error", "code": "cannot_play", "why": "cannot_decode",
+                            "format": {"codec": "video/hevc"}, "for": "media"}),
+                        );
+                    }
+                    Some("media") => {
+                        got.push(v);
+                        say(json!({"t": "media_ready"}));
+                        say(json!({"t": "stop", "by": "receiver", "reason": "back"}));
+                    }
+                    _ => {}
+                }
+            }
+            got
+        });
+        run_to(
+            &known(addr),
+            None,
+            &[f],
+            "id-1",
+            "PC",
+            &mut Nobody,
+            &mut |_| {},
+        )
+        .unwrap();
+        let got = h.join().unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            !got[0].to_string().contains(".m3u8"),
+            "the file as it is first: {}",
+            got[0]
+        );
+        assert!(
+            got[1]["src"][0]["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/index.m3u8")),
+            "then converted: {}",
+            got[1]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_stop_here_ends_the_wait_without_words() {
         let f = temp("IMG_stop.jpg", b"x");
@@ -1717,5 +1847,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("not a file"), "{e}");
+    }
+
+    /// AVI, FLV, WMV/ASF and MPEG program streams are offered as video (PROTOCOL.md 4b); the plan converts them.
+    #[test]
+    fn odd_containers_are_video() {
+        for (f, m) in [
+            ("a.avi", "video/x-msvideo"),
+            ("a.flv", "video/x-flv"),
+            ("a.wmv", "video/x-ms-asf"),
+            ("a.asf", "video/x-ms-asf"),
+            ("a.mpg", "video/mpeg"),
+            ("a.vob", "video/mpeg"),
+        ] {
+            assert_eq!(mime(Path::new(f)), m, "{f}");
+        }
+    }
+
+    /// A moved show converted starts where the old TV is by then, not where it was asked: unless it was paused.
+    #[test]
+    fn a_moved_show_starts_later_by_its_conversion() {
+        let mut m = json!({"t": "media", "start": 100.0});
+        started_later(&mut m, Duration::from_secs(3));
+        assert_eq!(m["start"], 103.0);
+        let mut m = json!({"t": "media", "start": 100.0, "rate": 2.0});
+        started_later(&mut m, Duration::from_secs(3));
+        assert_eq!(m["start"], 106.0);
+        let mut m = json!({"t": "media", "start": 100.0, "paused": true});
+        started_later(&mut m, Duration::from_secs(3));
+        assert_eq!(m["start"], 100.0);
+        let mut m = json!({"t": "media"});
+        started_later(&mut m, Duration::from_secs(3));
+        assert!(m["start"].is_null());
     }
 }

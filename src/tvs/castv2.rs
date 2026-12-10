@@ -507,7 +507,13 @@ pub fn load(m: &Media, session: &str) -> Value {
                    "name": if s.lang.is_empty() { format!("Subtitles {}", n + 1) } else { s.lang.clone() }})
         })
         .collect();
-    let mut media = json!({"contentId": m.url, "contentUrl": m.url, "contentType": mime,
+    // A playlist of ours converted (PROTOCOL.md 4b) goes by its master playlist, whose CODECS the receiver picks its
+    // decoder by.
+    let url = match m.url.strip_suffix("/index.m3u8") {
+        Some(base) if m.fmp4 => format!("{base}/master.m3u8"),
+        _ => m.url.clone(),
+    };
+    let mut media = json!({"contentId": url, "contentUrl": url, "contentType": mime,
                            "streamType": if m.photo { "NONE" } else { "BUFFERED" }, "metadata": metadata});
     if !tracks.is_empty() {
         media["tracks"] = json!(tracks);
@@ -1255,6 +1261,10 @@ mod tests {
         let l = load(&m, "s-1");
         assert_eq!(l["media"]["hlsSegmentFormat"], "fmp4");
         assert_eq!(l["media"]["hlsVideoSegmentFormat"], "fmp4");
+        assert_eq!(
+            l["media"]["contentId"], "http://192.168.1.20:47810/t/master.m3u8",
+            "by its master playlist, with its codecs"
+        );
         let l = load(&Media { fmp4: false, ..m }, "s-1");
         assert!(l["media"].get("hlsSegmentFormat").is_none());
     }

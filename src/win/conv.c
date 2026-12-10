@@ -974,3 +974,26 @@ void luch_conv_close(LuchConv *c) {
 
 // Whether this build of FFmpeg has the encoder `name` (and could open it at 1280x720: hardware may be missing).
 int luch_conv_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
+
+/* Whether the encoder `name` opens here (a hardware one built in may have no device or driver behind it): a 720p
+   encoder made as open_video_encoder makes it for 8 bits, then let go. */
+int luch_conv_encoder_opens(const char *name) {
+    const AVCodec *codec = avcodec_find_encoder_by_name(name);
+    if (!codec) return 0;
+    AVCodecContext *e = avcodec_alloc_context3(codec);
+    if (!e) return 0;
+    e->width = 1280;
+    e->height = 720;
+    e->framerate = (AVRational){30, 1};
+    e->time_base = (AVRational){1, 30};
+    e->bit_rate = 4000000;
+    e->max_b_frames = 0;
+    e->pix_fmt = AV_PIX_FMT_NV12;
+    if (strstr(name, "_mf")) {
+        av_opt_set(e->priv_data, "hw_encoding", "1", 0);
+        av_opt_set(e->priv_data, "rate_control", "cbr", 0);
+    }
+    int ok = avcodec_open2(e, codec, NULL) >= 0;
+    avcodec_free_context(&e);
+    return ok;
+}

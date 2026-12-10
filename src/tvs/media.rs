@@ -105,6 +105,16 @@ struct Playing {
     _serves: Arc<Serves>,
 }
 
+impl Playing {
+    /// Its conversion no longer served, at once: not when the session says stopped (one that never does would keep
+    /// it, its pieces in memory, served).
+    fn end_made(&self) {
+        if let Serves::Files(srv) = &*self._serves {
+            srv.end_made();
+        }
+    }
+}
+
 /// The sessions of the TVs without Luch, by row (the id the caller names the TV by), on a runtime of their own.
 pub struct Player {
     rt: tokio::runtime::Runtime,
@@ -239,13 +249,24 @@ impl Player {
                 m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
         }
+        // What can fail cheaply fails before a conversion is begun: the message, an AirPlay TV with no way here.
+        Media::from_message(&msg)?;
+        if matches!(d.control, Control::AirPlay(_)) && self.airplay.is_none() {
+            return Err(format!(
+                "{}: AirPlay plays no files or links from here",
+                d.name
+            ));
+        }
         // A local file the TV cannot play as it is goes converted, planned from what such a TV plays (PROTOCOL.md 4b,
         // "Cast, AirPlay and DLNA TVs"); its job goes with the session's file server.
         let mut converted = false;
+        let orig = msg.clone();
         if let (Some(f), Serves::Files(srv), Some(w)) = (&file, &serves, welcome_of(d)) {
             if msg["t"] == "media" {
+                let began = std::time::Instant::now();
                 if let Some(c) = crate::cast::converted(&msg, f, &w, None, srv) {
                     (msg, converted) = (c, true);
+                    crate::cast::started_later(&mut msg, began.elapsed());
                 }
             }
         }
@@ -278,6 +299,17 @@ impl Player {
             m.subs
                 .retain(|s| s.mime.contains("vtt") || s.url.to_ascii_lowercase().contains(".vtt"));
         }
+        // A DLNA TV that refuses the converted playlist (a SOAP error for SetAVTransportURI or Play) gets the file as
+        // it is, once (PROTOCOL.md 4b): told ready, its links shared now.
+        let as_it_is = match (&serves, &d.control) {
+            (Serves::Files(srv), Control::Dlna { .. }) if converted => {
+                let mut o = Media::from_message(&orig)?;
+                dlna::prepare(srv, &o);
+                o.fmp4 = false;
+                Some(o)
+            }
+            _ => None,
+        };
         let mut album = album::from_message(&msg)
             .ok()
             .filter(|a| a.items.len() > 1 || interval.is_some());
@@ -318,13 +350,26 @@ impl Player {
             }
             _ => None,
         };
+        let serves2 = serves.clone();
         let (session, states) = self.rt.block_on(async move {
             let (s, st) = match (album, airplay) {
                 (_, Some((info, us, photos, http, cast))) => {
                     airplay_play(&d2, &info, &us, m, photos, http, cast).await?
                 }
                 (Some(a), None) => super::show_photos(&d2, a).await?,
-                (None, None) => super::play(&d2, m).await?,
+                (None, None) => match (super::play(&d2, m).await, as_it_is) {
+                    (Err(e), Some(o)) => {
+                        eprintln!(
+                            "[luch-win] {}: the converted playlist refused ({e}): the file as it is",
+                            d2.name
+                        );
+                        if let Serves::Files(srv) = &*serves2 {
+                            srv.end_made();
+                        }
+                        super::play(&d2, o).await?
+                    }
+                    (r, _) => r?,
+                },
             };
             Ok::<_, String>(match interval {
                 Some(secs) if kind == "photo" => {
@@ -341,6 +386,8 @@ impl Player {
             },
         );
         if let Some(old) = old {
+            // Another conversion of this row's ended with it (its own server's: this one's is new).
+            old.end_made();
             let _ = self.rt.block_on(async {
                 tokio::time::timeout(ANSWER, old.session.ask(Ask::Leave)).await
             });
@@ -400,7 +447,9 @@ impl Player {
     /// Ends what plays on `row` (the TV stops).
     pub fn stop(&self, row: &str) -> Option<Result<Value, String>> {
         let r = self.ask(row, Ask::Stop);
-        self.sessions.lock().unwrap().remove(row);
+        if let Some(p) = self.sessions.lock().unwrap().remove(row) {
+            p.end_made();
+        }
         r
     }
 
@@ -962,7 +1011,10 @@ mod tests {
         until(&states, |v| v["state"] == "playing");
         let url = fake.tv.lock().unwrap().loads[0].clone();
         if cfg!(windows) {
-            assert!(url.ends_with("/index.m3u8"), "{url}");
+            assert!(
+                url.ends_with("/master.m3u8"),
+                "by its master playlist: {url}"
+            );
         } else {
             assert!(url.ends_with("/Film.mkv"), "{url}");
         }
