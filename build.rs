@@ -54,6 +54,7 @@ fn main() {
         "dav1d",
         "openh264",
         "avutil",
+        "z",
     ] {
         println!("cargo:rustc-link-lib=static={l}");
     }
