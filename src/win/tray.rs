@@ -139,6 +139,11 @@ const ID_SHOW: usize = 60_000;
 const PER_SHOW: usize = 8;
 /// So many Luch TVs get the controls: their ids stay within 16 bits.
 const SHOW_TVS: usize = 600;
+/// "Move to ▸" (PROTOCOL.md 4p): ID_MOVE + the item's place in the menu's list of moves (`moves()`), after the
+/// requests' settings, to the last 16-bit id.
+const ID_MOVE: usize = ID_ASK + ASK_SHOWN * PER_ASK;
+const MOVE_MAX: usize = 65_536 - ID_MOVE;
+const _: () = assert!(ID_SHOW + SHOW_TVS * PER_SHOW <= ID_ASK && MOVE_MAX >= 100);
 
 /// A TV is listed this long after its last answer: a few searches may go unanswered on Wi-Fi.
 const KEEP: Duration = Duration::from_secs(70);
@@ -1683,7 +1688,12 @@ fn refresh_levels(opening: bool) {
 
 /// The rows of the TVs without Luch, after the Luch ones: Google Cast, then Miracast, then AirPlay, then speakers
 /// (tvs::RANKING), each with its best way's icon, its badges, and its items.
-fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Option<&str>) {
+fn other_rows_menu(
+    menu: HMENU,
+    rows: &[Vec<crate::tvs::Device>],
+    showing: Option<(&str, bool)>,
+    dests: &[Dest],
+) {
     let (w, tw, ru) = (words(), crate::tvs::words::get(ru()), ru());
     let paired = airplay_paired();
     let mut speakers_said = false;
@@ -1698,7 +1708,7 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
         };
         let mirror = crate::tvs::best_for(&g, "mirror");
         let audio = crate::tvs::best_for(&g, "audio");
-        let on = showing.is_some_and(|id| row.iter().any(|d| d.id == id));
+        let on = showing.filter(|(id, _)| row.iter().any(|d| d.id == *id));
         let base = ID_OTHER + k * PER_OTHER;
         // Rows without a screen come last (Group::order): a "Speakers" heading above them.
         if mirror.is_none() && !speakers_said {
@@ -1763,9 +1773,13 @@ fn other_rows_menu(menu: HMENU, rows: &[Vec<crate::tvs::Device>], showing: Optio
                 .collect();
             separator(sub);
             other_ways(sub, base + OTHER_WAY, &ways, auto);
+            // This PC's own show here moves to another TV: last in the row (PROTOCOL.md 4p).
+            if let Some(kind) = own_kind(&first.id, on.map(|o| o.1)) {
+                move_menu(sub, &first.id, kind, dests);
+            }
             let can: Vec<String> = crate::tvs::can(&g).iter().map(|c| c.to_string()).collect();
             let badges = crate::ways::row_note(auto, &can, crate::tvs::screen(&g), ru);
-            let mark = if on {
+            let mark = if on.is_some() {
                 "● "
             } else if playing_other(&first.id) {
                 "▶ "
@@ -1884,24 +1898,30 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
     };
     let Some(p) = player() else { return };
     std::thread::spawn(move || {
-        let name = d.name.clone();
+        // A video or a sound is kept, to be moved to another TV (PROTOCOL.md 4p).
+        let shows = crate::handover::shows();
+        let flag = crate::handover::kind_of(&files)
+            .map(|k| {
+                shows.keep(
+                    &row,
+                    k,
+                    &files,
+                    d.kind.way(),
+                    &d.name,
+                    &serde_json::json!({}),
+                )
+            })
+            .unwrap_or_default();
+        let (told, key, f) = (other_tell(d.name.clone()), row.clone(), flag.clone());
         let tell = Arc::new(move |v: serde_json::Value| {
-            let tw = crate::tvs::words::get(ru());
-            match v["state"].as_str() {
-                Some("error") => note(
-                    words().failed,
-                    &format!("{name}: {}", v["detail"].as_str().unwrap_or("?")),
-                    true,
-                ),
-                Some("stopped") if v["reason"] == "ended" => note(
-                    "Luch",
-                    &crate::tvs::words::fill(tw.ended, &name, "", 0),
-                    false,
-                ),
-                _ => {}
-            }
+            shows.heard(&key, &f, &v);
+            told(v);
         });
-        match p.start(&row, &d, crate::tvs::media::What::Files(files), None, tell) {
+        let r = p.start(&row, &d, crate::tvs::media::What::Files(files), None, tell);
+        if r.is_err() {
+            shows.ended(&row, &flag);
+        }
+        match r {
             Ok(_) => note(
                 "Luch",
                 &crate::tvs::words::fill(
@@ -1915,6 +1935,26 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
             Err(e) => failed("tv", w.failed, &d.name, &e),
         }
     });
+}
+
+/// What a TV without Luch says of a file it plays, in a notification: its error, or its end.
+fn other_tell(name: String) -> Arc<dyn Fn(serde_json::Value) + Send + Sync> {
+    Arc::new(move |v: serde_json::Value| {
+        let tw = crate::tvs::words::get(ru());
+        match v["state"].as_str() {
+            Some("error") => note(
+                words().failed,
+                &format!("{name}: {}", v["detail"].as_str().unwrap_or("?")),
+                true,
+            ),
+            Some("stopped") if v["reason"] == "ended" => note(
+                "Luch",
+                &crate::tvs::words::fill(tw.ended, &name, "", 0),
+                false,
+            ),
+            _ => {}
+        }
+    })
 }
 
 /// A command or a volume message to what plays on a row (a file, or this PC's sound on a speaker); the volume
@@ -2154,7 +2194,15 @@ fn show_menu() {
         .unwrap()
         .session
         .as_ref()
-        .and_then(|m| m.tv.clone());
+        .and_then(|m| m.tv.clone().map(|t| (t, m.sound_only)));
+    // Every TV a show of this PC's may move to (PROTOCOL.md 4p), in the menu's order.
+    moves().lock().unwrap().clear();
+    let dests: Vec<Dest> = list
+        .iter()
+        .enumerate()
+        .map(|(i, tv)| Dest::Luch(tv.clone(), luch_ways.get(i).cloned().unwrap_or_default()))
+        .chain(other_rows.iter().map(|r| Dest::Other(r.clone())))
+        .collect();
     // SAFETY: a popup menu made, shown and destroyed here, on the window's thread.
     unsafe {
         let sleeping = asleep();
@@ -2292,10 +2340,20 @@ fn show_menu() {
             } else {
                 format!("{name}\t{note}")
             };
+            // This PC's own show here moves to another TV: last in the row (PROTOCOL.md 4p).
+            let key = crate::levels::key(&tv.to);
+            if let Some(kind) = own_kind(&key, on.map(|o| o.2)) {
+                move_menu(sub, &key, kind, &dests);
+            }
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, way);
         }
-        other_rows_menu(menu, &other_rows, showing_tv.as_deref());
+        other_rows_menu(
+            menu,
+            &other_rows,
+            showing_tv.as_ref().map(|(t, s)| (t.as_str(), *s)),
+            &dests,
+        );
         for (i, (_, r)) in sleeping
             .iter()
             .enumerate()
@@ -2552,6 +2610,13 @@ fn show_menu() {
             }
             return;
         }
+        if (ID_MOVE..ID_MOVE + MOVE_MAX).contains(&cmd_id) {
+            let m = moves().lock().unwrap().get(cmd_id - ID_MOVE).cloned();
+            if let Some(m) = m {
+                move_show(m);
+            }
+            return;
+        }
         if cmd_id >= ID_SHOW {
             let (i, j) = ((cmd_id - ID_SHOW) / PER_SHOW, (cmd_id - ID_SHOW) % PER_SHOW);
             if let (Some(tv), Some(b)) = (list.get(i), show_rows.get(i).and_then(|r| r.1.get(j))) {
@@ -2588,6 +2653,278 @@ fn show_menu() {
             &windows,
         );
     }
+}
+
+// ---- moving this PC's show to another TV (PROTOCOL.md 4p) ------------------------------------------------------
+
+/// A TV a show may move to: a Luch TV (with its other ways at its address) or a row of TVs without Luch.
+#[derive(Clone)]
+enum Dest {
+    Luch(Tv, Vec<crate::tvs::Device>),
+    Other(Vec<crate::tvs::Device>),
+}
+
+impl Dest {
+    /// Its row's key, as its own shows are kept under (`handover::shows`).
+    fn key(&self) -> String {
+        match self {
+            Dest::Luch(tv, _) => crate::levels::key(&tv.to),
+            Dest::Other(row) => row.first().map(|d| d.id.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Dest::Luch(tv, _) => tv.name.clone(),
+            Dest::Other(row) => row.first().map(|d| d.name.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn devices(&self) -> &[crate::tvs::Device] {
+        match self {
+            Dest::Luch(_, ds) | Dest::Other(ds) => ds,
+        }
+    }
+
+    /// As luch-proto's rule takes it for a `kind` show: its ways, Luch first, without a device that cannot take
+    /// the kind (a speaker's Cast or AirPlay for a video or a screen). What a Luch TV plays is not known here
+    /// (`modes`), so it is taken as able.
+    fn tv(&self, kind: &str) -> crate::handover::Tv {
+        let luch = matches!(self, Dest::Luch(..)).then(|| "luch".to_string());
+        crate::handover::Tv {
+            id: self.key(),
+            name: self.name(),
+            ways: luch
+                .into_iter()
+                .chain(
+                    self.devices()
+                        .iter()
+                        .filter(|d| crate::tvs::Entry::from(*d).can.contains(&kind))
+                        .map(|d| d.kind.way().to_string()),
+                )
+                .collect(),
+            modes: None,
+        }
+    }
+
+    /// Its device of `way` that takes a `kind` show.
+    fn device(&self, way: &str, kind: &str) -> Option<crate::tvs::Device> {
+        self.devices()
+            .iter()
+            .find(|d| d.kind.way() == way && crate::tvs::Entry::from(*d).can.contains(&kind))
+            .cloned()
+    }
+}
+
+/// One item under Move to: this PC's show of `kind` on row `from`, to `to`.
+#[derive(Clone)]
+struct MoveItem {
+    from: String,
+    kind: &'static str,
+    to: Dest,
+}
+
+/// The items under Move to of the menu last shown, by their place from ID_MOVE.
+fn moves() -> &'static Mutex<Vec<MoveItem>> {
+    static MOVES: Mutex<Vec<MoveItem>> = Mutex::new(Vec::new());
+    &MOVES
+}
+
+/// What of this PC's own moves from row `key`: a file it plays there, else its screen or its sound
+/// (`sound_only`, when this PC's session is there).
+fn own_kind(key: &str, sound_only: Option<bool>) -> Option<&'static str> {
+    crate::handover::shows()
+        .own(key)
+        .map(|(o, _, _)| o.kind)
+        .or(sound_only.map(|s| if s { "audio" } else { "mirror" }))
+}
+
+/// "Move to ▸" in a row's submenu `sub`: every other TV, greyed out with the reason when none of its ways takes
+/// a `kind` show.
+fn move_menu(sub: HMENU, from: &str, kind: &'static str, dests: &[Dest]) {
+    let tvs: Vec<crate::handover::Tv> = dests.iter().map(|d| d.tv(kind)).collect();
+    let items = crate::handover::targets(kind, from, &tvs, &crate::handover::MIRRORS);
+    if items.is_empty() {
+        return;
+    }
+    // SAFETY: a submenu of ours, appended to `sub`, which destroys it with itself.
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let mut all = moves().lock().unwrap();
+        for it in &items {
+            let Some(d) = dests.iter().find(|d| d.key() == it.id) else {
+                continue;
+            };
+            if all.len() >= MOVE_MAX {
+                break;
+            }
+            let label = crate::show::menu_text(&crate::handover::item_label(it, ru()));
+            add(m, ID_MOVE + all.len(), &label, false, it.enabled);
+            all.push(MoveItem {
+                from: from.into(),
+                kind,
+                to: d.clone(),
+            });
+        }
+        separator(sub);
+        let _ = AppendMenuW(
+            sub,
+            MF_POPUP,
+            m.0 as usize,
+            &HSTRING::from(crate::handover::move_to(ru())),
+        );
+    }
+}
+
+/// A move picked in the menu. A screen or a sound: this PC holds one session, so the new one replaces the old
+/// (start_session and start_other end it first) and its failure is said as such. A file: `move_media`.
+fn move_show(m: MoveItem) {
+    if m.kind == "media" {
+        std::thread::spawn(move || move_media(m));
+        return;
+    }
+    let sound_only = m.kind == "audio";
+    let way = crate::handover::way_for(m.kind, &m.to.tv(m.kind), &crate::handover::MIRRORS);
+    match (&m.to, way.as_deref()) {
+        (Dest::Luch(tv, _), Some("luch")) => start_session(tv.clone(), sound_only, None),
+        (_, Some(way)) => {
+            if let Some(d) = m.to.device(way, m.kind) {
+                start_other(d, sound_only);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A file this PC plays moved to another TV (PROTOCOL.md 4p): started there at the same place, speed and tracks,
+/// the old TV stopped once it plays; on a failure the old one plays on. The person reads how it went.
+fn move_media(m: MoveItem) {
+    // One move of a row's show at a time: a second pick while the first waits says so.
+    static MOVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if MOVING.lock().unwrap().contains(&m.from) {
+        note(&m.to.name(), crate::handover::moving_already(ru()), true);
+        return;
+    }
+    MOVING.lock().unwrap().push(m.from.clone());
+    struct Done<'a>(&'a str);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            MOVING.lock().unwrap().retain(|r| r != self.0);
+        }
+    }
+    let _done = Done(&m.from);
+    let shows = crate::handover::shows();
+    let Some((own, state, elapsed)) = shows.own(&m.from) else {
+        return;
+    };
+    let Some(way) = crate::handover::way_for("media", &m.to.tv("media"), &crate::handover::MIRRORS)
+    else {
+        return;
+    };
+    let plan = crate::handover::plan(&state, &way, elapsed);
+    let (key, name) = (m.to.key(), m.to.name());
+    let (from, show, by_player) = (m.from.clone(), own.stop.clone(), own.way != "luch");
+    let mut old = crate::handover::KeptOld {
+        key: m.from.clone(),
+        show: own.stop.clone(),
+        stop: Box::new(move || {
+            if by_player {
+                if let Some(p) = player() {
+                    let _ = p.stop(&from);
+                }
+            } else {
+                show.store(true, Ordering::Relaxed);
+            }
+        }),
+    };
+    let flag = shows.keep(
+        &key,
+        "media",
+        &own.files,
+        &way,
+        &name,
+        &crate::handover::extra(&plan),
+    );
+    // Until it has moved, what the new TV says is the move's to say.
+    let moved = Arc::new(AtomicBool::new(false));
+    let r = match (&m.to, way.as_str()) {
+        (Dest::Luch(tv, _), "luch") => {
+            let target = crate::control::Target {
+                to: tv.to,
+                tls_port: tv.tls_port,
+                id: tv.id.clone(),
+                name: tv.name.clone(),
+            };
+            let mut new = crate::handover::LuchNew::new(
+                target,
+                own.files.clone(),
+                &super::sender_id(),
+                &super::host_name(),
+                flag.clone(),
+            );
+            new.ui = Some(Box::new(TrayUi));
+            let (k, f) = (key.clone(), flag.clone());
+            new.heard = Arc::new(move |v| shows.heard(&k, &f, v));
+            let (k, f, mv, tv_name) = (key.clone(), flag.clone(), moved.clone(), tv.name.clone());
+            let casting = Casting::start();
+            new.ended = Some(Box::new(move |r| {
+                let _casting = casting;
+                shows.ended(&k, &f);
+                match r {
+                    Err(e) if mv.load(Ordering::Relaxed) => show_failed("cast", &tv_name, &e),
+                    _ => {}
+                }
+            }));
+            crate::handover::run(
+                &own.tv,
+                &name,
+                &plan,
+                &mut new,
+                &mut old,
+                crate::handover::TIMEOUT,
+            )
+        }
+        (_, way) => {
+            let (Some(p), Some(d)) = (player(), m.to.device(way, "media")) else {
+                shows.ended(&key, &flag);
+                return;
+            };
+            let (told, k, f, mv) = (
+                other_tell(name.clone()),
+                key.clone(),
+                flag.clone(),
+                moved.clone(),
+            );
+            let tell = Arc::new(move |v: serde_json::Value| {
+                shows.heard(&k, &f, &v);
+                if mv.load(Ordering::Relaxed) {
+                    told(v);
+                }
+            });
+            let mut new = crate::handover::PlayerNew {
+                player: p,
+                row: key.clone(),
+                device: d,
+                files: own.files.clone(),
+                rate: plan.rate,
+                tell,
+            };
+            crate::handover::run(
+                &own.tv,
+                &name,
+                &plan,
+                &mut new,
+                &mut old,
+                crate::handover::TIMEOUT,
+            )
+        }
+    };
+    moved.store(r.ok, Ordering::Relaxed);
+    if !r.ok {
+        shows.ended(&key, &flag);
+    }
+    let title = if r.ok { name.as_str() } else { words().failed };
+    note(title, &crate::handover::said(&r.words, ru()), !r.ok);
 }
 
 /// A control of what a Luch TV shows (PROTOCOL.md 4o), pressed in its menu, on a thread of its own: this PC's own
@@ -2805,10 +3142,16 @@ fn show_files(tv: Tv) {
             name: tv.name.clone(),
         };
         let id = super::sender_id();
-        let r = crate::cast::run_to(
+        // A video or a sound is kept, to be moved to another TV (PROTOCOL.md 4p): a move ends it by its flag.
+        let (shows, key) = (crate::handover::shows(), crate::levels::key(&tv.to));
+        let flag = crate::handover::kind_of(&files)
+            .map(|k| shows.keep(&key, k, &files, "luch", &tv.name, &serde_json::json!({})))
+            .unwrap_or_default();
+        let r = crate::cast::run_media(
             &target,
             None,
             &files,
+            &serde_json::json!({}),
             &id,
             &super::host_name(),
             &mut TrayUi,
@@ -2819,7 +3162,14 @@ fn show_files(tv: Tv) {
                 }
                 crate::cast::Step::Showing(_) => {}
             },
+            &mut |h| {
+                if let crate::cast::Heard::Line(v) = h {
+                    shows.heard(&key, &flag, v);
+                }
+            },
+            &flag,
         );
+        shows.ended(&key, &flag);
         if let Err(e) = r {
             show_failed("cast", &tv.name, &e);
         }
