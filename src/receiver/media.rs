@@ -66,6 +66,12 @@ pub struct Counts {
     /// The sound's playout, as of the last second.
     pub audio: Mutex<Option<super::playout::Stats>>,
     pub decoder: Mutex<String>,
+    /// Datagrams from the sender on the video socket (any kind) and sound packets, for the judge of a missing
+    /// picture (no_picture.rs) and the end's line.
+    pub datagrams: AtomicU64,
+    pub sound: AtomicU64,
+    /// When the first video datagram came, and from where.
+    pub first_video: Mutex<Option<(Instant, SocketAddr)>>,
 }
 
 /// What the media threads of one session share.
@@ -141,6 +147,9 @@ pub fn video(sock: &UdpSocket, m: &Media, out: &mut dyn VideoOut) -> Option<&'st
         };
         if let Some((d, from)) = got {
             sender.get_or_insert(from);
+            if m.counts.datagrams.fetch_add(1, Ordering::Relaxed) == 0 {
+                *m.counts.first_video.lock().unwrap() = Some((Instant::now(), from));
+            }
             if let Some((h, data)) = Header::parse(d) {
                 if h.kind == KIND_VIDEO {
                     let raw: [u8; HEADER] = d[..HEADER].try_into().unwrap();
@@ -249,6 +258,8 @@ pub fn audio_backlog(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
             .filter(|(h, _)| h.kind == KIND_AUDIO)
             .map(|(h, _)| h.flags & F_CONFIG != 0)
     };
+    let sound = waited.iter().filter(|d| config(d).is_some()).count() as u64;
+    m.counts.sound.fetch_add(sound, Ordering::Relaxed);
     let head = waited.iter().rposition(|d| config(d) == Some(true));
     let newest = waited.iter().rposition(|d| config(d) == Some(false));
     for i in [head, newest].into_iter().flatten() {
@@ -297,6 +308,10 @@ fn take(d: &[u8], m: &Media, out: &mut dyn AudioOut, copies: bool) {
     let Some(data) = open(&raw, data) else {
         return;
     };
+    if copies {
+        // The backlog's were counted as they were read.
+        m.counts.sound.fetch_add(1, Ordering::Relaxed);
+    }
     if h.flags & F_CONFIG != 0 {
         out.config(h.seq, &data);
         return;

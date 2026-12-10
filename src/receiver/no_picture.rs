@@ -4,6 +4,9 @@
 //! hidden, its screen off) from one it sends that never arrives. Times in ms from the caller, any clock; luch-parity's
 //! spec/no_picture.json is its test (a copy in no_picture_cases.json), as Android's NoPicture.
 
+/// The file in the receiver's directory with what its last session said, for a problem report.
+pub const LAST_SESSION: &str = "receiver-last-session.txt";
+
 /// Nothing is said before this long after the start.
 pub const AFTER_MS: u64 = 5000;
 
@@ -101,7 +104,7 @@ impl NoPicture {
         let w = match (self.capture, self.fps) {
             (Some("app_hidden"), _) => Why::AppHidden,
             (Some(_), _) => Why::ScreenOff,
-            (None, Some(f)) if f == 0.0 => Why::NotMade,
+            (None, Some(0.0)) => Why::NotMade,
             (None, Some(_)) => Why::NotArriving,
             (None, None) => Why::Unknown,
         };
@@ -132,6 +135,76 @@ impl NoPicture {
     /// The verdict last returned by `changed`, None for none: for a problem report.
     pub fn told(&self) -> Option<Why> {
         self.told
+    }
+}
+
+/// The receiver's log line of a verdict (PROTOCOL.md 4): `after_ms` from the start, the sound packets and video
+/// datagrams counted, the sender's latest sender_stats (None: it sent none).
+pub fn said_line(
+    after_ms: u64,
+    why: Why,
+    sound: u64,
+    datagrams: u64,
+    stats: Option<&serde_json::Value>,
+) -> String {
+    let plain = |v: &serde_json::Value| match v.as_str() {
+        Some(s) => s.to_string(),
+        None => v.to_string(),
+    };
+    let sender = match stats {
+        None => ", no sender_stats".to_string(),
+        Some(st) => format!(
+            ", sender says fps {}{}",
+            plain(&st["fps"]),
+            st.get("capture")
+                .map(|c| format!(", capture {}", plain(c)))
+                .unwrap_or_default()
+        ),
+    };
+    format!(
+        "no picture {} s after the start: {}; sound packets {sound}, video datagrams {datagrams}{sender}",
+        after_ms / 1000,
+        why.wire()
+    )
+}
+
+/// The log line of a session's first video datagram: from where, how long after the start, and whether the receiver
+/// had said by then that it had none (`late`).
+pub fn video_line(from: std::net::SocketAddr, after_ms: u64, late: bool) -> String {
+    format!(
+        "video from {from}, {after_ms} ms after the start{}",
+        if late {
+            ": the picture came late, after the TV said it had none"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The words on the receiver's screen, in its person's language (`lang`: en, ru, uk or it; others read English);
+/// `who` the sender's name. As Android's no_picture_* strings.
+pub fn words(why: Why, who: &str, lang: &str) -> String {
+    match (lang, why) {
+        ("ru", Why::AppHidden) => format!("{who} показывает одно приложение, а его нет на экране. Откройте его там, чтобы увидеть здесь."),
+        ("ru", Why::ScreenOff) => format!("Экран {who} выключен. Включите его, чтобы увидеть здесь."),
+        ("ru", Why::NotMade) => format!("Звук от {who} идёт, но изображение там не создаётся. Остановите показ там и начните снова."),
+        ("ru", Why::NotArriving) => format!("Звук от {who} идёт, а изображение до этого ПК не доходит: его теряет сеть. Попробуйте другую Wi-Fi или поставьте их ближе."),
+        ("ru", Why::Unknown) => format!("Звук от {who} идёт, изображения пока нет. Если оно не появится, остановите показ там и начните снова."),
+        ("uk", Why::AppHidden) => format!("{who} показує один застосунок, а його немає на екрані. Відкрийте його там, щоб побачити тут."),
+        ("uk", Why::ScreenOff) => format!("Екран {who} вимкнено. Увімкніть його, щоб побачити тут."),
+        ("uk", Why::NotMade) => format!("Звук від {who} іде, але зображення там не створюється. Зупиніть показ там і почніть знову."),
+        ("uk", Why::NotArriving) => format!("Звук від {who} іде, а зображення до цього ПК не доходить: його губить мережа. Спробуйте іншу Wi-Fi або поставте їх ближче."),
+        ("uk", Why::Unknown) => format!("Звук від {who} іде, зображення поки немає. Якщо воно не з'явиться, зупиніть показ там і почніть знову."),
+        ("it", Why::AppHidden) => format!("{who} condivide una sola app, e quell'app non è sul suo schermo. Aprila lì per vederla qui."),
+        ("it", Why::ScreenOff) => format!("Lo schermo di {who} è spento. Accendilo per vederlo qui."),
+        ("it", Why::NotMade) => format!("Arriva l'audio da {who}, ma l'immagine non viene creata. Ferma la trasmissione lì e riavviala."),
+        ("it", Why::NotArriving) => format!("Arriva l'audio da {who}, ma la sua immagine non raggiunge questo PC: la rete la perde. Prova un'altra Wi-Fi o avvicina i due dispositivi."),
+        ("it", Why::Unknown) => format!("Arriva l'audio da {who}, ma ancora nessuna immagine. Se non arriva, ferma la trasmissione lì e riavviala."),
+        (_, Why::AppHidden) => format!("{who} shares one app, and that app is not on its screen. Open it there to see it here."),
+        (_, Why::ScreenOff) => format!("The screen of {who} is off. Turn it on to see it here."),
+        (_, Why::NotMade) => format!("Sound comes from {who}, but it makes no picture. Stop the show there and start it again."),
+        (_, Why::NotArriving) => format!("Sound comes from {who}, but its picture does not reach this PC. The network drops it: try another Wi-Fi, or bring the two closer."),
+        (_, Why::Unknown) => format!("Sound comes from {who}, but no picture yet. If it does not come, stop the show there and start it again."),
     }
 }
 
@@ -185,6 +258,63 @@ mod tests {
                 "{id}: the picture's delay logged"
             );
         }
+    }
+
+    /// The lines PROTOCOL.md 4 gives, word for word.
+    #[test]
+    fn the_log_lines_are_the_protocols() {
+        let st = serde_json::json!({"t": "sender_stats", "fps": 0, "capture": "app_hidden"});
+        assert_eq!(
+            said_line(5400, Why::AppHidden, 250, 0, Some(&st)),
+            "no picture 5 s after the start: app_hidden; sound packets 250, video datagrams 0, sender says fps 0, \
+             capture app_hidden"
+        );
+        assert_eq!(
+            said_line(5000, Why::Unknown, 3, 0, None),
+            "no picture 5 s after the start: unknown; sound packets 3, video datagrams 0, no sender_stats"
+        );
+        let st = serde_json::json!({"t": "sender_stats", "fps": 29.5});
+        assert!(
+            said_line(6000, Why::NotArriving, 1, 0, Some(&st)).ends_with("sender says fps 29.5")
+        );
+        let from: std::net::SocketAddr = "192.168.1.5:50000".parse().unwrap();
+        assert_eq!(
+            video_line(from, 30, false),
+            "video from 192.168.1.5:50000, 30 ms after the start"
+        );
+        assert_eq!(
+            video_line(from, 7210, true),
+            "video from 192.168.1.5:50000, 7210 ms after the start: the picture came late, after the TV said it had none"
+        );
+    }
+
+    /// Every reason has its words in each language, with the sender's name in them; another language reads English.
+    #[test]
+    fn every_reason_has_words_in_four_languages() {
+        let all = [
+            Why::AppHidden,
+            Why::ScreenOff,
+            Why::NotMade,
+            Why::NotArriving,
+            Why::Unknown,
+        ];
+        for lang in ["en", "ru", "uk", "it"] {
+            let said: Vec<String> = all.iter().map(|w| words(*w, "Pixel", lang)).collect();
+            for s in &said {
+                assert!(s.contains("Pixel"), "{lang}: {s}");
+            }
+            let mut unique = said.clone();
+            unique.dedup();
+            assert_eq!(unique.len(), all.len(), "{lang}");
+        }
+        assert_eq!(
+            words(Why::NotMade, "X", "de"),
+            words(Why::NotMade, "X", "en")
+        );
+        assert_ne!(
+            words(Why::NotMade, "X", "ru"),
+            words(Why::NotMade, "X", "uk")
+        );
     }
 
     #[test]

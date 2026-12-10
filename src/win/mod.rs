@@ -324,6 +324,9 @@ pub fn send_report(
         app: format!("luch-win/{}", env!("CARGO_PKG_VERSION")),
         system: crate::crash::System::here(),
         stamp: stamp(),
+        received: crate::pair::config_dir()
+            .ok()
+            .and_then(|d| crate::receiver::last_session(&d)),
     };
     let made = crate::report::make(&dir, &mk, what, report, tv, &tvs, attached)?;
     let Some(dsn) = crate::crash::dsn() else {

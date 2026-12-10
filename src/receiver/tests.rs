@@ -23,6 +23,8 @@ struct Fake {
     offers_input: bool,
     input: Arc<Mutex<Vec<input::Change>>>,
     controlling: Arc<Mutex<Vec<bool>>>,
+    /// What the screen was told of a missing picture, in order (None: the words taken down).
+    no_picture: Mutex<Vec<Option<(no_picture::Why, String)>>>,
 }
 
 struct Answered(Option<Answer>, Instant);
@@ -103,6 +105,12 @@ impl Host for Fake {
     }
     fn event(&self, e: Event) {
         self.events.lock().unwrap().push(e);
+    }
+    fn no_picture(&self, said: Option<(no_picture::Why, &str)>) {
+        self.no_picture
+            .lock()
+            .unwrap()
+            .push(said.map(|(w, who)| (w, who.to_string())));
     }
 }
 
@@ -797,4 +805,73 @@ fn a_start_again_in_the_session_says_what_changed() {
         start_again_line(&sound, &start("video/avc", 1920, 1080)),
         "start again in this session: sound only -> video/avc 1920x1080; decoder reopened"
     );
+}
+
+/// PROTOCOL.md 4, "When sound comes and no picture": a sender whose stats say 0 fps and no video datagram in 5 s is
+/// said on the screen as a picture not made, in the log and in the last session's file a report reads; the words go
+/// when the picture comes, and the end's line counts the datagrams and the sound packets.
+#[test]
+fn sound_and_no_picture_is_said_and_goes_when_the_picture_comes() {
+    let host = Arc::new(Fake::default());
+    *host.answer.lock().unwrap() = Some(Answer::Allow);
+    let (rx, dir) = receiver("nopic", host.clone());
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
+    let mut ch = Channel::open(
+        to,
+        Some(Ipv4Addr::LOCALHOST),
+        "pc-1",
+        "Linux Laptop",
+        &["mirror"],
+    )
+    .unwrap();
+    let ready = ch.start(Some(&video()), None, false, &mut || {}).unwrap();
+    ch.send(&json!({"t": "sender_stats", "fps": 0, "encoder": "test"}))
+        .unwrap();
+    let said = |h: &Fake| h.no_picture.lock().unwrap().clone();
+    let mut told = false;
+    for _ in 0..100 {
+        if said(&host).iter().flatten().count() > 0 {
+            told = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(told, "said within 10 s: {:?}", said(&host));
+    assert_eq!(
+        said(&host).into_iter().flatten().collect::<Vec<_>>(),
+        [(no_picture::Why::NotMade, "Linux Laptop".to_string())]
+    );
+    let last = last_session(&dir).unwrap();
+    assert!(
+        last.contains(
+            "no picture 5 s after the start: not_made; sound packets 0, video datagrams 0, sender says fps 0"
+        ),
+        "{last}"
+    );
+    send_frames(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port),
+        None,
+        10,
+    );
+    assert!(
+        wait_for(|| said(&host).last() == Some(&None)),
+        "{:?}",
+        said(&host)
+    );
+    ch.send(&json!({"t": "stop"})).unwrap();
+    let ended = |l: &str| {
+        l.lines()
+            .find_map(|x| x.split(" datagrams=").nth(1))
+            .and_then(|x| x.strip_suffix(" sound=0"))
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    assert!(
+        wait_for(|| last_session(&dir)
+            .and_then(|l| ended(&l))
+            .is_some_and(|n| n >= 20)),
+        "{:?}",
+        last_session(&dir)
+    );
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }

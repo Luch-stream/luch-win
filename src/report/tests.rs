@@ -551,6 +551,11 @@ fn a_report_made_is_a_zip_of_its_texts_with_names_replaced() {
             arch: "x86_64".into(),
         },
         stamp: "20260102-030405".into(),
+        received: Some(
+            "start from Pixel: video/avc 1920x1080\nno picture 5 s after the start: not_made; sound packets 250, \
+             video datagrams 0, sender says fps 0\n"
+                .into(),
+        ),
     };
     let m = make(
         &dir,
@@ -575,6 +580,15 @@ fn a_report_made_is_a_zip_of_its_texts_with_names_replaced() {
         .1
         .starts_with("Luch problem report LUCH-7F3C0A1B\r\nluch-win/0.6.4\r\n"));
     assert!(about.1.contains("Joins a TV's report"));
+    // What this PC's receiver said of its last session (PROTOCOL.md 4, "When sound comes and no picture").
+    assert!(
+        about.1.contains(
+            "Last session received here:\r\nstart from Pixel: video/avc 1920x1080\r\nno picture 5 s after the start: \
+             not_made"
+        ),
+        "{}",
+        about.1
+    );
     assert!(
         !about.1.contains("Living room"),
         "the TV's name is not written"
