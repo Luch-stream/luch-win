@@ -231,6 +231,31 @@ pub fn renew_lost<P>(
     }
 }
 
+/// How many times a picture is made again when the GPU went away while it was made, and the pause before each.
+pub const REMAKE_TRIES: u32 = 4;
+pub const REMAKE_PAUSE: Duration = Duration::from_millis(500);
+
+/// `make` (a picture's device and its first capture), made again after `pause` while it fails because the GPU went
+/// away (ladder::device_lost: a driver reset or update in progress, LUCH-43's "DuplicateOutput: … (0x887A0005)" at a
+/// show's start), at most `tries` times in all; any other failure at once.
+pub fn remake_while_lost<T>(
+    tries: u32,
+    pause: Duration,
+    mut make: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut n = 1;
+    loop {
+        match make() {
+            Err(e) if n < tries && crate::ladder::device_lost(&e) => {
+                eprintln!("[luch-win] the GPU went away ({e}): the picture is made again");
+                std::thread::sleep(pause);
+                n += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// An encoder on a rung of the ladder (ladder.rs), as `climb` needs it.
 pub trait OnRung: Encoder {
     fn rung(&self) -> crate::ladder::Rung;
@@ -333,6 +358,38 @@ pub fn climb<E: OnRung>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// LUCH-43: a device removed while the picture is made (DuplicateOutput on it answers 0x887A0005) is made again
+    /// a few times; any other failure, and the last try's, ends it.
+    #[test]
+    fn a_picture_made_on_a_lost_gpu_is_made_again() {
+        let lost = "DuplicateOutput: The GPU device instance has been suspended. (0x887A0005)";
+        let n = Cell::new(0);
+        let r = remake_while_lost(4, Duration::ZERO, || {
+            n.set(n.get() + 1);
+            if n.get() < 3 {
+                Err(lost.to_string())
+            } else {
+                Ok(n.get())
+            }
+        });
+        assert_eq!(r, Ok(3));
+        n.set(0);
+        let r: Result<(), String> = remake_while_lost(4, Duration::ZERO, || {
+            n.set(n.get() + 1);
+            Err(lost.to_string())
+        });
+        assert_eq!((r.unwrap_err().as_str(), n.get()), (lost, 4));
+        n.set(0);
+        let r: Result<(), String> = remake_while_lost(4, Duration::ZERO, || {
+            n.set(n.get() + 1);
+            Err("monitor 1: not attached".to_string())
+        });
+        assert_eq!(
+            (r.unwrap_err().as_str(), n.get()),
+            ("monitor 1: not attached", 1)
+        );
+    }
 
     /// The GPU went away mid-show (a driver reset, DXGI_ERROR_DEVICE_REMOVED, an eGPU unplugged): the picture's device
     /// is made again, and what the start read off it (the GPU's maker, where the screen is) is read again with it, so

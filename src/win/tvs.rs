@@ -33,8 +33,8 @@ impl WinSource {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let pic = Picture::new(o)?;
-        let screen = pic.open()?.size();
+        let (_, first) = Picture::with_capture(o)?;
+        let screen = first.size();
         Ok(WinSource {
             o: o.clone(),
             screen,
@@ -74,8 +74,7 @@ impl Source for WinSource {
                 let _session = sys::SessionGuard::start();
                 let _mmcss = sys::Mmcss::capture();
                 let set_up = || -> Result<_, String> {
-                    let pic = Picture::new(&o)?;
-                    let first = pic.open()?;
+                    let (pic, first) = Picture::with_capture(&o)?;
                     let mut s = LowLatency::new(e.width, e.height, e.fps, crate::codec::Codec::Avc);
                     s.kbps = e.kbps;
                     s.baseline = e.baseline;

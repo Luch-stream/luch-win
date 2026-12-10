@@ -490,9 +490,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
-    let pic = Picture::new(o)?;
+    let (pic, first) = Picture::with_capture(o)?;
     let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
-    let first = pic.open()?;
     let screen = crate::pipeline::Capture::size(&first);
 
     let id = sender_id();
@@ -796,7 +795,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let next = |failed: &crate::ladder::Failed, broken: &[crate::ladder::Rung]| {
         let renewed = crate::pipeline::renew_lost(failed, &pic, || {
             *first.borrow_mut() = None;
-            Picture::new(o)
+            let (p, c) = Picture::with_capture(o)?;
+            *first.borrow_mut() = Some(c);
+            Ok(p)
         })?;
         let pic = pic.borrow();
         if renewed {
@@ -1048,6 +1049,20 @@ impl Picture {
             window,
             geo,
         })
+    }
+
+    /// A picture and its first capture, both made again while the GPU goes away under them (a driver reset or update
+    /// in progress: LUCH-43's "DuplicateOutput: … (0x887A0005)" on a device just made; pipeline::remake_while_lost).
+    pub fn with_capture(o: &Options) -> Result<(Self, Source), String> {
+        crate::pipeline::remake_while_lost(
+            crate::pipeline::REMAKE_TRIES,
+            crate::pipeline::REMAKE_PAUSE,
+            || {
+                let p = Picture::new(o)?;
+                let c = p.open()?;
+                Ok((p, c))
+            },
+        )
     }
 
     /// What is shown, for following where it is (win/input.rs).
