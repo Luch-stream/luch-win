@@ -314,7 +314,7 @@ fn lans() -> Vec<crate::find::Lan> {
 /// The neighbours Windows knows (its ARP table), each with its adapter's name: hosts known to be up, asked first.
 fn neighbours(adapters: &[(crate::find::Lan, u32)]) -> Vec<(std::net::Ipv4Addr, String)> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIpNetTable2, MIB_IPNET_TABLE2,
+        FreeMibTable, GetIpNetTable2, MIB_IPNET_ROW2, MIB_IPNET_TABLE2,
     };
     use windows::Win32::Networking::WinSock::AF_INET;
     let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
@@ -323,8 +323,9 @@ fn neighbours(adapters: &[(crate::find::Lan, u32)]) -> Vec<(std::net::Ipv4Addr, 
         if GetIpNetTable2(AF_INET, &mut table).is_err() || table.is_null() {
             return Vec::new();
         }
-        let rows =
-            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        // The rows follow the header: the array is declared with one, the table holds NumEntries.
+        let first = std::ptr::addr_of!((*table).Table) as *const MIB_IPNET_ROW2;
+        let rows = std::slice::from_raw_parts(first, (*table).NumEntries as usize);
         let out = rows
             .iter()
             // Incomplete (1) and unreachable (0) are no host; probe, delay, stale, reachable and permanent are.
@@ -346,29 +347,29 @@ fn neighbours(adapters: &[(crate::find::Lan, u32)]) -> Vec<(std::net::Ipv4Addr, 
     }
 }
 
-/// Every LAN receiver: mDNS over each interface, then a sweep (PROTOCOL.md 1b) if that found none: this PC's own
-/// Mobile Hotspot too, each gateway first. `scan`: the sweep alone, as the Mac app's "Ask Every Address of This
-/// Network".
+/// Every LAN receiver: mDNS over each interface and, at the same time, a sweep (PROTOCOL.md 1b: both start at
+/// once), so a receiver mDNS cannot reach (this PC's own Mobile Hotspot, a network that drops multicast) is found
+/// next to those it does; one found both ways is listed as mDNS found it. `scan`: the sweep alone, as the Mac app's
+/// "Ask Every Address of This Network".
 pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)> {
     let adapters = adapters();
     let lans: Vec<crate::find::Lan> = adapters.iter().map(|(l, _)| l.clone()).collect();
+    let (id, name) = (super::sender_id(), super::host_name());
+    let targets = crate::find::order(&lans, &neighbours(&adapters));
+    let swept = std::thread::spawn(move || crate::find::sweep(targets, (&id, &name)));
+    let mut out: Vec<(crate::mdns::Found, crate::find::Via)> = Vec::new();
     if !scan {
         let all: Vec<std::net::Ipv4Addr> = lans.iter().map(|l| l.addr).collect();
         let heard =
             crate::mdns::browse(&all, std::time::Duration::from_millis(2500)).unwrap_or_default();
-        if !heard.is_empty() {
-            return heard
-                .into_iter()
-                .map(|f| (f, crate::find::Via::Mdns))
-                .collect();
+        out.extend(heard.into_iter().map(|f| (f, crate::find::Via::Mdns)));
+    }
+    for f in swept.join().unwrap_or_default() {
+        if !out.iter().any(|(o, _)| o.id == f.id) {
+            out.push((f, crate::find::Via::Scan));
         }
     }
-    let (id, name) = (super::sender_id(), super::host_name());
-    let targets = crate::find::order(&lans, &neighbours(&adapters));
-    crate::find::sweep(targets, (&id, &name))
-        .into_iter()
-        .map(|f| (f, crate::find::Via::Scan))
-        .collect()
+    out
 }
 
 pub fn follow_input_desktop() -> bool {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use luch_proto::{control, CONTROL_PORT, MAX_LINE, VERSION as PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
-use crate::mdns::{self, Found};
+use crate::mdns::Found;
 
 /// How the receivers were found, for `luch-win list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,13 @@ pub fn from_welcome(w: &Value, to: SocketAddrV4) -> Option<Found> {
 
 /// Who is at `to`: a probe hello, its welcome, a bye.
 pub fn probe(to: SocketAddrV4, me: (&str, &str)) -> Option<Found> {
-    let s = TcpStream::connect_timeout(&to.into(), CONNECT).ok()?;
+    probe_from(to, None, me)
+}
+
+/// `probe` from the local address `from` (PROTOCOL.md 1b, 2): bound before connecting, so the connection leaves by
+/// that adapter, whatever a VPN's default route says.
+pub fn probe_from(to: SocketAddrV4, from: Option<Ipv4Addr>, me: (&str, &str)) -> Option<Found> {
+    let s = connect_from(to, from)?;
     s.set_read_timeout(Some(WELCOME)).ok()?;
     s.set_write_timeout(Some(WELCOME)).ok()?;
     let mut hello = control::hello(me.0, me.1, &[]);
@@ -57,6 +63,17 @@ pub fn probe(to: SocketAddrV4, me: (&str, &str)) -> Option<Found> {
     }
     let _ = (&s).write_all(control::line(&json!({"t": "bye"})).as_bytes());
     from_welcome(&serde_json::from_str(&line).ok()?, to)
+}
+
+fn connect_from(to: SocketAddrV4, from: Option<Ipv4Addr>) -> Option<TcpStream> {
+    let Some(from) = from else {
+        return TcpStream::connect_timeout(&to.into(), CONNECT).ok();
+    };
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).ok()?;
+    s.bind(&SockAddr::from(SocketAddrV4::new(from, 0))).ok()?;
+    s.connect_timeout(&SockAddr::from(to), CONNECT).ok()?;
+    Some(s.into())
 }
 
 /// An IPv4 address of an adapter, with what decides whether its network is swept (PROTOCOL.md 1b).
@@ -83,11 +100,12 @@ pub const ICS_HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 1);
 /// At most this many addresses per adapter: the /22 around ours.
 pub const MAX_HOSTS: u32 = 1024;
 
-/// Whether `l`'s network is asked for receivers: up, of no type that is a VPN, a tunnel or a cellular link, and a
+/// Whether `l`'s network is asked for receivers: up, a /8 or smaller, of no type that is a VPN, a tunnel or a cellular link, and a
 /// real LAN: it has a gateway, is Wi-Fi (Mobile Hotspot's Wi-Fi Direct adapter has no gateway) or holds ICS's
 /// address. A virtual machine's or a capture driver's Ethernet has none of these.
 pub fn sweepable(l: &Lan) -> bool {
-    l.up && !NEVER_SWEPT.contains(&l.if_type)
+    l.up && l.prefix >= 8
+        && !NEVER_SWEPT.contains(&l.if_type)
         && (l.gateway.is_some() || l.if_type == WIFI || l.addr == ICS_HOST)
 }
 
@@ -155,19 +173,27 @@ pub fn order(lans: &[Lan], arp: &[(Ipv4Addr, String)]) -> Vec<(Ipv4Addr, Ipv4Add
     out
 }
 
-/// Every target probed in order, `AT_ONCE` at a time (each with the local address it is asked from).
+/// The whole sweep is given up after this (PROTOCOL.md 1b): no new address is asked later.
+const ALL: Duration = Duration::from_secs(20);
+
+/// Every target probed in order, `AT_ONCE` at a time, each from the local address it is asked from.
 pub fn sweep(targets: Vec<(Ipv4Addr, Ipv4Addr)>, me: (&str, &str)) -> Vec<Found> {
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(targets)));
     let found = Arc::new(Mutex::new(Vec::new()));
     let me = (me.0.to_string(), me.1.to_string());
+    let until = std::time::Instant::now() + ALL;
     let workers: Vec<_> = (0..AT_ONCE)
         .map(|_| {
             let (queue, found, me) = (queue.clone(), found.clone(), me.clone());
             std::thread::spawn(move || loop {
-                let Some((ip, _)) = queue.lock().unwrap().pop_front() else {
+                if std::time::Instant::now() >= until {
+                    return;
+                }
+                let Some((ip, from)) = queue.lock().unwrap().pop_front() else {
                     return;
                 };
-                if let Some(f) = probe(SocketAddrV4::new(ip, CONTROL_PORT), (&me.0, &me.1)) {
+                let to = SocketAddrV4::new(ip, CONTROL_PORT);
+                if let Some(f) = probe_from(to, Some(from), (&me.0, &me.1)) {
                     found.lock().unwrap().push(f);
                 }
             })
@@ -196,19 +222,6 @@ pub fn local_for(lans: &[(Ipv4Addr, u8)], to: Ipv4Addr) -> Option<Ipv4Addr> {
         .filter(|(ip, p)| *p > 0 && u32::from(*ip) & mask(*p) == u32::from(to) & mask(*p))
         .max_by_key(|(_, p)| *p)
         .map(|(ip, _)| *ip)
-}
-
-/// mDNS over every LAN interface; the sweep of the swept ones (`order`) only if it found nobody.
-pub fn all(lans: &[Lan], arp: &[(Ipv4Addr, String)], me: (&str, &str)) -> Vec<(Found, Via)> {
-    let locals: Vec<Ipv4Addr> = lans.iter().map(|l| l.addr).collect();
-    let heard = mdns::browse(&locals, Duration::from_millis(2500)).unwrap_or_default();
-    if !heard.is_empty() {
-        return heard.into_iter().map(|f| (f, Via::Mdns)).collect();
-    }
-    sweep(order(lans, arp), me)
-        .into_iter()
-        .map(|f| (f, Via::Scan))
-        .collect()
 }
 
 #[cfg(test)]
@@ -429,6 +442,38 @@ mod tests {
         let hello = tv.join().unwrap();
         assert_eq!(hello["probe"], true);
         assert_eq!(hello["want"], json!([]));
+    }
+
+    #[test]
+    fn a_probe_goes_from_the_address_it_is_given() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            let (s, peer) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let w = json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": "tv-1", "name": "Car"});
+            (&s).write_all(control::line(&w).as_bytes()).unwrap();
+            peer.ip()
+        });
+        let f = probe_from(to, Some(Ipv4Addr::LOCALHOST), ("pc-1", "Windows PC")).unwrap();
+        assert_eq!(f.name, "Car");
+        assert_eq!(
+            tv.join().unwrap(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert!(
+            probe_from(
+                to,
+                Some(Ipv4Addr::new(192, 0, 2, 1)),
+                ("pc-1", "Windows PC")
+            )
+            .is_none(),
+            "an address this computer does not have is no way out"
+        );
     }
 
     #[test]
