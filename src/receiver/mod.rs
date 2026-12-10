@@ -306,6 +306,8 @@ impl Receiver {
                 None
             }
         };
+        // A last session from before this receiver started is not one of its own: a report would carry it as current.
+        let _ = std::fs::remove_file(cfg.dir.join(no_picture::LAST_SESSION));
         let plain = listen(cfg.port)?;
         let secure = match &tls {
             Some(_) => Some(listen(cfg.tls_port)?),
@@ -966,11 +968,15 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
         judge: no_picture::NoPicture::new(0),
         stats: None,
     }));
+    // The sender's name is not written: a problem report carries this file, and its names are not all known there.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     note_session(
         &srv.cfg.dir,
         &format!(
-            "start from {}: {}",
-            c.name,
+            "{}: start from a sender: {}",
+            crate::crash::utc(secs),
             if s.audio_only {
                 "sound only".to_string()
             } else {
@@ -1070,13 +1076,12 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
                 if !audio_only {
                     watch.heard(&judged, &counts, began);
+                    // Each tick: a slot busy for a moment delays what is said by a tick, not a second.
+                    watch.say(&srv, &stop, &judged, &counts, began, &name);
                 }
                 if t.elapsed() >= Duration::from_secs(1) {
                     t = Instant::now();
                     let _ = ctl.write_line(&media::stats(&counts, &mut before));
-                    if !audio_only {
-                        watch.say(&srv, &stop, &judged, &counts, began, &name);
-                    }
                 }
             }
             let end = format!(
@@ -1178,6 +1183,12 @@ impl Watch {
         }
         let now = began.elapsed().as_millis() as u64;
         let mut j = judged.lock().unwrap();
+        // A datagram counted and not yet in the judge (heard() takes it at the next tick): nothing is judged on it,
+        // so no line ever says "no picture" with video datagrams in it.
+        let datagrams = counts.datagrams.load(Ordering::Relaxed);
+        if datagrams > 0 && !j.judge.got_video() {
+            return;
+        }
         if j.judge.cleared() {
             self.up = false;
             srv.host.no_picture(None);
@@ -1189,7 +1200,7 @@ impl Watch {
             now,
             why,
             counts.sound.load(Ordering::Relaxed),
-            counts.datagrams.load(Ordering::Relaxed),
+            datagrams,
             j.stats.as_ref(),
         );
         drop(j);

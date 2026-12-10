@@ -305,13 +305,13 @@ fn take(d: &[u8], m: &Media, out: &mut dyn AudioOut, copies: bool) {
         Some(s) => s.open(header, data),
         None => Some(data),
     };
+    if copies {
+        // Counted as it came, before it is opened, as Android counts; the backlog's were counted as they were read.
+        m.counts.sound.fetch_add(1, Ordering::Relaxed);
+    }
     let Some(data) = open(&raw, data) else {
         return;
     };
-    if copies {
-        // The backlog's were counted as they were read.
-        m.counts.sound.fetch_add(1, Ordering::Relaxed);
-    }
     if h.flags & F_CONFIG != 0 {
         out.config(h.seq, &data);
         return;

@@ -814,6 +814,29 @@ fn a_start_again_in_the_session_says_what_changed() {
 fn sound_and_no_picture_is_said_and_goes_when_the_picture_comes() {
     let host = Arc::new(Fake::default());
     *host.answer.lock().unwrap() = Some(Answer::Allow);
+    let dir0 = temp("nopic");
+    // What a session before this receiver started said is not its last session.
+    std::fs::write(
+        dir0.join(no_picture::LAST_SESSION),
+        "start from an old one\n",
+    )
+    .unwrap();
+    let r0 = Receiver::start(
+        Config {
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            name: "Windows PC".into(),
+            model: "Test".into(),
+            port: 0,
+            tls_port: 0,
+            media_port: 0,
+            dir: dir0.clone(),
+        },
+        host.clone(),
+    )
+    .unwrap();
+    assert_eq!(last_session(&dir0), None, "dropped at the receiver's start");
+    r0.stop();
+    let _ = std::fs::remove_dir_all(dir0);
     let (rx, dir) = receiver("nopic", host.clone());
     let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
     let mut ch = Channel::open(
@@ -842,6 +865,12 @@ fn sound_and_no_picture_is_said_and_goes_when_the_picture_comes() {
         [(no_picture::Why::NotMade, "Linux Laptop".to_string())]
     );
     let last = last_session(&dir).unwrap();
+    // The sender's name is not written: a report carries this file (its "start" says when, in UTC).
+    assert!(!last.contains("Linux Laptop"), "{last}");
+    assert!(
+        last.contains("Z: start from a sender: video/avc 1280x720"),
+        "{last}"
+    );
     assert!(
         last.contains(
             "no picture 5 s after the start: not_made; sound packets 0, video datagrams 0, sender says fps 0"

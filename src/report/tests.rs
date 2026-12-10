@@ -552,7 +552,7 @@ fn a_report_made_is_a_zip_of_its_texts_with_names_replaced() {
         },
         stamp: "20260102-030405".into(),
         received: Some(
-            "start from Pixel: video/avc 1920x1080\nno picture 5 s after the start: not_made; sound packets 250, \
+            "2026-01-02T03:04:05Z: start from a sender: video/avc 1920x1080\nno picture 5 s after the start: not_made; sound packets 250, \
              video datagrams 0, sender says fps 0\n"
                 .into(),
         ),
@@ -583,8 +583,8 @@ fn a_report_made_is_a_zip_of_its_texts_with_names_replaced() {
     // What this PC's receiver said of its last session (PROTOCOL.md 4, "When sound comes and no picture").
     assert!(
         about.1.contains(
-            "Last session received here:\r\nstart from Pixel: video/avc 1920x1080\r\nno picture 5 s after the start: \
-             not_made"
+            "Last session received here:\r\n2026-01-02T03:04:05Z: start from a sender: video/avc 1920x1080\r\n\
+             no picture 5 s after the start: not_made"
         ),
         "{}",
         about.1
