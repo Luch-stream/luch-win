@@ -154,7 +154,8 @@ pub fn run(
     // A moment for the view to hear the end.
     std::thread::sleep(Duration::from_millis(300));
     drop(view);
-    Ok(())
+    // Stopped from another device (PROTOCOL.md 4o): the person is told who, as after a cast.
+    show.result()
 }
 
 fn file_name(p: &Path) -> String {
