@@ -585,9 +585,11 @@ pub fn pic_subs(url: impl Fn(&str) -> String, probed: &Probed, plan: &Plan) -> V
         .filter_map(|k| {
             let s = probed.probe.s.get(*k)?;
             let name = format!("p{k}.mks");
-            Some(json!({"id": format!("p{k}"), "url": url(&name), "mime": s.codec, "lang": s.lang,
+            Some(
+                json!({"id": format!("p{k}"), "url": url(&name), "mime": s.codec, "lang": s.lang,
                         "label": convert::sub_name(&s.title, &s.lang, k + 1),
-                        "default": shown == Some(*k), "forced": s.forced}))
+                        "default": shown == Some(*k), "forced": s.forced}),
+            )
         })
         .collect()
 }
@@ -880,16 +882,17 @@ impl Job {
         let several =
             audio.is_some() && !novideo && probed.probe.v.is_some() && probed.streams.len() > 1;
         // The whole (not a part) offers the text subtitle tracks the plan does.
-        let texts = (welcome.is_some() && !(plan.subs.is_empty() && plan.pics.is_empty())).then(|| Texts {
-            path: path.to_path_buf(),
-            subs: probed.probe.s.clone(),
-            streams: probed.sub_streams.clone(),
-            offered: plan.subs.clone(),
-            pics: plan.pics.clone(),
-            shown: convert::shown_sub(&probed.probe),
-            made: Arc::default(),
-            stop: Arc::default(),
-        });
+        let texts =
+            (welcome.is_some() && !(plan.subs.is_empty() && plan.pics.is_empty())).then(|| Texts {
+                path: path.to_path_buf(),
+                subs: probed.probe.s.clone(),
+                streams: probed.sub_streams.clone(),
+                offered: plan.subs.clone(),
+                pics: plan.pics.clone(),
+                shown: convert::shown_sub(&probed.probe),
+                made: Arc::default(),
+                stop: Arc::default(),
+            });
         // Begun now: by the time the TV asks for them, a local film's are read.
         if let Some(t) = &texts {
             t.read();
@@ -1587,6 +1590,7 @@ mod tests {
             "clip-subs.mkv" => include_bytes!("../../tests/media/clip-subs.mkv"),
             "clip-subs.mp4" => include_bytes!("../../tests/media/clip-subs.mp4"),
             "clip-subs-odd.mkv" => include_bytes!("../../tests/media/clip-subs-odd.mkv"),
+            "clip-pgs-empty.mkv" => include_bytes!("../../tests/media/clip-pgs-empty.mkv"),
             _ => panic!("no film {name}"),
         };
         // One thread a codec: the rest of the tests (timing ones among them) run beside these.
@@ -2317,7 +2321,10 @@ mod tests {
         assert_eq!(both[0], vtt1(&path, 2).unwrap());
         let mks = &both[1];
         assert_eq!(mks[..4], [0x1a, 0x45, 0xdf, 0xa3], "EBML");
-        assert!(mks.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]), "Cues");
+        assert!(
+            mks.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]),
+            "Cues"
+        );
         let file = std::env::temp_dir().join(format!("luch-win-pics-{}.mks", std::process::id()));
         std::fs::write(&file, mks).unwrap();
         let p = probe(&file);
@@ -2335,7 +2342,11 @@ mod tests {
         );
         assert!(p.probe.v.is_none() && p.probe.a.is_empty());
         let film = probe(&path).unwrap().probe.dur;
-        assert!(p.probe.dur > 1.0 && p.probe.dur <= film + 0.5, "{} of {film}", p.probe.dur);
+        assert!(
+            p.probe.dur > 1.0 && p.probe.dur <= film + 0.5,
+            "{} of {film}",
+            p.probe.dur
+        );
     }
 
     /// SubRip's own markup and what is only text: a "<" that starts no tag, an ASS-style override, <s> and a font's
@@ -2473,7 +2484,12 @@ mod tests {
         let probed = probe(&path).unwrap();
         let plan = convert::plan(&tv, &probed.probe, 0, &Encoders::default());
         assert_eq!(
-            (plan.way, plan.subs.as_slice(), plan.pics.as_slice(), plan.burn),
+            (
+                plan.way,
+                plan.subs.as_slice(),
+                plan.pics.as_slice(),
+                plan.burn
+            ),
             (Way::Remux, &[0usize, 1][..], &[2usize][..], None)
         );
         let job = Job::start(&path, &probed, plan.clone(), 0, &tv, &Tools::default()).unwrap();
@@ -2481,14 +2497,19 @@ mod tests {
         let (status, mime, body) = answer(&job, "p2.mks", false);
         assert_eq!((status, mime), (200, "video/x-matroska"));
         assert_eq!(*body, vtts(&path, &[4], &AtomicI32::new(0)).unwrap()[0]);
-        assert!(answer(&job, "p2.mks", true).2.is_empty(), "a HEAD makes nothing");
+        assert!(
+            answer(&job, "p2.mks", true).2.is_empty(),
+            "a HEAD makes nothing"
+        );
         for p in ["p0.mks", "p3.mks", "p02.mks", "p2.mkv"] {
             assert_eq!(answer(&job, p, false).0, 404, "{p}");
         }
         assert_eq!(
             pic_subs(|name| format!("http://h/t/{name}"), &probed, &plan),
-            [json!({"id": "p2", "url": "http://h/t/p2.mks", "mime": "application/pgs", "lang": "eng",
-                    "label": "Signs", "default": true, "forced": true})]
+            [
+                json!({"id": "p2", "url": "http://h/t/p2.mks", "mime": "application/pgs", "lang": "eng",
+                    "label": "Signs", "default": true, "forced": true})
+            ]
         );
     }
 
