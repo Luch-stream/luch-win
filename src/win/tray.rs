@@ -623,6 +623,20 @@ fn failed(component: &str, title: &str, who: &str, e: &str) {
     note(title, &text, true);
 }
 
+/// A screen or a sound moved to `to` that did not start there (PROTOCOL.md 4p): reported as `failed` does, said
+/// as the move's failure (the session on the old TV has ended already, as this PC holds one).
+fn move_failed(component: &str, to: &str, e: &str) {
+    crate::crash::private(to);
+    if !crate::pair::persons_answer(e) {
+        crate::crash::error(component, e);
+    }
+    note(
+        words().failed,
+        &crate::handover::mirror_failed(to, e, ru()),
+        true,
+    );
+}
+
 /// A show that did not go on: nobody opened it on the TV (said plainly, not under "failed"), stopped here (nothing
 /// to say), or a failure.
 fn show_failed(component: &str, tv: &str, e: &str) {
@@ -1222,11 +1236,18 @@ fn stop_session() {
 }
 
 fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
-    start_session_as(tv, sound_only, window, None);
+    start_session_as(tv, sound_only, window, None, false);
 }
 
-/// A session; `asked`: the name of the TV that asked for this screen (PROTOCOL.md 4n).
-fn start_session_as(tv: Tv, sound_only: bool, window: Option<isize>, asked: Option<String>) {
+/// A session; `asked`: the name of the TV that asked for this screen (PROTOCOL.md 4n); `moved`: a show moved here
+/// from another TV, whose session ended for it, so a failure says the move failed (PROTOCOL.md 4p).
+fn start_session_as(
+    tv: Tv,
+    sound_only: bool,
+    window: Option<isize>,
+    asked: Option<String>,
+    moved: bool,
+) {
     let Tv {
         name,
         to,
@@ -1282,6 +1303,7 @@ fn start_session_as(tv: Tv, sound_only: bool, window: Option<isize>, asked: Opti
                     .unwrap_or_else(|| w.ended.to_string()),
                 false,
             ),
+            Err(e) if moved => move_failed("session", &name, &e.to_string()),
             Err(e) => failed("session", w.failed, &name, &e.to_string()),
         }
     });
@@ -1691,7 +1713,8 @@ fn refresh_levels(opening: bool) {
 fn other_rows_menu(
     menu: HMENU,
     rows: &[Vec<crate::tvs::Device>],
-    showing: Option<(&str, bool)>,
+    showing: Option<&str>,
+    mine: Option<&Mine>,
     dests: &[Dest],
 ) {
     let (w, tw, ru) = (words(), crate::tvs::words::get(ru()), ru());
@@ -1708,7 +1731,7 @@ fn other_rows_menu(
         };
         let mirror = crate::tvs::best_for(&g, "mirror");
         let audio = crate::tvs::best_for(&g, "audio");
-        let on = showing.filter(|(id, _)| row.iter().any(|d| d.id == *id));
+        let on = showing.is_some_and(|id| row.iter().any(|d| d.id == id));
         let base = ID_OTHER + k * PER_OTHER;
         // Rows without a screen come last (Group::order): a "Speakers" heading above them.
         if mirror.is_none() && !speakers_said {
@@ -1758,6 +1781,14 @@ fn other_rows_menu(
                 add(sub, base + OTHER_QUIETER, w.quieter, false, true);
                 add(sub, base + OTHER_MUTE, w.mute, false, true);
             }
+            // This PC's own show here moves to another TV, next to its controls (PROTOCOL.md 4p).
+            let here = mine.filter(|m| {
+                m.tv.as_ref()
+                    .is_some_and(|id| row.iter().any(|d| &d.id == id))
+            });
+            if let Some((kind, window)) = own_kind(&first.id, here) {
+                move_menu(sub, &first.id, kind, window, dests);
+            }
             // Wi-Fi Direct is Windows' own: its Connect panel, honestly named, for a Miracast TV.
             if row.iter().any(|d| d.kind == crate::tvs::Kind::Miracast) {
                 add(sub, base + OTHER_NATIVE, tw.native, false, true);
@@ -1773,13 +1804,9 @@ fn other_rows_menu(
                 .collect();
             separator(sub);
             other_ways(sub, base + OTHER_WAY, &ways, auto);
-            // This PC's own show here moves to another TV: last in the row (PROTOCOL.md 4p).
-            if let Some(kind) = own_kind(&first.id, on.map(|o| o.1)) {
-                move_menu(sub, &first.id, kind, dests);
-            }
             let can: Vec<String> = crate::tvs::can(&g).iter().map(|c| c.to_string()).collect();
             let badges = crate::ways::row_note(auto, &can, crate::tvs::screen(&g), ru);
-            let mark = if on.is_some() {
+            let mark = if on {
                 "● "
             } else if playing_other(&first.id) {
                 "▶ "
@@ -2071,6 +2098,11 @@ impl crate::tvs::show::Ui for TvUi {
 
 /// Mirrors to (or, `sound_only`, plays this PC's sound on) a TV without Luch, in place of any session running.
 fn start_other(d: crate::tvs::Device, sound_only: bool) {
+    start_other_as(d, sound_only, None, false);
+}
+
+/// `start_other` of one `window`, or as a show moved here (`start_session_as`).
+fn start_other_as(d: crate::tvs::Device, sound_only: bool, window: Option<isize>, moved: bool) {
     std::thread::spawn(move || {
         stop_session();
         let signals = Arc::new(Signals::default());
@@ -2082,7 +2114,7 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
             name: d.name.clone(),
             to,
             sound_only,
-            window: None,
+            window,
             web: None,
             group: false,
             tv: Some(d.id.clone()),
@@ -2098,7 +2130,7 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
                 id: String::new(),
                 tls_port: 0,
             };
-            let o = session_options(&tv, None);
+            let o = session_options(&tv, window);
             let src = Arc::new(super::tvs::WinSource::new(&o)?);
             let opts = crate::tvs::show::Options {
                 sound: o.sound,
@@ -2132,6 +2164,7 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
         match r {
             Ok(why) if why == "stopped" => note(&d.name, w.ended, false),
             Ok(why) => note(&d.name, &format!("{}: {why}", w.ended), false),
+            Err(e) if moved => move_failed("tv", &d.name, &e),
             Err(e) => failed("tv", w.failed, &d.name, &e),
         }
     });
@@ -2194,7 +2227,8 @@ fn show_menu() {
         .unwrap()
         .session
         .as_ref()
-        .and_then(|m| m.tv.clone().map(|t| (t, m.sound_only)));
+        .and_then(|m| m.tv.clone());
+    let mine = mine_now();
     // Every TV a show of this PC's may move to (PROTOCOL.md 4p), in the menu's order.
     moves().lock().unwrap().clear();
     let dests: Vec<Dest> = list
@@ -2306,6 +2340,17 @@ fn show_menu() {
                     }
                 }
             }
+            // This PC's own show here moves to another TV, next to its controls (PROTOCOL.md 4p): a file it
+            // plays, or its screen or sound by Luch or by one of the TV's other ways.
+            let key = crate::levels::key(&tv.to);
+            let ways_here = luch_ways.get(i).map(Vec::as_slice).unwrap_or_default();
+            let here = mine.as_ref().filter(|m| match &m.tv {
+                None => m.to == tv.to,
+                Some(id) => ways_here.iter().any(|d| &d.id == id),
+            });
+            if let Some((kind, window)) = own_kind(&key, here) {
+                move_menu(sub, &key, kind, window, &dests);
+            }
             separator(sub);
             add(sub, base + TV_LOUDER, w.louder, false, true);
             add(sub, base + TV_QUIETER, w.quieter, false, true);
@@ -2340,18 +2385,14 @@ fn show_menu() {
             } else {
                 format!("{name}\t{note}")
             };
-            // This PC's own show here moves to another TV: last in the row (PROTOCOL.md 4p).
-            let key = crate::levels::key(&tv.to);
-            if let Some(kind) = own_kind(&key, on.map(|o| o.2)) {
-                move_menu(sub, &key, kind, &dests);
-            }
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, way);
         }
         other_rows_menu(
             menu,
             &other_rows,
-            showing_tv.as_ref().map(|(t, s)| (t.as_str(), *s)),
+            showing_tv.as_deref(),
+            mine.as_ref(),
             &dests,
         );
         for (i, (_, r)) in sleeping
@@ -2721,6 +2762,8 @@ impl Dest {
 struct MoveItem {
     from: String,
     kind: &'static str,
+    /// The one window a screen shows: the new TV shows the same (every way captures by WinSource).
+    window: Option<isize>,
     to: Dest,
 }
 
@@ -2730,18 +2773,40 @@ fn moves() -> &'static Mutex<Vec<MoveItem>> {
     &MOVES
 }
 
-/// What of this PC's own moves from row `key`: a file it plays there, else its screen or its sound
-/// (`sound_only`, when this PC's session is there).
-fn own_kind(key: &str, sound_only: Option<bool>) -> Option<&'static str> {
+/// What of this PC's own moves from row `key`: a file it plays there, else its screen or its sound (`mine`,
+/// when this PC's session is there), with the one window it shows.
+fn own_kind(key: &str, mine: Option<&Mine>) -> Option<(&'static str, Option<isize>)> {
     crate::handover::shows()
         .own(key)
-        .map(|(o, _, _)| o.kind)
-        .or(sound_only.map(|s| if s { "audio" } else { "mirror" }))
+        .map(|(o, _, _)| (o.kind, None))
+        .or(mine.map(|m| (if m.sound_only { "audio" } else { "mirror" }, m.window)))
+}
+
+/// This PC's own session, as a move takes it: a TV's (by Luch at `to`, or by another way, `tv`), its sound
+/// alone or one window. A group's or a browser's is no one TV's show and does not move.
+struct Mine {
+    to: SocketAddrV4,
+    tv: Option<String>,
+    sound_only: bool,
+    window: Option<isize>,
+}
+
+fn mine_now() -> Option<Mine> {
+    let s = shared().lock().unwrap();
+    s.session
+        .as_ref()
+        .filter(|m| !m.group && m.web.is_none())
+        .map(|m| Mine {
+            to: m.to,
+            tv: m.tv.clone(),
+            sound_only: m.sound_only,
+            window: m.window,
+        })
 }
 
 /// "Move to ▸" in a row's submenu `sub`: every other TV, greyed out with the reason when none of its ways takes
 /// a `kind` show.
-fn move_menu(sub: HMENU, from: &str, kind: &'static str, dests: &[Dest]) {
+fn move_menu(sub: HMENU, from: &str, kind: &'static str, window: Option<isize>, dests: &[Dest]) {
     let tvs: Vec<crate::handover::Tv> = dests.iter().map(|d| d.tv(kind)).collect();
     let items = crate::handover::targets(kind, from, &tvs, &crate::handover::MIRRORS);
     if items.is_empty() {
@@ -2763,6 +2828,7 @@ fn move_menu(sub: HMENU, from: &str, kind: &'static str, dests: &[Dest]) {
             all.push(MoveItem {
                 from: from.into(),
                 kind,
+                window,
                 to: d.clone(),
             });
         }
@@ -2777,7 +2843,7 @@ fn move_menu(sub: HMENU, from: &str, kind: &'static str, dests: &[Dest]) {
 }
 
 /// A move picked in the menu. A screen or a sound: this PC holds one session, so the new one replaces the old
-/// (start_session and start_other end it first) and its failure is said as such. A file: `move_media`.
+/// (start_session and start_other end it first) and a failure says the move failed. A file: `move_media`.
 fn move_show(m: MoveItem) {
     if m.kind == "media" {
         std::thread::spawn(move || move_media(m));
@@ -2786,43 +2852,71 @@ fn move_show(m: MoveItem) {
     let sound_only = m.kind == "audio";
     let way = crate::handover::way_for(m.kind, &m.to.tv(m.kind), &crate::handover::MIRRORS);
     match (&m.to, way.as_deref()) {
-        (Dest::Luch(tv, _), Some("luch")) => start_session(tv.clone(), sound_only, None),
+        (Dest::Luch(tv, _), Some("luch")) => {
+            start_session_as(tv.clone(), sound_only, m.window, None, true)
+        }
         (_, Some(way)) => {
             if let Some(d) = m.to.device(way, m.kind) {
-                start_other(d, sound_only);
+                start_other_as(d, sound_only, m.window, true);
             }
         }
         _ => {}
     }
 }
 
-/// A file this PC plays moved to another TV (PROTOCOL.md 4p): started there at the same place, speed and tracks,
-/// the old TV stopped once it plays; on a failure the old one plays on. The person reads how it went.
-fn move_media(m: MoveItem) {
-    // One move of a row's show at a time: a second pick while the first waits says so.
-    static MOVING: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    if MOVING.lock().unwrap().contains(&m.from) {
-        note(&m.to.name(), crate::handover::moving_already(ru()), true);
-        return;
-    }
-    MOVING.lock().unwrap().push(m.from.clone());
-    struct Done<'a>(&'a str);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            MOVING.lock().unwrap().retain(|r| r != self.0);
+/// The rows a file is being moved from or to: one move each at a time.
+struct Claim([String; 2]);
+
+impl Claim {
+    /// Both rows of a move, taken together; None while either is in another move.
+    fn take(from: &str, to: &str) -> Option<Claim> {
+        let mut all = Claim::rows().lock().unwrap();
+        if all.iter().any(|r| r == from || r == to) {
+            return None;
         }
+        all.extend([from.to_string(), to.to_string()]);
+        Some(Claim([from.into(), to.into()]))
     }
-    let _done = Done(&m.from);
+
+    fn rows() -> &'static Mutex<Vec<String>> {
+        static MOVING: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        MOVING.get_or_init(Mutex::default)
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        Claim::rows()
+            .lock()
+            .unwrap()
+            .retain(|r| !self.0.contains(r));
+    }
+}
+
+/// A file this PC plays moved to another TV (PROTOCOL.md 4p): started there at the place the old show has when
+/// the new TV is sent it, with its speed and tracks; the old TV stopped once it plays; on a failure the old one
+/// plays on. The new row's show is its own only once it plays there. The person reads how it went at once.
+fn move_media(m: MoveItem) {
     let shows = crate::handover::shows();
-    let Some((own, state, elapsed)) = shows.own(&m.from) else {
+    let (key, name) = (m.to.key(), m.to.name());
+    let Some(_claim) = Claim::take(&m.from, &key) else {
+        note(&name, crate::handover::moving_already(ru()), true);
+        return;
+    };
+    let Some((own, _, _)) = shows.own(&m.from) else {
         return;
     };
     let Some(way) = crate::handover::way_for("media", &m.to.tv("media"), &crate::handover::MIRRORS)
     else {
         return;
     };
-    let plan = crate::handover::plan(&state, &way, elapsed);
-    let (key, name) = (m.to.key(), m.to.name());
+    let (from, w) = (m.from.clone(), way.clone());
+    let plan: crate::handover::PlanNow = Arc::new(move || {
+        shows
+            .own(&from)
+            .map(|(_, state, elapsed)| crate::handover::plan(&state, &w, elapsed))
+            .unwrap_or_default()
+    });
     let (from, show, by_player) = (m.from.clone(), own.stop.clone(), own.way != "luch");
     let mut old = crate::handover::KeptOld {
         key: m.from.clone(),
@@ -2837,17 +2931,20 @@ fn move_media(m: MoveItem) {
             }
         }),
     };
-    let flag = shows.keep(
-        &key,
-        "media",
-        &own.files,
-        &way,
-        &name,
-        &crate::handover::extra(&plan),
-    );
+    let flag = shows.coming(&key, "media", &own.files, &way, &name);
     // Until it has moved, what the new TV says is the move's to say.
     let moved = Arc::new(AtomicBool::new(false));
-    let r = match (&m.to, way.as_str()) {
+    let mut over = |r: &crate::handover::Moved| {
+        moved.store(r.ok, Ordering::Relaxed);
+        if r.ok {
+            shows.settled(&key, &flag);
+        } else {
+            shows.ended(&key, &flag);
+        }
+        let title = if r.ok { name.as_str() } else { words().failed };
+        note(title, &crate::handover::said(&r.words, ru()), !r.ok);
+    };
+    match (&m.to, way.as_str()) {
         (Dest::Luch(tv, _), "luch") => {
             let target = crate::control::Target {
                 to: tv.to,
@@ -2878,11 +2975,12 @@ fn move_media(m: MoveItem) {
             crate::handover::run(
                 &own.tv,
                 &name,
-                &plan,
+                plan,
                 &mut new,
                 &mut old,
                 crate::handover::TIMEOUT,
-            )
+                &mut over,
+            );
         }
         (_, way) => {
             let (Some(p), Some(d)) = (player(), m.to.device(way, "media")) else {
@@ -2901,30 +2999,18 @@ fn move_media(m: MoveItem) {
                     told(v);
                 }
             });
-            let mut new = crate::handover::PlayerNew {
-                player: p,
-                row: key.clone(),
-                device: d,
-                files: own.files.clone(),
-                rate: plan.rate,
-                tell,
-            };
+            let mut new = crate::handover::PlayerNew::new(p, &key, d, own.files.clone(), tell);
             crate::handover::run(
                 &own.tv,
                 &name,
-                &plan,
+                plan,
                 &mut new,
                 &mut old,
                 crate::handover::TIMEOUT,
-            )
+                &mut over,
+            );
         }
-    };
-    moved.store(r.ok, Ordering::Relaxed);
-    if !r.ok {
-        shows.ended(&key, &flag);
     }
-    let title = if r.ok { name.as_str() } else { words().failed };
-    note(title, &crate::handover::said(&r.words, ru()), !r.ok);
 }
 
 /// A control of what a Luch TV shows (PROTOCOL.md 4o), pressed in its menu, on a thread of its own: this PC's own
@@ -3151,7 +3237,7 @@ fn show_files(tv: Tv) {
             &target,
             None,
             &files,
-            &serde_json::json!({}),
+            &|| serde_json::json!({}),
             &id,
             &super::host_name(),
             &mut TrayUi,
@@ -3796,7 +3882,7 @@ impl crate::ask::Host for AskHost {
                         &super::screen_ask::words().showing.replace("{tv}", &name),
                         false,
                     );
-                    start_session_as(t, false, None, Some(name));
+                    start_session_as(t, false, None, Some(name), false);
                     return;
                 }
                 if i == 0 {
