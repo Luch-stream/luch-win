@@ -103,6 +103,15 @@ fn notice_font(owner_h: i32) -> windows::Win32::Graphics::Gdi::HFONT {
     }
 }
 
+/// The picture's client height the notice was measured for: its painting uses the same font and padding.
+static NOTICE_FOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1080);
+
+/// The notice's padding for a picture `owner_h` high: a line's height each side, half of it above and below.
+fn notice_pad(owner_h: i32) -> (i32, i32) {
+    let line = (owner_h / 30).max(18);
+    (line, line / 2)
+}
+
 /// The notice's window paints its words, white on black, centred.
 extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     use windows::Win32::Graphics::Gdi::*;
@@ -116,24 +125,24 @@ extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut r = RECT::default();
                 let _ = GetClientRect(hwnd, &mut r);
                 FillRect(dc, &r, HBRUSH(GetStockObject(BLACK_BRUSH).0));
-                let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
-                let font = notice_font(client_size(owner).1 as i32);
+                let owner_h = NOTICE_FOR.load(Ordering::Relaxed);
+                let font = notice_font(owner_h);
                 let old = SelectObject(dc, font.into());
                 SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
                 SetBkMode(dc, TRANSPARENT);
-                let pad = (r.bottom - r.top) / 8;
+                let (px, py) = notice_pad(owner_h);
                 let mut inner = RECT {
-                    left: r.left + pad * 2,
-                    top: r.top + pad,
-                    right: r.right - pad * 2,
-                    bottom: r.bottom - pad,
+                    left: r.left + px,
+                    top: r.top + py,
+                    right: r.right - px,
+                    bottom: r.bottom - py,
                 };
                 let mut wide: Vec<u16> = text.encode_utf16().collect();
                 DrawTextW(
                     dc,
                     &mut wide,
                     &mut inner,
-                    DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+                    DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_NOCLIP,
                 );
                 SelectObject(dc, old);
                 let _ = DeleteObject(font.into());
@@ -166,16 +175,19 @@ fn place_notice(owner: HWND) {
         let mut win = RECT::default();
         let _ = GetWindowRect(owner, &mut win);
         let (ow, oh) = (win.right - win.left, win.bottom - win.top);
+        // Measured as it is painted: the picture's client height sets the font and the padding.
+        let ch = client_size(owner).1 as i32;
+        NOTICE_FOR.store(ch, Ordering::Relaxed);
+        let (px, py) = notice_pad(ch);
         // The words' size at the notice's width: seven tenths of the picture.
         let width = (ow * 7 / 10).max(320);
-        let font = notice_font(oh);
+        let font = notice_font(ch);
         let dc = GetDC(Some(owner));
         let old = SelectObject(dc, font.into());
-        let pad_x = (oh / 30).max(18) * 2;
         let mut r = RECT {
             left: 0,
             top: 0,
-            right: width - pad_x * 2,
+            right: width - px * 2,
             bottom: 0,
         };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -188,8 +200,7 @@ fn place_notice(owner: HWND) {
         SelectObject(dc, old);
         ReleaseDC(Some(owner), dc);
         let _ = DeleteObject(font.into());
-        // The padding above and below is an eighth of the whole: three quarters of it are words.
-        let height = (r.bottom - r.top) * 4 / 3 + 2;
+        let height = (r.bottom - r.top) + py * 2;
         let (x, y) = (win.left + (ow - width) / 2, win.top + (oh - height) / 2);
         let hwnd = if mine != 0 {
             HWND(mine as *mut _)

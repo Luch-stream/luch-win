@@ -691,18 +691,18 @@ receivers take no new start): only that codec's encoders take over there. The lo
 ```
 
 **Sound and no picture (luch-android PROTOCOL.md 4, "When sound comes and no picture").** The sender: a show that
-has no first picture out of its encoder 3 s after it began, with the screen on and the shared window not minimized
-(`Capture::shown`: Desktop Duplication and Windows.Graphics.Capture ask `sys::capture_now`), asks for a keyframe and,
-while nothing was captured yet, opens the capture again; again every 2 s; after 3 nudges it breaks with `no first
-picture in 9 s …`, which the ladder takes as the encoder's (`ladder::FirstPicture`). An access unit of parameter sets
+has no first picture out of its encoder 3 s after the encoder was given its first, with the screen on and the shared
+window not minimized (`Capture::shown`: Desktop Duplication and Windows.Graphics.Capture ask `sys::capture_now`), asks
+for a keyframe; again every 2 s; after 3 nudges it breaks with `no first picture in 9 s …`, which the ladder takes as
+the encoder's (`ladder::FirstPicture`). Before anything is captured nothing counts against the encoder. An access unit of parameter sets
 alone is no picture (`ladder::has_picture`). Every `sender_stats` carries `capture`: `screen`, `app_hidden` (the one
 shared window minimized, `IsIconic`) or `screen_off` (the display off, from GUID_CONSOLE_DISPLAY_STATE, or the input
 desktop not this session's: locked, another user); while no frame goes for 1.5 s a `sender_stats` of `fps` 0 with the
 capture goes once a second, and a shared window still minimized after a second is told in the tray's notification
 (`CaptureWatch`). The receiver (`receiver::no_picture`, luch-parity's spec/no_picture.json): sound or `sender_stats`
 and no video datagram in the first 5 s of a session says why over the middle of the picture (en, ru, uk, it), in the
-log and in `%APPDATA%\Luch\receiver-last-session.txt`, which a problem report's about.txt carries; the words go when
-the picture comes:
+log and in `%APPDATA%\Luch\receiver-last-session.txt` (begun at each start with its UTC time and no sender's name,
+dropped when the receiver starts), which a problem report's about.txt carries; the words go when the picture comes:
 
 ```
 [luch-win] no picture 5 s after the start: not_made; sound packets 250, video datagrams 0, sender says fps 0, capture screen

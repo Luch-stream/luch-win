@@ -596,7 +596,8 @@ pub fn display_off() -> bool {
 }
 
 /// What a show's capture shows now (monitor::Capture): `window`, the one window shared, minimized; the display off;
-/// the input desktop not this session's (locked, another user).
+/// the input desktop not this session's (locked, another user). A UAC prompt's secure desktop reads as screen_off too:
+/// nothing of this session is captured while it is up, and it goes within moments.
 pub fn capture_now(window: Option<isize>) -> crate::monitor::Capture {
     let hidden = window.is_some_and(|h| {
         // SAFETY: a plain query of a window handle.
