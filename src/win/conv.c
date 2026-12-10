@@ -167,11 +167,79 @@ static void hdr_of(const AVStream *st, char *out, size_t n) {
     else copy_str(out, n, "");
 }
 
+// The sender's reader for a file it fetches itself (a link it relays, PROTOCOL.md 4b): a path "luchio:<what>" is
+// read through it, so this FFmpeg needs no network of its own and the link keeps the sender's headers and cookies.
+static LuchReader reader;
+void luch_conv_set_reader(const LuchReader *r) { reader = *r; }
+
+#define IO_PREFIX "luchio:"
+#define IO_BUF 65536
+
+typedef struct Io {
+    void *h;  // the reader's handle
+} Io;
+
+static int io_read(void *opaque, uint8_t *buf, int n) {
+    Io *io = opaque;
+    int r = reader.read(io->h, buf, n);
+    return r == 0 ? AVERROR_EOF : r < 0 ? AVERROR(EIO) : r;
+}
+
+static int64_t io_seek(void *opaque, int64_t off, int whence) {
+    Io *io = opaque;
+    return reader.seek(io->h, off, whence & ~AVSEEK_FORCE);
+}
+
+// avformat_close_input, and a reader's handle and buffer with it.
+static void close_input(AVFormatContext **ic) {
+    if (!*ic) return;
+    AVIOContext *pb = ((*ic)->flags & AVFMT_FLAG_CUSTOM_IO) ? (*ic)->pb : NULL;
+    avformat_close_input(ic);
+    if (pb) {
+        Io *io = pb->opaque;
+        reader.close(io->h);
+        free(io);
+        av_freep(&pb->buffer);
+        avio_context_free(&pb);
+    }
+}
+
 static int open_input(AVFormatContext **ic, const char *path, char *err, size_t en) {
-    int r = avformat_open_input(ic, path, NULL, NULL);
-    if (r < 0) { say(err, en, "open", r); return r; }
-    r = avformat_find_stream_info(*ic, NULL);
-    if (r < 0) { say(err, en, "stream info", r); avformat_close_input(ic); return r; }
+    if (!strncmp(path, IO_PREFIX, strlen(IO_PREFIX))) {
+        if (!reader.open) { snprintf(err, en, "no reader for %s", path); return AVERROR(ENOSYS); }
+        void *h = reader.open(path + strlen(IO_PREFIX));
+        if (!h) { snprintf(err, en, "open: the link did not answer"); return AVERROR(EIO); }
+        Io *io = calloc(1, sizeof *io);
+        uint8_t *buf = av_malloc(IO_BUF);
+        AVIOContext *pb = io && buf ? avio_alloc_context(buf, IO_BUF, 0, io, io_read, NULL, io_seek) : NULL;
+        *ic = pb ? avformat_alloc_context() : NULL;
+        if (!*ic) {
+            reader.close(h);
+            free(io);
+            if (pb) avio_context_free(&pb);
+            av_free(buf);
+            snprintf(err, en, "out of memory");
+            return AVERROR(ENOMEM);
+        }
+        io->h = h;
+        (*ic)->pb = pb;
+        (*ic)->flags |= AVFMT_FLAG_CUSTOM_IO;
+        int r = avformat_open_input(ic, NULL, NULL, NULL);
+        if (r < 0) {
+            // avformat_open_input freed the context, not the reader's side.
+            reader.close(h);
+            free(io);
+            av_freep(&pb->buffer);
+            avio_context_free(&pb);
+            say(err, en, "open", r);
+            return r;
+        }
+    } else {
+        int r = avformat_open_input(ic, path, NULL, NULL);
+        if (r < 0) { say(err, en, "open", r); return r; }
+    }
+    int r = avformat_find_stream_info(*ic, NULL);
+    if (r < 0) { say(err, en, "stream info", r); close_input(ic); return r; }
     return 0;
 }
 
@@ -216,7 +284,7 @@ int luch_conv_probe(const char *path, LuchProbe *out, char *err, size_t en) {
         webm &= p->codec_id == AV_CODEC_ID_OPUS || p->codec_id == AV_CODEC_ID_VORBIS;
     }
     copy_str(out->container, sizeof out->container, container_mime(ic, webm));
-    avformat_close_input(&ic);
+    close_input(&ic);
     return 0;
 }
 
@@ -227,7 +295,7 @@ int luch_conv_keys(const char *path, double *out, int max, char *err, size_t en)
     int r = open_input(&ic, path, err, en);
     if (r < 0) return r;
     int v = av_find_best_stream(ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    if (v < 0) { avformat_close_input(&ic); return 0; }
+    if (v < 0) { close_input(&ic); return 0; }
     AVStream *st = ic->streams[v];
     // Matroska reads its cues on the first seek.
     av_seek_frame(ic, v, 0, AVSEEK_FLAG_BACKWARD);
@@ -258,7 +326,7 @@ int luch_conv_keys(const char *path, double *out, int max, char *err, size_t en)
         }
         av_packet_free(&pkt);
     }
-    avformat_close_input(&ic);
+    close_input(&ic);
     return n;
 }
 
@@ -1199,7 +1267,7 @@ void luch_conv_close(LuchConv *c) {
         if (c->oc->pb) avio_context_free(&c->oc->pb);
         avformat_free_context(c->oc);
     }
-    avformat_close_input(&c->ic);
+    close_input(&c->ic);
     av_packet_free(&c->pkt);
     av_frame_free(&c->frame);
     av_frame_free(&c->sframe);

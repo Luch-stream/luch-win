@@ -81,7 +81,16 @@ struct CConv {
     _p: [u8; 0],
 }
 
+#[repr(C)]
+struct CReader {
+    open: extern "C" fn(*const c_char) -> *mut std::ffi::c_void,
+    read: extern "C" fn(*mut std::ffi::c_void, *mut u8, c_int) -> c_int,
+    seek: extern "C" fn(*mut std::ffi::c_void, i64, c_int) -> i64,
+    close: extern "C" fn(*mut std::ffi::c_void),
+}
+
 extern "C" {
+    fn luch_conv_set_reader(r: *const CReader);
     fn luch_conv_probe(path: *const c_char, out: *mut CProbe, err: *mut c_char, en: usize)
         -> c_int;
     fn luch_conv_keys(
@@ -130,6 +139,7 @@ fn put(dst: &mut [c_char], s: &str) {
 }
 
 fn c_path(p: &Path) -> Result<CString, String> {
+    link::ready();
     CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| "a path with a NUL".to_string())
 }
 
@@ -990,6 +1000,193 @@ pub fn prepare(
     }
 }
 
+/// A link this PC relays (PROTOCOL.md 4b), read by the converter through the relay's own fetch (WinHTTP, the page's
+/// headers) with range requests: luchd's conv::link. A link is registered (`Link::new`) for as long as its conversion
+/// may read it; its converter's path is `Link::path`.
+pub mod link {
+    use super::*;
+    use crate::relay::{Fetch, Response};
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::sync::Mutex;
+
+    const SIZE: c_int = 0x10000; // AVSEEK_SIZE
+
+    type Source = (String, Vec<(String, String)>, Arc<dyn Fetch>);
+
+    fn sources() -> &'static Mutex<HashMap<String, Source>> {
+        static S: std::sync::OnceLock<Mutex<HashMap<String, Source>>> = std::sync::OnceLock::new();
+        S.get_or_init(Default::default)
+    }
+
+    /// A link the converter may read; dropped, it no longer can.
+    pub struct Link(String);
+
+    impl Link {
+        pub fn new(url: &str, headers: &[(String, String)], fetch: Arc<dyn Fetch>) -> Link {
+            let key = crate::cast::token();
+            sources()
+                .lock()
+                .unwrap()
+                .insert(key.clone(), (url.to_string(), headers.to_vec(), fetch));
+            Link(key)
+        }
+
+        pub fn path(&self) -> std::path::PathBuf {
+            std::path::PathBuf::from(format!("luchio:{}", self.0))
+        }
+    }
+
+    impl Drop for Link {
+        fn drop(&mut self) {
+            sources().lock().unwrap().remove(&self.0);
+        }
+    }
+
+    struct Open {
+        src: Source,
+        pos: u64,
+        size: Option<u64>,
+        body: Option<Box<dyn Read + Send>>,
+    }
+
+    impl Open {
+        /// The body from `pos` on: a range asked for; an origin that answers with the whole is read up to it.
+        fn fetch(&mut self) -> Result<(), String> {
+            let (url, headers, fetch) = &self.src;
+            let mut h: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("range"))
+                .cloned()
+                .collect();
+            h.push(("Range".into(), format!("bytes={}-", self.pos)));
+            let r: Response = fetch.get(url, &h).map_err(|e| e.to_string())?;
+            if r.status == 416 {
+                self.size.get_or_insert(self.pos);
+                self.body = None;
+                return Ok(());
+            }
+            if r.status != 206 && r.status != 200 {
+                return Err(format!("HTTP {}", r.status));
+            }
+            let total = match r.status {
+                206 => r
+                    .header("content-range")
+                    .and_then(|v| v.rsplit('/').next())
+                    .and_then(|v| v.parse().ok()),
+                _ => r.header("content-length").and_then(|v| v.parse().ok()),
+            };
+            if total.is_some() {
+                self.size = total;
+            }
+            let mut body = r.body;
+            if r.status == 200 && self.pos > 0 {
+                std::io::copy(&mut (&mut body).take(self.pos), &mut std::io::sink())
+                    .map_err(|e| e.to_string())?;
+            }
+            self.body = Some(body);
+            Ok(())
+        }
+    }
+
+    extern "C" fn open(what: *const c_char) -> *mut std::ffi::c_void {
+        // SAFETY: a C string from the converter.
+        let key = unsafe { std::ffi::CStr::from_ptr(what) }
+            .to_string_lossy()
+            .into_owned();
+        let Some(src) = sources().lock().unwrap().get(&key).cloned() else {
+            return std::ptr::null_mut();
+        };
+        let mut o = Box::new(Open {
+            src,
+            pos: 0,
+            size: None,
+            body: None,
+        });
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.fetch())) {
+            Ok(Ok(())) => Box::into_raw(o).cast(),
+            Ok(Err(e)) => {
+                eprintln!("[luch-win] conversion: the link: {e}");
+                std::ptr::null_mut()
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+
+    extern "C" fn read(h: *mut std::ffi::c_void, buf: *mut u8, n: c_int) -> c_int {
+        // SAFETY: a handle `open` made, used by one converter thread at a time; `buf` holds `n` bytes.
+        let (o, buf) = unsafe {
+            (
+                &mut *h.cast::<Open>(),
+                std::slice::from_raw_parts_mut(buf, n.max(0) as usize),
+            )
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if o.size.is_some_and(|s| o.pos >= s) {
+                return 0;
+            }
+            if o.body.is_none() && o.fetch().is_err() {
+                return -1;
+            }
+            let Some(b) = o.body.as_mut() else { return 0 };
+            match b.read(buf) {
+                Ok(k) => {
+                    o.pos += k as u64;
+                    k as c_int
+                }
+                Err(_) => {
+                    o.body = None;
+                    -1
+                }
+            }
+        }))
+        .unwrap_or(-1)
+    }
+
+    extern "C" fn seek(h: *mut std::ffi::c_void, off: i64, whence: c_int) -> i64 {
+        // SAFETY: as in read.
+        let o = unsafe { &mut *h.cast::<Open>() };
+        let to = match whence {
+            SIZE => return o.size.map_or(-1, |s| s as i64),
+            0 => off,
+            1 => o.pos as i64 + off,
+            2 => match o.size {
+                Some(s) => s as i64 + off,
+                None => return -1,
+            },
+            _ => return -1,
+        };
+        if to < 0 {
+            return -1;
+        }
+        if to as u64 != o.pos {
+            o.pos = to as u64;
+            o.body = None;
+        }
+        to
+    }
+
+    extern "C" fn close(h: *mut std::ffi::c_void) {
+        // SAFETY: a handle `open` made, closed once.
+        drop(unsafe { Box::from_raw(h.cast::<Open>()) });
+    }
+
+    /// Gives the converter this reader (once).
+    pub(super) fn ready() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let r = CReader {
+                open,
+                read,
+                seek,
+                close,
+            };
+            // SAFETY: the C side copies the struct.
+            unsafe { luch_conv_set_reader(&r) };
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,6 +1380,35 @@ mod tests {
 
     /// DTS on a TV without it: the picture copied, the sound AAC, every piece served; a piece made after a seek is
     /// the one made in order (but for the fragment's sequence number).
+    /// A link this PC relays is converted the same way, read through the relay's fetch with range requests: in order
+    /// and sought (pieces asked out of order), as from a file; luchd's a_relayed_link_is_converted_as_a_file.
+    #[test]
+    fn a_relayed_link_is_converted_as_a_file() {
+        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let url = srv.share(&media("clip-dts.mkv"), "video/x-matroska");
+        let fetch: Arc<dyn crate::relay::Fetch> = Arc::new(crate::relay::PlainHttp);
+        let l = link::Link::new(
+            &url,
+            &[("Referer".into(), "http://site/".into())],
+            fetch.clone(),
+        );
+        let (job, probed) = prepare(&l.path(), &plain_tv(), 0, None, &Tools::default())
+            .unwrap()
+            .expect("not direct");
+        assert_eq!(probed.probe.container, "video/x-matroska");
+        assert_eq!(job.plan.why, ["sound audio/vnd.dts"]);
+        assert_eq!(job.pieces(), 3, "the keyframes read from the link");
+        let (back, pieces, _) = fetch_all(job, &[2, 0, 1]);
+        assert_eq!(back.probe.a[0].codec, AAC);
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+        // A link that does not answer is no conversion, not a hang; one no longer registered neither.
+        let gone = link::Link::new("http://127.0.0.1:9/none.mkv", &[], fetch);
+        assert!(probe(&gone.path()).is_err());
+        let p = l.path();
+        drop(l);
+        assert!(probe(&p).is_err());
+    }
+
     #[test]
     fn dts_is_converted_and_served_as_hls() {
         let tools = Tools::default();

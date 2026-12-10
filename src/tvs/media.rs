@@ -96,8 +96,26 @@ enum Serves {
     Files(FileServer),
     /// A presentation's pictures, and the server of them.
     Slides(FileServer, Arc<Deck>),
-    Relay(#[allow(dead_code)] relay::Relay),
+    /// A link passed on: the relay, the link as asked (before its links were made ours), how it is fetched, and
+    /// its conversion when the TV cannot play it as it is.
+    Relay(
+        #[allow(dead_code)] relay::Relay,
+        Value,
+        Arc<dyn relay::Fetch>,
+        Option<crate::cast::LinkConv>,
+    ),
     Nothing,
+}
+
+impl Serves {
+    /// The server of what was made for the TV (a conversion's playlist and pieces).
+    fn made(&self) -> Option<&FileServer> {
+        match self {
+            Serves::Files(s) => Some(s),
+            Serves::Relay(.., Some(c)) => Some(&c.server),
+            _ => None,
+        }
+    }
 }
 
 struct Playing {
@@ -109,7 +127,7 @@ impl Playing {
     /// Its conversion no longer served, at once: not when the session says stopped (one that never does would keep
     /// it, its pieces in memory, served).
     fn end_made(&self) {
-        if let Serves::Files(srv) = &*self._serves {
+        if let Some(srv) = self._serves.made() {
             srv.end_made();
         }
     }
@@ -243,7 +261,7 @@ impl Player {
             What::Files(f) => crate::cast::media_file(f),
             What::Link { .. } => None,
         };
-        let (mut msg, serves) = message(what, me, tv, &self.fetch, self.pages.as_ref())?;
+        let (mut msg, mut serves) = message(what, me, tv, &self.fetch, self.pages.as_ref())?;
         if let (Some(m), Some(x)) = (msg.as_object_mut(), extra.as_object()) {
             if m.get("t").and_then(Value::as_str) == Some("media") {
                 m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -273,6 +291,18 @@ impl Player {
                 }
             }
         }
+        // So does a link passed on through this PC, read by the converter as the relay fetches it.
+        if let (Serves::Relay(_, asked, fetch, conv), Some(w)) = (&mut serves, welcome_of(d)) {
+            if msg["t"] == "media" {
+                let began = std::time::Instant::now();
+                if let Some((c, lc)) = crate::cast::link_converted(asked, &msg, fetch, me, tv, &w) {
+                    (msg, converted, *conv) = (c, true, Some(lc));
+                    if !extra["start"].is_null() {
+                        crate::cast::started_later(&mut msg, began.elapsed());
+                    }
+                }
+            }
+        }
         let deck = match &serves {
             Serves::Slides(_, deck) => Some(deck.clone()),
             _ => None,
@@ -287,12 +317,16 @@ impl Player {
         m.fmp4 = converted;
         // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
         if let (true, Control::Dlna { sink, .. }) = (converted, &d.control) {
-            let video = file
-                .as_ref()
-                .is_some_and(|f| !crate::cast::mime(f).starts_with("audio/"));
+            let video = match &file {
+                Some(f) => !crate::cast::mime(f).starts_with("audio/"),
+                None => !orig["src"][0]["mime"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("audio/"),
+            };
             if let Some(name) = hls_name(sink, video) {
                 // Served under the name it is told, which some TVs compare.
-                if let Serves::Files(srv) = &serves {
+                if let Some(srv) = serves.made() {
                     srv.set_mime(&m.url, &name);
                 }
                 m.mime = name;
@@ -315,6 +349,11 @@ impl Player {
             (Serves::Files(srv), Control::Dlna { .. }) if converted => {
                 let mut o = Media::from_message(&orig)?;
                 dlna::prepare(srv, &o);
+                o.fmp4 = false;
+                Some(o)
+            }
+            (Serves::Relay(..), Control::Dlna { .. }) if converted => {
+                let mut o = Media::from_message(&orig)?;
                 o.fmp4 = false;
                 Some(o)
             }
@@ -373,7 +412,7 @@ impl Player {
                             "[luch-win] {}: the converted playlist refused ({e}): the file as it is",
                             d2.name
                         );
-                        if let Serves::Files(srv) = &*serves2 {
+                        if let Some(srv) = serves2.made() {
                             srv.end_made();
                         }
                         super::play(&d2, o).await?
@@ -566,9 +605,10 @@ fn message(
             });
             match fetch {
                 Some(f) => {
-                    let r = relay::Relay::start(me, tv, f)
+                    let r = relay::Relay::start(me, tv, f.clone())
                         .map_err(|e| format!("passing the link on: {e}"))?;
-                    Ok((relay::relayed(&msg, &r), Serves::Relay(r)))
+                    let relayed = relay::relayed(&msg, &r);
+                    Ok((relayed, Serves::Relay(r, msg, f, None)))
                 }
                 None => Ok((msg, Serves::Nothing)),
             }
@@ -1132,12 +1172,15 @@ mod tests {
     fn a_link_passed_on_through_this_pc() {
         let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let at = origin.local_addr().unwrap();
-        let asked = std::thread::spawn(move || {
-            let (mut s, _) = origin.accept().unwrap();
-            let mut got = vec![0u8; 4096];
-            let n = s.read(&mut got).unwrap();
-            s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\n\r\nftyp").unwrap();
-            String::from_utf8_lossy(&got[..n]).into_owned()
+        // Every request answered: the converter's (it reads the link to see whether the TV plays it) and the TV's.
+        let (said, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = origin.accept() {
+                let mut got = vec![0u8; 4096];
+                let n = s.read(&mut got).unwrap_or(0);
+                let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\n\r\nftyp");
+                let _ = said.send(String::from_utf8_lossy(&got[..n]).into_owned());
+            }
         });
         let rt = fakes();
         let (fake, d) = dlna(&rt, 600.0);
@@ -1160,7 +1203,9 @@ mod tests {
             uri.starts_with("http://127.0.0.1:") && uri.ends_with("/clip.mp4") && uri != url,
             "{uri}"
         );
-        let req = asked.join().unwrap();
+        let req = asked
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         assert!(req.starts_with("GET /v/clip.mp4 "), "{req}");
         assert!(req.contains("Referer: https://site.example/"), "{req}");
         p.stop("dlna:row");

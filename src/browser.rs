@@ -542,6 +542,10 @@ struct Session {
     stopped: bool,
     /// What passes the links on (`via: sender`); it stops with the session.
     _relay: Option<crate::relay::Relay>,
+    /// A link passed on, converted for the TV (PROTOCOL.md 4b): its server; it stops with the session.
+    _conv: Option<crate::cast::LinkConv>,
+    /// The TV's welcome: what a later cast's link is converted to.
+    welcome: Value,
     /// This PC's address as the TV sees it: a later cast on this connection passes its links on from there.
     me: Option<std::net::Ipv4Addr>,
     /// The TV answered media_nav `unknown` (a receiver from before episodes): it gets no more of it.
@@ -1089,13 +1093,25 @@ impl<W: Write + Send + 'static> Host<W> {
             let _ = ch.send(&json!({"t": "bye"}));
             return r.map(|_| json!("app"));
         }
-        let (msg, relay) = if let Some(fetch) = relay {
+        let (msg, relay, conv) = if let Some(fetch) = relay {
             let me = ch.local_ip().map_err(|e| e.to_string())?;
-            let r = crate::relay::Relay::start(me, *target.to.ip(), fetch)
+            let r = crate::relay::Relay::start(me, *target.to.ip(), fetch.clone())
                 .map_err(|e| format!("passing the link on: {e}"))?;
-            (crate::relay::relayed(&msg, &r), Some(r))
+            let relayed = crate::relay::relayed(&msg, &r);
+            // A link the TV cannot play as it is goes converted (PROTOCOL.md 4b), read as the relay fetches it.
+            match crate::cast::link_converted(
+                &msg,
+                &relayed,
+                &fetch,
+                me,
+                *target.to.ip(),
+                &ch.welcome,
+            ) {
+                Some((m, c)) => (m, Some(r), Some(c)),
+                None => (relayed, Some(r), None),
+            }
         } else {
-            (msg, None)
+            (msg, None, None)
         };
         // A TV that could not bring its screen up holds the show for a minute: the cast stands (its links passed on,
         // its commands taken), the browser hears that it waits, and the late media_ready brings its media_state.
@@ -1114,6 +1130,8 @@ impl<W: Write + Send + 'static> Host<W> {
                 state: state.clone(),
                 stopped: false,
                 _relay: relay,
+                _conv: conv,
+                welcome: ch.welcome.clone(),
                 me: ch.local_ip().ok(),
                 no_nav: false,
                 going: 0,
@@ -1311,14 +1329,31 @@ impl<W: Write + Send + 'static> Host<W> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mine = GOES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nav = msg["nav"].clone();
-        let me = self.sessions.lock().unwrap().get(&target.id)?.me;
+        let (me, welcome) = {
+            let s = self.sessions.lock().unwrap();
+            let x = s.get(&target.id)?;
+            (x.me, x.welcome.clone())
+        };
         // The links passed on first: a cast that fails here awaits no answer.
-        let (msg, relay) = match relay {
-            Some(fetch) => match crate::relay::Relay::start(me?, *target.to.ip(), fetch) {
-                Ok(r) => (crate::relay::relayed(msg, &r), Some(r)),
+        let (msg, relay, conv) = match relay {
+            Some(fetch) => match crate::relay::Relay::start(me?, *target.to.ip(), fetch.clone()) {
+                Ok(r) => {
+                    let relayed = crate::relay::relayed(msg, &r);
+                    match crate::cast::link_converted(
+                        msg,
+                        &relayed,
+                        &fetch,
+                        me?,
+                        *target.to.ip(),
+                        &welcome,
+                    ) {
+                        Some((m, c)) => (m, Some(r), Some(c)),
+                        None => (relayed, Some(r), None),
+                    }
+                }
                 Err(e) => return Some(Err(format!("passing the link on: {e}"))),
             },
-            None => (msg.clone(), None),
+            None => (msg.clone(), None, None),
         };
         let wr = {
             let mut s = self.sessions.lock().unwrap();
@@ -1386,6 +1421,7 @@ impl<W: Write + Send + 'static> Host<W> {
         Some(answer.map(|_| {
             x.nav = nav;
             x._relay = relay;
+            x._conv = conv;
             // A new cast asks the TV about episodes again: it may have been updated since it answered unknown.
             x.no_nav = false;
             json!("media")
@@ -2233,9 +2269,31 @@ mod tests {
             Arc::new(crate::relay::PlainHttp),
         ));
         host.handle(&json!({"op": "receivers"})).unwrap();
+        // The converter reads the link first, to see whether the TV plays it: through the browser too, which here
+        // says it is not there.
+        let refuses = {
+            let (out, host) = (out.clone(), host.clone());
+            std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let bytes = out.0.lock().unwrap().clone();
+                    let mut r = io::Cursor::new(bytes);
+                    while let Ok(Some(v)) = read_frame(&mut r) {
+                        if v["t"] == "fetch" && v["range"] == "bytes=0-" {
+                            host.browser
+                                .take(&json!({"t": "head", "id": v["id"], "status": 404,
+                                "url": v["url"], "headers": {}}));
+                            host.browser.take(&json!({"t": "end", "id": v["id"]}));
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
         let cast = json!({"op": "cast", "receiver": "tv", "items": ["https://office.test/v/clip.mp4"],
             "options": {"title": "Office", "via": "browser", "headers": {"Referer": "https://office.test/watch"}}});
         assert_eq!(host.handle(&cast).unwrap(), "media");
+        refuses.join().unwrap();
         let m = media.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(m["via"], "sender");
         assert!(m.get("headers").is_none(), "{m}");
@@ -2254,8 +2312,9 @@ mod tests {
             let bytes = out.0.lock().unwrap().clone();
             let mut r = io::Cursor::new(bytes);
             let mut found = None;
+            // The TV's (the converter asked first, to see whether the TV plays the link: unanswered, it gave up).
             while let Ok(Some(v)) = read_frame(&mut r) {
-                if v["t"] == "fetch" {
+                if v["t"] == "fetch" && v["range"] == "bytes=0-3" {
                     found = Some(v);
                 }
             }

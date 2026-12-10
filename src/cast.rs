@@ -863,6 +863,80 @@ pub(crate) fn converted(
     }
 }
 
+/// A link this PC relays, converted: its playlist's server, and the link kept readable by the converter.
+pub(crate) struct LinkConv {
+    pub server: FileServer,
+    #[cfg(windows)]
+    _link: crate::win::conv::link::Link,
+}
+
+/// The file a cast's `media` (as asked, before its links were made ours) names: a link this PC is to relay, not a
+/// playlist or manifest; its URL and the page's headers. luchd's media_link.
+pub(crate) fn relayed_file(orig: &Value) -> Option<(String, Vec<(String, String)>)> {
+    if orig["t"] != "media" {
+        return None;
+    }
+    let src = orig["src"].get(0)?;
+    let url = src["url"]
+        .as_str()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
+    let mime = src["mime"].as_str().unwrap_or("").to_ascii_lowercase();
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let playlist = ["mpegurl", "dash+xml"].iter().any(|m| mime.contains(m))
+        || [".m3u8", ".m3u", ".mpd"].iter().any(|e| path.ends_with(e));
+    if playlist {
+        return None;
+    }
+    let headers = orig["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    Some((url.to_string(), headers))
+}
+
+/// `relayed` (`orig` with its links made ours) converted for the receiver of `welcome` when it cannot play the link
+/// it names as it is (PROTOCOL.md 4b): the converter reads the link through `fetch`, as the relay does; its playlist
+/// is served to `tv` from `me` by a server of its own, which goes with the cast.
+#[cfg(windows)]
+pub(crate) fn link_converted(
+    orig: &Value,
+    relayed: &Value,
+    fetch: &Arc<dyn crate::relay::Fetch>,
+    me: Ipv4Addr,
+    tv: Ipv4Addr,
+    welcome: &Value,
+) -> Option<(Value, LinkConv)> {
+    let (url, headers) = relayed_file(orig)?;
+    let link = crate::win::conv::link::Link::new(&url, &headers, fetch.clone());
+    let server = FileServer::start(me, tv).ok()?;
+    let m = converted(relayed, &link.path(), welcome, None, &server)?;
+    Some((
+        m,
+        LinkConv {
+            server,
+            _link: link,
+        },
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn link_converted(
+    _orig: &Value,
+    _relayed: &Value,
+    _fetch: &Arc<dyn crate::relay::Fetch>,
+    _me: Ipv4Addr,
+    _tv: Ipv4Addr,
+    _welcome: &Value,
+) -> Option<(Value, LinkConv)> {
+    None
+}
+
 /// A moved show's `start` (where the old TV was when it was asked) moved on by `took`, the time its conversion took
 /// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning. Only for a
 /// moved show: the callers apply it when `extra` (a move's) gave the start.
@@ -1138,6 +1212,24 @@ pub fn run_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cast's link that is relayed and may go converted: a file, not a playlist or manifest, with the page's
+    /// headers (luchd's media_link).
+    #[test]
+    fn a_relayed_file_is_a_file_not_a_playlist() {
+        let m = |url: &str, mime: &str| json!({"t": "media", "src": [{"url": url, "mime": mime}], "headers": {"Referer": "http://site/"}});
+        let (u, h) = relayed_file(&m("https://cdn.example/a.mkv?x=1", "video/x-matroska")).unwrap();
+        assert_eq!(u, "https://cdn.example/a.mkv?x=1");
+        assert_eq!(h, [("Referer".to_string(), "http://site/".to_string())]);
+        assert!(relayed_file(&m("https://cdn.example/a.m3u8?x=1", "")).is_none());
+        assert!(relayed_file(&m("https://cdn.example/a", "application/dash+xml")).is_none());
+        assert!(
+            relayed_file(&m("https://cdn.example/a", "application/vnd.apple.mpegurl")).is_none()
+        );
+        assert!(
+            relayed_file(&json!({"t": "photo", "src": [{"url": "https://x/a.jpg"}]})).is_none()
+        );
+    }
     use crate::control::Nobody;
     use luch_proto::control;
 
