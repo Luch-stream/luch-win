@@ -300,11 +300,6 @@ impl FileServer {
         url
     }
 
-    /// Ends what `share_made` shared (the TV plays something else).
-    pub fn unshare_made(&self) {
-        self.files.lock().unwrap().retain(|_, e| e.made.is_none());
-    }
-
     /// The token of one of our links.
     fn token_of(&self, url: &str) -> Option<String> {
         let rest = url.strip_prefix(&format!("http://{}/", self.addr))?;
@@ -809,6 +804,33 @@ fn converted(
     None
 }
 
+/// `converted` with the TV's connection kept while the file is probed and the converter opened (a long MPEG-TS
+/// without an index is read through first): its pings are answered, and what else it says meanwhile is returned for
+/// the caller to take as it comes.
+fn converting(
+    ch: &mut Channel,
+    base: &Value,
+    file: &Path,
+    failed: Option<&str>,
+    server: &FileServer,
+) -> (Option<Value>, Vec<Value>) {
+    let welcome = ch.welcome.clone();
+    let mut held = Vec::new();
+    let made = std::thread::scope(|sc| {
+        let job = sc.spawn(|| converted(base, file, &welcome, failed, server));
+        while !job.is_finished() {
+            match ch.recv(Duration::from_millis(250)) {
+                Ok(Some(v)) => held.push(v),
+                Err(e) if timed_out(&e) => {}
+                // Gone: what was being made is let go once it is.
+                Ok(None) | Err(_) => break,
+            }
+        }
+        job.join().ok().flatten()
+    });
+    (made, held)
+}
+
 /// Shows `files` on the receiver at `to` and serves them until it is done with them: Back on the remote, the end
 /// of a video, another show taking the screen, or the receiver gone (30 s of silence, PROTOCOL.md 3). Over TLS as
 /// mirroring is: a receiver not paired yet shows a code, asked for through `ui`.
@@ -926,7 +948,7 @@ pub fn run_media(
     let mut msg = base.clone();
     let mut tried = false;
     if let Some(f) = &file {
-        if let Some(m) = converted(&base, f, &ch.welcome, None, &server) {
+        if let (Some(m), _) = converting(&mut ch, &base, f, None, &server) {
             (msg, tried) = (m, true);
         }
     }
@@ -935,7 +957,9 @@ pub fn run_media(
     let first = match taken_why(&mut ch, &msg, &ready, step, &mut refused) {
         Err(e) => match (&file, cannot_decode(refused.as_ref())) {
             (Some(f), Some(codec)) if !tried => {
-                let m = converted(&base, f, &ch.welcome, Some(&codec), &server).ok_or(e)?;
+                let m = converting(&mut ch, &base, f, Some(&codec), &server)
+                    .0
+                    .ok_or(e)?;
                 tried = true;
                 msg = m;
                 taken(&mut ch, &msg, &ready, step)
@@ -966,13 +990,26 @@ pub fn run_media(
             {
                 tried = true;
                 let codec = cannot_decode(Some(&v)).unwrap_or_default();
-                let again = converted(
+                let (again, held) = converting(
+                    &mut ch,
                     &base,
                     file.as_ref().unwrap(),
-                    &ch.welcome,
                     Some(&codec),
                     &server,
                 );
+                // What the TV said meanwhile (a Back, another show) still counts.
+                for h in &held {
+                    watch(Heard::Line(h));
+                    if h["t"] == "stop" && h["reason"] == "stopped_elsewhere" {
+                        return Err(format!(
+                            "{STOPPED_ELSEWHERE}: {}",
+                            crate::show::who_stopped(h)
+                        ));
+                    }
+                    if h["t"] == "stop" || h["t"] == "bye" {
+                        return Ok(());
+                    }
+                }
                 match again {
                     Some(mut m) => {
                         if let Some(pos) = v["pos"].as_f64().filter(|p| *p > 0.0) {

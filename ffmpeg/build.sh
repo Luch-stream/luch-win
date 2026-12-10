@@ -87,8 +87,10 @@ PKG_CONFIG_PATH="$OUT/lib/pkgconfig" PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" ./co
     --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac \
     --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2 \
     >"$WORK/configure.log" || { tail -30 "$WORK/configure.log" "ffbuild/config.log" >&2; exit 1; }
-for want in h264_d3d11va2 hevc_d3d11va2 av1_d3d11va2 libdav1d h264_mf hevc_mf matroska; do
-    grep -q "$want" "$WORK/configure.log" || { echo "configure left out $want" >&2; exit 1; }
+# Whole words: what the converter (src/win/conv.c) needs is there.
+for want in h264_d3d11va2 hevc_d3d11va2 av1_d3d11va2 libdav1d h264_mf hevc_mf av1_mf matroska mpegts mp4 swscale \
+    swresample; do
+    grep -qw "$want" "$WORK/configure.log" || { echo "configure left out $want" >&2; exit 1; }
 done
 make -j"$JOBS" >"$WORK/make.log" 2>&1 || { tail -30 "$WORK/make.log" >&2; exit 1; }
 make install >/dev/null

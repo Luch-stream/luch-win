@@ -1026,6 +1026,7 @@ mod tests {
                     .unwrap()
             };
             let (mut sent, mut pieces) = (Vec::new(), Vec::new());
+            let ready = json!({"t": "media_ready"});
             let mut line = String::new();
             loop {
                 match rd.read_line(&mut line) {
@@ -1048,16 +1049,17 @@ mod tests {
                     }
                     Some("media") => {
                         let n = sent.len();
+                        let refused = n == 0 && first["t"] == "error";
+                        // The answer first (the sender waits for it 10 s), then the first piece fetched.
+                        say(if refused { &first } else { &ready });
                         if v["src"][0]["mime"] == HLS {
                             let url = v["src"][0]["url"].as_str().unwrap();
                             pieces.push(get(&url.replace("index.m3u8", "0.m4s")).len());
                         }
                         sent.push(v);
-                        if n == 0 && first["t"] == "error" {
-                            say(&first);
+                        if refused {
                             continue;
                         }
-                        say(&json!({"t": "media_ready"}));
                         match (&later, n) {
                             (Some(l), 0) => say(l),
                             _ => say(&json!({"t": "stop", "reason": "back"})),
@@ -1110,14 +1112,29 @@ mod tests {
                              "format": {"codec": AVC}});
         let state = json!({"t": "media_state", "state": "error", "why": "cannot_decode", "pos": 3.0,
                            "format": {"codec": AVC}});
-        let can = !Tools::here().hw.is_empty();
+        // Whether an encoder of this PC opens for the picture: Media Foundation's are compiled in everywhere, a
+        // hardware one is there or not.
+        let can = matches!(
+            prepare(&media("clip-dts.mkv"), &tv, 0, Some(AVC), &Tools::here()),
+            Ok(Some(_))
+        );
+        if !can {
+            eprintln!("[luch-win] NOT TESTED: no hardware encoder opens on this PC, the film is not sent again");
+        }
         for (first, later) in [(refusal, None), (json!({}), Some(state))] {
             let at_once = later.is_none();
-            let (_, sent, _) = cast_to(tv.clone(), first, later, "clip-dts.mkv");
+            let (_, sent, pieces) = cast_to(tv.clone(), first, later, "clip-dts.mkv");
             assert_ne!(sent[0]["src"][0]["mime"], HLS, "as it is first");
-            assert!(sent.len() <= 2, "once only");
+            assert_eq!(
+                sent.len(),
+                if can { 2 } else { 1 },
+                "once more where an encoder opens, once only"
+            );
             if sent.len() == 2 {
-                assert!(can);
+                assert!(
+                    pieces.last().is_some_and(|n| *n > 0),
+                    "its first piece made"
+                );
                 assert_eq!(sent[1]["src"][0]["mime"], HLS);
                 assert_ne!(
                     sent[1]["src"][0]["codec"], "avc",
