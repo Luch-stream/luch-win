@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://github.com/Luch-stream/luch-win/releases/latest"><img src="https://img.shields.io/github/v/release/Luch-stream/luch-win?style=flat-square&label=release" alt="Latest release"></a>
-  <a href="https://github.com/Luch-stream/luch-win/releases"><img src="https://img.shields.io/github/downloads/Luch-stream/luch-win/total?style=flat-square" alt="Downloads"></a>
+  <a href="https://github.com/Luch-stream/luch-win/releases"><img src="https://img.shields.io/github/downloads/Luch-stream/luch-win/total?style=flat-square&label=downloads" alt="Downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="License: GPL-3.0"></a>
   <a href="https://github.com/Luch-stream/luch-win/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Luch-stream/luch-win/windows.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
 </p>
 
 <p align="center">
   <a href="https://github.com/Luch-stream/luch-android"><img src="https://img.shields.io/badge/Android-555?style=flat-square&logo=android&logoColor=white" alt="Android"></a>
-  <img src="https://img.shields.io/badge/Windows-F59E0B?style=flat-square&logo=windows&logoColor=white" alt="Windows (this repository)">
+  <img src="https://img.shields.io/badge/Windows-FF9F43?style=flat-square&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEgMWgxMC41djEwLjVIMXpNMTIuNSAxSDIzdjEwLjVIMTIuNXpNMSAxMi41aDEwLjVWMjNIMXpNMTIuNSAxMi41SDIzVjIzSDEyLjV6Ii8%2BPC9zdmc%2B&logoColor=white" alt="Windows (this repository)">
   <a href="https://github.com/Luch-stream/luch-mac"><img src="https://img.shields.io/badge/macOS-555?style=flat-square&logo=apple&logoColor=white" alt="macOS"></a>
   <a href="https://github.com/Luch-stream/luch-linux"><img src="https://img.shields.io/badge/Linux-555?style=flat-square&logo=linux&logoColor=white" alt="Linux"></a>
   <a href="https://github.com/Luch-stream/luch-deck"><img src="https://img.shields.io/badge/Steam%20Deck-555?style=flat-square&logo=steamdeck&logoColor=white" alt="Steam Deck"></a>
@@ -30,12 +30,12 @@
 ## Download
 
 <p align="center">
-  <a href="https://github.com/Luch-stream/luch-win/releases/latest/download/luch-win-setup.exe"><img src="https://img.shields.io/badge/Download-Installer%20(.exe)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download the installer (luch-win-setup.exe)"></a>
-  <a href="https://github.com/Luch-stream/luch-win/releases/latest"><img src="https://img.shields.io/badge/Portable-.zip-555?style=for-the-badge&logo=windows&logoColor=white" alt="Portable luch-win.exe (zip, from the latest release)"></a>
+  <a href="https://github.com/Luch-stream/luch-win/releases/latest/download/luch-win-setup.exe"><img src="https://img.shields.io/badge/Download-Installer%20(.exe)-0078D4?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEgMWgxMC41djEwLjVIMXpNMTIuNSAxSDIzdjEwLjVIMTIuNXpNMSAxMi41aDEwLjVWMjNIMXpNMTIuNSAxMi41SDIzVjIzSDEyLjV6Ii8%2BPC9zdmc%2B&logoColor=white" alt="Download the installer (luch-win-setup.exe)"></a>
+  <a href="https://github.com/Luch-stream/luch-win/releases/latest"><img src="https://img.shields.io/badge/Portable-.zip-555?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0iI2ZmZiIgZD0iTTEgMWgxMC41djEwLjVIMXpNMTIuNSAxSDIzdjEwLjVIMTIuNXpNMSAxMi41aDEwLjVWMjNIMXpNMTIuNSAxMi41SDIzVjIzSDEyLjV6Ii8%2BPC9zdmc%2B&logoColor=white" alt="Portable luch-win.exe (zip, from the latest release)"></a>
 </p>
 
 <p align="center">
-  <a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/chrome-web-store/v/ekjbcgaelnobmdedabnbedpflgphhdfk?style=for-the-badge&logo=googlechrome&logoColor=white&label=Add%20to%20Chrome&color=4285F4" alt="Luch for Chrome: send a page's video to a TV (Chrome Web Store)"></a>
+  <a href="https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk"><img src="https://img.shields.io/badge/Add%20to-Chrome-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Luch for Chrome: send a page's video to a TV (Chrome Web Store)"></a>
   <a href="https://addons.mozilla.org/firefox/addon/luch-send-videos-to-a-tv/"><img src="https://img.shields.io/badge/Add%20to-Firefox-FF7139?style=for-the-badge&logo=firefoxbrowser&logoColor=white" alt="Luch for Firefox"></a>
 </p>
 
@@ -107,7 +107,7 @@ Everything, menu by menu and flag by flag: [docs/usage.md](docs/usage.md).
 - [The protocol](https://github.com/Luch-stream/luch-android/blob/main/PROTOCOL.md), in luch-android
 - [The Luch docs portal](https://luch-stream.github.io/): install, use and integrate Luch on every platform
 
-## Contributing
+## Contributing & thanks
 
 Bugs and ideas are welcome in the [issues](https://github.com/Luch-stream/luch-win/issues).
 Thanks to everyone who helped:
