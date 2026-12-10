@@ -110,6 +110,67 @@ pub fn plain_why(e: &str) -> String {
         .into();
     }
     if crate::pair::persons_answer(e) {
+        // By its kind, in fixed words (said in Russian too).
+        use crate::{pair, tvs};
+        let kinds: [(&str, &[&str]); 5] = [
+            (
+                "it was not allowed on the TV",
+                &[
+                    " refused the connection",
+                    " was refused too often from here",
+                    "the request was closed on ",
+                    pair::REFUSED_ON_TV,
+                ],
+            ),
+            (
+                "the TV is busy",
+                &[
+                    " is already asking about another device",
+                    pair::TV_BUSY,
+                    "it is busy playing for another device",
+                ],
+            ),
+            (
+                "no code was entered",
+                &[
+                    "wrong code: try again",
+                    "no code was typed",
+                    tvs::show::NO_CODE_ENTERED,
+                    tvs::show::NO_PASSWORD_ENTERED,
+                    "digits, as shown on the TV",
+                ],
+            ),
+            (
+                "the TV cannot show this screen",
+                &[
+                    tvs::dlna::LIVE_REFUSED,
+                    tvs::dlna::LIVE_UNFETCHED,
+                    tvs::dlna::LIVE_FAILED,
+                    tvs::airplay::NO_MIRRORING_WORDS,
+                    tvs::airplay::AIRPLAY1_WORDS,
+                ],
+            ),
+            (
+                "nobody answered on the TV",
+                &[pair::NOBODY_ALLOWED, "nobody answered on "],
+            ),
+        ];
+        if let Some((why, _)) = kinds.iter().find(|(_, a)| a.iter().any(|a| e.contains(a))) {
+            return (*why).into();
+        }
+        if [
+            pair::NOT_ANSWERING,
+            "(os error 10061)",
+            "(os error 10060)",
+            "(os error 10065)",
+            "(os error 10051)",
+            "Connection refused",
+        ]
+        .iter()
+        .any(|a| e.contains(a))
+        {
+            return "the TV does not answer".into();
+        }
         // Told as it is, without the step it failed at in front and the protocol's detail in brackets at the end.
         let mut e = e.trim().trim_end_matches('.');
         while let Some(rest) = ["control channel: ", "start: ", "cast: ", "tv: "]
@@ -156,6 +217,10 @@ fn why_ru(why: &str) -> String {
         "the TV could not start it" => "телевизор не смог его запустить".into(),
         "the TV cannot play this picture" => "телевизор не может показать такую картинку".into(),
         "the TV refused it" => "телевизор отказал".into(),
+        "nobody answered on the TV" => "на телевизоре никто не ответил".into(),
+        "the TV does not answer" => "телевизор не отвечает".into(),
+        "no code was entered" => "код не введён".into(),
+        "the TV cannot show this screen" => "телевизор не может показать этот экран".into(),
         w => w.into(),
     }
 }
@@ -1812,19 +1877,20 @@ mod tests {
         assert_eq!(refused("something_new"), "the TV refused it");
         assert_eq!(
             plain_why("Living room TV refused the connection"),
-            "Living room TV refused the connection"
+            "it was not allowed on the TV"
         );
         assert_eq!(
             plain_why("control channel: Den refused the connection (os error 10061)"),
-            "Den refused the connection"
+            "it was not allowed on the TV"
         );
-        assert_eq!(plain_why("(no code was typed)"), "it did not start");
+        assert_eq!(plain_why("(no code was typed)"), "no code was entered");
+        assert_eq!(plain_why("(Den)"), "it did not start");
         assert_eq!(
             plain_why(&format!(
                 "Living room TV {} (SetAVTransportURI: UPnP error 714 (Illegal MIME-type))",
                 "will not play this PC's screen as a live video"
             )),
-            "Living room TV will not play this PC's screen as a live video"
+            "the TV cannot show this screen"
         );
         assert_eq!(
             plain_why("DuplicateOutput: The parameter is incorrect. (0x80070057)"),
@@ -1852,6 +1918,82 @@ mod tests {
             assert_eq!(
                 said(&format!("Could not move to Den: {en}."), true),
                 format!("Не удалось перенести на Den: {ru}.")
+            );
+        }
+    }
+
+    /// What a person decided or the TV's state, by kind, as fixed words (Russian too); a TV's own guidance (AirPlay's
+    /// settings) as it is told.
+    #[test]
+    fn a_persons_answer_is_said_by_its_kind() {
+        let cases = [
+            ("start: refused on the TV", "it was not allowed on the TV"),
+            (
+                "Den was refused too often from here",
+                "it was not allowed on the TV",
+            ),
+            (
+                "the request was closed on Den",
+                "it was not allowed on the TV",
+            ),
+            (
+                "nobody pressed Allow on the TV",
+                "nobody answered on the TV",
+            ),
+            ("nobody answered on Den", "nobody answered on the TV"),
+            (
+                "the TV does not answer: it is off, or Luch is not open on it",
+                "the TV does not answer",
+            ),
+            (
+                "control channel: Den: Подключение не установлено (os error 10060)",
+                "the TV does not answer",
+            ),
+            ("Den: Connection refused", "the TV does not answer"),
+            (
+                "Den is already asking about another device",
+                "the TV is busy",
+            ),
+            (
+                "the TV is showing something else and did not let this in",
+                "the TV is busy",
+            ),
+            ("wrong code: try again", "no code was entered"),
+            ("no code was entered for Den", "no code was entered"),
+            (
+                "Den will not play this PC's screen as a live video (UPnP error 714)",
+                "the TV cannot show this screen",
+            ),
+            (
+                "Den did not fetch this PC's screen",
+                "the TV cannot show this screen",
+            ),
+            (
+                "it takes no screen mirroring, only sound",
+                "the TV cannot show this screen",
+            ),
+        ];
+        for (e, why) in cases {
+            assert_eq!(plain_why(e), why, "{e}");
+        }
+        for (en, ru) in [
+            (
+                "nobody answered on the TV",
+                "на телевизоре никто не ответил",
+            ),
+            ("the TV does not answer", "телевизор не отвечает"),
+            ("no code was entered", "код не введён"),
+            (
+                "the TV cannot show this screen",
+                "телевизор не может показать этот экран",
+            ),
+        ] {
+            assert_eq!(
+                said(
+                    &format!("Could not move to Den: {en}. Still on Hall."),
+                    true
+                ),
+                format!("Не удалось перенести на Den: {ru}. Всё ещё на Hall.")
             );
         }
     }
