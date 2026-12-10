@@ -124,6 +124,12 @@ const PER_OFF: usize = 4;
 const OFF_WAKE: usize = 0;
 const OFF_FORGET: usize = 1;
 const ID_FORGET: usize = 9000;
+/// A paired TV's setting for its requests for the screen (PROTOCOL.md 4n): paired TV i's choice k is
+/// ID_ASK + i * PER_ASK + k.
+/// After the show buttons (ID_SHOW + SHOW_TVS * PER_SHOW) and under 65536, as a menu id is 16 bits.
+const ID_ASK: usize = 64_800;
+const PER_ASK: usize = 4;
+const ASK_SHOWN: usize = 150;
 /// One Window in a TV's submenu: TV i's window j is ID_WINDOW + i * PER_TV_WINDOWS + j.
 const ID_WINDOW: usize = 20_000;
 const PER_TV_WINDOWS: usize = 200;
@@ -2136,7 +2142,23 @@ fn show_menu() {
     unsafe {
         let sleeping = asleep();
         let Ok(menu) = CreatePopupMenu() else { return };
+        let asked = *ASKED.lock().unwrap();
+        // Another show since (or none), once the asked one had time to start: no longer the TV that asked.
+        if let Some((to, at)) = asked {
+            if showing.as_ref().map(|s| s.1) != Some(to) && at.elapsed() > Duration::from_secs(5) {
+                *ASKED.lock().unwrap() = None;
+            }
+        }
+        let asked = ASKED.lock().unwrap().map(|a| a.0);
         match &showing {
+            // A TV that asked shows this screen (PROTOCOL.md 4n, 5): said so, Stop is right there.
+            Some((name, to, false)) if asked == Some(*to) => add(
+                menu,
+                0,
+                &super::screen_ask::words().showing.replace("{tv}", name),
+                false,
+                false,
+            ),
             Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
             None => add(menu, 0, "Luch", false, false),
         }
@@ -2425,6 +2447,24 @@ fn show_menu() {
                 }
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.forget));
             }
+            // What each paired TV is answered when it asks for this screen (PROTOCOL.md 4n).
+            if let (Ok(sub), Ok(dir)) = (CreatePopupMenu(), crate::pair::config_dir()) {
+                for (i, (id, name)) in paired.iter().take(ASK_SHOWN).enumerate() {
+                    let Ok(tv) = CreatePopupMenu() else { continue };
+                    let (now, always) = crate::ask::setting(&dir, id);
+                    for (k, (s, label)) in super::screen_ask::choices(always).iter().enumerate() {
+                        add(tv, ID_ASK + i * PER_ASK + k, label, *s == now, true);
+                    }
+                    let _ =
+                        AppendMenuW(sub, MF_POPUP, tv.0 as usize, &HSTRING::from(name.as_str()));
+                }
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    sub.0 as usize,
+                    &HSTRING::from(super::screen_ask::words().menu),
+                );
+            }
         }
         let kept = super::reports_dir()
             .map(|d| crate::reports::list(&d))
@@ -2493,6 +2533,16 @@ fn show_menu() {
             return;
         }
         let cmd_id = cmd.0 as usize;
+        if (ID_ASK..ID_ASK + ASK_SHOWN * PER_ASK).contains(&cmd_id) {
+            let (i, k) = ((cmd_id - ID_ASK) / PER_ASK, (cmd_id - ID_ASK) % PER_ASK);
+            if let (Some((id, _)), Ok(dir)) = (paired_list().get(i), crate::pair::config_dir()) {
+                let (_, always) = crate::ask::setting(&dir, id);
+                if let Some((s, _)) = super::screen_ask::choices(always).get(k) {
+                    let _ = crate::ask::choose(&dir, id, *s);
+                }
+            }
+            return;
+        }
         if cmd_id >= ID_SHOW {
             let (i, j) = ((cmd_id - ID_SHOW) / PER_SHOW, (cmd_id - ID_SHOW) % PER_SHOW);
             if let (Some(tv), Some(b)) = (list.get(i), show_rows.get(i).and_then(|r| r.1.get(j))) {
@@ -3331,11 +3381,15 @@ static UPDATE_NOTE: AtomicBool = AtomicBool::new(false);
 /// The TV whose report the last notification offered to join (its name and report id): a click opens the form.
 static REPORT_NOTE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-/// A paired TV's report_started (ask.rs, PROTOCOL.md 6d): a notification whose click opens the report form joined to
+/// The ask port's host (ask.rs): a paired TV's request for the screen (PROTOCOL.md 4n) asked in a window and shown
+/// as Show Screen does, and its report_started (6d) as a notification whose click opens the report form joined to
 /// the TV's report.
-struct JoinReports;
+struct AskHost;
 
-impl crate::ask::Host for JoinReports {
+/// The TV showing this screen because it asked, while it does (its address: the session's), and when it asked.
+static ASKED: Mutex<Option<(SocketAddrV4, Instant)>> = Mutex::new(None);
+
+impl crate::ask::Host for AskHost {
     fn report_started(&self, _tv: &str, name: &str, report: &str) {
         crate::crash::private(name);
         note(
@@ -3344,6 +3398,55 @@ impl crate::ask::Host for JoinReports {
             false,
         );
         *REPORT_NOTE.lock().unwrap() = Some((name.to_string(), report.to_string()));
+    }
+
+    fn takes_screen(&self) -> bool {
+        true
+    }
+
+    fn showing(&self, tv: &str) -> bool {
+        let Some(to) = tvs().into_iter().find(|t| t.id == tv).map(|t| t.to) else {
+            return false;
+        };
+        shared().lock().unwrap().session.as_ref().is_some_and(|m| {
+            m.to == to && !m.sound_only && m.web.is_none() && !m.group && m.tv.is_none()
+        })
+    }
+
+    fn ask(
+        &self,
+        _tv: &str,
+        name: &str,
+        always: bool,
+        q: &crate::ask::Question,
+    ) -> luch_proto::screen_ask::Person {
+        super::screen_ask::ask(name, always, q)
+    }
+
+    fn start(&self, tv: &str, name: &str) {
+        let (tv, name) = (tv.to_string(), name.to_string());
+        std::thread::spawn(move || {
+            // Found here already, or in a moment (asked for now).
+            for i in 0..20 {
+                if let Some(t) = tvs().into_iter().find(|t| t.id == tv) {
+                    *ASKED.lock().unwrap() = Some((t.to, Instant::now()));
+                    note(
+                        &t.name,
+                        &super::screen_ask::words().showing.replace("{tv}", &name),
+                        false,
+                    );
+                    start_session(t, false, None);
+                    return;
+                }
+                if i == 0 {
+                    let (wake, cv) = search_now();
+                    *wake.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            eprintln!("[luch] {name} asked for this screen but is not found here");
+        });
     }
 }
 
@@ -3741,8 +3844,8 @@ pub fn run() -> Result<(), String> {
         show_icon(true);
         std::thread::spawn(search_loop);
         std::thread::spawn(update_loop);
-        // The ask port: a paired TV's report offered here (only with a report address).
-        std::thread::spawn(|| match super::start_asks(Arc::new(JoinReports)) {
+        // The ask port: a paired TV's request for this screen asked here, its report offered.
+        std::thread::spawn(|| match super::start_asks(Arc::new(AskHost)) {
             Ok(a) => *ASKS.lock().unwrap() = Some(a),
             Err(e) => eprintln!("[luch] no ask port: {e}"),
         });

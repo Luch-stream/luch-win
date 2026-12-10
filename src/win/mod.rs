@@ -24,6 +24,7 @@ pub mod present;
 pub mod prompt;
 pub mod receive;
 pub mod report_form;
+pub mod screen_ask;
 pub mod shell;
 pub mod sound;
 pub mod speakers;
@@ -351,15 +352,14 @@ pub fn report_command(r: &crate::cli::Report) -> Result<(), String> {
     }
 }
 
-/// The ask port (ask.rs: a TV's report_started, PROTOCOL.md 6d) and this PC's `_luchsrc._tcp` saying it, while the
-/// tray runs; only in a build with a report address. `host` offers the person to join a TV's report.
+/// The ask port (ask.rs: a TV's request for the screen, PROTOCOL.md 4n, and its report_started, 6d) and this PC's
+/// `_luchsrc._tcp` saying it, while the tray runs. `host` asks the person, starts the show and offers to join a TV's
+/// report.
 pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced, String> {
-    if crate::crash::dsn().is_none() {
-        return Err("no report address in this build".into());
-    }
     let dir = crate::pair::config_dir().map_err(|e| e.to_string())?;
     let ident = crate::pair::Identity::load(&dir).map_err(|e| e.to_string())?;
-    let asks = crate::ask::Asks::new(dir, &ident, host).map_err(|e| e.to_string())?;
+    let screen = host.takes_screen();
+    let asks = crate::ask::Asks::new(dir, &ident, host, host_name()).map_err(|e| e.to_string())?;
     let listener = crate::ask::Asks::bind().map_err(|e| format!("the ask port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     std::thread::spawn(move || asks.serve(listener));
@@ -369,7 +369,7 @@ pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced
         luch_proto::SENDER_TYPE,
         &name,
         9,
-        &crate::ask::txt(&id, &name, port),
+        &crate::ask::txt(&id, &name, port, screen),
     )
 }
 

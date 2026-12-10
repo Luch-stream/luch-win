@@ -306,6 +306,8 @@ pub fn forget(dir: &Path, id: &str) -> io::Result<bool> {
     let mut all = pinned(dir);
     let was = all.remove(id).is_some();
     std::fs::write(dir.join("paired.json"), serde_json::to_vec_pretty(&all)?)?;
+    // What this PC answers when that TV asks for the screen goes with the pairing (PROTOCOL.md 4n).
+    let _ = crate::ask::forget(dir, id);
     Ok(was)
 }
 
