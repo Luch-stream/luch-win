@@ -3771,14 +3771,25 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
+/// `app` (%APPDATA%) is not the person's own one under `user` (%USERPROFILE%): a test's tray beside theirs, which
+/// leaves what is the person's for all their copies alone (the browsers' keys, the Run entry).
+fn separate_profile(app: &str, user: &str) -> bool {
+    !app.is_empty() && !app.eq_ignore_ascii_case(&format!(r"{user}\AppData\Roaming"))
+}
+
+/// This tray runs with a settings folder of its own (separate_profile).
+fn in_separate_profile() -> bool {
+    separate_profile(
+        &std::env::var("APPDATA").unwrap_or_default(),
+        &std::env::var("USERPROFILE").unwrap_or_default(),
+    )
+}
+
 /// One tray per settings folder: the person's own, or one given with %APPDATA% (a test's, beside the person's own
 /// tray).
 fn instance_name() -> String {
     let app = std::env::var("APPDATA").unwrap_or_default();
-    let own = std::env::var("USERPROFILE")
-        .map(|p| format!(r"{p}\AppData\Roaming"))
-        .unwrap_or_default();
-    if app.is_empty() || app.eq_ignore_ascii_case(&own) {
+    if !in_separate_profile() {
         return r"Local\Luch.Tray".into();
     }
     use std::hash::{Hash, Hasher};
@@ -3810,18 +3821,25 @@ pub fn run() -> Result<(), String> {
         // The browser extension's host, for every browser here, at each start: a browser installed after Luch, or a
         // new copy of the extension the host allows, needs nothing done by hand (HKCU: no administrator).
         // No browser used here yet is no failure: the next start sees it.
-        std::thread::spawn(|| {
-            let _ = super::browser::install();
-        });
+        // A test's tray with its own %APPDATA% does neither, nor follows the Run entry below: the browsers and
+        // Windows go on starting the person's own copy.
+        let separate = in_separate_profile();
+        if !separate {
+            std::thread::spawn(|| {
+                let _ = super::browser::install();
+            });
+        }
         // Started with Windows from where it was: moved since, the entry follows it.
-        if autostart_for_all() {
-            // Started for everyone already: once is enough. A user's entry for another copy (a portable one) is
-            // theirs and stays.
-            if own_autostart().as_deref() == Some(autostart_entry().as_str()) {
-                set_autostart(false);
+        if !separate {
+            if autostart_for_all() {
+                // Started for everyone already: once is enough. A user's entry for another copy (a portable one) is
+                // theirs and stays.
+                if own_autostart().as_deref() == Some(autostart_entry().as_str()) {
+                    set_autostart(false);
+                }
+            } else if autostart() {
+                set_autostart(true);
             }
-        } else if autostart() {
-            set_autostart(true);
         }
         let instance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandle: {e}"))?;
         let class = w!("LuchTray");
@@ -3875,4 +3893,23 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tray_with_its_own_appdata_is_a_separate_profile() {
+        let user = r"C:\Users\Anna";
+        assert!(!separate_profile("", user));
+        assert!(!separate_profile(r"C:\Users\Anna\AppData\Roaming", user));
+        assert!(!separate_profile(r"c:\users\anna\appdata\roaming", user));
+        assert!(separate_profile(
+            r"C:\Users\Anna\luch-dev\test\appdata",
+            user
+        ));
+        // Neither known: the person's own (the one tray there was before).
+        assert!(!separate_profile("", ""));
+    }
 }
