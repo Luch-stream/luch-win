@@ -90,10 +90,40 @@ pub fn item_label(item: &Item, ru: bool) -> String {
     }
 }
 
+/// Why a moved screen or sound did not start, in plain words: a receiver's refusal (its `error`, PROTOCOL.md 3,
+/// 4) by its code; what a person decided or the TV's state, told as it is (pair::persons_answer); anything else,
+/// the program's own text, as "it did not start" (that text goes to the log).
+pub fn plain_why(e: &str) -> String {
+    let refusal = e
+        .find('{')
+        .zip(e.rfind('}'))
+        .and_then(|(a, b)| serde_json::from_str::<Value>(&e[a..=b]).ok())
+        .filter(|v| v["t"] == "error");
+    if let Some(v) = refusal {
+        return match v["code"].as_str().unwrap_or("") {
+            "not_allowed" => "it was not allowed on the TV",
+            "busy" => "the TV is busy",
+            "start_failed" => "the TV could not start it",
+            "codec" | "cannot_decode" => "the TV cannot play this picture",
+            _ => "the TV refused it",
+        }
+        .into();
+    }
+    if crate::pair::persons_answer(e) {
+        return e.trim().trim_end_matches('.').to_string();
+    }
+    "it did not start".into()
+}
+
 fn why_ru(why: &str) -> String {
     match why {
         "it did not start" => "не запустилось".into(),
         "it did not start within 30 s" => "не запустилось за 30 с".into(),
+        "it was not allowed on the TV" => "на телевизоре не разрешили".into(),
+        "the TV is busy" => "телевизор занят".into(),
+        "the TV could not start it" => "телевизор не смог его запустить".into(),
+        "the TV cannot play this picture" => "телевизор не может показать такую картинку".into(),
+        "the TV refused it" => "телевизор отказал".into(),
         w => w.into(),
     }
 }
@@ -374,7 +404,13 @@ pub fn mirror(
         let did = if taken {
             h.new_state("playing", None)
         } else if let Some(e) = end.lock().unwrap().clone() {
-            h.failed(e.as_deref())
+            if let Some(raw) = &e {
+                eprintln!("[luch-win] the move to {to} did not start: {raw}");
+            }
+            h.failed(Some(
+                &e.as_deref()
+                    .map_or_else(|| "it did not start".into(), plain_why),
+            ))
         } else if Instant::now() >= deadline {
             h.timeout()
         } else {
@@ -1657,12 +1693,14 @@ mod tests {
             Arc::new(End::default()),
         );
         let w = watch(&new, &end, &old, Duration::from_secs(5));
-        *end.lock().unwrap() = Some(Some("start: busy.".into()));
+        *end.lock().unwrap() = Some(Some(
+            r#"start: receiver: {"code":"busy","for":"start","t":"error"}"#.into(),
+        ));
         let m = w.join().unwrap();
         assert!(!m.ok);
         assert_eq!(
             m.words,
-            "Could not move to Den: start: busy. Still on Living room TV."
+            "Could not move to Den: the TV is busy. Still on Living room TV."
         );
         assert!(!old.stop.load(Ordering::Relaxed) && !old.moved.load(Ordering::Relaxed));
         // Ended without an error before it started: a refusal too.
@@ -1711,7 +1749,7 @@ mod tests {
         let m = watch(&new, &end, &old, Duration::from_secs(5))
             .join()
             .unwrap();
-        assert_eq!(m.words, "Could not move to Den: busy.");
+        assert_eq!(m.words, "Could not move to Den: it did not start.");
         assert!(!old.moved.load(Ordering::Relaxed));
         let (new, end) = (Arc::new(Signals::default()), Arc::new(End::default()));
         new.started.store(true, Ordering::Relaxed);
@@ -1723,5 +1761,54 @@ mod tests {
             !old.moved.load(Ordering::Relaxed),
             "not stopped by the move"
         );
+    }
+
+    /// A receiver's refusal in plain words by its code, in English and Russian; what the person decided as it is
+    /// told; anything else (the program's own text) as "it did not start".
+    #[test]
+    fn a_refusal_is_said_in_plain_words() {
+        let refused = |code: &str| {
+            plain_why(&format!(
+                r#"start: receiver: {{"code":"{code}","detail":"refused on this PC","t":"error"}}"#
+            ))
+        };
+        assert_eq!(refused("not_allowed"), "it was not allowed on the TV");
+        assert_eq!(refused("busy"), "the TV is busy");
+        assert_eq!(refused("start_failed"), "the TV could not start it");
+        assert_eq!(refused("codec"), "the TV cannot play this picture");
+        assert_eq!(refused("cannot_decode"), "the TV cannot play this picture");
+        assert_eq!(refused("something_new"), "the TV refused it");
+        assert_eq!(
+            plain_why("Living room TV refused the connection"),
+            "Living room TV refused the connection"
+        );
+        assert_eq!(
+            plain_why("DuplicateOutput: The parameter is incorrect. (0x80070057)"),
+            "it did not start"
+        );
+        assert_eq!(
+            said(
+                "Could not move to Den: the TV is busy. Still on Living room TV.",
+                true
+            ),
+            "Не удалось перенести на Den: телевизор занят. Всё ещё на Living room TV."
+        );
+        for (en, ru) in [
+            ("it was not allowed on the TV", "на телевизоре не разрешили"),
+            (
+                "the TV could not start it",
+                "телевизор не смог его запустить",
+            ),
+            (
+                "the TV cannot play this picture",
+                "телевизор не может показать такую картинку",
+            ),
+            ("the TV refused it", "телевизор отказал"),
+        ] {
+            assert_eq!(
+                said(&format!("Could not move to Den: {en}."), true),
+                format!("Не удалось перенести на Den: {ru}.")
+            );
+        }
     }
 }
