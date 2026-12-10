@@ -284,7 +284,9 @@ pub fn run(
             o.watch_device,
         );
         crate::color::stamp(&mut start, &ch.welcome);
-        let ready = match ch.start_with(&start, &mut || ui.asking_on_tv(&tv)) {
+        let started = ch.start_with(&start, &mut || ui.asking_on_tv(&tv));
+        ui.answered(&tv);
+        let ready = match started {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[luch-win] left out of the group: {tv}: {e}");

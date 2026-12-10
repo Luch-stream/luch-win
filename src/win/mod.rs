@@ -594,14 +594,14 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     if o.sound && sound_codec.is_none() {
         eprintln!("[luch-win] {tv} plays no sound format sent from here: no sound");
     }
-    let ready = ch
-        .start(
-            Some(&video(&settings)),
-            sound_codec.map(crate::sound_format::start_block).as_ref(),
-            o.watch_device,
-            &mut || ui.asking_on_tv(&tv),
-        )
-        .map_err(|e| format!("start: {e}"))?;
+    let ready = ch.start(
+        Some(&video(&settings)),
+        sound_codec.map(crate::sound_format::start_block).as_ref(),
+        o.watch_device,
+        &mut || ui.asking_on_tv(&tv),
+    );
+    ui.answered(&tv);
+    let ready = ready.map_err(|e| format!("start: {e}"))?;
     // The TV's input on this PC (PROTOCOL.md 4i): its token, and whether it is granted now, shared by the reader of
     // the channel (which answers `input_request`) and the reader of the datagrams.
     let tv_input = geo.filter(|_| crate::input::offered(&ch.welcome));
@@ -1151,14 +1151,14 @@ pub fn run_sound_only(
     let codec = crate::sound_format::pick(o.sound_format, &ch.welcome)
         .ok_or(format!("{tv} plays no sound format sent from here"))?;
     let red = crate::sound_format::redundant(codec, [&ch.welcome]);
-    let ready = ch
-        .start(
-            None,
-            Some(&crate::sound_format::start_block(codec)),
-            false,
-            &mut || ui.asking_on_tv(&tv),
-        )
-        .map_err(|e| format!("start: {e}"))?;
+    let ready = ch.start(
+        None,
+        Some(&crate::sound_format::start_block(codec)),
+        false,
+        &mut || ui.asking_on_tv(&tv),
+    );
+    ui.answered(&tv);
+    let ready = ready.map_err(|e| format!("start: {e}"))?;
     if ready.audio_port == 0 {
         return Err(format!("{tv} gave no port for the sound"));
     }

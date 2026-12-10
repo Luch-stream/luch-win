@@ -84,7 +84,7 @@ pub fn run(
                 ui.not_shown(&tv)
             }
             Step::Showing(_) if held => ui.shown_late(&tv),
-            Step::Showing(_) => {}
+            Step::Showing(_) => ui.answered(&tv),
         },
         &stop,
     )?;

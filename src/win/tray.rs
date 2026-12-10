@@ -934,22 +934,18 @@ fn icon(size: i32, id: &str) -> HICON {
     }
 }
 
-/// A pairing code or the TV's Allow is asked, or the TV waits for its person to open the show: the mark says `!`.
-static ATTENTION: AtomicBool = AtomicBool::new(false);
+/// A pairing code or the TV's Allow is asked, or the TV waits for its person to open the show: the mark says `!`
+/// (each flow's TrayUi holds its part).
+static ATTENTION: crate::icons::Attention = crate::icons::Attention::new();
 
 /// The tray's state now (luch-parity spec/icons.json `tray`).
 fn tray_state() -> &'static str {
-    // The receiver first, on its own: set_receiving holds its lock while it takes shared()'s.
-    let receiving = receiving()
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|r| r.receiver.busy());
+    let receiving = receiving_now();
     let showing = shared().lock().unwrap().session.is_some() || CASTS.load(Ordering::Relaxed) > 0;
     crate::icons::tray(crate::icons::Now {
         showing,
         receiving,
-        attention: ATTENTION.load(Ordering::Relaxed),
+        attention: ATTENTION.on(),
         ..Default::default()
     })
 }
@@ -1098,36 +1094,57 @@ fn wake_tv(id: String, name: String) {
     });
 }
 
-/// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window.
-struct TrayUi;
+/// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window. One per
+/// flow (a show, a cast, a command): what it asks of the person shows as the mark's `!` until answered, and goes
+/// with it however the flow ends.
+struct TrayUi(crate::icons::Asking<'static>);
+
+impl TrayUi {
+    fn new() -> Self {
+        TrayUi(crate::icons::Asking::new(&ATTENTION))
+    }
+}
+
+impl Drop for TrayUi {
+    fn drop(&mut self) {
+        self.0.answered();
+        self.0.shown();
+        note("", "", false);
+    }
+}
 
 impl crate::control::PairUi for TrayUi {
     fn asking_on_tv(&mut self, tv: &str) {
-        ATTENTION.store(true, Ordering::Relaxed);
+        self.0.asking_on_tv();
         note(tv, words().allow, false);
     }
+    fn answered(&mut self, _tv: &str) {
+        self.0.answered();
+        note("", "", false);
+    }
     fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
-        ATTENTION.store(true, Ordering::Relaxed);
-        note("", "", false); // the mark says `!`
-        let code = super::code::ask_code(tv, gone);
-        ATTENTION.store(false, Ordering::Relaxed);
+        let code = {
+            let _typing = ATTENTION.hold();
+            note("", "", false); // the mark says `!`
+            super::code::ask_code(tv, gone)
+        };
         note("", "", false);
         code
     }
     fn paired(&mut self, tv: &str) {
-        ATTENTION.store(false, Ordering::Relaxed);
+        self.0.answered();
         note(tv, words().paired, false);
     }
     fn not_shown(&mut self, tv: &str) {
-        ATTENTION.store(true, Ordering::Relaxed);
+        self.0.not_shown();
         note(tv, crate::tvs::words::get(ru()).not_shown, true);
     }
     fn shown_late(&mut self, _tv: &str) {
-        ATTENTION.store(false, Ordering::Relaxed);
+        self.0.shown();
         note("", "", false);
     }
     fn nobody_opened(&mut self, _tv: &str) {
-        ATTENTION.store(false, Ordering::Relaxed);
+        self.0.shown();
         note("", "", false);
     }
 }
@@ -1274,12 +1291,11 @@ fn start_session_as(
         );
         let w = words();
         let r = if sound_only {
-            super::run_sound_only(&o, signals.clone(), &mut TrayUi)
+            super::run_sound_only(&o, signals.clone(), &mut TrayUi::new())
         } else {
-            super::run_with(&o, signals.clone(), &mut TrayUi)
+            super::run_with(&o, signals.clone(), &mut TrayUi::new())
         };
         shared().lock().unwrap().session = None;
-        ATTENTION.store(false, Ordering::Relaxed);
         // The TV ended it because nobody opened it there (screen_not_shown), or another device stopped it
         // (stopped_elsewhere, PROTOCOL.md 4o: who did): said so, not "ended".
         let reason = signals.stop_reason.lock().unwrap().clone();
@@ -1461,11 +1477,10 @@ fn start_group(list: Vec<Tv>) {
             here,
             &o,
             signals,
-            &mut TrayUi,
+            &mut TrayUi::new(),
             Arc::new(|text: &str| note(words().calibrate, text, false)),
         );
         shared().lock().unwrap().session = None;
-        ATTENTION.store(false, Ordering::Relaxed);
         match r {
             Ok(()) => note(&name, w.ended, false),
             Err(e) => failed("session", w.failed, &name, &e.to_string()),
@@ -1487,19 +1502,34 @@ fn add(menu: HMENU, id: usize, text: &str, checked: bool, enabled: bool) {
     let _ = unsafe { AppendMenuW(menu, flags, id, &HSTRING::from(text)) };
 }
 
+/// Whether the tray's menus want white icons: a high-contrast theme whose menu text is light. Else they are Windows'
+/// light menus, and the icons black.
+fn menu_white() -> bool {
+    if !matches!(taskbar(), Taskbar::Contrast(_)) {
+        return false;
+    }
+    // SAFETY: no pointers.
+    let text = unsafe {
+        windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_MENUTEXT)
+    };
+    white_mark(Taskbar::Contrast(text))
+}
+
 /// An icon as a menu bitmap at the size of small icons on this screen, made once and kept for the menu's life: a way
-/// (`way-<way>`, in its colour) or a kind's or state's (crate::icons, black: the tray's menus are light).
+/// (`way-<way>`, in its colour) or a kind's or state's (crate::icons, in the menu's text colour, `menu_white`).
 fn icon_bitmap(id: &str) -> Option<HBITMAP> {
     static MADE: OnceLock<Mutex<Vec<(String, isize)>>> = OnceLock::new();
     let made = MADE.get_or_init(Default::default);
-    if let Some((_, h)) = made.lock().unwrap().iter().find(|(w, _)| w == id) {
+    let white = !id.starts_with("way-") && menu_white();
+    let key = format!("{id}{}", if white { ":white" } else { "" });
+    if let Some((_, h)) = made.lock().unwrap().iter().find(|(w, _)| *w == key) {
         return Some(HBITMAP(*h as *mut _));
     }
     // SAFETY: no arguments.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
     let (w, h, px) = match id.strip_prefix("way-") {
         Some(way) => crate::ways::icon_bgra(way, size)?,
-        None => crate::icons::menu_bgra(id, false, size)?,
+        None => crate::icons::menu_bgra(id, white, size)?,
     };
     // SAFETY: a top-down 32-bit DIB section of w x h, filled from `px` (premultiplied BGRA, as menus draw it).
     let bitmap = unsafe {
@@ -1520,9 +1550,7 @@ fn icon_bitmap(id: &str) -> Option<HBITMAP> {
         std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
         b
     };
-    made.lock()
-        .unwrap()
-        .push((id.to_string(), bitmap.0 as isize));
+    made.lock().unwrap().push((key, bitmap.0 as isize));
     Some(bitmap)
 }
 
@@ -2162,7 +2190,6 @@ fn start_other_as(d: crate::tvs::Device, sound_only: bool, window: Option<isize>
                 .is_some_and(|m| Arc::ptr_eq(&m.signals, &signals))
             {
                 s.session = None;
-                ATTENTION.store(false, Ordering::Relaxed);
             }
         }
         match r {
@@ -3077,7 +3104,7 @@ fn tv_command(tv: Tv, msg: serde_json::Value) {
             &super::host_name(),
             &msg,
             answers,
-            &mut TrayUi,
+            &mut TrayUi::new(),
         ) {
             Ok(v) if v["t"] == "sleeping" => note(&tv.name, w.turned_off, false),
             Ok(v) => {
@@ -3224,7 +3251,7 @@ fn present_files(tv: Tv) {
         };
         let _casting = Casting::start();
         let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
-        if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
+        if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi::new(), stop) {
             show_failed("present", &tv.name, &e.to_string());
         }
     });
@@ -3253,6 +3280,8 @@ fn show_files(tv: Tv) {
         let flag = crate::handover::kind_of(&files)
             .map(|k| shows.keep(&key, k, &files, "luch", &tv.name, &serde_json::json!({})))
             .unwrap_or_default();
+        // The show's own asks (the TV's Allow, its person to open it): the mark's `!` until answered or the cast ends.
+        let mut show = TrayUi::new();
         let r = crate::cast::run_media(
             &target,
             None,
@@ -3260,13 +3289,21 @@ fn show_files(tv: Tv) {
             &|| serde_json::json!({}),
             &id,
             &super::host_name(),
-            &mut TrayUi,
+            &mut TrayUi::new(),
             &mut |step| match step {
-                crate::cast::Step::WaitingForAllow => note(&tv.name, words().allow, false),
+                crate::cast::Step::WaitingForAllow => {
+                    show.0.asking_on_tv();
+                    note(&tv.name, words().allow, false)
+                }
                 crate::cast::Step::NotShown(_) => {
+                    show.0.not_shown();
                     note(&tv.name, crate::tvs::words::get(ru()).not_shown, true)
                 }
-                crate::cast::Step::Showing(_) => {}
+                crate::cast::Step::Showing(_) => {
+                    show.0.answered();
+                    show.0.shown();
+                    note("", "", false)
+                }
             },
             &mut |h| {
                 if let crate::cast::Heard::Line(v) = h {
@@ -3276,6 +3313,7 @@ fn show_files(tv: Tv) {
             &flag,
         );
         shows.ended(&key, &flag);
+        drop(show);
         if let Err(e) = r {
             show_failed("cast", &tv.name, &e);
         }
@@ -3637,6 +3675,16 @@ fn run_command(
 // ---- this PC as a receiver ------------------------------------------------------------------------------------
 
 /// The receiver while "Receive on This PC" is on.
+/// Whether a sender shows on this PC now, without the receiver's own lock (set_receiving holds that across the
+/// receiver's start and stop): the check it left when it started.
+fn receiving_now() -> bool {
+    let check = RECEIVER_BUSY.lock().unwrap().clone();
+    check.is_some_and(|busy| busy())
+}
+
+type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+static RECEIVER_BUSY: Mutex<Option<BusyCheck>> = Mutex::new(None);
+
 fn receiving() -> &'static Mutex<Option<super::receive::Running>> {
     static R: OnceLock<Mutex<Option<super::receive::Running>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(None))
@@ -3653,7 +3701,10 @@ fn set_receiving(on: bool) {
                 ..Default::default()
             };
             match super::receive::start(&o, Box::new(|who, what| note(who, what, false))) {
-                Ok(run) => *r = Some(run),
+                Ok(run) => {
+                    *RECEIVER_BUSY.lock().unwrap() = Some(run.receiver.busy_check());
+                    *r = Some(run);
+                }
                 Err(e) => {
                     failed("receive", words().receive_failed, "", &e);
                     shared().lock().unwrap().receive = false;
@@ -3663,9 +3714,11 @@ fn set_receiving(on: bool) {
             }
         }
         (false, true) => {
+            *RECEIVER_BUSY.lock().unwrap() = None;
             if let Some(run) = r.take() {
                 run.stop();
             }
+            note("", "", false); // the mark says "receiving" no more
         }
         _ => {}
     }
@@ -3755,7 +3808,6 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
         );
         let r = super::web::run_session(&b, &o, signals);
         shared().lock().unwrap().session = None;
-        ATTENTION.store(false, Ordering::Relaxed);
         let w = words();
         match r {
             Ok(()) => note(&name, w.ended, false),
@@ -3935,8 +3987,6 @@ impl Casting {
 impl Drop for Casting {
     fn drop(&mut self) {
         CASTS.fetch_sub(1, Ordering::Relaxed);
-        // A pairing asked for this cast is over with it, whatever came of it.
-        ATTENTION.store(false, Ordering::Relaxed);
         note("", "", false);
     }
 }
@@ -3945,11 +3995,7 @@ impl Drop for Casting {
 fn idle() -> bool {
     shared().lock().unwrap().session.is_none()
         && CASTS.load(Ordering::Relaxed) == 0
-        && !receiving()
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|r| r.receiver.busy())
+        && !receiving_now()
 }
 
 fn with_version(text: &str, v: impl std::fmt::Display) -> String {

@@ -23,6 +23,8 @@ struct Fake {
     offers_input: bool,
     input: Arc<Mutex<Vec<input::Change>>>,
     controlling: Arc<Mutex<Vec<bool>>>,
+    /// The person closes the picture (`back`).
+    closed: Arc<AtomicBool>,
 }
 
 struct Answered(Option<Answer>, Instant);
@@ -53,6 +55,7 @@ struct Screen(
     Frames,
     Arc<Mutex<Vec<input::Change>>>,
     Arc<Mutex<Vec<bool>>>,
+    Arc<AtomicBool>,
 );
 
 impl VideoOut for Screen {
@@ -67,7 +70,7 @@ impl VideoOut for Screen {
         self.2.lock().unwrap().push(on);
     }
     fn idle(&mut self) -> Option<&'static str> {
-        None
+        self.3.load(Ordering::Relaxed).then_some("back")
     }
     fn decoder(&self) -> String {
         "test".into()
@@ -96,6 +99,7 @@ impl Host for Fake {
             self.frames.clone(),
             self.input.clone(),
             self.controlling.clone(),
+            self.closed.clone(),
         )))
     }
     fn audio(&self, _s: &Start) -> Result<Box<dyn AudioOut>, String> {
@@ -236,6 +240,47 @@ fn a_plain_sender_is_allowed_then_shows_its_screen() {
         .lock()
         .unwrap()
         .contains(&Event::Ended("Linux Laptop".into()))));
+    rx.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The person closes the picture here: the session is over at once for whoever asks whether this PC is busy (the
+/// tray's mark stops saying "receiving"), before the sender's connection goes.
+#[test]
+fn a_picture_closed_here_leaves_this_pc_not_busy() {
+    let host = Arc::new(Fake::default());
+    *host.answer.lock().unwrap() = Some(Answer::Allow);
+    let (rx, dir) = receiver("closed", host.clone());
+    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
+    let mut ch = Channel::open(
+        to,
+        Some(Ipv4Addr::LOCALHOST),
+        "pc-1",
+        "Linux Laptop",
+        &["mirror"],
+    )
+    .unwrap();
+    let ready = ch.start(Some(&video()), None, false, &mut || {}).unwrap();
+    send_frames(
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port),
+        None,
+        3,
+    );
+    assert!(wait_for(|| !host.frames.lock().unwrap().is_empty()));
+    assert!(rx.busy());
+    let busy = rx.busy_check();
+    assert!(busy());
+    host.closed.store(true, Ordering::Relaxed);
+    assert!(wait_for(|| host
+        .events
+        .lock()
+        .unwrap()
+        .contains(&Event::Ended("Linux Laptop".into()))));
+    assert!(
+        !rx.busy(),
+        "the sender is still connected, but nothing is shown here"
+    );
+    drop(ch);
     rx.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }

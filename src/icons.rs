@@ -32,6 +32,77 @@ pub fn tray(now: Now) -> &'static str {
     .map_or("tray-idle", |(_, id)| id)
 }
 
+/// How many things want the person now (the TV's Allow, a pairing code, a TV waiting for its person to open the
+/// show): each is held by a `Wanted`, which gives itself back when dropped, so one flow's end cannot clear another's.
+#[derive(Debug, Default)]
+pub struct Attention(std::sync::atomic::AtomicUsize);
+
+impl Attention {
+    pub const fn new() -> Self {
+        Attention(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// Something wants the person: the tray's `attention`.
+    pub fn on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    pub fn hold(&self) -> Wanted<'_> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Wanted(self)
+    }
+}
+
+/// One thing wanting the person, until dropped.
+#[derive(Debug)]
+pub struct Wanted<'a>(&'a Attention);
+
+impl Drop for Wanted<'_> {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What one flow (a show, a cast, a command to a TV) asks of the person: the TV's Allow until it is answered, the
+/// TV waiting for its person until the show opens there. All of it is given back when the flow ends, however.
+#[derive(Debug)]
+pub struct Asking<'a> {
+    of: &'a Attention,
+    allow: Option<Wanted<'a>>,
+    waiting: Option<Wanted<'a>>,
+}
+
+impl<'a> Asking<'a> {
+    pub fn new(of: &'a Attention) -> Self {
+        Asking {
+            of,
+            allow: None,
+            waiting: None,
+        }
+    }
+
+    /// The TV asks its person to allow this PC.
+    pub fn asking_on_tv(&mut self) {
+        self.allow.get_or_insert_with(|| self.of.hold());
+    }
+
+    /// The TV's person answered (the show starts, or it was refused).
+    pub fn answered(&mut self) {
+        self.allow = None;
+    }
+
+    /// The TV waits for its person to open the show.
+    pub fn not_shown(&mut self) {
+        self.allow = None;
+        self.waiting.get_or_insert_with(|| self.of.hold());
+    }
+
+    /// The show opened there late, or nobody opened it: the wait is over.
+    pub fn shown(&mut self) {
+        self.waiting = None;
+    }
+}
+
 /// Who a device is to this PC: kinds fall back to a TV for a receiver, a computer for a sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -379,6 +450,68 @@ mod tests {
             MENU.to_vec(),
             [strs(&spec["ids"]["kind"]), strs(&spec["ids"]["state"])].concat()
         );
+    }
+
+    /// The mark over a show's life: asked on the TV, allowed and showing; asked, failed and nothing; two flows at
+    /// once, one ending while the other still asks.
+    #[test]
+    fn attention_lasts_while_a_flow_asks_and_never_past_its_end() {
+        let wants = Attention::new();
+        let state = |showing| {
+            tray(Now {
+                showing,
+                attention: wants.on(),
+                ..Default::default()
+            })
+        };
+        // ask -> allow -> showing
+        let mut show = Asking::new(&wants);
+        assert_eq!(state(false), "tray-idle");
+        show.asking_on_tv();
+        show.asking_on_tv();
+        assert_eq!(state(false), "tray-attention");
+        show.answered();
+        assert_eq!(state(true), "tray-showing");
+        // the TV waits for its person, then opens late
+        show.not_shown();
+        assert_eq!(state(true), "tray-attention");
+        show.shown();
+        assert_eq!(state(true), "tray-showing");
+        drop(show);
+        // ask -> fail (the flow returns with an error, nothing answered) -> idle
+        let mut failed = Asking::new(&wants);
+        failed.asking_on_tv();
+        assert_eq!(state(false), "tray-attention");
+        drop(failed);
+        assert_eq!(state(false), "tray-idle");
+        // two flows: the one that ends gives back its own ask only
+        let mut a = Asking::new(&wants);
+        let mut b = Asking::new(&wants);
+        a.asking_on_tv();
+        b.asking_on_tv();
+        drop(a);
+        assert!(wants.on(), "b still asks");
+        b.answered();
+        assert!(!wants.on());
+        // a code typed here: held while its window is up
+        let code = wants.hold();
+        assert!(wants.on());
+        drop(code);
+        assert!(!wants.on());
+    }
+
+    /// What the spec says Windows never shows: the tray here has no starting or paused state to give (win/tray.rs
+    /// tray_state sets neither busy nor paused).
+    #[test]
+    fn windows_lacks_what_the_spec_says_it_lacks() {
+        let spec = spec();
+        let ids: Vec<&str> = spec["not_here"]["windows"]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["tray-busy", "tray-paused", "state-paused"]);
     }
 
     #[test]

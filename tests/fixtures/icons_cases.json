@@ -126,9 +126,18 @@
   "android": {
    "ids": [
     "state-asleep",
-    "kind-group"
+    "kind-group",
+    "kind-speaker"
    ],
-   "why": "no rows for TVs that are off or for groups"
+   "why": "no rows for TVs that are off or for groups; a Luch receiver row has no screen field"
+  },
+  "windows": {
+   "ids": [
+    "tray-busy",
+    "tray-paused",
+    "state-paused"
+   ],
+   "why": "the Windows sender knows no starting or paused state of a show"
   }
  },
  "tray": [

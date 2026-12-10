@@ -266,6 +266,8 @@ fn bad(what: String) -> io::Error {
 pub trait PairUi {
     /// The TV is asking its person: Allow (while it shows something), or for this PC's connection without pairing.
     fn asking_on_tv(&mut self, tv: &str);
+    /// The TV's person answered what `asking_on_tv` said (the show goes on, or it was refused).
+    fn answered(&mut self, _tv: &str) {}
     /// The code the TV shows, as typed here; None when the person gave up, or once `gone()` says the TV stopped
     /// waiting for it (it refused, timed out, or closed the connection): a window asking for it then closes.
     fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String>;
@@ -638,7 +640,10 @@ impl Channel {
                         ),
                     ));
                 }
-                "welcome" => return Ok(Channel::new(rd, wr, v, t.to)),
+                "welcome" => {
+                    ui.answered(&t.name);
+                    return Ok(Channel::new(rd, wr, v, t.to));
+                }
                 "pair" if unpaired == Unpaired::Leave => {
                     // Paired here, forgotten there: it asks again, and an errand does not answer that.
                     let _ = wr.write_line(&json!({"t": "bye"}));
@@ -667,7 +672,10 @@ impl Channel {
                     paired_now = true;
                     ui.paired(&t.name);
                 }
-                "pair_refused" => return Err(bad(pair::explain(&pair::refused(&v), &t.name))),
+                "pair_refused" => {
+                    ui.answered(&t.name);
+                    return Err(bad(pair::explain(&pair::refused(&v), &t.name)));
+                }
                 "ping" => wr.write_line(&json!({"t": "pong", "n": v["n"]}))?,
                 _ => {}
             }
