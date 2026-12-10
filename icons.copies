@@ -1,10 +1,10 @@
 # Luch's symbolic icons, copied from luch-linux assets/transports by its sync.py: do not edit the copies, run it again.
 # assets/ways/ways.json is not listed: this copy is ahead of luch-linux main (DLNA's screen, the slow badge).
-source luch-linux 2b06309b99f24e437ae75f53af22fbd8d7ef7731
-d990915ed5852dd006283a497dc201c5f72b97db3f8b6188c947e391f96bc94c png/way-luch-16.png assets/ways/way-luch-16.png
-fb0565ba9104d231222412e6d78953cc6b4d2bcc3950e99721325def44c831b8 png/way-luch-20.png assets/ways/way-luch-20.png
-182c7cd692047463eb5250dcd5eb6d37cb6065b2928b4a4b9abe76ffca78f67e png/way-luch-24.png assets/ways/way-luch-24.png
-17261ea754eff5fc33298580982dbac035852142c2197c00250d892a1ef82209 png/way-luch-32.png assets/ways/way-luch-32.png
+source luch-linux e4a3c99077dd704de327668dbacfe636e4dce706
+bbbf35c2c975c72701b85538aebbe9f14da58352ee2a2fa15ab7616f7d264d28 png/way-luch-16.png assets/ways/way-luch-16.png
+1bca1f419c8c07228236ab4edcfb822b985b932ffcaff6a2f12feb5b5edfe56d png/way-luch-20.png assets/ways/way-luch-20.png
+33161417b2a818d08b3e6785caffbd791eedad95cf7ec64de7d26c18b5be25a2 png/way-luch-24.png assets/ways/way-luch-24.png
+eee8e9337590ef8db67fe6f1dd63eee4bcb976822aebe2519f9c6f92e4c728d1 png/way-luch-32.png assets/ways/way-luch-32.png
 1e757dccbfc674d0208af20bf2ccfbb25ead10ab5bf844486e7b458e86b004a6 png/way-cast-16.png assets/ways/way-cast-16.png
 6aa0f2349822e0fdf8a4b5f8584a3d174c5630d6ce509214765eb78a636a7e1d png/way-cast-20.png assets/ways/way-cast-20.png
 8659bad9285146b5255b1047d6439eecdefe1234556a40aa9b94c80f1a0e52f4 png/way-cast-24.png assets/ways/way-cast-24.png
@@ -29,18 +29,18 @@ f94788797003e38ffbaf82cd1eb12573bb9f59b787ec2861498beec2e964cfc6 png/way-browser
 57920ed7d2c83701c509f2bff13496177cad209dd31189fd122288874392b103 png/way-dlna-20.png assets/ways/way-dlna-20.png
 dbbcdc0907eaec7cd1a7e9b28425155f97ef2e6c5a84ec6ce4da8bbd2c4033eb png/way-dlna-24.png assets/ways/way-dlna-24.png
 6a840803d74337f15ab41b45f86afaa559a5932af97c1f607beea1a5e85e805b png/way-dlna-32.png assets/ways/way-dlna-32.png
-5f385a3f4863d33d159260c693c8a19ee6f0090231507dcc89b29bc9cade0e88 ico/tray-idle-light.ico assets/icons/tray-idle-light.ico
-9371d48b403009583d75de9748f3ff7cb55862f5b0419e84ea8f096f5d258a7a ico/tray-idle-dark.ico assets/icons/tray-idle-dark.ico
-d43e4280d6a561f1f10fc931542d8844ca03019fae8660310906c5e6b8b985b0 ico/tray-showing-light.ico assets/icons/tray-showing-light.ico
-554f1f424862789bb422d7ef9c639074688dc1a7008693b2d8b395687730db68 ico/tray-showing-dark.ico assets/icons/tray-showing-dark.ico
-14e1f7bdb913fcdde87437434a5c3033002236844e7da9dd5500c0323be6f13b ico/tray-receiving-light.ico assets/icons/tray-receiving-light.ico
-811a6e112272c75f844306e84b447f18907a8056d6314b8d6fe3ba069743e447 ico/tray-receiving-dark.ico assets/icons/tray-receiving-dark.ico
-8de5600ff1f7aa4ce77517bccde53432b9f6a182479b59f6aaa591aa223fa511 ico/tray-busy-light.ico assets/icons/tray-busy-light.ico
-35484919b1e853531780c8f5fd214fd31f82a5551c2af7fb84a4e1df683deb47 ico/tray-busy-dark.ico assets/icons/tray-busy-dark.ico
-ac3d5277870fd05fefe34c8620e6d352ed50a6cb2c0ff96cc3e424075b711929 ico/tray-attention-light.ico assets/icons/tray-attention-light.ico
-5d2868378eb687baa19ce54481a8d35b4b8c15c149b2872c4e215b97cd04448c ico/tray-attention-dark.ico assets/icons/tray-attention-dark.ico
-f4c54458b5b23c30d261347eefec41b6239b9f290c008240317915fbd964389f ico/tray-paused-light.ico assets/icons/tray-paused-light.ico
-2bfbd196b3109ae8ef1d7e358ba39cc52856a2dae562d48f96b198a6a0fd331b ico/tray-paused-dark.ico assets/icons/tray-paused-dark.ico
+b1b0b79317ec9b51bd01615ddea000a1e2ba718f138fb2f8a0f3a09e8f052e0f ico/tray-idle-light.ico assets/icons/tray-idle-light.ico
+cad0e69e0f88caf52d0313dc3f91b467821861dece7d012cb02f4e981a04fc17 ico/tray-idle-dark.ico assets/icons/tray-idle-dark.ico
+24e1389a2cb2f41a48d7f56eab9cbaceb1e832e00e426aaf7256481924f4a2e5 ico/tray-showing-light.ico assets/icons/tray-showing-light.ico
+0cc7e05dc236f8816899e77ac702c1e83c1e875755f2237c2551600a7fe7c57b ico/tray-showing-dark.ico assets/icons/tray-showing-dark.ico
+b8746eeacd26048fff172c8278405059156d63fe0a8ae8c19ba3053f459371a7 ico/tray-receiving-light.ico assets/icons/tray-receiving-light.ico
+4762f307902a5ec94b741be83873a917be8c852b65ee641d1db3e1b8f94c4adf ico/tray-receiving-dark.ico assets/icons/tray-receiving-dark.ico
+8bca77440a7343e5366856b8fb828d4b4b8b23755d2673421d5141e3dfe89ada ico/tray-busy-light.ico assets/icons/tray-busy-light.ico
+c5badbeb7c8e5b5eb57c41b558eb807e0d2c2bbbc3128dce691540e3f284e7d4 ico/tray-busy-dark.ico assets/icons/tray-busy-dark.ico
+d239326d2fa190e9525a2374f79bbd1d7ee386a6a5be06096b563789379b6aef ico/tray-attention-light.ico assets/icons/tray-attention-light.ico
+e45d52a823a24852d0afca8fe2f57287b5168c1b5fbf9ad636d4fe2ec4dd96dc ico/tray-attention-dark.ico assets/icons/tray-attention-dark.ico
+c5d44366eb48bd6003e9391fbad837e60264946e2fc77bfa3c90e9cd0018aa84 ico/tray-paused-light.ico assets/icons/tray-paused-light.ico
+649a19f420be0e0d1e1e19cbd464d937373543e09d3f075c5a98e5716b2c8933 ico/tray-paused-dark.ico assets/icons/tray-paused-dark.ico
 387da9eb4acd4d2638bbea9eb3ac73c1b4b7c250e34873c1b622ba9be83c5647 png/kind-tv-template-16.png assets/icons/kind-tv-template-16.png
 bc811c3f899264c3d4a717267315ec31c888f9bec654e306440e7c34853bcd63 png/kind-tv-template-20.png assets/icons/kind-tv-template-20.png
 49cdef4ffc2e920e295ea7c6f423e5d955659bdd5f4a7adccf3cf019c516f660 png/kind-tv-template-24.png assets/icons/kind-tv-template-24.png
