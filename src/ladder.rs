@@ -592,6 +592,21 @@ mod tests {
         assert!(w.new.is_empty());
     }
 
+    /// LUCH-43: an encoder that would not start because the GPU went away is not refused for the process: the next
+    /// show tries it again on the new device.
+    #[test]
+    fn a_lost_gpu_is_no_refusal_kept() {
+        let mut r = Refusals::default();
+        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false, &[]);
+        let w = walk(rungs, &mut r, |g| match g.name.as_str() {
+            "NVIDIA HEVC" => Err("MFT_MESSAGE_SET_D3D_MANAGER: (0x887A0005)".into()),
+            _ => Ok(g.name.clone()),
+        });
+        assert!(w.started.is_ok());
+        assert!(w.new.is_empty(), "a lost device is said as a refusal");
+        assert!(!r.refused("NVIDIA HEVC", Codec::Hevc));
+    }
+
     #[test]
     fn software_only_when_every_hardware_encoder_failed() {
         let mut r = Refusals::default();

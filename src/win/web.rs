@@ -234,7 +234,8 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     let (mut since, mut bytes, mut frames, mut host_sum) = (Instant::now(), 0u64, 0u32, 0u64);
     // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
     let counts = super::pump_one_codec(
-        &pic,
+        o,
+        pic,
         first,
         &mut enc,
         &settings,

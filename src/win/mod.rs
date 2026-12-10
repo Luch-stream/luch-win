@@ -866,55 +866,50 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     Ok(())
 }
 
-/// A show that keeps its codec (a group's picture, a web page's, another make of TV's): `pump` from the capture
-/// `first` on, down the ladder of that codec's encoders (pipeline::climb): one that refuses or breaks hands over to
-/// the next from a keyframe. Another codec would need a new start that these receivers do not take: the show ends
-/// when none of its codec is left.
+/// A show that keeps its codec (a group's picture, a web page's, another make of TV's) on `pic`, from the capture
+/// `first` on, down the ladder of that codec's encoders (pipeline::climb_one_codec): one that refuses or breaks hands
+/// over to the next from a keyframe, and a GPU that went away makes the picture again on a new device first (LUCH-43).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pump_one_codec(
-    pic: &Picture,
+    o: &Options,
+    pic: Picture,
     first: Source,
     enc: &mut mf::MfEncoder,
     settings: &LowLatency,
     clock: &impl crate::pipeline::Clock,
     fps: u32,
     signals: &Signals,
-    mut send: impl FnMut(&crate::pipeline::Packet, u64, u16),
+    send: impl FnMut(&crate::pipeline::Packet, u64, u16),
 ) -> Result<crate::pipeline::Counts, String> {
-    let first = RefCell::new(Some(first));
     let codec = enc.codec();
-    crate::pipeline::climb(
+    crate::pipeline::climb_one_codec(
+        pic,
+        first,
         enc,
         // One codec, one stream: every rung at the size the show started with, which its receivers were told and
         // take no new start for (the processor's encoder was kept within 1080p where that size was decided).
-        &|_| (settings.width, settings.height),
-        &|| format!("{:?}", pic.vendor),
-        &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
-        |enc| {
-            let open = || match first.borrow_mut().take() {
-                Some(c) => Ok(c),
-                None => pic.open(),
-            };
-            pump(open, enc, clock, fps, signals, &mut send)
-        },
-        |_, broken| {
-            let capture = pic.open()?;
-            let at = crate::pipeline::Capture::size(&capture);
-            *first.borrow_mut() = Some(capture);
+        (settings.width, settings.height),
+        &|p: &Picture| format!("{:?}", p.vendor),
+        || Picture::with_capture(o),
+        |p: &Picture| p.open(),
+        |p: &Picture, at, broken| {
             mf::MfEncoder::first_of(
-                &pic.dev,
-                &pic.ctx,
+                &p.dev,
+                &p.ctx,
                 at,
                 &|r| LowLatency {
                     codec: r.codec,
                     ..*settings
                 },
-                pic.vendor,
+                p.vendor,
                 &[codec],
                 broken,
             )
         },
-        |_, _| Err(format!("no other {} encoder is left", codec.label())),
+        clock,
+        fps,
+        signals,
+        send,
     )
 }
 

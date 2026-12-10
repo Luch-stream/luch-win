@@ -568,7 +568,8 @@ pub fn run(
             // member would need a new start for another, so the group ends then.
             match first.take() {
                 Some(first) => super::pump_one_codec(
-                    &pic,
+                    o,
+                    pic,
                     first,
                     &mut enc,
                     &settings,

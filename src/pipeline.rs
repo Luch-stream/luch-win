@@ -256,6 +256,71 @@ pub fn remake_while_lost<T>(
     }
 }
 
+/// A show that keeps its codec (a group's picture, a web page's, another make of TV's) down its ladder (`climb`), at
+/// one `size` for every rung: `pump` from the capture `first` on, then from `open` on the picture's device `pic`;
+/// an encoder that refuses or breaks hands over to the next of the codec (`encoder`, made on `pic` for a capture's
+/// size, leaving out the broken rungs) from a keyframe. A GPU that went away (LUCH-43) makes `pic` again with its
+/// first capture (`remake`, pipeline::renew_lost) before that. Another codec would need a new start that these
+/// receivers do not take: the show ends when none of its codec is left.
+#[allow(clippy::too_many_arguments)]
+pub fn climb_one_codec<P, C, E>(
+    pic: P,
+    first: C,
+    enc: &mut E,
+    size: (u32, u32),
+    gpu: &dyn Fn(&P) -> String,
+    remake: impl Fn() -> Result<(P, C), String>,
+    open: impl Fn(&P) -> Result<C, String>,
+    encoder: impl Fn(&P, (u32, u32), &[crate::ladder::Rung]) -> Result<E, String>,
+    clock: &impl Clock,
+    fps: u32,
+    signals: &Signals,
+    mut send: impl FnMut(&Packet, u64, u16),
+) -> Result<Counts, String>
+where
+    C: Capture,
+    E: OnRung + Encoder<Frame = C::Frame>,
+{
+    let codec = enc.rung().codec;
+    let pic = std::cell::RefCell::new(pic);
+    let first = std::cell::RefCell::new(Some(first));
+    climb(
+        enc,
+        &|_| size,
+        &|| gpu(&pic.borrow()),
+        &|| signals.stop.load(Ordering::Relaxed),
+        |enc| {
+            let now = || match first.borrow_mut().take() {
+                Some(c) => Ok(c),
+                None => open(&pic.borrow()),
+            };
+            pump(now, enc, clock, fps, signals, &mut send)
+        },
+        |failed, broken| {
+            let renewed = renew_lost(failed, &pic, || {
+                *first.borrow_mut() = None;
+                let (p, c) = remake()?;
+                *first.borrow_mut() = Some(c);
+                Ok(p)
+            })?;
+            if renewed {
+                eprintln!(
+                    "[luch-win] the GPU went away: the picture starts again on a new device ({})",
+                    gpu(&pic.borrow())
+                );
+            }
+            let capture = match first.borrow_mut().take() {
+                Some(c) => c,
+                None => open(&pic.borrow())?,
+            };
+            let at = capture.size();
+            *first.borrow_mut() = Some(capture);
+            encoder(&pic.borrow(), at, broken)
+        },
+        |_, _| Err(format!("no other {} encoder is left", codec.label())),
+    )
+}
+
 /// How many times in a show a lost GPU leaves the encoder's rung in the ladder (climb).
 pub const KEPT_ON_LOST: u32 = 3;
 
@@ -275,6 +340,8 @@ pub trait OnRung: Encoder {
 /// (ladder::refusals), a break for the session; each is said in the log and reported (`gpu`: the screen's GPU).
 /// Anything else, or a stop, ends the show as before. `size`: each rung's picture; another size also needs a new start.
 /// `gpu` is asked when a report is made, after the next rung started: a GPU that went away is said as the new one.
+/// A GPU that went away (ladder::device_lost) is no fault of the encoder: its rung goes on (on the new device `next`
+/// makes) up to `KEPT_ON_LOST` times in a show, before it counts as broken as any failure does.
 pub fn climb<E: OnRung>(
     enc: &mut E,
     size: &dyn Fn(&crate::ladder::Rung) -> (u32, u32),
@@ -441,6 +508,107 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(skips.last().unwrap(), &vec!["NVIDIA H.264".to_string()]);
         assert_eq!(last, "Software H.264");
+    }
+
+    /// LUCH-43 on a show that keeps its codec (a group's, a web page's, another make of TV's): the GPU goes away
+    /// mid-show, the capture cannot be opened again on its device, so the picture is made again on a new one and the
+    /// same encoder's rung goes on there from a keyframe, in the same stream.
+    #[test]
+    fn a_one_codec_show_goes_on_on_a_new_device_when_the_gpu_went_away() {
+        use crate::codec::Codec;
+        use crate::ladder::Rung;
+        type Steps = Rc<std::cell::RefCell<VecDeque<Result<u32, CaptureError>>>>;
+        /// Pictures from `steps`, each 16.7 ms after the last; the show stops when there are none left.
+        struct Cap {
+            steps: Steps,
+            clock: FakeClock,
+            signals: Rc<Signals>,
+        }
+        impl Capture for Cap {
+            type Frame = u32;
+            fn size(&self) -> (u32, u32) {
+                (1920, 1080)
+            }
+            fn next(&mut self, _: Duration) -> Result<Captured<u32>, CaptureError> {
+                match self.steps.borrow_mut().pop_front() {
+                    Some(Ok(id)) => {
+                        let at = id as u64 * 16_667;
+                        self.clock.0.set(at + 3000);
+                        Ok(Captured {
+                            frame: id,
+                            captured_us: at,
+                        })
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => {
+                        self.signals.stop.store(true, Ordering::Relaxed);
+                        Err(CaptureError::Timeout)
+                    }
+                }
+            }
+        }
+        let signals = Rc::new(Signals::default());
+        let clock = FakeClock(Rc::new(Cell::new(0)));
+        // Picture 1 on device 1, then the GPU goes away: its capture fails, and so does an open on it; device 2 works.
+        let steps: Steps = Rc::new(std::cell::RefCell::new(VecDeque::from([
+            Ok(1u32),
+            Err(CaptureError::Reinit(
+                "AcquireNextFrame: (0x887A0005)".into(),
+            )),
+        ])));
+        let capture = || Cap {
+            steps: steps.clone(),
+            clock: FakeClock(clock.0.clone()),
+            signals: signals.clone(),
+        };
+        let encoder = || RungEncoder {
+            rung: Rung {
+                codec: Codec::Avc,
+                name: "NVIDIA H.264".into(),
+                software: false,
+            },
+            fail_after: None,
+            shown: 0,
+            failure: None,
+        };
+        let remakes = Cell::new(0);
+        let made_on = std::cell::RefCell::new(Vec::new());
+        let mut sent = Vec::new();
+        let mut enc = encoder();
+        let r = climb_one_codec(
+            1u32,
+            capture(),
+            &mut enc,
+            (1920, 1080),
+            &|d: &u32| format!("device {d}"),
+            || {
+                remakes.set(remakes.get() + 1);
+                // The new device's pictures.
+                steps.borrow_mut().extend([Ok(2), Ok(3)]);
+                Ok((2u32, capture()))
+            },
+            |d: &u32| {
+                if *d == 1 {
+                    Err("DuplicateOutput: (0x887A0005)".to_string())
+                } else {
+                    Ok(capture())
+                }
+            },
+            |d: &u32, _, broken: &[Rung]| {
+                assert!(broken.is_empty(), "the rung is not broken by a lost GPU");
+                made_on.borrow_mut().push(*d);
+                Ok(encoder())
+            },
+            &clock,
+            60,
+            &signals,
+            |p, _, _| sent.push((p.data[3], p.idr)),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(remakes.get(), 1);
+        assert_eq!(*made_on.borrow(), vec![2]);
+        // Picture 1 before, 2 and 3 after on the new device, from a keyframe.
+        assert_eq!(sent, vec![(1, true), (2, true), (3, false)]);
     }
 
     /// LUCH-43: a device removed while the picture is made (DuplicateOutput on it answers 0x887A0005) is made again

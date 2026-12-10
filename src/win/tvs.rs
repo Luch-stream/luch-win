@@ -105,7 +105,8 @@ impl Source for WinSource {
                 let clock = sys::Qpc::new();
                 // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
                 let r = super::pump_one_codec(
-                    &pic,
+                    &o,
+                    pic,
                     first,
                     &mut enc,
                     &s,
