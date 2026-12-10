@@ -66,8 +66,22 @@ fn start(
     Arc<Synthetic>,
     tokio::task::JoinHandle<Result<String, String>>,
 ) {
+    start_with(d, o, ui, Synthetic::default())
+}
+
+/// `start` with a made-up source of the test's own.
+fn start_with(
+    d: Device,
+    o: Options,
+    ui: Arc<TestUi>,
+    src: Synthetic,
+) -> (
+    Arc<Signals>,
+    Arc<Synthetic>,
+    tokio::task::JoinHandle<Result<String, String>>,
+) {
     let signals = Arc::new(Signals::default());
-    let src = Arc::new(Synthetic::default());
+    let src = Arc::new(src);
     let (s, p) = (signals.clone(), src.clone());
     let run = tokio::spawn(async move { show(&d, &o, p, ui, s).await });
     (signals, src, run)
@@ -920,7 +934,21 @@ fn moved_to(
     tokio::task::JoinHandle<Result<String, String>>,
     tokio::task::JoinHandle<crate::handover::Moved>,
 ) {
-    let (signals, _src, run) = start(d, options(&temp_dir(dir)), Arc::default());
+    moved_to_from(d, dir, old, Synthetic::default())
+}
+
+/// `moved_to`, the new show's picture from `src`.
+fn moved_to_from(
+    d: Device,
+    dir: &str,
+    old: &Arc<Signals>,
+    src: Synthetic,
+) -> (
+    Arc<Signals>,
+    tokio::task::JoinHandle<Result<String, String>>,
+    tokio::task::JoinHandle<crate::handover::Moved>,
+) {
+    let (signals, _src, run) = start_with(d, options(&temp_dir(dir)), Arc::default(), src);
     let end = Arc::new(crate::handover::End::default());
     let kept = {
         let end = end.clone();
@@ -1015,4 +1043,38 @@ async fn a_refused_move_leaves_the_screen_on_the_old_tv() {
     .await;
     assert!(!old.stop.load(Ordering::Relaxed) && !old.moved.load(Ordering::Relaxed));
     assert_eq!(stop(&old, old_run).await.unwrap(), "stopped");
+}
+
+/// The whole monitor moved to a DLNA TV that probes its stream before it plays it, and takes it only with a picture
+/// in it: the old session still captures the monitor until the DLNA TV plays, so the new one sends still pictures
+/// meanwhile, and the move lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dlna_tv_that_probes_before_play_gets_still_pictures_while_the_monitor_is_held() {
+    let (old_tv, old, old_run) = cast_showing("Living room TV").await;
+    let (new_tv, d) = dlna_tv().await;
+    new_tv.av.lock().unwrap().wants_picture = true;
+    let src = Synthetic {
+        held: Some(Duration::from_millis(300)),
+        ..Default::default()
+    };
+    let stills = src.stills.clone();
+    let (new, new_run, watch) = moved_to_from(d, "move-held", &old, src);
+    let m = watch.await.unwrap();
+    assert_eq!(
+        (m.ok, m.words.as_str()),
+        (true, "Moved to Den"),
+        "{:?}",
+        new_tv.actions()
+    );
+    assert!(
+        stills.load(Ordering::Relaxed) > 0,
+        "still pictures before the monitor was free"
+    );
+    let r = tokio::time::timeout(Duration::from_secs(10), old_run)
+        .await
+        .expect("the old session did not end")
+        .unwrap();
+    assert_eq!(r.unwrap(), "stopped");
+    assert!(old_tv.tv.lock().unwrap().app.is_none());
+    assert_eq!(stop(&new, new_run).await.unwrap(), "stopped");
 }

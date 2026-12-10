@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_GDI_COMPATIBLE, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM,
@@ -231,6 +231,37 @@ impl Dda {
 /// another session of it shows the same screen, as one moved to another TV does until the new TV takes it.
 pub fn held_here(e: &str) -> bool {
     e.starts_with("DuplicateOutput") && e.contains("0x80070057")
+}
+
+/// A black picture of `size` as the capture gives one (8-bit BGRA), for the encoder while the monitor is still
+/// another session's (crate::pipeline::while_held).
+pub fn black(dev: &ID3D11Device, size: (u32, u32)) -> Result<ID3D11Texture2D, String> {
+    let zeros = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: zeros.as_ptr().cast(),
+        SysMemPitch: size.0 * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut t = None;
+    // SAFETY: desc, initial data (alive through the call) and out-pointer are valid.
+    unsafe { dev.CreateTexture2D(&desc, Some(&data), Some(&mut t)) }
+        .map_err(|e| format!("CreateTexture2D: {e}"))?;
+    t.ok_or_else(|| "CreateTexture2D: no texture".into())
 }
 
 /// How long a capture waits for the session a move ended to let go of the monitor (the tray's stop waits 3 s).

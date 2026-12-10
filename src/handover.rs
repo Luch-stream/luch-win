@@ -110,9 +110,32 @@ pub fn plain_why(e: &str) -> String {
         .into();
     }
     if crate::pair::persons_answer(e) {
-        return e.trim().trim_end_matches('.').to_string();
+        // Told as it is, without the protocol's detail some carry at the end in brackets.
+        let e = e.trim().trim_end_matches('.');
+        return without_brackets(e).trim_end_matches('.').to_string();
     }
     "it did not start".into()
+}
+
+/// `e` without the bracketed part it ends with, nested brackets and all.
+fn without_brackets(e: &str) -> &str {
+    if !e.ends_with(')') {
+        return e;
+    }
+    let mut depth = 0;
+    for (i, c) in e.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return e[..i].trim_end();
+                }
+            }
+            _ => {}
+        }
+    }
+    e
 }
 
 fn why_ru(why: &str) -> String {
@@ -1781,6 +1804,13 @@ mod tests {
         assert_eq!(
             plain_why("Living room TV refused the connection"),
             "Living room TV refused the connection"
+        );
+        assert_eq!(
+            plain_why(&format!(
+                "Living room TV {} (SetAVTransportURI: UPnP error 714 (Illegal MIME-type))",
+                "will not play this PC's screen as a live video"
+            )),
+            "Living room TV will not play this PC's screen as a live video"
         );
         assert_eq!(
             plain_why("DuplicateOutput: The parameter is incorrect. (0x80070057)"),

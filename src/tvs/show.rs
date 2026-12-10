@@ -1161,6 +1161,11 @@ pub struct Synthetic {
     pub fail_after: Option<u64>,
     /// The sound breaks off after this many 10 ms blocks, as a lost audio device would.
     pub sound_fails_after: Option<u64>,
+    /// The monitor is another session's (a move's old one, PROTOCOL.md 4p) until this long after the new TV took the
+    /// show: meanwhile the picture is what `crate::pipeline::while_held` sends.
+    pub held: Option<Duration>,
+    /// The still pictures sent while held.
+    pub stills: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Default for Synthetic {
@@ -1170,6 +1175,8 @@ impl Default for Synthetic {
             asked: Mutex::new(Vec::new()),
             fail_after: None,
             sound_fails_after: None,
+            held: None,
+            stills: Default::default(),
         }
     }
 }
@@ -1209,7 +1216,35 @@ impl Source for Synthetic {
     ) -> Result<JoinHandle<()>, String> {
         self.asked.lock().unwrap().push(e);
         let (start, fail_after) = (self.start, self.fail_after);
+        let (held, stills) = (self.held, self.stills.clone());
         Ok(std::thread::spawn(move || {
+            if let Some(after) = held {
+                // Free `after` once the new TV took the show (the old session lets go then).
+                let mut taken: Option<Instant> = None;
+                let free = crate::pipeline::while_held(
+                    &signals,
+                    Duration::from_secs(5),
+                    || {
+                        if signals.started.load(Ordering::Relaxed) {
+                            let t = *taken.get_or_insert_with(Instant::now);
+                            return Ok((t.elapsed() >= after).then_some(()));
+                        }
+                        Ok(None)
+                    },
+                    || {
+                        stills.fetch_add(1, Ordering::Relaxed);
+                        on(Au {
+                            data: Self::au(0, true),
+                            idr: true,
+                            pts_us: start.elapsed().as_micros() as u64,
+                        });
+                        Ok(())
+                    },
+                );
+                if !matches!(free, Ok(Some(()))) {
+                    return;
+                }
+            }
             let every = Duration::from_micros(1_000_000 / e.fps.max(1) as u64);
             let mut n = 0u64;
             while !signals.stop.load(Ordering::Relaxed) {

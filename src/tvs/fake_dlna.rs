@@ -104,6 +104,9 @@ pub struct Av {
     pub play_takes: Duration,
     /// Play answers 704 (Format not supported for playback): the TV took the link, fetched it, and cannot decode it.
     pub cannot_decode: bool,
+    /// An MPEG-TS link is taken only when what the TV probed of it before Play holds a picture (a PES of the video
+    /// PID), as a TV that otherwise plays it as sound alone, or not at all.
+    pub wants_picture: bool,
 }
 
 impl Av {
@@ -139,6 +142,15 @@ type Fault = (u16, &'static str);
 impl FakeRenderer {
     /// Starts one on loopback, answering M-SEARCHes in the real group on port 1900.
     pub async fn start(dur: f64) -> FakeRenderer {
+        Self::start_with(dur, true).await
+    }
+
+    /// Starts one on loopback alone, found by its location only (no SSDP, nothing a firewall asks about).
+    pub async fn start_quiet(dur: f64) -> FakeRenderer {
+        Self::start_with(dur, false).await
+    }
+
+    async fn start_with(dur: f64, searches: bool) -> FakeRenderer {
         let udn = format!("uuid:{}", uuid::Uuid::new_v4());
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let location = format!("http://{}/dmr.xml", l.local_addr().unwrap());
@@ -158,6 +170,7 @@ impl FakeRenderer {
             sink: TV_SINK.iter().map(|s| s.to_string()).collect(),
             cm_down: false,
             play_takes: Duration::ZERO,
+            wants_picture: false,
             cannot_decode: false,
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
@@ -170,7 +183,9 @@ impl FakeRenderer {
                 });
             }
         });
-        tokio::spawn(answer_searches(location.clone(), udn.clone()));
+        if searches {
+            tokio::spawn(answer_searches(location.clone(), udn.clone()));
+        }
         FakeRenderer { location, udn, av }
     }
 
@@ -435,6 +450,17 @@ pub(crate) async fn peek(uri: &str) -> Result<Fetch, String> {
     })
 }
 
+/// Whether MPEG-TS bytes hold the start of a picture: a packet of the video PID that starts a PES.
+fn holds_picture(ts: &[u8]) -> bool {
+    use crate::tvs::wfd::ts::{TS, VIDEO_PID};
+    let Some(at) = ts.iter().position(|b| *b == 0x47) else {
+        return false;
+    };
+    ts[at..].as_chunks::<TS>().0.iter().any(|p| {
+        p[0] == 0x47 && p[1] & 0x40 != 0 && ((p[1] as u16 & 0x1f) << 8 | p[2] as u16) == VIDEO_PID
+    })
+}
+
 async fn act(
     action: &str,
     args: &HashMap<&str, String>,
@@ -456,6 +482,9 @@ async fn act(
         a.fetches.push(fetch.clone());
         if !(200..300).contains(&fetch.status) {
             return Err((716, "Resource not found"));
+        }
+        if a.wants_picture && mime == "video/mp2t" && !holds_picture(&fetch.start) {
+            return Err((714, "Illegal MIME-type"));
         }
         if fetch
             .headers

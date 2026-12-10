@@ -18,8 +18,11 @@ use crate::receiver::{caps, Answer, Config, Host, Prompt, Receiver, Start};
 struct Tv {
     answer: Answer,
     after: Duration,
-    pictures: Arc<Mutex<usize>>,
+    pictures: Pictures,
 }
+
+/// When each picture came.
+type Pictures = Arc<Mutex<Vec<Instant>>>;
 
 struct Answered(Answer, Instant);
 
@@ -29,11 +32,11 @@ impl Prompt for Answered {
     }
 }
 
-struct Counted(Arc<Mutex<usize>>);
+struct Counted(Pictures);
 
 impl VideoOut for Counted {
     fn frame(&mut self, _au: &[u8], _idr: bool) -> Result<bool, String> {
-        *self.0.lock().unwrap() += 1;
+        self.0.lock().unwrap().push(Instant::now());
         Ok(true)
     }
     fn idle(&mut self) -> Option<&'static str> {
@@ -62,8 +65,8 @@ impl Host for Tv {
     }
 }
 
-fn tv(name: &str, answer: Answer, after: Duration) -> (Receiver, Arc<Mutex<usize>>) {
-    let pictures = Arc::new(Mutex::new(0));
+fn tv(name: &str, answer: Answer, after: Duration) -> (Receiver, Pictures) {
+    let pictures = Pictures::default();
     let dir = std::env::temp_dir().join(format!("luch-move-test-{name}-{}", std::process::id()));
     let r = Receiver::start(
         Config {
@@ -123,8 +126,8 @@ fn session(
     (signals, end, run)
 }
 
-fn count(p: &Arc<Mutex<usize>>) -> usize {
-    *p.lock().unwrap()
+fn count(p: &Pictures) -> usize {
+    p.lock().unwrap().len()
 }
 
 fn until(what: &str, within: Duration, ok: impl Fn() -> bool) {
@@ -214,6 +217,14 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
     until("pictures on Den", Duration::from_secs(20), || {
         count(&b_pics) >= 30
     });
+    // The screen on neither TV: from the old one's last picture to the new one's first.
+    let blank = b_pics.lock().unwrap()[0]
+        .saturating_duration_since(*a_pics.lock().unwrap().last().unwrap());
+    log(
+        t,
+        &format!("blank between the TVs: {} ms", blank.as_millis()),
+    );
+    assert!(blank < Duration::from_secs(1), "{blank:?}");
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(count(&a_pics), a_after, "nothing more to the old TV");
     log(
@@ -258,5 +269,111 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
     log(t, &format!("ended: {:?}", new_end.lock().unwrap()));
     for r in [a, b, c] {
         r.stop();
+    }
+}
+
+/// The whole monitor moved from a Luch receiver to a DLNA TV (a fake one of this crate, on loopback) that probes its
+/// stream before Play and takes it only with a picture in it: the new session sends still black pictures while the
+/// old one still captures the monitor, and the move lands.
+#[test]
+#[ignore = "needs the logged-in Windows desktop"]
+fn a_monitor_moved_to_a_dlna_tv_that_probes_first_lands() {
+    let t = Instant::now();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fake = rt.block_on(crate::tvs::fake_dlna::FakeRenderer::start_quiet(36_000.0));
+    fake.av.lock().unwrap().wants_picture = true;
+    let d = rt
+        .block_on(crate::tvs::ssdp::describe(&fake.location, None))
+        .unwrap()
+        .unwrap();
+    let (a, a_pics) = tv("Living room TV", Answer::Allow, Duration::ZERO);
+    let (old, _old_end, old_run) = session(&a, "Living room TV", false);
+    until("pictures on the old TV", Duration::from_secs(20), || {
+        count(&a_pics) >= 30
+    });
+    log(t, "old session on Living room TV");
+
+    let new = Arc::new(Signals::default());
+    new.handover.store(true, Ordering::Relaxed);
+    let end = Arc::new(End::default());
+    let run = {
+        let (new, end, d) = (new.clone(), end.clone(), d.clone());
+        std::thread::spawn(move || {
+            let o = crate::cli::Options {
+                to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                from: Some(Ipv4Addr::LOCALHOST),
+                output: 0,
+                codec: String::new(),
+                size: None,
+                quality: None,
+                kbps: 0,
+                watch_device: false,
+                receiver_id: String::new(),
+                receiver_name: d.name.clone(),
+                tls_port: 0,
+                guest: false,
+                sound: false,
+                sound_format: crate::sound_format::Choice::Auto,
+                input: false,
+                window: None,
+                latency: false,
+            };
+            let r = (|| {
+                let src = Arc::new(super::tvs::WinSource::new_as(&o, true)?);
+                let opts = crate::tvs::show::Options {
+                    sound: false,
+                    sound_only: false,
+                    kbps: 0,
+                    sender_id: "0b6f6a3e-test".into(),
+                    host: "Office PC".into(),
+                    dir: std::env::temp_dir(),
+                    cast_way: None,
+                };
+                crate::tvs::show::run(&d, &opts, src, Arc::new(Steps), new.clone())
+            })();
+            *end.lock().unwrap() = Some(r.err());
+        })
+    };
+    let m = mirror(
+        "Living room TV",
+        &d.name,
+        &new,
+        &end,
+        &old,
+        crate::handover::TIMEOUT,
+    );
+    log(
+        t,
+        &format!(
+            "{} (ok: {}); the DLNA TV did {:?}",
+            m.words,
+            m.ok,
+            fake.actions()
+        ),
+    );
+    assert!(m.ok, "{}: {:?}", m.words, end.lock().unwrap());
+    old_run.join().unwrap();
+    until("the DLNA TV plays", Duration::from_secs(10), || {
+        fake.av.lock().unwrap().state == "PLAYING"
+    });
+    log(t, "the DLNA TV plays");
+    new.stop.store(true, Ordering::Relaxed);
+    run.join().unwrap();
+    log(t, &format!("ended: {:?}", end.lock().unwrap()));
+    a.stop();
+}
+
+/// The steps of a session to a TV without Luch, logged.
+struct Steps;
+
+impl crate::tvs::show::Ui for Steps {
+    fn step(&self, s: crate::tvs::show::Step) {
+        eprintln!("[luch-win] {s:?}");
+    }
+    fn code(&self, _c: crate::tvs::show::Code) -> Option<String> {
+        None
     }
 }

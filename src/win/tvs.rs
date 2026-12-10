@@ -106,9 +106,9 @@ impl Source for WinSource {
                         e.kbps,
                         enc.name()
                     );
-                    Ok((pic, first, enc, s))
+                    Ok((pic, first, enc, s, size))
                 };
-                let (pic, first, mut enc, s) = match set_up() {
+                let (pic, first, mut enc, s, size) = match set_up() {
                     Ok(x) => {
                         let _ = ready_tx.send(Ok(()));
                         x
@@ -120,36 +120,47 @@ impl Source for WinSource {
                 };
                 // Held by the session a move ends: waited for, for as long as this one runs (the new TV may take
                 // the show only once it plays, as a DLNA TV does).
-                let mut taken: Option<std::time::Instant> = None;
+                let clock = sys::Qpc::new();
+                // Held by the session a move ends: still black pictures meanwhile, so a TV that probes its stream
+                // before it plays (DLNA) finds a picture (pipeline::while_held).
                 let first = match first {
                     Some(c) => c,
-                    None => loop {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        if signals.stop.load(Relaxed) {
-                            return;
-                        }
-                        // Once the new TV took it the old session lets go: waited for HELD_WAIT more at most.
-                        if signals.started.load(Relaxed) {
-                            taken.get_or_insert_with(std::time::Instant::now);
-                        }
-                        match pic.open_within(std::time::Duration::ZERO) {
-                            Err(e)
-                                if super::dda::held_here(&e)
-                                    && taken
-                                        .is_none_or(|t| t.elapsed() < super::dda::HELD_WAIT) =>
-                            {
-                                std::thread::sleep(std::time::Duration::from_millis(50))
+                    None => {
+                        let black = match super::dda::black(&pic.dev, size) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                signals.fail(format!("Screen capture stopped: {e}"));
+                                return;
                             }
+                        };
+                        let r = crate::pipeline::while_held(
+                            &signals,
+                            super::dda::HELD_WAIT,
+                            || match pic.open_within(std::time::Duration::ZERO) {
+                                Err(e) if super::dda::held_here(&e) => Ok(None),
+                                r => r.map(Some),
+                            },
+                            || {
+                                let p = crate::pipeline::Encoder::encode(&mut enc, &black, true)?;
+                                on(Au {
+                                    data: p.data.clone(),
+                                    idr: p.idr,
+                                    pts_us: clock.now_us(),
+                                });
+                                Ok(())
+                            },
+                        );
+                        match r {
+                            Ok(Some(c)) => c,
+                            Ok(None) => return,
                             Err(e) => {
                                 eprintln!("[luch-win] TV picture: {e}");
                                 signals.fail(format!("Screen capture stopped: {e}"));
                                 return;
                             }
-                            Ok(c) => break c,
                         }
-                    },
+                    }
                 };
-                let clock = sys::Qpc::new();
                 // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
                 let r = super::pump_one_codec(
                     &o,

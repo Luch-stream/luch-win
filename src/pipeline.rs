@@ -103,6 +103,41 @@ pub struct Counts {
     pub reopened: u64,
 }
 
+/// How often a still picture goes while the monitor is another session's (`while_held`).
+pub const STILL_EVERY: Duration = Duration::from_millis(100);
+
+/// A move's new picture while the old session still captures the monitor (PROTOCOL.md 4p): `still` sends a still
+/// keyframe every `STILL_EVERY`, so a TV that probes its stream before it plays (DLNA) finds a picture in it, until
+/// `open` gives the capture. None at `signals.stop`; `open`'s or `still`'s error, or an error once the monitor stays
+/// held `wait` after the new TV took the show (`signals.started`: the old session is stopped then).
+pub fn while_held<C>(
+    signals: &Signals,
+    wait: Duration,
+    mut open: impl FnMut() -> Result<Option<C>, String>,
+    mut still: impl FnMut() -> Result<(), String>,
+) -> Result<Option<C>, String> {
+    let mut taken: Option<std::time::Instant> = None;
+    let mut next = std::time::Instant::now();
+    loop {
+        if signals.stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let Some(c) = open()? {
+            return Ok(Some(c));
+        }
+        if signals.started.load(Ordering::Relaxed)
+            && taken.get_or_insert_with(std::time::Instant::now).elapsed() >= wait
+        {
+            return Err("the monitor stayed with the session the move ended".into());
+        }
+        if std::time::Instant::now() >= next {
+            still()?;
+            next = std::time::Instant::now() + STILL_EVERY;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// How long to wait before opening the capture again after a reinit, so a mode change can settle.
 const REOPEN_PAUSE: Duration = Duration::from_millis(200);
 
