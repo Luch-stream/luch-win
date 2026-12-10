@@ -616,9 +616,10 @@ impl Drop for Link {
 mod tests {
     use super::*;
 
-    /// On the PC (`--ignored`, in a person's session, not elevated): what the TV's input would be aimed at now, and
-    /// what the person would be told. `LUCH_EXPECT`: `none`, `secure`, or `above:<file name>` (an administrator's
-    /// window put under the pointer by the test's script).
+    /// On the PC (`--ignored`, by name, in a person's session, not elevated: an elevated test sees no window above
+    /// itself): what the TV's input would be aimed at now, and what the person would be told. `LUCH_EXPECT`: `none`,
+    /// `secure` (a UAC prompt or the lock screen up), `above:<file name>` (an administrator's window under the
+    /// pointer, the name in any case), or `above:` (one whose program Luch may not even look at). Unset: only prints.
     #[test]
     #[ignore]
     fn what_the_input_is_aimed_at_now() {
@@ -630,21 +631,26 @@ mod tests {
             let (title, text) = c.words("Living room TV", false);
             eprintln!("{title}: {text}");
         }
-        match std::env::var("LUCH_EXPECT").as_deref() {
-            Ok("none") => assert_eq!(now, None),
-            Ok("secure") => assert_eq!(now, Some(input::Cannot::SecureDesktop)),
-            Ok(e) if e.starts_with("above:") => assert_eq!(
-                now,
-                Some(input::Cannot::Elevated(Some(
-                    e["above:".len()..].to_string()
-                )))
-            ),
-            _ => {}
+        let Ok(expect) = std::env::var("LUCH_EXPECT") else {
+            return;
+        };
+        match expect.trim() {
+            "none" => assert_eq!(now, None),
+            "secure" => assert_eq!(now, Some(input::Cannot::SecureDesktop)),
+            "above:" => assert_eq!(now, Some(input::Cannot::Elevated(None))),
+            e if e.starts_with("above:") => match &now {
+                Some(input::Cannot::Elevated(Some(name))) => {
+                    assert!(name.eq_ignore_ascii_case(&e["above:".len()..]), "{name}")
+                }
+                other => panic!("expected {e}, told {other:?}"),
+            },
+            e => panic!("LUCH_EXPECT={e}: none, secure, above: or above:<name>"),
         }
     }
 
-    /// On the PC (`--ignored`): following the input desktop again and again, and looking at it, leaves no handle
-    /// behind (a desktop a thread uses cannot be closed: the one it left is).
+    /// On the PC (`--ignored`, by name: the count is the whole process's): following the input desktop again and
+    /// again, and looking at it, leaves no handle behind, and neither do threads that followed it and ended (each
+    /// show's input thread does).
     #[test]
     #[ignore]
     fn following_the_input_desktop_keeps_no_handles() {
@@ -664,5 +670,16 @@ mod tests {
         let after = count();
         eprintln!("handles: {before} before, {after} after 200 follows and looks");
         assert!(after <= before + 5, "{before} -> {after}");
+        for _ in 0..50 {
+            std::thread::spawn(|| {
+                assert!(crate::win::sys::follow_input_desktop());
+                assert!(crate::win::sys::follow_input_desktop());
+            })
+            .join()
+            .unwrap();
+        }
+        let threads = count();
+        eprintln!("handles: {threads} after 50 threads that followed twice and ended");
+        assert!(threads <= before + 5, "{before} -> {threads}");
     }
 }
