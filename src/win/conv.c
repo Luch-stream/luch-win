@@ -976,7 +976,7 @@ void luch_conv_close(LuchConv *c) {
 int luch_conv_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
 
 /* Whether the encoder `name` opens here (a hardware one built in may have no device or driver behind it): a 720p
-   encoder made as open_video_encoder makes it for 8 bits, then let go. */
+   encoder made as open_video_encoder makes it for 8 bits, then let go. OpenH264, built in, opens anywhere. */
 int luch_conv_encoder_opens(const char *name) {
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec) return 0;
@@ -988,7 +988,8 @@ int luch_conv_encoder_opens(const char *name) {
     e->time_base = (AVRational){1, 30};
     e->bit_rate = 4000000;
     e->max_b_frames = 0;
-    e->pix_fmt = AV_PIX_FMT_NV12;
+    // OpenH264 takes planar 4:2:0 only, as open_video_encoder gives it.
+    e->pix_fmt = !strcmp(name, "libopenh264") ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
     if (strstr(name, "_mf")) {
         av_opt_set(e->priv_data, "hw_encoding", "1", 0);
         av_opt_set(e->priv_data, "rate_control", "cbr", 0);

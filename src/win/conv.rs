@@ -289,22 +289,27 @@ pub fn playlist(starts: &[f64], dur: f64) -> String {
 pub struct Tools {
     /// Per video MIME type, its hardware encoder's FFmpeg name.
     pub hw: Vec<(&'static str, &'static str)>,
-    /// H.264 on the processor: none here (kept for luchd's shape of the job).
+    /// H.264 on the processor: OpenH264 (SOFT_H264) where it opens.
     pub soft: Option<&'static str>,
     /// No device to name: Media Foundation finds the adapter itself.
     pub device: String,
 }
 
+/// H.264 on the processor: OpenH264 (BSD-2), built into luch-win's FFmpeg (ffmpeg/build.sh).
+pub const SOFT_H264: &str = "libopenh264";
+
 impl Tools {
     /// Media Foundation's hardware encoders that open on this PC (the graphics driver has one behind it), the best
-    /// codec first; `prepare` still leaves one that will not open for a file for the next.
+    /// codec first, and OpenH264 for H.264 on the processor where none of them opens (a PC without a GPU's encoder, a
+    /// Windows Server without its media features); `prepare` still leaves one that will not open for a file for the
+    /// next.
     pub fn here() -> Tools {
         Tools {
             hw: [(AV1, "av1_mf"), (HEVC, "hevc_mf"), (AVC, "h264_mf")]
                 .into_iter()
                 .filter(|(_, n)| encoder_opens(n))
                 .collect(),
-            soft: None,
+            soft: Some(SOFT_H264).filter(|n| encoder_opens(n)),
             device: String::new(),
         }
     }
@@ -1261,6 +1266,38 @@ mod tests {
     }
 
     /// A piece past the end, or a name that is none, is not there; a HEAD makes nothing.
+    /// A PC with no hardware encoder (no GPU behind Media Foundation's, as on a CI runner) still converts: H.264 on
+    /// the processor, OpenH264 built in, which this PC opens whatever it has.
+    #[test]
+    fn with_no_hardware_encoder_the_picture_goes_as_h264_on_the_processor() {
+        assert_eq!(
+            Tools::here().name(AVC).map(|n| n.is_empty()),
+            Some(false),
+            "H.264 is always there"
+        );
+        let tools = Tools {
+            hw: Vec::new(),
+            soft: Some(SOFT_H264),
+            device: String::new(),
+        };
+        let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        let v = job.plan.video.as_ref().unwrap();
+        assert_eq!(v.codec, AVC);
+        let codecs = luch_proto::convert::init_codecs(&job.init(WAIT).unwrap());
+        assert!(
+            codecs.first().is_some_and(|c| c.starts_with("avc1.")),
+            "{codecs:?}"
+        );
+        for i in 0..job.pieces() {
+            assert!(
+                !mdat(&job.piece(i, WAIT).unwrap()).is_empty(),
+                "piece {i} has pictures"
+            );
+        }
+    }
+
     #[test]
     fn what_is_not_a_piece_is_not_there() {
         let (job, _) = prepare(

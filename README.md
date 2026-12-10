@@ -200,9 +200,10 @@ cargo test                             the shared parts also build and test on L
 makensis -INPUTCHARSET UTF8 -DVERSION=0.5.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
 ```
 
-`ffmpeg/build.sh` downloads FFmpeg and dav1d (checksums pinned), cross-builds them with mingw-w64, nasm, meson and
-ninja, and leaves static libraries that `build.rs` links into `luch-win.exe` (LGPL FFmpeg, BSD dav1d: no DLLs, no
-FFmpeg program). `luch-win diag` says what the graphics cards decode and encode.
+`ffmpeg/build.sh` downloads FFmpeg, dav1d and OpenH264 (checksums pinned), cross-builds them with mingw-w64 (gcc and
+g++), nasm, meson and ninja, and leaves static libraries that `build.rs` links into `luch-win.exe` (LGPL FFmpeg, BSD
+dav1d and OpenH264, the last for converting to H.264 on a PC whose graphics card has no encoder: no DLLs, no FFmpeg
+program). `luch-win diag` says what the graphics cards decode and encode.
 
 The update is tested against a release served from the PC itself: `LUCH_UPDATE_URL=http://127.0.0.1:8765/latest.json`
 (in the tray's or `luch-win update`'s environment) replaces GitHub's API; the JSON has GitHub's shape (`tag_name`,
