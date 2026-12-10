@@ -82,10 +82,11 @@ void luch_conv_threads(int n);
 int luch_conv_has_encoder(const char *name);
 // Whether the encoder `name` opens here for `bits` (8 or 10), on the VA-API node `device` for a VA-API one.
 int luch_conv_encoder_opens(const char *name, const char *device, int bits);
-// The text subtitle tracks of streams `index[0..n)` (SubRip, ASS/SSA, MP4's timed text, WebVTT; n at most
-// LUCH_MAX_SUBS), read in one pass over the file, each as one WebVTT file: its cue times from the film's start, mapped
-// by X-TIMESTAMP-MAP onto the pieces' (moved on by LUCH_CONV_SHIFT). out[k] is UTF-8 of len[k] bytes, let go of
-// with luch_conv_free. `stop`, when not NULL, is looked at between packets: once it is non-zero, the read ends with
+// The subtitle tracks of streams `index[0..n)` (n at most LUCH_MAX_SUBS), read in one pass over the file: each text
+// one (SubRip, ASS/SSA, MP4's timed text, WebVTT) as one WebVTT file, its cue times from the film's start, mapped by
+// X-TIMESTAMP-MAP onto the pieces' (moved on by LUCH_CONV_SHIFT), in UTF-8; each picture one (PGS, DVD's, DVB's) as a
+// Matroska file of that track alone, its packets as they are, their times from the film's start, its language, title
+// and default and forced marks as the film's. out[k] is len[k] bytes, let go of with luch_conv_free. `stop`, when not NULL, is looked at between packets: once it is non-zero, the read ends with
 // an error. 0, or a negative error (with nothing to let go of).
 int luch_conv_vtt(const char *path, const int *index, int n, const volatile int *stop, char **out, size_t *len,
                   char *err, size_t en);

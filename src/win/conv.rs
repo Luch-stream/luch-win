@@ -481,6 +481,17 @@ pub fn answer(job: &Job, what: &str, head: bool) -> (u16, &'static str, Arc<Vec<
             None => none(),
         };
     }
+    // A picture subtitle track's Matroska file (`p<k>.mks`), read first if need be; asking what it is makes nothing.
+    if what.starts_with('p') && what.ends_with(".mks") {
+        return match job.pic_file(what, !head) {
+            Some(Ok(body)) => (200, "video/x-matroska", body),
+            Some(Err(e)) => {
+                eprintln!("[luch-win] conversion: {what}: {e}");
+                (503, "", Arc::new(Vec::new()))
+            }
+            None => none(),
+        };
+    }
     // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
     if let Some((part, rest)) = what.split_once('/') {
         return match job.part(part) {
@@ -558,6 +569,23 @@ pub fn src(url: &str, probed: &Probed, plan: &Plan) -> Value {
         }
     }
     s
+}
+
+/// The picture subtitle tracks sent beside a conversion, as media's `subs` names them (PROTOCOL.md 4b): `p<k>.mks`
+/// at `url` of its name, the track's format, language and name as a rendition's, the one shown first `default`, and
+/// the file's forced mark. luchd's.
+pub fn pic_subs(url: impl Fn(&str) -> String, probed: &Probed, plan: &Plan) -> Vec<Value> {
+    let shown = convert::shown_sub(&probed.probe);
+    plan.pics
+        .iter()
+        .filter_map(|k| {
+            let s = probed.probe.s.get(*k)?;
+            let name = format!("p{k}.mks");
+            Some(json!({"id": format!("p{k}"), "url": url(&name), "mime": s.codec, "lang": s.lang,
+                        "label": convert::sub_name(&s.title, &s.lang, k + 1),
+                        "default": shown == Some(*k), "forced": s.forced}))
+        })
+        .collect()
 }
 
 /// The peak rate a conversion of `path` is told at in a master playlist: what it is re-encoded at, else the file's
@@ -657,6 +685,8 @@ struct Texts {
     streams: Vec<i32>,
     /// Those offered (the plan's `subs`), and the one shown first.
     offered: Vec<usize>,
+    /// The picture tracks sent beside (the plan's `pics`): each a Matroska file of it alone, read in the same pass.
+    pics: Vec<usize>,
     shown: Option<usize>,
     made: Arc<(Mutex<TextsMade>, Condvar)>,
     /// Set when the conversion ends: the read stops.
@@ -685,7 +715,7 @@ impl Texts {
         st.vtt = None;
         drop(st);
         let (path, made, stop) = (self.path.clone(), self.made.clone(), self.stop.clone());
-        let ks = self.offered.clone();
+        let ks: Vec<usize> = self.offered.iter().chain(&self.pics).copied().collect();
         let index: Vec<i32> = ks
             .iter()
             .map(|k| self.streams.get(*k).copied().unwrap_or(-1))
@@ -846,11 +876,12 @@ impl Job {
         let several =
             audio.is_some() && !novideo && probed.probe.v.is_some() && probed.streams.len() > 1;
         // The whole (not a part) offers the text subtitle tracks the plan does.
-        let texts = (welcome.is_some() && !plan.subs.is_empty()).then(|| Texts {
+        let texts = (welcome.is_some() && !(plan.subs.is_empty() && plan.pics.is_empty())).then(|| Texts {
             path: path.to_path_buf(),
             subs: probed.probe.s.clone(),
             streams: probed.sub_streams.clone(),
             offered: plan.subs.clone(),
+            pics: plan.pics.clone(),
             shown: convert::shown_sub(&probed.probe),
             made: Arc::default(),
             stop: Arc::default(),
@@ -965,7 +996,7 @@ impl Job {
     /// The playlist a Luch receiver is sent: when the film offers subtitles, `subs.m3u8`, a master playlist of the
     /// media playlist (the sound chosen in it, as without them) and the subtitle renditions; else the media playlist.
     pub fn entry(&self) -> &'static str {
-        if self.texts.is_some() {
+        if self.texts.as_ref().is_some_and(|t| !t.offered.is_empty()) {
             "subs.m3u8"
         } else {
             "index.m3u8"
@@ -990,6 +1021,21 @@ impl Job {
             "0.vtt" => Some(t.vtt(k, WAIT).map(|v| (v, false))),
             _ => None,
         }
+    }
+
+    /// A picture subtitle track's Matroska file, `name` `p<k>.mks` (k its place among the file's subtitle tracks), read
+    /// when first asked for (`make`; else nothing is read and it is empty); None when it has no such.
+    pub fn pic_file(&self, name: &str, make: bool) -> Option<Result<Arc<Vec<u8>>, String>> {
+        let t = self.texts.as_ref()?;
+        let k: usize = name.strip_prefix('p')?.strip_suffix(".mks")?.parse().ok()?;
+        // Only its one name ("p2.mks", not "p02.mks").
+        if format!("p{k}.mks") != name || !t.pics.contains(&k) {
+            return None;
+        }
+        if !make {
+            return Some(Ok(Arc::default()));
+        }
+        Some(t.vtt(k, WAIT))
     }
 
     /// The subtitle renditions of the master playlist.
@@ -2253,6 +2299,36 @@ mod tests {
         );
     }
 
+    /// A picture subtitle track comes out as a Matroska file of it alone, read in the same pass as the text ones: its
+    /// packets as they are, its language, title and marks as the film's, with an index (Cues). luchd's.
+    #[test]
+    fn a_picture_track_comes_out_as_matroska() {
+        let path = media("clip-subs.mkv");
+        let both = vtts(&path, &[2, 4], &AtomicI32::new(0)).unwrap();
+        assert_eq!(both[0], vtt1(&path, 2).unwrap());
+        let mks = &both[1];
+        assert_eq!(mks[..4], [0x1a, 0x45, 0xdf, 0xa3], "EBML");
+        assert!(mks.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]), "Cues");
+        let file = std::env::temp_dir().join(format!("luch-win-pics-{}.mks", std::process::id()));
+        std::fs::write(&file, mks).unwrap();
+        let p = probe(&file);
+        let _ = std::fs::remove_file(&file);
+        let p = p.unwrap();
+        assert_eq!(
+            p.probe.s,
+            [SubTrack {
+                codec: "application/pgs".into(),
+                lang: "eng".into(),
+                title: "Signs".into(),
+                default: true,
+                forced: true,
+            }]
+        );
+        assert!(p.probe.v.is_none() && p.probe.a.is_empty());
+        let film = probe(&path).unwrap().probe.dur;
+        assert!(p.probe.dur > 1.0 && p.probe.dur <= film + 0.5, "{} of {film}", p.probe.dur);
+    }
+
     /// SubRip's own markup and what is only text: a "<" that starts no tag, an ASS-style override, <s> and a font's
     /// tag, a byte that is no UTF-8.
     #[test]
@@ -2351,11 +2427,41 @@ mod tests {
             )
         );
         assert!(
-            vtt1(&path, 4).unwrap_err().contains("no text subtitle"),
-            "PGS is pictures"
+            vtt1(&path, 0).unwrap_err().contains("no subtitle track"),
+            "the picture is none"
         );
         assert!(text(vtt1(&media("clip-subs.mp4"), 2).unwrap())
             .contains("\nHello world &amp; friends\n"));
+    }
+
+    /// To a receiver that shows picture subtitles (`sub_types`), each picture track goes beside the conversion as
+    /// `p<k>.mks`, a Matroska file of it alone, named in media's `subs` with its marks; nothing burnt in. luchd's.
+    #[test]
+    fn picture_tracks_are_served_beside_the_film() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        tv["sub_types"] = json!(["application/pgs"]);
+        let path = media("clip-subs.mkv");
+        let probed = probe(&path).unwrap();
+        let plan = convert::plan(&tv, &probed.probe, 0, &Encoders::default());
+        assert_eq!(
+            (plan.way, plan.subs.as_slice(), plan.pics.as_slice(), plan.burn),
+            (Way::Remux, &[0usize, 1][..], &[2usize][..], None)
+        );
+        let job = Job::start(&path, &probed, plan.clone(), 0, &tv, &Tools::default()).unwrap();
+        assert_eq!(job.entry(), "subs.m3u8");
+        let (status, mime, body) = answer(&job, "p2.mks", false);
+        assert_eq!((status, mime), (200, "video/x-matroska"));
+        assert_eq!(*body, vtts(&path, &[4], &AtomicI32::new(0)).unwrap()[0]);
+        assert!(answer(&job, "p2.mks", true).2.is_empty(), "a HEAD makes nothing");
+        for p in ["p0.mks", "p3.mks", "p02.mks", "p2.mkv"] {
+            assert_eq!(answer(&job, p, false).0, 404, "{p}");
+        }
+        assert_eq!(
+            pic_subs(|name| format!("http://h/t/{name}"), &probed, &plan),
+            [json!({"id": "p2", "url": "http://h/t/p2.mks", "mime": "application/pgs", "lang": "eng",
+                    "label": "Signs", "default": true, "forced": true})]
+        );
     }
 
     /// A conversion offers the text tracks as subtitle renditions of its master playlist, which a Luch receiver is

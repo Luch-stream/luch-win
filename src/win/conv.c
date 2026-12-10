@@ -542,11 +542,21 @@ typedef struct Cue {
     int n;              // the order it was read in
 } Cue;
 
+// A file made in memory, which its muxer may seek in (to write Matroska's index and length at its end).
+typedef struct Mem {
+    uint8_t *buf;
+    size_t len, cap, pos;
+} Mem;
+
 typedef struct Track {
     int index;
     AVStream *st;
     Cue *cues;
     int n, cap;
+    // A picture track (PGS, DVD's, DVB's): its packets written as they are into a Matroska file of it alone.
+    AVFormatContext *mks;
+    Mem mem;
+    int64_t shift;  // the film's start in the track's time base: its times from the film's start
 } Track;
 
 static int cue_cmp(const void *a, const void *b) {
@@ -670,6 +680,100 @@ static char *track_vtt(Track *t, size_t *len) {
 
 void luch_conv_free(void *p) { free(p); }
 
+// avio's write callback took a non-const buffer before FFmpeg 7.
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+static int mem_write(void *opaque, const uint8_t *data, int size) {
+#else
+static int mem_write(void *opaque, uint8_t *data, int size) {
+#endif
+    Mem *m = opaque;
+    if (m->pos + size > m->cap) {
+        size_t cap = m->cap ? m->cap : 1 << 16;
+        while (cap < m->pos + size) cap *= 2;
+        uint8_t *b = realloc(m->buf, cap);
+        if (!b) return AVERROR(ENOMEM);
+        m->buf = b;
+        m->cap = cap;
+    }
+    memcpy(m->buf + m->pos, data, size);
+    m->pos += size;
+    if (m->pos > m->len) m->len = m->pos;
+    return size;
+}
+
+static int64_t mem_seek(void *opaque, int64_t off, int whence) {
+    Mem *m = opaque;
+    if (whence == AVSEEK_SIZE) return m->len;
+    int64_t at = whence == SEEK_CUR ? (int64_t)m->pos + off : whence == SEEK_END ? (int64_t)m->len + off : off;
+    if (at < 0 || (size_t)at > m->len) return AVERROR(EINVAL);
+    m->pos = at;
+    return at;
+}
+
+static int is_picture_sub(enum AVCodecID id) {
+    return id == AV_CODEC_ID_HDMV_PGS_SUBTITLE || id == AV_CODEC_ID_DVD_SUBTITLE || id == AV_CODEC_ID_DVB_SUBTITLE;
+}
+
+// The Matroska file of picture track `t`: its one stream as the film's (codec, language, title, the default and
+// forced marks), its header written.
+static int mks_open(Track *t, int64_t film_start, char *err, size_t en) {
+    int r = avformat_alloc_output_context2(&t->mks, NULL, "matroska", NULL);
+    if (r < 0) { say(err, en, "matroska", r); return r; }
+    AVStream *os = avformat_new_stream(t->mks, NULL);
+    uint8_t *iob = av_malloc(65536);
+    if (!os || !iob) { av_free(iob); snprintf(err, en, "out of memory"); return AVERROR(ENOMEM); }
+    t->mks->pb = avio_alloc_context(iob, 65536, 1, &t->mem, NULL, mem_write, mem_seek);
+    if (!t->mks->pb) { av_free(iob); snprintf(err, en, "out of memory"); return AVERROR(ENOMEM); }
+    if ((r = avcodec_parameters_copy(os->codecpar, t->st->codecpar)) < 0) { say(err, en, "matroska", r); return r; }
+    os->codecpar->codec_tag = 0;
+    os->time_base = t->st->time_base;
+    os->disposition = t->st->disposition & (AV_DISPOSITION_DEFAULT | AV_DISPOSITION_FORCED);
+    av_dict_copy(&os->metadata, t->st->metadata, 0);
+    t->shift = film_start != AV_NOPTS_VALUE ? av_rescale_q(film_start, AV_TIME_BASE_Q, t->st->time_base) : 0;
+    // The same bytes each time it is made (no random ids): a player that fetches it again gets the same file.
+    t->mks->flags |= AVFMT_FLAG_BITEXACT;
+    AVDictionary *o = NULL;
+    // The marks as the film's, not the muxer's guess of a default track.
+    av_dict_set(&o, "default_mode", "passthrough", 0);
+    r = avformat_write_header(t->mks, &o);
+    av_dict_free(&o);
+    if (r < 0) say(err, en, "matroska", r);
+    return r < 0 ? r : 0;
+}
+
+// One packet of picture track `t` into its file, its times from the film's start (one before it is left out).
+static int mks_packet(Track *t, AVPacket *pkt) {
+    if (pkt->pts != AV_NOPTS_VALUE) pkt->pts -= t->shift;
+    if (pkt->dts != AV_NOPTS_VALUE) pkt->dts -= t->shift;
+    int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    if (ts < 0) return 0;
+    pkt->stream_index = 0;
+    pkt->pos = -1;
+    av_packet_rescale_ts(pkt, t->st->time_base, t->mks->streams[0]->time_base);
+    return av_write_frame(t->mks, pkt);
+}
+
+// Picture track `t`'s file ended (its index and length written), handed over in memory free() lets go of.
+static char *mks_close(Track *t, size_t *len) {
+    int r = av_write_trailer(t->mks);
+    avio_flush(t->mks->pb);
+    if (r < 0 || t->mks->pb->error < 0) return NULL;
+    char *out = (char *)t->mem.buf;
+    *len = t->mem.len;
+    t->mem.buf = NULL;
+    return out ? out : calloc(1, 1);
+}
+
+static void mks_free(Track *t) {
+    if (t->mks) {
+        if (t->mks->pb) { av_freep(&t->mks->pb->buffer); avio_context_free(&t->mks->pb); }
+        avformat_free_context(t->mks);
+        t->mks = NULL;
+    }
+    free(t->mem.buf);
+    t->mem.buf = NULL;
+}
+
 size_t luch_conv_struct_size(int which) { return which ? sizeof(LuchConvCfg) : sizeof(LuchProbe); }
 
 int luch_conv_vtt(const char *path, const int *index, int n, const volatile int *stop, char **out, size_t *len,
@@ -686,13 +790,14 @@ int luch_conv_vtt(const char *path, const int *index, int n, const volatile int 
         int i = index[k];
         enum AVCodecID id = i >= 0 && i < (int)ic->nb_streams ? ic->streams[i]->codecpar->codec_id : AV_CODEC_ID_NONE;
         if (id != AV_CODEC_ID_SUBRIP && id != AV_CODEC_ID_TEXT && id != AV_CODEC_ID_ASS && id != AV_CODEC_ID_SSA &&
-            id != AV_CODEC_ID_MOV_TEXT && id != AV_CODEC_ID_WEBVTT) {
-            snprintf(err, en, "stream %d is no text subtitle track (%s)", i, avcodec_get_name(id));
+            id != AV_CODEC_ID_MOV_TEXT && id != AV_CODEC_ID_WEBVTT && !is_picture_sub(id)) {
+            snprintf(err, en, "stream %d is no subtitle track of text or pictures (%s)", i, avcodec_get_name(id));
             r = AVERROR(EINVAL);
             goto done;
         }
         tracks[k].index = i;
         tracks[k].st = ic->streams[i];
+        if (is_picture_sub(id) && (r = mks_open(&tracks[k], ic->start_time, err, en)) < 0) goto done;
     }
     for (unsigned i = 0; i < ic->nb_streams; i++) {
         int asked = 0;
@@ -701,11 +806,19 @@ int luch_conv_vtt(const char *path, const int *index, int n, const volatile int 
     }
     // The same origin as the pieces' (luch_conv_open): the input's start.
     double origin = ic->start_time != AV_NOPTS_VALUE ? ic->start_time / (double)AV_TIME_BASE : 0;
+    int said = 0;  // err says why already
     while ((r = av_read_frame(ic, pkt)) >= 0) {
         if (stop && *stop) { av_packet_unref(pkt); r = AVERROR_EXIT; break; }
         int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
-        for (int k = 0; k < n && ts != AV_NOPTS_VALUE && pkt->data; k++)
-            if (pkt->stream_index == tracks[k].index && add_cue(&tracks[k], pkt, origin) < 0) r = AVERROR(ENOMEM);
+        for (int k = 0; k < n && ts != AV_NOPTS_VALUE && pkt->data; k++) {
+            if (pkt->stream_index != tracks[k].index) continue;
+            if (tracks[k].mks) {
+                int w = mks_packet(&tracks[k], pkt);
+                if (w < 0) { say(err, en, "matroska", w); r = w; said = 1; }
+                break;
+            }
+            if (add_cue(&tracks[k], pkt, origin) < 0) r = AVERROR(ENOMEM);
+        }
         av_packet_unref(pkt);
         if (r < 0) break;
     }
@@ -713,10 +826,10 @@ int luch_conv_vtt(const char *path, const int *index, int n, const volatile int 
     if (r == AVERROR_EOF) r = 0;
     else if (r == AVERROR_EXIT) snprintf(err, en, "stopped");
     else if (r == AVERROR(ENOMEM)) snprintf(err, en, "out of memory");
-    else if (r < 0) say(err, en, "read", r);
+    else if (r < 0 && !said) say(err, en, "read", r);
     for (int k = 0; k < n && r >= 0; k++) {
-        out[k] = track_vtt(&tracks[k], &len[k]);
-        if (!out[k]) { snprintf(err, en, "out of memory"); r = AVERROR(ENOMEM); }
+        out[k] = tracks[k].mks ? mks_close(&tracks[k], &len[k]) : track_vtt(&tracks[k], &len[k]);
+        if (!out[k]) { snprintf(err, en, tracks[k].mks ? "matroska: not written" : "out of memory"); r = AVERROR(ENOMEM); }
     }
     if (r < 0)
         for (int k = 0; k < n; k++) { free(out[k]); out[k] = NULL; len[k] = 0; }
@@ -724,6 +837,7 @@ done:
     for (int k = 0; tracks && k < n; k++) {
         for (int i = 0; i < tracks[k].n; i++) { free(tracks[k].cues[i].text); free(tracks[k].cues[i].settings); }
         free(tracks[k].cues);
+        mks_free(&tracks[k]);
     }
     free(tracks);
     av_packet_free(&pkt);

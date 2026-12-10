@@ -864,6 +864,15 @@ pub(crate) fn converted(
             let mut m = base.clone();
             m["via"] = json!("sender");
             m["src"] = json!([conv::src(&url, &probed, &job.plan)]);
+            // Its picture subtitle tracks beside it, for a receiver that shows them (PROTOCOL.md 4b), after the
+            // sender's own.
+            let base = url.strip_suffix(job.entry()).unwrap_or(&url).to_string();
+            let pics = conv::pic_subs(|name| format!("{base}{name}"), &probed, &job.plan);
+            if !pics.is_empty() {
+                let mut subs = m["subs"].as_array().cloned().unwrap_or_default();
+                subs.extend(pics);
+                m["subs"] = json!(subs);
+            }
             Some(m)
         }
         Ok(None) => None,

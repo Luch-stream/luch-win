@@ -5,8 +5,8 @@
 # conv.c: a file the TV cannot play as it is, PROTOCOL.md 4b): libavformat, libswscale and libswresample, the
 # demuxers and decoders of what people play and of the picture subtitles it burns in, Media Foundation's hardware
 # encoders for the picture and OpenH264 (BSD-2) for H.264 on the processor where the PC has none of them, FFmpeg's own
-# AAC and AC-3 for the sound, zlib for Matroska's compressed tracks, and the MP4 muxer of the HLS pieces; the same set
-# as luch-linux's CI builds for luchd.
+# AAC and AC-3 for the sound, zlib for Matroska's compressed tracks, the MP4 muxer of the HLS pieces and the Matroska
+# one of the picture subtitles sent beside; the same set as luch-linux's CI builds for luchd.
 #
 #   ffmpeg/build.sh [TARGET]        TARGET: x86_64-pc-windows-gnu (the default)
 #
@@ -108,7 +108,7 @@ PKG_CONFIG_PATH="$OUT/lib/pkgconfig" PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" ./co
     --enable-decoder=pcm_s16be,pcm_bluray,pcm_dvd,pgssub,dvdsub,dvbsub \
     --enable-encoder=h264_mf,hevc_mf,av1_mf,libopenh264,aac,ac3 \
     --enable-protocol=file --enable-demuxer=matroska,mov,mpegts,avi,flv,mpegps,asf,ogg,mp3,flac,wav,aac \
-    --enable-muxer=mp4 \
+    --enable-muxer=mp4,matroska \
     --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac,dvdsub,dvbsub \
     --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2 \
     >"$WORK/configure.log" || { tail -30 "$WORK/configure.log" "ffbuild/config.log" >&2; exit 1; }
