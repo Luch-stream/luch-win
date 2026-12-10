@@ -729,6 +729,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                         granted: granted.clone(),
                         sealed: ready.key.clone().filter(|_| sealed_input),
                         area: area_now.clone(),
+                        tv: tv.to_string(),
                     },
                 )
                 .map_err(|e| eprintln!("[luch-win] no input from the TV: {e}"))

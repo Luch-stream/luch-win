@@ -325,6 +325,8 @@ pub struct Shared {
     pub sealed: Option<Vec<u8>>,
     /// The shown area's size for the grant (`pack_area`), followed when it changes.
     pub area: Arc<std::sync::atomic::AtomicU64>,
+    /// The TV's name, for what the person is told when Windows refuses its input (`input::Cannot`).
+    pub tv: String,
 }
 
 impl Link {
@@ -345,6 +347,7 @@ impl Link {
             granted,
             sealed,
             area,
+            tv,
         } = shared;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -366,23 +369,44 @@ impl Link {
                 let mut buf = [0u8; 2048];
                 let mut tick = Instant::now();
                 let (mut said, mut said_err) = (false, false);
+                let mut told = input::Told::default();
+                let mut looked = Instant::now() - Duration::from_secs(1);
                 while !s.load(Ordering::Relaxed) {
                     match sock.recv(&mut buf) {
                         Ok(n) => {
-                            let pkt = &buf[..n];
-                            if pkt.first() == Some(&wire::KIND_INPUT) && g.load(Ordering::Relaxed) {
-                                if let Ok(p) = wire::open(pkt, key.as_ref()) {
-                                    let outs: Vec<Out> = tracker
-                                        .apply(&p, Instant::now())
-                                        .iter()
-                                        .flat_map(|e| inj.apply(e))
-                                        .collect();
-                                    if !said {
-                                        said = true;
-                                        eprintln!("[luch-win] the TV's input arrives");
-                                    }
-                                    send(&outs, &geo, pen.as_ref());
+                            let granted = g.load(Ordering::Relaxed);
+                            if let Ok(events) = input::take(
+                                &buf[..n],
+                                granted,
+                                key.as_ref(),
+                                &mut tracker,
+                                Instant::now(),
+                            ) {
+                                let outs: Vec<Out> =
+                                    events.iter().flat_map(|e| inj.apply(e)).collect();
+                                if !said && !outs.is_empty() {
+                                    said = true;
+                                    eprintln!("[luch-win] the TV's input arrives");
                                 }
+                                // What Windows would drop without a word (UIPI, the secure desktop) is told, looked
+                                // at twice a second at most.
+                                if !outs.is_empty()
+                                    && looked.elapsed() >= Duration::from_millis(500)
+                                {
+                                    looked = Instant::now();
+                                    let now = input::Cannot::of(
+                                        super::sys::follow_input_desktop(),
+                                        elevated_in_front().as_deref(),
+                                    );
+                                    if told.news(now.as_ref()) {
+                                        if let Some(c) = now {
+                                            let (title, text) = c.words(&tv, super::tray::ru());
+                                            eprintln!("[luch-win] {title}: {text}");
+                                            super::tray::note(&title, &text, true);
+                                        }
+                                    }
+                                }
+                                send(&outs, &geo, pen.as_ref());
                             }
                         }
                         Err(e)
@@ -452,6 +476,81 @@ impl Link {
             thread: Some(thread),
         })
     }
+}
+
+/// The program in front, by its file's name, when it runs as administrator and Luch does not: User Interface
+/// Privilege Isolation then drops what SendInput sends it, without an error. None when it does not, or it is unknown.
+fn elevated_in_front() -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    fn elevated(p: HANDLE) -> Option<bool> {
+        let mut t = HANDLE::default();
+        // SAFETY: a process handle we hold; the token is closed below.
+        unsafe { OpenProcessToken(p, TOKEN_QUERY, &mut t) }.ok()?;
+        let mut e = TOKEN_ELEVATION::default();
+        let mut n = 0u32;
+        // SAFETY: `e` is a TOKEN_ELEVATION and its size is given.
+        let r = unsafe {
+            GetTokenInformation(
+                t,
+                TokenElevation,
+                Some(&mut e as *mut TOKEN_ELEVATION as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut n,
+            )
+        };
+        // SAFETY: our token handle, not used after this.
+        let _ = unsafe { CloseHandle(t) };
+        r.ok()?;
+        Some(e.TokenIsElevated != 0)
+    }
+    // SAFETY: the pseudo handle of this process needs no closing.
+    if elevated(unsafe { GetCurrentProcess() }) != Some(false) {
+        return None; // Luch runs as administrator itself (or it is unknown): nothing is above it
+    }
+    // SAFETY: no arguments; then the window's process id into a local.
+    let w = unsafe { GetForegroundWindow() };
+    if w.is_invalid() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the handle is closed below.
+    let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let up = elevated(p);
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` holds `len` UTF-16 units.
+    let named = unsafe {
+        QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    // SAFETY: our process handle, not used after this.
+    let _ = unsafe { CloseHandle(p) };
+    if up != Some(true) {
+        return None;
+    }
+    let path = if named.is_ok() {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
+    };
+    let name = path.rsplit('\\').next().unwrap_or("").to_string();
+    Some(if name.is_empty() {
+        "a program".to_string()
+    } else {
+        name
+    })
 }
 
 /// The receiver's `input_request`: granted when the person allows it, else refused for the session. `sealed` as
