@@ -663,19 +663,25 @@ fn begin(entry: Session, moving: Option<Moving>) -> Arc<crate::handover::End> {
         return end;
     };
     let kept = end.clone();
+    let (to, new, sound_only) = (entry.name.clone(), entry.signals.clone(), entry.sound_only);
+    // Nothing left to move from (its session ended before the move began): the new one is the tray's session at
+    // once, so Stop reaches it while it starts.
+    let mut entry = Some(entry);
+    if m.old.stop.load(Ordering::Relaxed) {
+        shared().lock().unwrap().session = entry.take();
+    }
     std::thread::spawn(move || {
-        let (to, new) = (entry.name.clone(), entry.signals.clone());
         let moved =
             crate::handover::mirror(&m.from, &to, &new, &kept, &m.old, crate::handover::TIMEOUT);
         {
             // Under the tray's lock, as `ended` lets go of it: one that ended meanwhile is not put back.
             let mut s = shared().lock().unwrap();
             let ours = s.moving.as_ref().is_some_and(|(n, _)| Arc::ptr_eq(n, &new));
-            // Still the tray's session the move began from (or none left): else something else started meanwhile.
+            // Still the tray's session the move began from, this one, or none: else something else started meanwhile.
             let free = s
                 .session
                 .as_ref()
-                .is_none_or(|x| Arc::ptr_eq(&x.signals, &m.old));
+                .is_none_or(|x| Arc::ptr_eq(&x.signals, &m.old) || Arc::ptr_eq(&x.signals, &new));
             if ours {
                 s.moving = None;
             }
@@ -686,7 +692,23 @@ fn begin(entry: Session, moving: Option<Moving>) -> Arc<crate::handover::End> {
                 return;
             }
             if moved.ok && kept.lock().unwrap().is_none() {
-                s.session = Some(entry);
+                if let Some(e) = entry.take() {
+                    s.session = Some(e);
+                }
+            }
+        }
+        // "Moved to" once the new TV has its picture (the monitor the old session let go of): one that fails before
+        // says only its own failure (`ended`).
+        if moved.ok && !sound_only {
+            let until = Instant::now() + super::dda::HELD_WAIT + Duration::from_secs(2);
+            while !new.captured.load(Ordering::Relaxed)
+                && kept.lock().unwrap().is_none()
+                && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !new.captured.load(Ordering::Relaxed) && kept.lock().unwrap().is_some() {
+                return;
             }
         }
         crate::crash::private(&to);

@@ -495,7 +495,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _mmcss = sys::Mmcss::capture();
 
     let later = signals.handover.load(std::sync::atomic::Ordering::Relaxed);
-    let (pic, first) = Picture::with_capture_or_later(o, later)?;
+    let (pic, first) = Picture::with_capture_or_later(o, later, Some(&signals))?;
     let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
     let screen = match &first {
         Some(c) => crate::pipeline::Capture::size(c),
@@ -1022,6 +1022,9 @@ pub(crate) struct Picture {
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     pub window: Option<isize>,
     pub geo: Option<crate::input::Geometry>,
+    /// A move's new session (`with_capture_or_later`): its stop ends a wait for the monitor, its `captured` is set
+    /// when the capture opens.
+    watch: Option<Arc<Signals>>,
 }
 
 impl Picture {
@@ -1056,6 +1059,7 @@ impl Picture {
             output,
             window,
             geo,
+            watch: None,
         })
     }
 
@@ -1077,19 +1081,25 @@ impl Picture {
     /// moved to another TV (PROTOCOL.md 4p) runs alongside the old one until the new TV takes it, and Windows lets a
     /// process duplicate a monitor once. Its capture is opened then (`open` waits for the old one to let go).
     /// Only for a move (`later`): otherwise `with_capture`, its error as it is.
+    /// `watch`: the session's signals, kept by the picture of a move's new one (see `watch`).
     pub fn with_capture_or_later(
         o: &Options,
         later: bool,
+        watch: Option<&Arc<Signals>>,
     ) -> Result<(Self, Option<Source>), String> {
         if !later {
             return Self::with_capture(o).map(|(p, c)| (p, Some(c)));
         }
         let t = std::time::Instant::now();
+        let watched = |mut p: Picture| {
+            p.watch = watch.cloned();
+            p
+        };
         let made = crate::pipeline::remake_while_lost(
             crate::pipeline::REMAKE_TRIES,
             crate::pipeline::REMAKE_PAUSE,
             || {
-                let p = Picture::new(o)?;
+                let p = watched(Picture::new(o)?);
                 let c = p.open_within(std::time::Duration::ZERO)?;
                 Ok((p, c))
             },
@@ -1101,7 +1111,7 @@ impl Picture {
                     "[luch-win] the monitor is shown to another TV ({e}, {} ms): its picture once that one ends",
                     t.elapsed().as_millis()
                 );
-                Ok((Picture::new(o)?, None))
+                Ok((watched(Picture::new(o)?), None))
             }
             Err(e) => Err(e),
         }
@@ -1144,6 +1154,19 @@ impl Picture {
 
     /// `open`, the monitor waited for `wait` at most while another session of this process holds it.
     fn open_within(&self, wait: std::time::Duration) -> Result<Source, String> {
+        let r = self.open_waiting(wait);
+        if let (Ok(_), Some(w)) = (&r, &self.watch) {
+            w.captured.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    fn open_waiting(&self, wait: std::time::Duration) -> Result<Source, String> {
+        let stopped = || {
+            self.watch
+                .as_ref()
+                .is_some_and(|w| w.stop.load(std::sync::atomic::Ordering::Relaxed))
+        };
         match self.window {
             Some(h) => wgc::Wgc::open(&self.dev, &self.ctx, h).map(Source::Window),
             None => {
@@ -1151,7 +1174,8 @@ impl Picture {
                 let since = std::time::Instant::now();
                 loop {
                     match dda::Dda::open(&self.dev, &self.ctx, &self.output) {
-                        Err(e) if dda::held_here(&e) && since.elapsed() < wait => {
+                        // A session stopped meanwhile (a move called off) does not wait on: the next start gets it.
+                        Err(e) if dda::held_here(&e) && since.elapsed() < wait && !stopped() => {
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
                         r => return r.map(Source::Screen),

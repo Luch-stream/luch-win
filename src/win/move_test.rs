@@ -16,6 +16,7 @@ use crate::receiver::{caps, Answer, Config, Host, Prompt, Receiver, Start};
 
 /// A receiver whose person answers the Allow after `after`, and whose screen counts the pictures.
 struct Tv {
+    name: String,
     answer: Answer,
     after: Duration,
     pictures: Pictures,
@@ -63,6 +64,15 @@ impl Host for Tv {
     fn audio(&self, _s: &Start) -> Result<Box<dyn AudioOut>, String> {
         Err("no sound here".into())
     }
+    fn event(&self, e: crate::receiver::Event) {
+        println!("[{:>6} ms] {}: {e:?}", since(), self.name);
+    }
+}
+
+/// Milliseconds since the first call, for lining up the receivers' events with the sessions'.
+fn since() -> u128 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis()
 }
 
 fn tv(name: &str, answer: Answer, after: Duration) -> (Receiver, Pictures) {
@@ -79,6 +89,7 @@ fn tv(name: &str, answer: Answer, after: Duration) -> (Receiver, Pictures) {
             dir,
         },
         Arc::new(Tv {
+            name: name.into(),
             answer,
             after,
             pictures: pictures.clone(),
@@ -120,7 +131,13 @@ fn session(
     signals.handover.store(handover, Ordering::Relaxed);
     let (s, e) = (signals.clone(), end.clone());
     let run = std::thread::spawn(move || {
+        println!("[{:>6} ms] {}: session starts", since(), o.receiver_name);
         let r = super::run_with(&o, s, &mut crate::control::Nobody);
+        println!(
+            "[{:>6} ms] {}: session ended: {r:?}",
+            since(),
+            o.receiver_name
+        );
         *e.lock().unwrap() = Some(r.err());
     });
     (signals, end, run)
@@ -138,8 +155,8 @@ fn until(what: &str, within: Duration, ok: impl Fn() -> bool) {
     }
 }
 
-fn log(t: Instant, what: &str) {
-    println!("[{:>6} ms] {what}", t.elapsed().as_millis());
+fn log(_t: Instant, what: &str) {
+    println!("[{:>6} ms] {what}", since());
 }
 
 #[test]
@@ -237,6 +254,7 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
 
     // Then moved to the Kitchen TV, whose person denies it: Den goes on as it was.
     let (k, k_end, k_run) = session(&c, "Kitchen TV", true);
+    let asked = Instant::now();
     let m = mirror(
         "Den",
         "Kitchen TV",
@@ -247,6 +265,13 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
     );
     log(t, &format!("{} (ok: {})", m.words, m.ok));
     assert!(!m.ok);
+    // The refusal is said as it comes (the person answers after 1 s), not when the move's time runs out.
+    assert!(
+        asked.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        asked.elapsed()
+    );
+    assert!(m.words.contains("not allowed"), "{}", m.words);
     assert!(
         m.words.starts_with("Could not move to Kitchen TV: "),
         "{}",
@@ -378,5 +403,51 @@ impl crate::tvs::show::Ui for Steps {
     }
     fn code(&self, _c: crate::tvs::show::Code) -> Option<String> {
         None
+    }
+}
+
+/// A move called off once the new TV took it but before the old session let go of the monitor (Stop, another
+/// start): the new session ends at once instead of waiting for the monitor, and the next start gets it.
+#[test]
+#[ignore = "needs the logged-in Windows desktop"]
+fn a_move_called_off_as_it_lands_leaves_the_monitor_to_the_next_start() {
+    let t = Instant::now();
+    let (a, a_pics) = tv("Living room TV", Answer::Allow, Duration::ZERO);
+    let (b, _b_pics) = tv("Den", Answer::Allow, Duration::ZERO);
+    let (c, c_pics) = tv("Kitchen TV", Answer::Allow, Duration::ZERO);
+    let (old, _old_end, old_run) = session(&a, "Living room TV", false);
+    until("pictures on the old TV", Duration::from_secs(20), || {
+        count(&a_pics) >= 30
+    });
+    let (new, new_end, new_run) = session(&b, "Den", true);
+    until("Den took it", Duration::from_secs(20), || {
+        new.started.load(Ordering::Relaxed)
+    });
+    // Called off as the tray does (stop_session): before the old one is stopped.
+    new.moved.store(true, Ordering::Relaxed);
+    new.stop.store(true, Ordering::Relaxed);
+    let at = Instant::now();
+    new_run.join().unwrap();
+    log(
+        t,
+        &format!(
+            "the called-off session ended in {} ms: {:?}",
+            at.elapsed().as_millis(),
+            new_end.lock().unwrap()
+        ),
+    );
+    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    assert!(!new.captured.load(Ordering::Relaxed));
+    old.stop.store(true, Ordering::Relaxed);
+    old_run.join().unwrap();
+    let (next, _next_end, next_run) = session(&c, "Kitchen TV", false);
+    until("pictures on the next TV", Duration::from_secs(20), || {
+        count(&c_pics) >= 30
+    });
+    log(t, "the next start has the monitor");
+    next.stop.store(true, Ordering::Relaxed);
+    next_run.join().unwrap();
+    for r in [a, b, c] {
+        r.stop();
     }
 }

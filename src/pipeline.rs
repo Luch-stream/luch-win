@@ -85,6 +85,9 @@ pub struct Signals {
     /// Started for a move (PROTOCOL.md 4p): it may start while the old session still captures the monitor, and
     /// capture it once that one lets go (win: Picture::with_capture_or_later).
     pub handover: AtomicBool,
+    /// A move's new session has its picture: its capture opened (win: Picture::open_within). Its "Moved to" waits
+    /// for it, so a session that fails before says only its failure.
+    pub captured: AtomicBool,
 }
 
 impl Signals {

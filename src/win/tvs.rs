@@ -40,7 +40,7 @@ impl WinSource {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let (pic, first) = Picture::with_capture_or_later(o, handover)?;
+        let (pic, first) = Picture::with_capture_or_later(o, handover, None)?;
         let screen = match first {
             Some(c) => c.size(),
             None => pic.desktop_size()?,
@@ -86,7 +86,8 @@ impl Source for WinSource {
                 let _mmcss = sys::Mmcss::capture();
                 let set_up = || -> Result<_, String> {
                     // The monitor still shown to the TV a move leaves (PROTOCOL.md 4p): captured once that ends.
-                    let (pic, first) = Picture::with_capture_or_later(&o, handover)?;
+                    let (pic, first) =
+                        Picture::with_capture_or_later(&o, handover, Some(&signals))?;
                     let size = match &first {
                         Some(c) => c.size(),
                         None => pic.desktop_size()?,
