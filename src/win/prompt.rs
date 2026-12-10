@@ -156,17 +156,25 @@ pub fn ask(title: &str, text: &str, big: Option<&str>, buttons: Vec<(String, Ans
     let answers = buttons.iter().map(|b| b.1).collect();
     let labels = buttons.into_iter().map(|b| b.0).collect();
     Asked {
-        picked: window(title, text, big, labels),
+        picked: window(title, text, big, labels, true),
         answers,
     }
 }
 
-/// Puts a question up with these buttons (the first the default), answered by the button's place. Returns at once.
+/// Puts a question up with these buttons, answered by the button's place; no button is the default, so a key
+/// pressed by chance as it comes up answers nothing. Returns at once.
 pub fn pick(title: &str, text: &str, labels: Vec<String>) -> Picked {
-    window(title, text, None, labels)
+    window(title, text, None, labels, false)
 }
 
-fn window(title: &str, text: &str, big: Option<&str>, buttons: Vec<String>) -> Picked {
+/// `default`: the first button answers Enter and has the focus.
+fn window(
+    title: &str,
+    text: &str,
+    big: Option<&str>,
+    buttons: Vec<String>,
+    default: bool,
+) -> Picked {
     let state = Arc::new(State {
         answer: Mutex::new(None),
         hwnd: AtomicIsize::new(0),
@@ -242,10 +250,11 @@ fn window(title: &str, text: &str, big: Option<&str>, buttons: Vec<String>) -> P
                 SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
                 c
             };
+            // SS_NOPREFIX: an & in a name is shown, not taken for a mnemonic.
             child(
                 w!("STATIC"),
                 &text,
-                WINDOW_STYLE(0),
+                WINDOW_STYLE(0x80),
                 (16, 12, 400, 44),
                 0,
                 normal,
@@ -267,7 +276,7 @@ fn window(title: &str, text: &str, big: Option<&str>, buttons: Vec<String>) -> P
             for (i, label) in buttons.iter().enumerate() {
                 let right = 424 - (n - i as i32) * 120;
                 // BS_DEFPUSHBUTTON for the first
-                let style = WS_TABSTOP | WINDOW_STYLE(if i == 0 { 0x1 } else { 0 });
+                let style = WS_TABSTOP | WINDOW_STYLE(if i == 0 && default { 0x1 } else { 0 });
                 let b = child(
                     w!("BUTTON"),
                     label,
@@ -279,7 +288,7 @@ fn window(title: &str, text: &str, big: Option<&str>, buttons: Vec<String>) -> P
                 first.get_or_insert(b);
             }
             let _ = SetForegroundWindow(win);
-            if let Some(b) = first {
+            if let Some(b) = first.filter(|_| default) {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(b));
             }
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONQUESTION);

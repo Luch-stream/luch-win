@@ -146,7 +146,11 @@ pub fn setting(dir: &Path, tv: &str) -> (Setting, bool) {
     )
 }
 
+/// One writer at a time: the tray's menu and a TV's connection may write together.
+static WRITING: Mutex<()> = Mutex::new(());
+
 pub fn set(dir: &Path, tv: &str, setting: Setting, always: bool) -> io::Result<()> {
+    let _w = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = settings(dir);
     all.insert(
         tv.to_string(),
@@ -157,12 +161,19 @@ pub fn set(dir: &Path, tv: &str, setting: Setting, always: bool) -> io::Result<(
 
 /// The person chose a setting in the menu: another one than before also forgets Allow always.
 pub fn choose(dir: &Path, tv: &str, new: Setting) -> io::Result<()> {
+    let _w = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let (old, always) = setting(dir, tv);
-    set(dir, tv, new, always && old == new)
+    let mut all = settings(dir);
+    all.insert(
+        tv.to_string(),
+        json!({"setting": new.as_str(), "always": always && old == new, "fp": pin_of(dir, tv)}),
+    );
+    save(dir, &all)
 }
 
 /// Forgetting a TV's pairing forgets its setting.
 pub fn forget(dir: &Path, tv: &str) -> io::Result<()> {
+    let _w = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = settings(dir);
     if all.remove(tv).is_some() {
         save(dir, &all)?;
@@ -501,6 +512,14 @@ impl Asks {
         // The person on a thread of their own; here the TV is watched (anything more from it, or it going, withdraws
         // the request) and the minute.
         let q = Arc::new(Question::default());
+        // However the wait ends (an error included), the question goes; after an answer it is gone already.
+        struct TakeAway(Arc<Question>);
+        impl Drop for TakeAway {
+            fn drop(&mut self) {
+                self.0.take_away();
+            }
+        }
+        let _gone = TakeAway(q.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let (host, q, tv, name) = (self.host.clone(), q.clone(), req.id.clone(), name.clone());
@@ -533,6 +552,18 @@ impl Asks {
                 }
             }
         };
+        // Paired again with another key, or forgotten, while the question was up: the answer was for a pairing that
+        // is gone; nothing is kept or shown.
+        if pair::pinned_fp(&self.dir, &req.id).as_ref() != Some(fp) {
+            drop(_asking);
+            let d = Decision::No {
+                reason: "not_paired",
+                retry_s: None,
+            };
+            send(&mut tls, &rule::answer_line(&d, None))?;
+            close(tls);
+            return Ok(());
+        }
         let after = rule::answered(setting, always, person);
         if after.always != always || after.setting != setting {
             let _ = set(&self.dir, &req.id, after.setting, after.always);

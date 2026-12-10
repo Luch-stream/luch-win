@@ -651,4 +651,21 @@ fn forgetting_the_pairing_forgets_the_setting() {
     assert!(settings(&r.dir).is_empty());
 }
 
+#[test]
+fn paired_again_while_asked_is_not_paired_and_keeps_nothing() {
+    let r = screen_rig(Duration::from_millis(800));
+    r.pin();
+    let mut tls = r.connect_as(&r.tv);
+    r.request(&mut tls, TV);
+    let mut b = [0u8; 256];
+    let _ = tls.read(&mut b).unwrap();
+    pair::pin(&r.dir, TV, &[7; 32], "Living room TV").unwrap();
+    let mut rest = Vec::new();
+    let _ = tls.read_to_end(&mut rest);
+    let v: Value = serde_json::from_slice(rest.trim_ascii_end()).unwrap();
+    assert_eq!(v["reason"], "not_paired");
+    assert!(settings(&r.dir).is_empty());
+    assert!(r.person.started.lock().unwrap().is_empty());
+}
+
 // The rows of luch-parity's spec/screen_request.json come from luch_proto::screen_ask, which this port answers with.

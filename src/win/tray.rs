@@ -500,6 +500,8 @@ struct Session {
     group: bool,
     /// A TV without Luch (tvs/), by its device id.
     tv: Option<String>,
+    /// Started because the TV asked for this screen (PROTOCOL.md 4n): its name, said in the menu while it shows.
+    asked: Option<String>,
     signals: Arc<Signals>,
 }
 
@@ -1215,6 +1217,11 @@ fn stop_session() {
 }
 
 fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
+    start_session_as(tv, sound_only, window, None);
+}
+
+/// A session; `asked`: the name of the TV that asked for this screen (PROTOCOL.md 4n).
+fn start_session_as(tv: Tv, sound_only: bool, window: Option<isize>, asked: Option<String>) {
     let Tv {
         name,
         to,
@@ -1232,6 +1239,7 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             web: None,
             group: false,
             tv: None,
+            asked,
             signals: signals.clone(),
         });
         signals
@@ -1417,6 +1425,7 @@ fn start_group(list: Vec<Tv>) {
             web: None,
             group: true,
             tv: None,
+            asked: None,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -2037,6 +2046,7 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
             web: None,
             group: false,
             tv: Some(d.id.clone()),
+            asked: None,
             signals: signals.clone(),
         });
         note("", "", false); // the icon turns amber
@@ -2095,6 +2105,13 @@ fn separator(menu: HMENU) {
 fn show_menu() {
     let w = words();
     let list = tvs();
+    // A TV that asked for this screen shows it (PROTOCOL.md 4n, 5).
+    let asked = shared()
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .is_some_and(|m| m.asked.is_some());
     let (showing, watch, sound, shown_window) = {
         let s = shared().lock().unwrap();
         (
@@ -2142,17 +2159,9 @@ fn show_menu() {
     unsafe {
         let sleeping = asleep();
         let Ok(menu) = CreatePopupMenu() else { return };
-        let asked = *ASKED.lock().unwrap();
-        // Another show since (or none), once the asked one had time to start: no longer the TV that asked.
-        if let Some((to, at)) = asked {
-            if showing.as_ref().map(|s| s.1) != Some(to) && at.elapsed() > Duration::from_secs(5) {
-                *ASKED.lock().unwrap() = None;
-            }
-        }
-        let asked = ASKED.lock().unwrap().map(|a| a.0);
         match &showing {
             // A TV that asked shows this screen (PROTOCOL.md 4n, 5): said so, Stop is right there.
-            Some((name, to, false)) if asked == Some(*to) => add(
+            Some((name, _, false)) if asked => add(
                 menu,
                 0,
                 &super::screen_ask::words().showing.replace("{tv}", name),
@@ -3275,6 +3284,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
             web: Some(b.id.clone()),
             group: false,
             tv: None,
+            asked: None,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -3386,12 +3396,14 @@ static REPORT_NOTE: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// the TV's report.
 struct AskHost;
 
-/// The TV showing this screen because it asked, while it does (its address: the session's), and when it asked.
-static ASKED: Mutex<Option<(SocketAddrV4, Instant)>> = Mutex::new(None);
-
 impl crate::ask::Host for AskHost {
     fn report_started(&self, _tv: &str, name: &str, report: &str) {
         crate::crash::private(name);
+        // A build with no report address has nothing to join the TV's report with.
+        if crate::crash::dsn().is_none() {
+            eprintln!("[luch] {name} is reporting a problem; this build sends no reports");
+            return;
+        }
         note(
             "Luch",
             &super::report_form::words().tv.replace("{tv}", name),
@@ -3429,13 +3441,12 @@ impl crate::ask::Host for AskHost {
             // Found here already, or in a moment (asked for now).
             for i in 0..20 {
                 if let Some(t) = tvs().into_iter().find(|t| t.id == tv) {
-                    *ASKED.lock().unwrap() = Some((t.to, Instant::now()));
                     note(
                         &t.name,
                         &super::screen_ask::words().showing.replace("{tv}", &name),
                         false,
                     );
-                    start_session(t, false, None);
+                    start_session_as(t, false, None, Some(name));
                     return;
                 }
                 if i == 0 {

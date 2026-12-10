@@ -83,12 +83,18 @@ pub fn ask(name: &str, always: bool, q: &crate::ask::Question) -> Person {
         labels.push(w.allow_always.to_string());
     }
     labels.push(w.deny.to_string());
+    // Two lines fit: a long name is cut so the question itself stays in view.
+    let name: String = if name.chars().count() > 40 {
+        name.chars().take(39).chain(['…']).collect()
+    } else {
+        name.to_string()
+    };
     let text = if always {
         w.question_always
     } else {
         w.question
     }
-    .replace("{tv}", name);
+    .replace("{tv}", &name);
     let p = super::prompt::pick("Luch", &text, labels);
     loop {
         if let Some(pick) = p.picked() {
