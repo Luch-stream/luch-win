@@ -53,6 +53,112 @@ pub fn offered(welcome: &Value) -> bool {
     welcome["input"].as_array().is_some_and(|a| !a.is_empty())
 }
 
+/// One datagram off the video socket, as the input thread takes it: another kind on the flow or one before the grant
+/// is no input (no events); the rest is opened (sealed only, under `key`, when sealed input was granted: one in the
+/// clear is then refused) and tracked, where another session's token is dropped. luch-parity's driver runs
+/// spec/input.json through it.
+pub fn take(
+    pkt: &[u8],
+    granted: bool,
+    key: Option<&ring::aead::LessSafeKey>,
+    tracker: &mut state::Tracker,
+    now: std::time::Instant,
+) -> Result<Vec<Event>, &'static str> {
+    if pkt.first() != Some(&wire::KIND_INPUT) || !granted {
+        return Ok(Vec::new());
+    }
+    Ok(tracker.apply(&wire::open(pkt, key)?, now))
+}
+
+/// Why the TV's input does not reach what it aims at though control is granted: Windows refuses it, and SendInput
+/// says nothing (User Interface Privilege Isolation drops the events without an error). The person is told once a
+/// show for each, instead of the TV's keys and mouse silently doing nothing (as luchd's and the Mac's `Cannot`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Cannot {
+    /// The window in front or under the pointer runs as administrator while Luch does not (a higher integrity
+    /// level), or its process refuses Luch altogether (SYSTEM, another account's): UIPI drops the input. The
+    /// program's name, as its file is called, when it is known (an elevated one of this account).
+    Elevated(Option<String>),
+    /// The secure desktop is up (a UAC prompt, the lock screen, Ctrl+Alt+Del): only SYSTEM reaches it.
+    SecureDesktop,
+}
+
+impl Cannot {
+    /// What stops the input now: `input_desktop` whether this process could open the desktop that takes input (it
+    /// cannot open the secure desktop), and the program aimed at when it runs above Luch (`Some(None)`: unnamed).
+    pub fn of(input_desktop: bool, elevated: Option<Option<&str>>) -> Option<Cannot> {
+        if !input_desktop {
+            return Some(Cannot::SecureDesktop);
+        }
+        elevated.map(|app| Cannot::Elevated(app.map(str::to_string)))
+    }
+
+    /// The notification: its title and text, in Russian where Windows is.
+    pub fn words(&self, tv: &str, ru: bool) -> (String, String) {
+        match (self, ru) {
+            (Cannot::Elevated(None), false) => (
+                format!("{tv} cannot control a program here"),
+                "A program with higher rights than Luch (run as administrator, for example) is in front or under \
+                 the pointer, and Windows does not let Luch control it. Use this PC's own keyboard and mouse there; \
+                 for a program run as administrator, starting Luch as administrator helps too."
+                    .to_string(),
+            ),
+            (Cannot::Elevated(None), true) => (
+                format!("{tv} не может управлять программой"),
+                "Впереди или под указателем программа с более высокими правами, чем у Луча (например, запущенная от \
+                 имени администратора), и Windows не даёт Лучу ею управлять. Воспользуйтесь там клавиатурой и мышью \
+                 этого ПК; для программы, запущенной от имени администратора, поможет и запуск Луча от имени \
+                 администратора."
+                    .to_string(),
+            ),
+            (Cannot::Elevated(Some(app)), false) => (
+                format!("{tv} cannot control {app}"),
+                format!(
+                    "{app} runs as administrator, and Windows lets only a program that runs as administrator too \
+                     control it. Use this PC's own keyboard and mouse there, or start Luch as administrator."
+                ),
+            ),
+            (Cannot::Elevated(Some(app)), true) => (
+                format!("{tv} не может управлять {app}"),
+                format!(
+                    "{app} запущена от имени администратора, а Windows даёт управлять ею только программе, которая \
+                     тоже запущена от имени администратора. Воспользуйтесь там клавиатурой и мышью этого ПК или \
+                     запустите Луч от имени администратора."
+                ),
+            ),
+            (Cannot::SecureDesktop, false) => (
+                format!("{tv} cannot control this PC now"),
+                "Windows shows a UAC prompt or the lock screen (the secure desktop), which only this PC's own \
+                 keyboard and mouse can answer. Answer it at the PC: control from the TV comes back after."
+                    .to_string(),
+            ),
+            (Cannot::SecureDesktop, true) => (
+                format!("{tv} сейчас не может управлять этим ПК"),
+                "Windows показывает запрос UAC или экран блокировки (защищённый рабочий стол), на который отвечают \
+                 только клавиатура и мышь самого ПК. Ответьте за ПК: управление с ТВ вернётся после этого."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// What the person was told in this show: each cause once, the secure desktop again after it went.
+#[derive(Default)]
+pub struct Told {
+    said: std::collections::HashSet<Cannot>,
+}
+
+impl Told {
+    /// Whether `now` (what stops the input at this moment, if anything) is news to tell.
+    pub fn news(&mut self, now: Option<&Cannot>) -> bool {
+        if now != Some(&Cannot::SecureDesktop) {
+            // The secure desktop went (to the desktop, or to an administrator's window): its next coming is news.
+            self.said.remove(&Cannot::SecureDesktop);
+        }
+        now.is_some_and(|c| self.said.insert(c.clone()))
+    }
+}
+
 /// The monitor being shown, in pixels of Windows' virtual desktop: the picture is all of it, stretched to the
 /// session's size, so a position on the picture is the same fraction of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,6 +724,106 @@ mod tests {
         assert!(offered(&json!({"input": ["touch"]})));
         assert!(!offered(&json!({"input": []})));
         assert!(!offered(&json!({})));
+    }
+
+    /// The input thread's step: only granted input of this flow's kind; one in the clear where sealed input was
+    /// granted is refused; the rest is tracked (another token dropped there).
+    #[test]
+    fn the_input_threads_step_takes_only_granted_input_of_its_session() {
+        let keys = wire::Packet {
+            seq: 1,
+            time_us: 0,
+            token: 0xaa,
+            records: vec![wire::Record::Keys(wire::Keys {
+                first: 0,
+                events: vec![(30, true)],
+                held: vec![30],
+            })],
+        };
+        let now = std::time::Instant::now();
+        let k = wire::key(&[3u8; 16]).unwrap();
+        let mut t = state::Tracker::new(0xaa);
+        assert_eq!(
+            take(&wire::encode(&keys), false, None, &mut t, now),
+            Ok(vec![]),
+            "before the grant"
+        );
+        let mut video = wire::encode(&keys);
+        video[0] = 1;
+        assert_eq!(
+            take(&video, true, None, &mut t, now),
+            Ok(vec![]),
+            "another kind on the flow"
+        );
+        assert_eq!(
+            take(&wire::encode(&keys), true, Some(&k), &mut t, now),
+            Err("in the clear in a sealed session")
+        );
+        let mut other = state::Tracker::new(0xbb);
+        assert_eq!(
+            take(&wire::encode(&keys), true, None, &mut other, now),
+            Ok(vec![]),
+            "another session's"
+        );
+        assert_eq!(
+            take(&wire::seal(&keys, Some(&k)), true, Some(&k), &mut t, now),
+            Ok(vec![Event::Key {
+                code: 30,
+                down: true
+            }])
+        );
+    }
+
+    /// No silent drop: an elevated window in front and the secure desktop are named, each told once a show, the
+    /// secure desktop again when it comes back.
+    #[test]
+    fn what_windows_refuses_is_told_once() {
+        assert_eq!(Cannot::of(true, None), None);
+        assert_eq!(
+            Cannot::of(false, Some(Some("regedit.exe"))),
+            Some(Cannot::SecureDesktop)
+        );
+        let admin = Cannot::of(true, Some(Some("regedit.exe"))).unwrap();
+        assert_eq!(
+            admin.words("Living room TV", false),
+            (
+                "Living room TV cannot control regedit.exe".to_string(),
+                "regedit.exe runs as administrator, and Windows lets only a program that runs as administrator too \
+                 control it. Use this PC's own keyboard and mouse there, or start Luch as administrator."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            Cannot::SecureDesktop.words("TV", false).0,
+            "TV cannot control this PC now"
+        );
+        assert!(Cannot::SecureDesktop
+            .words("ТВ", true)
+            .1
+            .contains("защищённый рабочий стол"));
+        // A program Luch may not even look at: unnamed, in the person's language.
+        let closed = Cannot::of(true, Some(None)).unwrap();
+        assert_eq!(
+            closed.words("TV", false).0,
+            "TV cannot control a program here"
+        );
+        assert_eq!(
+            closed.words("ТВ", true).0,
+            "ТВ не может управлять программой"
+        );
+        let mut told = Told::default();
+        assert!(told.news(Some(&admin)));
+        assert!(!told.news(Some(&admin)), "once a show");
+        assert!(told.news(Some(&Cannot::SecureDesktop)));
+        assert!(!told.news(Some(&Cannot::SecureDesktop)));
+        assert!(!told.news(None));
+        assert!(told.news(Some(&Cannot::SecureDesktop)), "it came back");
+        // The administrator's program the UAC prompt opened, then the lock screen: told again.
+        assert!(!told.news(Some(&admin)));
+        assert!(
+            told.news(Some(&Cannot::SecureDesktop)),
+            "after an administrator's window"
+        );
     }
 
     #[test]

@@ -221,7 +221,8 @@ pub async fn play(
     let (s, mut ends, states) = tv::session();
     let fetchable = Fetchable::new(&m.url);
     // An HLS stream's tracks can be chosen (by naming its renditions); a file's cannot: none are told for it.
-    if matches!(way, Way::Queue { .. }) && hls(&m) {
+    // A playlist this PC converted has one sound track and is served to the TV alone: nothing to fetch or choose.
+    if matches!(way, Way::Queue { .. }) && hls(&m) && !m.fmp4 {
         p.renditions = fetch_renditions(http, &m.url, &fetchable).await;
         ends.tell.with("tracks", tracks_json(&p.renditions));
     }

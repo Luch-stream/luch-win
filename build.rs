@@ -7,6 +7,8 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/win/ffdec.c");
+    println!("cargo:rerun-if-changed=src/win/conv.c");
+    println!("cargo:rerun-if-changed=src/win/conv.h");
     println!("cargo:rerun-if-env-changed=LUCH_FFMPEG_DIR");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -36,11 +38,26 @@ fn main() {
         .include(dir.join("include"))
         .warnings(true)
         .compile("luchffdec");
+    // The converter (win/conv.rs): luchd's conv.c, as it is.
+    cc::Build::new()
+        .file("src/win/conv.c")
+        .include(dir.join("include"))
+        .include("src/win")
+        .warnings(false)
+        .compile("luchconv");
     println!("cargo:rustc-link-search=native={}", lib.display());
-    for l in ["avcodec", "dav1d", "avutil"] {
+    for l in [
+        "avformat",
+        "avcodec",
+        "swscale",
+        "swresample",
+        "dav1d",
+        "avutil",
+    ] {
         println!("cargo:rustc-link-lib=static={l}");
     }
-    for l in ["bcrypt", "ole32", "user32"] {
+    // Media Foundation's encoders (h264_mf, hevc_mf, av1_mf).
+    for l in ["bcrypt", "ole32", "user32", "mfplat", "mfuuid", "strmiids"] {
         println!("cargo:rustc-link-lib=dylib={l}");
     }
 }

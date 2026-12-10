@@ -325,6 +325,8 @@ pub struct Shared {
     pub sealed: Option<Vec<u8>>,
     /// The shown area's size for the grant (`pack_area`), followed when it changes.
     pub area: Arc<std::sync::atomic::AtomicU64>,
+    /// The TV's name, for what the person is told when Windows refuses its input (`input::Cannot`).
+    pub tv: String,
 }
 
 impl Link {
@@ -345,6 +347,7 @@ impl Link {
             granted,
             sealed,
             area,
+            tv,
         } = shared;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -366,23 +369,45 @@ impl Link {
                 let mut buf = [0u8; 2048];
                 let mut tick = Instant::now();
                 let (mut said, mut said_err) = (false, false);
+                let mut told = input::Told::default();
+                let mut looked = Instant::now() - Duration::from_secs(1);
                 while !s.load(Ordering::Relaxed) {
                     match sock.recv(&mut buf) {
                         Ok(n) => {
-                            let pkt = &buf[..n];
-                            if pkt.first() == Some(&wire::KIND_INPUT) && g.load(Ordering::Relaxed) {
-                                if let Ok(p) = wire::open(pkt, key.as_ref()) {
-                                    let outs: Vec<Out> = tracker
-                                        .apply(&p, Instant::now())
-                                        .iter()
-                                        .flat_map(|e| inj.apply(e))
-                                        .collect();
-                                    if !said {
-                                        said = true;
-                                        eprintln!("[luch-win] the TV's input arrives");
-                                    }
-                                    send(&outs, &geo, pen.as_ref());
+                            let granted = g.load(Ordering::Relaxed);
+                            if let Ok(events) = input::take(
+                                &buf[..n],
+                                granted,
+                                key.as_ref(),
+                                &mut tracker,
+                                Instant::now(),
+                            ) {
+                                let outs: Vec<Out> =
+                                    events.iter().flat_map(|e| inj.apply(e)).collect();
+                                if !said && granted && buf[..n].first() == Some(&wire::KIND_INPUT) {
+                                    said = true;
+                                    eprintln!("[luch-win] the TV's input arrives");
                                 }
+                                // What Windows would drop without a word (UIPI, the secure desktop) is told, looked
+                                // at twice a second at most.
+                                if !outs.is_empty()
+                                    && looked.elapsed() >= Duration::from_millis(500)
+                                {
+                                    looked = Instant::now();
+                                    let above = elevated_aimed();
+                                    let now = input::Cannot::of(
+                                        super::sys::input_desktop_opens(),
+                                        above.as_ref().map(Option::as_deref),
+                                    );
+                                    if told.news(now.as_ref()) {
+                                        if let Some(c) = now {
+                                            let (title, text) = c.words(&tv, super::tray::ru());
+                                            eprintln!("[luch-win] {title}: {text}");
+                                            super::tray::note(&title, &text, true);
+                                        }
+                                    }
+                                }
+                                send(&outs, &geo, pen.as_ref());
                             }
                         }
                         Err(e)
@@ -454,6 +479,112 @@ impl Link {
     }
 }
 
+/// The program the input is aimed at (the window in front, which takes the keys, or the one under the pointer, which
+/// takes the mouse) when it runs above Luch: as administrator while Luch does not, or closed to Luch altogether (Luch
+/// may not even query its process: another account's administrator, SYSTEM). User Interface Privilege Isolation then drops
+/// what SendInput sends it, without an error. `Some(name)` by its file's name, `Some(None)` unnamed; None when
+/// neither is above Luch, or Luch runs as administrator itself.
+fn elevated_aimed() -> Option<Option<String>> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT,
+    };
+    /// Whether the process's token is elevated; None when it cannot be read.
+    fn elevated(p: HANDLE) -> Option<bool> {
+        let mut t = HANDLE::default();
+        // SAFETY: a process handle we hold; the token is closed below.
+        unsafe { OpenProcessToken(p, TOKEN_QUERY, &mut t) }.ok()?;
+        let mut e = TOKEN_ELEVATION::default();
+        let mut n = 0u32;
+        // SAFETY: `e` is a TOKEN_ELEVATION and its size is given.
+        let r = unsafe {
+            GetTokenInformation(
+                t,
+                TokenElevation,
+                Some(&mut e as *mut TOKEN_ELEVATION as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut n,
+            )
+        };
+        // SAFETY: our token handle, not used after this.
+        let _ = unsafe { CloseHandle(t) };
+        r.ok()?;
+        Some(e.TokenIsElevated != 0)
+    }
+    /// The process of a window when it is above Luch: Some(its name, if Luch may read it).
+    fn above(pid: u32) -> Option<Option<String>> {
+        // SAFETY: the handle is closed below. Not even this much access: closed to Luch, so above it.
+        let p = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(p) => p,
+            // Refused: another account's administrator, SYSTEM. Gone meanwhile (or anything else): nothing known.
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() => {
+                return Some(None)
+            }
+            Err(_) => return None,
+        };
+        let up = elevated(p);
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` UTF-16 units.
+        let named = unsafe {
+            QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        };
+        // SAFETY: our process handle, not used after this.
+        let _ = unsafe { CloseHandle(p) };
+        // Its token unread (a protected process: an anti-cheat game) says nothing: only an elevated one is above.
+        if up != Some(true) {
+            return None;
+        }
+        let path = if named.is_ok() {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let name = path.rsplit('\\').next().unwrap_or("").to_string();
+        Some((!name.is_empty()).then_some(name))
+    }
+    // SAFETY: the pseudo handle of this process needs no closing.
+    if elevated(unsafe { GetCurrentProcess() }) != Some(false) {
+        return None; // Luch runs as administrator itself (or it is unknown): nothing is above it
+    }
+    // SAFETY: no pointers but locals.
+    let windows = unsafe {
+        let mut at = windows::Win32::Foundation::POINT::default();
+        // UIPI goes by the process of the window hit, which may differ from its top window's.
+        let hit = GetCursorPos(&mut at).ok().map(|_| WindowFromPoint(at));
+        [
+            Some(GetForegroundWindow()),
+            hit,
+            hit.map(|w| GetAncestor(w, GA_ROOT)),
+        ]
+    };
+    // SAFETY: no arguments.
+    let me = unsafe { GetCurrentProcessId() };
+    let mut seen = Vec::new();
+    for w in windows.into_iter().flatten().filter(|w| !w.is_invalid()) {
+        let mut pid = 0u32;
+        // SAFETY: a window handle and a local for its process id.
+        unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+        if pid == 0 || pid == me || seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
+        if let Some(a) = above(pid) {
+            return Some(a);
+        }
+    }
+    None
+}
+
 /// The receiver's `input_request`: granted when the person allows it, else refused for the session. `sealed` as
 /// for `Link::start`.
 pub fn answer(
@@ -478,5 +609,77 @@ impl Drop for Link {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the PC (`--ignored`, by name, in a person's session, not elevated: an elevated test sees no window above
+    /// itself): what the TV's input would be aimed at now, and what the person would be told. `LUCH_EXPECT`: `none`,
+    /// `secure` (a UAC prompt or the lock screen up), `above:<file name>` (an administrator's window under the
+    /// pointer, the name in any case), or `above:` (one whose program Luch may not even look at). Unset: only prints.
+    #[test]
+    #[ignore]
+    fn what_the_input_is_aimed_at_now() {
+        let opens = crate::win::sys::input_desktop_opens();
+        let above = elevated_aimed();
+        let now = input::Cannot::of(opens, above.as_ref().map(Option::as_deref));
+        eprintln!("the input desktop opens: {opens}; above Luch: {above:?}; told: {now:?}");
+        if let Some(c) = &now {
+            let (title, text) = c.words("Living room TV", false);
+            eprintln!("{title}: {text}");
+        }
+        let Ok(expect) = std::env::var("LUCH_EXPECT") else {
+            return;
+        };
+        match expect.trim() {
+            "none" => assert_eq!(now, None),
+            "secure" => assert_eq!(now, Some(input::Cannot::SecureDesktop)),
+            "above:" => assert_eq!(now, Some(input::Cannot::Elevated(None))),
+            e if e.starts_with("above:") => match &now {
+                Some(input::Cannot::Elevated(Some(name))) => {
+                    assert!(name.eq_ignore_ascii_case(&e["above:".len()..]), "{name}")
+                }
+                other => panic!("expected {e}, told {other:?}"),
+            },
+            e => panic!("LUCH_EXPECT={e}: none, secure, above: or above:<name>"),
+        }
+    }
+
+    /// On the PC (`--ignored`, by name: the count is the whole process's): following the input desktop again and
+    /// again, and looking at it, leaves no handle behind, and neither do threads that followed it and ended (each
+    /// show's input thread does).
+    #[test]
+    #[ignore]
+    fn following_the_input_desktop_keeps_no_handles() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let count = || {
+            let mut n = 0u32;
+            // SAFETY: the pseudo handle of this process and a local for the count.
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.unwrap();
+            n
+        };
+        assert!(crate::win::sys::follow_input_desktop());
+        let before = count();
+        for _ in 0..200 {
+            assert!(crate::win::sys::follow_input_desktop());
+            assert!(crate::win::sys::input_desktop_opens());
+        }
+        let after = count();
+        eprintln!("handles: {before} before, {after} after 200 follows and looks");
+        assert!(after <= before + 5, "{before} -> {after}");
+        for _ in 0..50 {
+            std::thread::spawn(|| {
+                assert!(crate::win::sys::follow_input_desktop());
+                assert!(crate::win::sys::follow_input_desktop());
+            })
+            .join()
+            .unwrap();
+        }
+        let threads = count();
+        eprintln!("handles: {threads} after 50 threads that followed twice and ended");
+        assert!(threads <= before + 5, "{before} -> {threads}");
     }
 }

@@ -19,8 +19,8 @@
 //! Since ported from luch-linux main 16b4dfa2: DLNA, Cast and AirPlay playing files and links (`media`), AirPlay
 //! speakers in a group (`airplay::group`). Ahead of luchd: this PC's screen to a DLNA TV as a live MPEG-TS
 //! (`live_ts`), the last resort. Left out from luchd: AirPlay photos mirrored as stills and albums,
-//! FairPlay's old way, presentations as pictures, Wi-Fi Direct (a Miracast TV that is not on the LAN goes through
-//! Windows' own Connect, see docs/other-tvs.md); docs/parity.md says why.
+//! FairPlay's old way, presentations as pictures, Wi-Fi Direct groups (a Miracast TV that is not on the LAN is
+//! found here, p2p.rs, and shown through Windows' own Connect, see docs/other-tvs.md); docs/parity.md says why.
 
 pub mod airplay;
 pub mod album;
@@ -32,6 +32,7 @@ pub mod live_sound;
 pub mod live_ts;
 pub mod mdns;
 pub mod media;
+pub mod p2p;
 pub mod remote;
 pub mod show;
 pub mod ssdp;
@@ -220,6 +221,11 @@ pub enum Control {
     AirPlay(airplay::Info),
     /// MS-MICE: told on TCP 7250 to connect to our RTSP port.
     Mice,
+    /// A Miracast sink heard over Wi-Fi Direct alone (p2p.rs): Windows' own Connect shows to it, not this program.
+    /// `possible`: it answered without a WFD IE (a TV that tells its IE only to sources that send theirs).
+    WifiDirect {
+        possible: bool,
+    },
 }
 
 /// The local address the TV is reached from: where it was found, else the LAN address on its network (control.rs
@@ -287,7 +293,13 @@ impl From<&Device> for Entry {
             id: d.id.clone(),
             name: d.name.clone(),
             model: d.model.clone(),
-            address: d.address.to_string(),
+            // A TV heard over Wi-Fi Direct alone is at no address of the LAN: a row of its own.
+            address: match &d.control {
+                Control::WifiDirect { .. } if d.address.is_unspecified() => {
+                    d.id.strip_prefix("miracast:").unwrap_or(&d.id).to_string()
+                }
+                _ => d.address.to_string(),
+            },
             port: d.port,
             can: match &d.control {
                 // What this PC does over AirPlay: the screen (not on a speaker), the sound, the volume.
@@ -513,6 +525,9 @@ pub struct Media {
     pub photo: bool,
     /// Served by luchd (a local file or relayed), so byte ranges work; otherwise the TV fetches a site itself.
     pub ours: bool,
+    /// A playlist this PC converted the file into (PROTOCOL.md 4b): its pieces are fragmented MP4, which a Cast
+    /// receiver is told (it takes TS otherwise).
+    pub fmp4: bool,
 }
 
 impl Media {
@@ -541,6 +556,7 @@ impl Media {
                     .collect(),
                 photo: false,
                 ours: m["via"] == "sender",
+                fmp4: false,
             }),
             Some("photo") => album::from_message(m).map(|a| a.items[a.index].clone()),
             Some("doc") => Err("a document goes to this TV as pictures of its pages".into()),
@@ -841,7 +857,7 @@ pub async fn play(
             "{}: an AirPlay device plays links through its pairing",
             d.name
         )),
-        Control::Mice => {
+        Control::Mice | Control::WifiDirect { .. } => {
             Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
         }
     }
@@ -861,7 +877,7 @@ pub async fn show_photos(
             "{}: an AirPlay device shows pictures through its pairing",
             d.name
         )),
-        Control::Mice => {
+        Control::Mice | Control::WifiDirect { .. } => {
             Err("a Miracast sink shows only a mirrored screen: Mirror it instead".into())
         }
     }

@@ -512,6 +512,11 @@ pub fn load(m: &Media, session: &str) -> Value {
     if !tracks.is_empty() {
         media["tracks"] = json!(tracks);
     }
+    // A playlist of ours converted (PROTOCOL.md 4b) is in fMP4 pieces: the default receiver takes TS unless told.
+    if m.fmp4 {
+        media["hlsSegmentFormat"] = json!("fmp4");
+        media["hlsVideoSegmentFormat"] = json!("fmp4");
+    }
     let mut v = json!({"type": "LOAD", "sessionId": session, "media": media, "autoplay": !m.paused,
                        "currentTime": m.start});
     if !m.subs.is_empty() {
@@ -1236,5 +1241,21 @@ mod tests {
         assert_eq!(l["activeTrackIds"], json!([1]));
         assert_eq!(l["currentTime"], 12.0);
         assert_eq!(l["autoplay"], true);
+    }
+
+    /// A converted playlist of ours (PROTOCOL.md 4b) is loaded as fMP4 pieces; any other as the receiver takes it.
+    #[test]
+    fn a_converted_playlist_is_loaded_as_fmp4() {
+        let m = Media {
+            url: "http://192.168.1.20:47810/t/index.m3u8".into(),
+            mime: "application/vnd.apple.mpegurl".into(),
+            fmp4: true,
+            ..Default::default()
+        };
+        let l = load(&m, "s-1");
+        assert_eq!(l["media"]["hlsSegmentFormat"], "fmp4");
+        assert_eq!(l["media"]["hlsVideoSegmentFormat"], "fmp4");
+        let l = load(&Media { fmp4: false, ..m }, "s-1");
+        assert!(l["media"].get("hlsSegmentFormat").is_none());
     }
 }

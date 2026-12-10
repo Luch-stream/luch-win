@@ -455,7 +455,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "luch-proto"
 version = "0.6.2"
-source = "git+https://github.com/Luch-stream/luch-linux.git?rev=80d82b900a5705238a976109cb464a2ce6c4dbfe#80d82b900a5705238a976109cb464a2ce6c4dbfe"
+source = "git+https://github.com/Luch-stream/luch-linux.git?rev=97365c52364c33abf9fb96a7250eca070f0faf3b#97365c52364c33abf9fb96a7250eca070f0faf3b"
 dependencies = [
  "jsonschema",
  "serde",
@@ -484,6 +484,7 @@ dependencies = [
  "tokio-rustls",
  "uuid",
  "windows",
+ "windows-collections",
  "windows-core",
 ]
 

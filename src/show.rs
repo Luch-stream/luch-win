@@ -173,7 +173,19 @@ pub fn press(
     who: (&str, &str),
     b: &Button,
 ) -> Result<(), String> {
-    let cmd = command(b);
+    press_cmd(dir, to, tls_port, tv_id, who, &command(b))
+}
+
+/// `press` with the `media_cmd` itself (`cmd`), as the browser extension's host sends one of its page's.
+pub fn press_cmd(
+    dir: &std::path::Path,
+    to: SocketAddrV4,
+    tls_port: u16,
+    tv_id: &str,
+    who: (&str, &str),
+    cmd: &Value,
+) -> Result<(), String> {
+    let cmd = cmd.clone();
     let key = crate::levels::key(&to);
     if is_own(&crate::levels::board().show(&key), who.0) && send_own(&key, &cmd) {
         return Ok(());
@@ -260,6 +272,11 @@ impl Drop for Own {
         drop(o);
         crate::levels::board().own_show_ended(&self.key, &self.own_id);
     }
+}
+
+/// Whether this PC's own session to the TV at `key` is open (it shows something there, or is about to).
+pub fn own_open(key: &str) -> bool {
+    own().lock().unwrap().contains_key(key)
 }
 
 /// Sends `cmd` on this PC's own session to the TV at `key`, when there is one; false when there is none.
@@ -562,6 +579,28 @@ pub(crate) mod tests {
             crate::levels::board().row_text(key, "pc"),
             "🔊 20% · ▶ showing screen from this device"
         );
+    }
+
+    /// An app another device opened on the TV (open_app, kind app) is its show: its name, and only Stop the show.
+    #[test]
+    fn an_app_opened_on_the_tv_is_its_show() {
+        let key = "10.7.7.8:47800";
+        session_heard(
+            key,
+            &json!({"t": "show_state", "show": {"kind": "app", "from": {"id": "p", "name": "Pixel 8"},
+                "title": "YouTube", "can": ["stop"]}}),
+        );
+        let (text, buttons) = row(key, "pc", true);
+        assert_eq!(text, "▶ showing YouTube from Pixel 8");
+        assert_eq!(
+            buttons.iter().map(|b| label(b, true)).collect::<Vec<_>>(),
+            ["Остановить показ"]
+        );
+        session_heard(
+            key,
+            &json!({"t": "show_state", "show": {"kind": "app", "from": {"id": "pc"}, "can": ["stop"]}}),
+        );
+        assert_eq!(row(key, "pc", true).0, "▶ showing an app from this device");
     }
 
     /// The tray's button: to a paired TV over TLS with its pin; to one not paired, nothing at all; this PC's own show

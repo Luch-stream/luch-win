@@ -201,6 +201,11 @@ pub async fn show(
             speaker(d, o, &src, &ui, &signals).await
         }
         Control::Mice => miracast(d, o, &src, &ui, &signals).await,
+        // Windows keeps Wi-Fi Direct as a Miracast source to itself (docs/other-tvs.md): the tray opens its Connect.
+        Control::WifiDirect { .. } => Err(format!(
+            "{} is reached over Wi-Fi Direct, which only Windows' own Connect (Win+K) shows to",
+            d.name
+        )),
         Control::AirPlay(info) => airplay(d, info, o, &src, &ui, &signals).await,
         // The last resort: the screen as a live MPEG-TS video, seconds late (live_ts.rs).
         Control::Dlna { .. } => dlna(d, o, &src, &ui, &signals).await,

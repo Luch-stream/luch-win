@@ -248,8 +248,9 @@ pub fn welcome_of(addr: SocketAddr, timeout: Duration, me: (&str, &str)) -> Opti
 /// address, this PC's certificate and the TV's pin), so that its welcome says what it shows (PROTOCOL.md 4o); any
 /// other on its `plain` address, as `welcome_of`. A TLS answer that is no welcome, or a TLS failure that is not the
 /// time running out (another certificate, a TV that asks to pair again), falls back to the plain port in the time
-/// left: its welcome then tells the levels, not the show (to an unpaired sender a show is only busy). The welcome,
-/// and whether its show counts.
+/// left. A plain port's welcome tells the levels, never the show in full, whether this PC is paired with the TV or
+/// not: an unpaired sender sees busy or none at most (`Board::asked`). The welcome, and whether its show counts
+/// (only over TLS).
 pub fn ask_luch(
     plain: SocketAddr,
     tls: Option<(
@@ -280,7 +281,7 @@ pub fn ask_luch(
         .checked_duration_since(std::time::Instant::now())
         .filter(|d| !d.is_zero())?;
     let w = welcome_of(plain, left, me)?;
-    Some((w, tls.is_none()))
+    Some((w, false))
 }
 
 /// The short query of the Luch receiver at `to` whose TLS port is `tls_port` (0: none) and id `id`: over TLS with its
@@ -421,15 +422,23 @@ impl Board {
     }
 
     /// The short query's answer (`ask_luch`): the welcome, and whether what it says of the show counts. When it does
-    /// not (a paired TV answered only on its plain port: its TLS refused this PC, which a forgotten pairing or
-    /// another certificate does), its levels are taken and what it showed is forgotten (its buttons would go
-    /// nowhere): it shows as to an unpaired sender, busy or none at most.
+    /// not (the plain port's welcome: a TV this PC is not paired with, or a paired TV whose TLS refused this PC,
+    /// which a forgotten pairing or another certificate does), its levels are taken and what it showed is forgotten
+    /// (its buttons would go nowhere): it shows as to an unpaired sender, busy or none at most (PROTOCOL.md 4o).
+    /// A plain answer that comes while a session to the TV is open (the query was claimed before it opened) takes
+    /// only the levels: the session's own welcome and pushes say what it shows.
     pub fn asked(&self, key: &str, w: &Value, show_counts: bool) -> bool {
+        let session = key
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| connected(a.ip()))
+            || crate::show::own_open(key);
         if show_counts {
             self.welcome(key, w)
+        } else if session {
+            self.update(key, |l| l.apply_welcome(w))
         } else {
-            // Taken as an unpaired sender sees it, as the phone, the Mac and luchd do: busy or none at most, so its
-            // last show and buttons are not kept.
+            // Taken as an unpaired sender sees it: busy or none at most, so its last show and buttons are not
+            // kept.
             let kind = match w["show"]["kind"].as_str() {
                 Some(k @ ("busy" | "none")) => k,
                 Some(_) => "busy",
@@ -877,7 +886,7 @@ mod tests {
 
     /// A paired TV whose TLS port shows another certificate is still asked on its plain port, within the one
     /// deadline: its levels count, the show it tells an unpaired sender does not. Unpaired: the plain port, whose
-    /// show counts.
+    /// show does not count either.
     #[test]
     fn a_failed_tls_query_falls_back_to_the_plain_port_for_the_levels() {
         let dir = std::env::temp_dir().join(format!("luch-fallback-{}", uuid::Uuid::new_v4()));
@@ -912,11 +921,67 @@ mod tests {
         assert_eq!((w["volume"]["level"].as_u64(), counts), (Some(35), false));
         assert_eq!(h.join().unwrap()["probe"], true);
         assert!(tv.join().unwrap().is_none());
+        // Unpaired: the plain port, whose show does not count either (an unpaired sender sees busy or none at most).
         let (plain, h) = plain_tv(json!({"t": "welcome", "v": 0, "show": {"kind": "busy"}}));
         let (_, counts) = ask_luch(plain, None, QUERY, ("s", "Windows PC")).unwrap();
-        assert!(counts);
+        assert!(!counts);
         h.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An unpaired TV asked on its plain port that says more of its show than it should (PROTOCOL.md 4o: to an
+    /// unpaired sender only busy or none) is shown busy: no title, no sender, no buttons. None stays none.
+    #[test]
+    fn an_unpaired_tvs_plain_welcome_shows_busy_at_most() {
+        let plain_tv = |w: Value| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = l.local_addr().unwrap();
+            let h = std::thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                (&s).write_all(format!("{w}\n").as_bytes()).unwrap();
+            });
+            (at, h)
+        };
+        let (plain, h) = plain_tv(
+            json!({"t": "welcome", "v": 0, "volume": {"level": 20, "muted": false},
+            "show": {"kind": "media", "from": {"id": "x", "name": "Phone"}, "title": "Film",
+            "state": "playing", "can": ["pause", "stop"]}}),
+        );
+        let (w, counts) = ask_luch(plain, None, QUERY, ("s", "Windows PC")).unwrap();
+        h.join().unwrap();
+        let b = Board::default();
+        b.asked("tv", &w, counts);
+        assert_eq!(b.row_text("tv", "s"), "🔊 20% · ▶ busy");
+        assert!(b.show("tv").buttons().is_empty());
+        let (plain, h) = plain_tv(json!({"t": "welcome", "v": 0, "show": {"kind": "none"}}));
+        let (w, counts) = ask_luch(plain, None, QUERY, ("s", "Windows PC")).unwrap();
+        h.join().unwrap();
+        b.asked("tv", &w, counts);
+        assert_eq!(b.row_text("tv", "s"), "🔊 20%");
+    }
+
+    /// A short query's plain answer that comes while a session to the TV is open (asked before it opened) leaves the
+    /// session's show alone: only its levels are taken. Once the TV is no longer connected, it is taken as busy.
+    #[test]
+    fn a_late_plain_answer_leaves_a_connected_tvs_show_alone() {
+        let b = Board::default();
+        let key = "10.66.0.1:47800";
+        let ip: std::net::IpAddr = "10.66.0.1".parse().unwrap();
+        b.welcome(
+            key,
+            &json!({"t": "welcome", "show": {"kind": "media", "from": {"id": "x", "name": "Phone"},
+                "title": "Film", "can": ["stop"]}}),
+        );
+        let plain = json!({"t": "welcome", "volume": {"level": 15, "muted": false}, "show": {"kind": "busy"}});
+        let session = Busy::new(ip);
+        b.asked(key, &plain, false);
+        assert_eq!(b.row_text(key, "s"), "🔊 15% · ▶ showing Film from Phone");
+        assert_eq!(b.show(key).buttons().len(), 1);
+        drop(session);
+        b.asked(key, &plain, false);
+        assert_eq!(b.row_text(key, "s"), "🔊 15% · ▶ busy");
     }
 
     #[test]

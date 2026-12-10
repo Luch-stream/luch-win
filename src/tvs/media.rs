@@ -206,7 +206,7 @@ impl Player {
         extra: &Value,
         tell: Arc<dyn Fn(Value) + Send + Sync>,
     ) -> Result<String, String> {
-        if matches!(d.control, Control::Mice) {
+        if matches!(d.control, Control::Mice | Control::WifiDirect { .. }) {
             return Err(format!(
                 "{} is a Miracast sink: it shows a mirrored screen, not files or links",
                 d.name
@@ -222,10 +222,24 @@ impl Player {
             Some(IpAddr::V4(a)) => a,
             _ => return Err(format!("{}: no way to it from this PC", d.name)),
         };
+        let file = match &what {
+            What::Files(f) => crate::cast::media_file(f),
+            What::Link { .. } => None,
+        };
         let (mut msg, serves) = message(what, me, tv, &self.fetch, self.pages.as_ref())?;
         if let (Some(m), Some(x)) = (msg.as_object_mut(), extra.as_object()) {
             if m.get("t").and_then(Value::as_str) == Some("media") {
                 m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        // A local file the TV cannot play as it is goes converted, planned from what such a TV plays (PROTOCOL.md 4b,
+        // "Cast, AirPlay and DLNA TVs"); its job goes with the session's file server.
+        let mut converted = false;
+        if let (Some(f), Serves::Files(srv), Some(w)) = (&file, &serves, welcome_of(d)) {
+            if msg["t"] == "media" {
+                if let Some(c) = crate::cast::converted(&msg, f, &w, None, srv) {
+                    (msg, converted) = (c, true);
+                }
             }
         }
         let deck = match &serves {
@@ -239,6 +253,13 @@ impl Player {
         }
         let kind = msg["t"].as_str().unwrap_or("").to_string();
         let mut m = Media::from_message(&msg)?;
+        m.fmp4 = converted;
+        // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
+        if let (true, Control::Dlna { sink, .. }) = (converted, &d.control) {
+            if let Some(name) = hls_name(sink) {
+                m.mime = name;
+            }
+        }
         if let Serves::Files(srv) = &serves {
             match d.control {
                 Control::Dlna { .. } => dlna::prepare(srv, &m),
@@ -387,6 +408,31 @@ impl Player {
         rows.sort();
         rows
     }
+}
+
+/// What a Cast, AirPlay or DLNA TV plays, as a welcome for the conversion's plan (luch-proto's tv_welcome, as luchd
+/// and the Mac take it); None for one without a screen or a Miracast sink, which take no file.
+pub fn welcome_of(d: &Device) -> Option<Value> {
+    let (way, sink) = match &d.control {
+        Control::Cast => ("cast", &[][..]),
+        // An AirPlay speaker plays sound as it comes (luchd and the Mac leave a device without a screen alone).
+        Control::AirPlay(i) if i.speaker(&d.model) => return None,
+        Control::AirPlay(_) => ("airplay", &[][..]),
+        Control::Dlna { sink, .. } => ("dlna", &sink[..]),
+        Control::CastSpeaker { .. } | Control::Mice | Control::WifiDirect { .. } => return None,
+    };
+    Some(luch_proto::convert::tv_welcome(way, &d.model, sink))
+}
+
+/// How a DLNA sink names HLS, among `http-get` entries: Apple's name or one of the x-mpegurl ones.
+fn hls_name(sink: &[String]) -> Option<String> {
+    sink.iter()
+        .filter_map(|e| {
+            let mut f = e.split(':');
+            (f.next()? == "http-get").then_some(())?;
+            f.nth(1).map(str::to_ascii_lowercase)
+        })
+        .find(|m| m.ends_with("mpegurl"))
 }
 
 /// The Luch message for `what` and what serves its links to `tv` from `me`.
@@ -824,6 +870,92 @@ mod tests {
             p.cmd("dlna:row", json!({"do": "play"})).is_none(),
             "nothing plays there now"
         );
+    }
+
+    /// What a TV without Luch plays, for the conversion's plan (PROTOCOL.md 4b): a Cast TV by its model, a DLNA one
+    /// by its sink; a speaker or a Miracast sink takes no file.
+    #[test]
+    fn a_tv_without_luch_is_planned_for_by_its_kind_and_model() {
+        let dev = |control: Control, model: &str| crate::tvs::Device {
+            id: "x".into(),
+            kind: crate::tvs::Kind::Cast,
+            name: "Living room TV".into(),
+            model: model.into(),
+            address: "192.168.1.30".parse().unwrap(),
+            port: 8009,
+            local: None,
+            control,
+        };
+        let w = welcome_of(&dev(Control::Cast, "Chromecast Ultra")).unwrap();
+        assert_eq!(w["hw"]["play"]["video"]["video/hevc"]["max"], "3840x2160");
+        let w = welcome_of(&dev(Control::Cast, "Chromecast HD")).unwrap();
+        assert_eq!(w["hw"]["play"]["video"]["video/hevc"]["max"], "1920x1080");
+        let dlna = Control::Dlna {
+            av_transport: String::new(),
+            av_type: String::new(),
+            rendering: None,
+            sink: vec!["http-get:*:video/mp4:*".into()],
+        };
+        assert_eq!(
+            welcome_of(&dev(dlna, "")).unwrap()["media_types"],
+            json!(["video/mp4"])
+        );
+        assert!(welcome_of(&dev(Control::Mice, "")).is_none());
+        assert!(welcome_of(&dev(Control::CastSpeaker { group: false }, "")).is_none());
+    }
+
+    /// A DLNA TV is told a converted playlist under its own name for HLS.
+    #[test]
+    fn a_dlna_tv_names_hls_its_own_way() {
+        let sink = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hls_name(&sink(&[
+                "http-get:*:video/mp4:*",
+                "http-get:*:application/x-mpegURL:*"
+            ]))
+            .as_deref(),
+            Some("application/x-mpegurl")
+        );
+        assert_eq!(
+            hls_name(&sink(&["http-get:*:application/vnd.apple.mpegurl:*"])).as_deref(),
+            Some("application/vnd.apple.mpegurl")
+        );
+        assert_eq!(
+            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"])),
+            None
+        );
+    }
+
+    /// A film a Cast TV cannot play as it is (DTS sound) goes converted, as fMP4 pieces of a playlist served here;
+    /// one it plays goes as it is. Only the Windows build has the converter: elsewhere both go as they are.
+    #[test]
+    fn a_cast_tv_gets_a_film_it_cannot_play_converted() {
+        let rt = fakes();
+        let fake = rt.block_on(FakeCast::start(30.0));
+        let d = mdns::device(
+            "127.0.0.1",
+            fake.port,
+            &txt_map(&[
+                b"id=abc".to_vec(),
+                b"fn=Den".to_vec(),
+                b"md=Chromecast".to_vec(),
+                b"ca=4101".to_vec(),
+            ]),
+        )
+        .unwrap();
+        let film = temp("Film.mkv", include_bytes!("../../tests/media/clip-dts.mkv"));
+        let p = Player::new().unwrap();
+        let (tell, states) = heard();
+        p.start("cast:abc", &d, What::Files(vec![film]), None, tell)
+            .unwrap();
+        until(&states, |v| v["state"] == "playing");
+        let url = fake.tv.lock().unwrap().loads[0].clone();
+        if cfg!(windows) {
+            assert!(url.ends_with("/index.m3u8"), "{url}");
+        } else {
+            assert!(url.ends_with("/Film.mkv"), "{url}");
+        }
+        p.stop("cast:abc").unwrap().unwrap();
     }
 
     #[test]

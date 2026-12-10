@@ -21,12 +21,12 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
-    DF_ALLOWOTHERACCOUNTHOOK,
+    CloseDesktop, GetThreadDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+    DESKTOP_READOBJECTS, DF_ALLOWOTHERACCOUNTHOOK, HDESK,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateWaitableTimerExW,
-    GetCurrentProcess, SetPriorityClass, SetWaitableTimer, WaitForSingleObject,
+    GetCurrentProcess, GetCurrentThreadId, SetPriorityClass, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS,
     TIMER_ALL_ACCESS,
 };
@@ -204,40 +204,50 @@ pub fn dpi_aware() {
 }
 
 /// This PC's IPv4 addresses on interfaces that are up, but loopback, tunnels (a VPN) and link-local ones, each with
-/// whether it has a gateway (a real LAN, worth sweeping; a virtual machine's or a capture driver's network has none).
+/// whether its network is swept for receivers (find::sweepable: a real LAN or this PC's own hotspot).
 pub fn lan_addresses() -> Vec<(std::net::Ipv4Addr, bool)> {
-    lans().into_iter().map(|(ip, _, gw, _)| (ip, gw)).collect()
+    lans()
+        .into_iter()
+        .map(|l| (l.addr, crate::find::sweepable(&l)))
+        .collect()
 }
 
 /// Whether `ip` is this PC's address on a Wi-Fi adapter: AirPlay plays further ahead over Wi-Fi (tvs::wireless).
 pub fn is_wifi(ip: std::net::IpAddr) -> bool {
     lans()
         .into_iter()
-        .any(|(a, _, _, wifi)| wifi && std::net::IpAddr::V4(a) == ip)
+        .any(|l| l.if_type == crate::find::WIFI && std::net::IpAddr::V4(l.addr) == ip)
 }
 
 /// The LAN address to reach `to` from: the one on `to`'s network (PROTOCOL.md 2), so that neither a VPN's default
 /// route nor a proxy's TUN adapter takes the connection. Windows sends from the interface of the bound address.
 pub fn local_for(to: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
-    let lans: Vec<_> = lans().into_iter().map(|(ip, p, _, _)| (ip, p)).collect();
+    let lans: Vec<_> = lans().into_iter().map(|l| (l.addr, l.prefix)).collect();
     crate::find::local_for(&lans, to)
 }
 
-/// `lan_addresses` with each address's on-link prefix length, and whether its adapter is Wi-Fi.
-fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool, bool)> {
+/// Every IPv4 address of the adapters that are up, but loopback, tunnels and link-local ones, as find::Lan (with
+/// the adapter's type and gateway, for find::sweepable), and the adapter's index.
+fn adapters() -> Vec<(crate::find::Lan, u32)> {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
         GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
     const LOOPBACK: u32 = 24;
     const TUNNEL: u32 = 131;
-    const WIFI: u32 = 71; // IF_TYPE_IEEE80211
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER
         | GAA_FLAG_INCLUDE_GATEWAYS;
+    // SAFETY: `sa` is null or a sockaddr the adapter list holds; its family says which it is.
+    let v4 = |sa: *const SOCKADDR| unsafe {
+        (!sa.is_null() && (*sa).sa_family == AF_INET).then(|| {
+            let sin = &*(sa as *const SOCKADDR_IN);
+            std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr))
+        })
+    };
     let mut size = 32 * 1024u32;
     let mut buf: Vec<u64> = Vec::new();
     // SAFETY: the buffer is u64-aligned and `size` bytes long; the list it holds is walked while it lives.
@@ -263,15 +273,29 @@ fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool, bool)> {
         while !a.is_null() {
             let ad = &*a;
             if ad.OperStatus == IfOperStatusUp && ad.IfType != LOOPBACK && ad.IfType != TUNNEL {
-                let gateway = !ad.FirstGatewayAddress.is_null();
+                let mut gateway = None;
+                let mut g = ad.FirstGatewayAddress;
+                while !g.is_null() && gateway.is_none() {
+                    gateway = v4((*g).Address.lpSockaddr);
+                    g = (*g).Next;
+                }
+                let name = ad.FriendlyName.to_string().unwrap_or_default();
+                let index = ad.Anonymous1.Anonymous.IfIndex;
                 let mut u = ad.FirstUnicastAddress;
                 while !u.is_null() {
-                    let sa = (*u).Address.lpSockaddr;
-                    if !sa.is_null() && (*sa).sa_family == AF_INET {
-                        let sin = &*(sa as *const SOCKADDR_IN);
-                        let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                    if let Some(ip) = v4((*u).Address.lpSockaddr) {
                         if !ip.is_loopback() && !ip.is_link_local() {
-                            out.push((ip, (*u).OnLinkPrefixLength, gateway, ad.IfType == WIFI));
+                            out.push((
+                                crate::find::Lan {
+                                    name: name.clone(),
+                                    addr: ip,
+                                    prefix: (*u).OnLinkPrefixLength,
+                                    up: true,
+                                    if_type: ad.IfType,
+                                    gateway,
+                                },
+                                index,
+                            ));
                         }
                     }
                     u = (*u).Next;
@@ -283,31 +307,74 @@ fn lans() -> Vec<(std::net::Ipv4Addr, u8, bool, bool)> {
     }
 }
 
-/// Every LAN receiver: mDNS over each interface, then a sweep of those with a gateway if that found none.
-/// `scan`: the sweep alone, as the Mac app's "Ask Every Address of This Network".
+fn lans() -> Vec<crate::find::Lan> {
+    adapters().into_iter().map(|(l, _)| l).collect()
+}
+
+/// The neighbours Windows knows (its ARP table), each with its adapter's name: hosts known to be up, asked first.
+fn neighbours(adapters: &[(crate::find::Lan, u32)]) -> Vec<(std::net::Ipv4Addr, String)> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpNetTable2, MIB_IPNET_ROW2, MIB_IPNET_TABLE2,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET;
+    let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
+    // SAFETY: GetIpNetTable2 allocates the table, read while it lives and freed once with FreeMibTable.
+    unsafe {
+        if GetIpNetTable2(AF_INET, &mut table).is_err() || table.is_null() {
+            return Vec::new();
+        }
+        // The rows follow the header: the array is declared with one, the table holds NumEntries.
+        let first = std::ptr::addr_of!((*table).Table) as *const MIB_IPNET_ROW2;
+        let rows = std::slice::from_raw_parts(first, (*table).NumEntries as usize);
+        let out = rows
+            .iter()
+            // Incomplete (1) and unreachable (0) are no host; probe, delay, stale, reachable and permanent are.
+            .filter(|r| r.State.0 >= 2 && r.Address.si_family == AF_INET)
+            .filter_map(|r| {
+                let ip =
+                    std::net::Ipv4Addr::from(u32::from_be(r.Address.Ipv4.sin_addr.S_un.S_addr));
+                let name = adapters
+                    .iter()
+                    .find(|(_, i)| *i == r.InterfaceIndex)?
+                    .0
+                    .name
+                    .clone();
+                Some((ip, name))
+            })
+            .collect();
+        FreeMibTable(table as *const _);
+        out
+    }
+}
+
+/// Every LAN receiver: mDNS over each interface and, at the same time, a sweep (PROTOCOL.md 1b: both start at
+/// once), so a receiver mDNS cannot reach (this PC's own Mobile Hotspot, a network that drops multicast) is found
+/// next to those it does; one found both ways is listed as mDNS found it. `scan`: the sweep alone, as the Mac app's
+/// "Ask Every Address of This Network".
 pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)> {
-    let lans = lan_addresses();
-    let all: Vec<std::net::Ipv4Addr> = lans.iter().map(|l| l.0).collect();
+    let adapters = adapters();
+    let lans: Vec<crate::find::Lan> = adapters.iter().map(|(l, _)| l.clone()).collect();
+    let (id, name) = (super::sender_id(), super::host_name());
+    let targets = crate::find::order(&lans, &neighbours(&adapters));
+    let swept = std::thread::spawn(move || crate::find::sweep(targets, (&id, &name)));
+    let mut out: Vec<(crate::mdns::Found, crate::find::Via)> = Vec::new();
     if !scan {
+        let all: Vec<std::net::Ipv4Addr> = lans.iter().map(|l| l.addr).collect();
         let heard =
             crate::mdns::browse(&all, std::time::Duration::from_millis(2500)).unwrap_or_default();
-        if !heard.is_empty() {
-            return heard
-                .into_iter()
-                .map(|f| (f, crate::find::Via::Mdns))
-                .collect();
+        out.extend(heard.into_iter().map(|f| (f, crate::find::Via::Mdns)));
+    }
+    for f in swept.join().unwrap_or_default() {
+        if !out.iter().any(|(o, _)| o.id == f.id) {
+            out.push((f, crate::find::Via::Scan));
         }
     }
-    let wired: Vec<std::net::Ipv4Addr> = lans.iter().filter(|l| l.1).map(|l| l.0).collect();
-    let (id, name) = (super::sender_id(), super::host_name());
-    crate::find::sweep(&wired, (&id, &name))
-        .into_iter()
-        .map(|f| (f, crate::find::Via::Scan))
-        .collect()
+    out
 }
 
 pub fn follow_input_desktop() -> bool {
-    // SAFETY: the desktop handle is closed after use; SetThreadDesktop keeps its own reference.
+    // SAFETY: a desktop a thread uses cannot be closed: the new one is closed only when the switch failed, the one
+    // this thread opened before only after the switch; the one it started on belongs to the process and stays.
     unsafe {
         let Ok(d) = OpenInputDesktop(
             DF_ALLOWOTHERACCOUNTHOOK,
@@ -316,9 +383,65 @@ pub fn follow_input_desktop() -> bool {
         ) else {
             return false;
         };
-        let ok = SetThreadDesktop(d).is_ok();
-        let _ = CloseDesktop(d);
-        ok
+        FOLLOWED.with(|f| {
+            let mut f = f.borrow_mut();
+            if f.opened.is_none() {
+                f.home = GetThreadDesktop(GetCurrentThreadId()).ok();
+            }
+            if SetThreadDesktop(d).is_err() {
+                let _ = CloseDesktop(d);
+                return false;
+            }
+            if let Some(old) = f.opened.replace(d) {
+                let _ = CloseDesktop(old);
+            }
+            true
+        })
+    }
+}
+
+/// What `follow_input_desktop` did on this thread: the desktop it started on, and the one Luch opened and it is on
+/// now. When the thread ends it goes back home, and the opened one is closed: no handle stays behind a show.
+struct Followed {
+    home: Option<HDESK>,
+    opened: Option<HDESK>,
+}
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        // SAFETY: the thread leaves the opened desktop for its own first one before closing it; if it cannot, the
+        // handle stays (a desktop in use cannot be closed).
+        unsafe {
+            if let (Some(home), Some(opened)) = (self.home, self.opened.take()) {
+                if SetThreadDesktop(home).is_ok() {
+                    let _ = CloseDesktop(opened);
+                } else {
+                    eprintln!(
+                        "a thread that followed the input desktop could not go back to its own"
+                    );
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static FOLLOWED: std::cell::RefCell<Followed> =
+        const { std::cell::RefCell::new(Followed { home: None, opened: None }) };
+}
+
+/// Whether this process can open the desktop that takes input now: not while the secure desktop of a UAC prompt or
+/// the lock screen is up (only SYSTEM opens that). Only looks: the thread's desktop stays as it is.
+pub fn input_desktop_opens() -> bool {
+    // SAFETY: the handle is closed at once; nothing else is done with it.
+    unsafe {
+        match OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, DESKTOP_READOBJECTS) {
+            Ok(d) => {
+                let _ = CloseDesktop(d);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 

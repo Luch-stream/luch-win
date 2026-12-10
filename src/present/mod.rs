@@ -125,6 +125,9 @@ pub struct Show {
     clients: Mutex<Vec<TcpStream>>,
     to_tv: ToTv,
     slide: Slide,
+    /// Who stopped it from another device (PROTOCOL.md 4o: a `stop` of `stopped_elsewhere`), one plain line, empty
+    /// when the TV named nobody; None while nobody did.
+    stopped_by: Mutex<Option<String>>,
 }
 
 impl Show {
@@ -150,6 +153,7 @@ impl Show {
             clients: Mutex::new(Vec::new()),
             to_tv,
             slide,
+            stopped_by: Mutex::new(None),
         }
     }
 
@@ -191,6 +195,9 @@ impl Show {
                 self.broadcast(&self.state_msg());
             }
             (Some("stop") | Some("bye"), _) => {
+                if v["reason"] == "stopped_elsewhere" {
+                    *self.stopped_by.lock().unwrap() = Some(crate::show::who_stopped(v));
+                }
                 self.end();
                 return false;
             }
@@ -207,6 +214,15 @@ impl Show {
 
     pub fn ended(&self) -> bool {
         self.state.lock().unwrap().2
+    }
+
+    /// How the presentation ended, as a cast's end is told: Err when another device stopped it (PROTOCOL.md 4o),
+    /// `cast::STOPPED_ELSEWHERE` and who, which the tray tells as "<who> stopped the show"; else Ok.
+    pub fn result(&self) -> Result<(), String> {
+        match &*self.stopped_by.lock().unwrap() {
+            Some(who) => Err(format!("{}: {who}", crate::cast::STOPPED_ELSEWHERE)),
+            None => Ok(()),
+        }
     }
 
     /// A message from the page, cleaned, to the TV: a page turn of photos goes as `photo_index`.
@@ -517,6 +533,34 @@ mod tests {
         assert!(!sh.heard(&json!({"t": "stop", "by": "receiver", "reason": "back"})));
         let end: Value = serde_json::from_str(&ws::read_server_text(&mut s).unwrap()).unwrap();
         assert_eq!(end, json!({"t": "ended"}));
+    }
+
+    /// Another device stopped the presentation (PROTOCOL.md 4o): its end names who, cleaned as the mirror's and the
+    /// cast's are, and the person is told "<who> stopped the show"; the TV's own Back ends it quietly.
+    #[test]
+    fn a_presentation_stopped_elsewhere_says_who() {
+        let sh = show(false, Arc::new(Mutex::new(Vec::new())));
+        assert_eq!(sh.result(), Ok(()));
+        assert!(!sh.heard(
+            &json!({"t": "stop", "by": "receiver", "reason": "stopped_elsewhere",
+            "who": "  Anna's\nPhone  "})
+        ));
+        let e = sh.result().unwrap_err();
+        let who = crate::cast::stopped_elsewhere(&e).unwrap();
+        assert_eq!(
+            crate::show::stopped_text(who, false),
+            "Anna's Phone stopped the show"
+        );
+        let nameless = show(false, Arc::new(Mutex::new(Vec::new())));
+        nameless.heard(&json!({"t": "stop", "by": "receiver", "reason": "stopped_elsewhere"}));
+        let e = nameless.result().unwrap_err();
+        assert_eq!(
+            crate::show::stopped_text(crate::cast::stopped_elsewhere(&e).unwrap(), false),
+            "Another device stopped the show"
+        );
+        let back = show(false, Arc::new(Mutex::new(Vec::new())));
+        back.heard(&json!({"t": "stop", "by": "receiver", "reason": "back"}));
+        assert_eq!(back.result(), Ok(()));
     }
 
     #[test]
