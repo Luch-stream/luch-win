@@ -198,9 +198,15 @@ struct Entry {
     mime: String,
     headers: Vec<(String, String)>,
     vtt: bool,
+    /// Made on request rather than read from `path` (a converted file's playlist and pieces, win/conv.rs): the
+    /// answer to the path after the token, and whether it is a HEAD.
+    made: Option<Made>,
 }
 
 type Files = Arc<Mutex<HashMap<String, Entry>>>;
+
+/// What answers a `made` entry: the path after its token and whether it is a HEAD; its status, type and body.
+pub type Made = Arc<dyn Fn(&str, bool) -> (u16, &'static str, Arc<Vec<u8>>) + Send + Sync>;
 
 /// The files of one cast over HTTP/1.1 with Range (a player seeks), each under a random token, to `client` only.
 /// TVs without Luch are answered as they ask (luchd's `cast::Server`): DLNA's content features and transfer mode, CORS
@@ -268,9 +274,35 @@ impl FileServer {
                 mime: mime.to_string(),
                 headers: Vec::new(),
                 vtt: false,
+                made: None,
             },
         );
         url
+    }
+
+    /// Shares what `made` answers under a new token, as `<token>/<name>` (a converted file: its playlist); the one
+    /// shared that way before ends (the receiver plays one conversion at a time).
+    pub fn share_made(&self, name: &str, mime: &str, made: Made) -> String {
+        let t = token();
+        let url = format!("http://{}/{t}/{name}", self.addr);
+        let mut files = self.files.lock().unwrap();
+        files.retain(|_, e| e.made.is_none());
+        files.insert(
+            t,
+            Entry {
+                path: PathBuf::new(),
+                mime: mime.to_string(),
+                headers: Vec::new(),
+                vtt: false,
+                made: Some(made),
+            },
+        );
+        url
+    }
+
+    /// Ends what `share_made` shared (the TV plays something else).
+    pub fn unshare_made(&self) {
+        self.files.lock().unwrap().retain(|_, e| e.made.is_none());
     }
 
     /// The token of one of our links.
@@ -393,6 +425,31 @@ fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
     } else {
         &e.mime
     };
+    if let Some(made) = &e.made {
+        let rest = path.trim_start_matches('/');
+        let rest = rest.split_once('/').map(|(_, r)| r).unwrap_or("");
+        let rest = rest.split('?').next().unwrap_or("");
+        let (status, mime, body) = made(rest, method == "HEAD");
+        let status = match status {
+            200 => "200 OK",
+            404 => "404 Not Found",
+            _ => "503 Service Unavailable",
+        };
+        let mut head = if mime.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Type: {mime}\r\n")
+        };
+        // A HEAD makes nothing, so it cannot say how long the piece will be.
+        if method != "HEAD" {
+            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        say(&mut wr, status, &format!("{head}{extra}"))?;
+        if method != "HEAD" {
+            wr.write_all(&body)?;
+        }
+        return Ok(());
+    }
     if e.vtt {
         let vtt = srt_to_vtt(&String::from_utf8_lossy(&std::fs::read(&e.path)?));
         say(
@@ -563,6 +620,17 @@ pub fn taken(
     ready: &str,
     step: &mut dyn FnMut(Step),
 ) -> Result<Taken, String> {
+    taken_why(ch, msg, ready, step, &mut None)
+}
+
+/// `taken`, keeping the TV's refusal in `refused` (a `media` it cannot decode is sent again, converted).
+pub fn taken_why(
+    ch: &mut Channel,
+    msg: &Value,
+    ready: &str,
+    step: &mut dyn FnMut(Step),
+    refused: &mut Option<Value>,
+) -> Result<Taken, String> {
     let kind = msg["t"].as_str().unwrap_or("").to_string();
     let until = Instant::now() + Duration::from_secs(60);
     let mut told = false;
@@ -587,6 +655,7 @@ pub fn taken(
         }
         let said = refusal(&answer);
         if answer["code"] != "not_allowed" || said.contains("refused") {
+            *refused = Some(answer);
             return Err(said);
         }
         if !told {
@@ -645,6 +714,99 @@ pub fn late(
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// The plan for a file the receiver of `welcome` may not play as it is (PROTOCOL.md 4b): luch-proto's rule, as luchd
+/// and the Mac take it; `failed`, the codec the TV said it cannot decode. win/conv.rs makes what it says.
+pub fn plan(
+    welcome: &Value,
+    probe: &luch_proto::convert::Probe,
+    track: usize,
+    enc: &luch_proto::convert::Encoders,
+    failed: Option<&str>,
+) -> luch_proto::convert::Plan {
+    match failed {
+        Some(f) => luch_proto::convert::plan_after_failure(welcome, probe, track, enc, f),
+        None => luch_proto::convert::plan(welcome, probe, track, enc),
+    }
+}
+
+/// `plan` from JSON (what is in the file as luch-proto's `Probe` says it, the hardware encoders and those in 10
+/// bits), as JSON: for the parity runner's driver (spec/convert.json).
+pub fn plan_json(
+    welcome: &Value,
+    probe: &Value,
+    track: usize,
+    hw: &[&str],
+    ten_bit: &[&str],
+    failed: Option<&str>,
+) -> Value {
+    let probe: luch_proto::convert::Probe =
+        serde_json::from_value(probe.clone()).unwrap_or_default();
+    let enc = luch_proto::convert::Encoders { hw, ten_bit };
+    json!(plan(welcome, &probe, track, &enc, failed))
+}
+
+/// The local file a cast's `media` plays: the first video or sound among `files`, as `message` picks it.
+fn media_file(files: &[PathBuf]) -> Option<PathBuf> {
+    files
+        .iter()
+        .find(|f| mime(f).starts_with("video/") || mime(f).starts_with("audio/"))
+        .cloned()
+}
+
+/// The codec a TV's refusal or error says it cannot decode (`"why":"cannot_decode"`, PROTOCOL.md 4b; "" when it
+/// names none), or None for any other.
+pub fn cannot_decode(v: Option<&Value>) -> Option<String> {
+    let v = v.filter(|v| v["why"] == "cannot_decode")?;
+    Some(v["format"]["codec"].as_str().unwrap_or("").to_string())
+}
+
+/// `base` (a `media` of `file`) converted for the receiver of `welcome` when it cannot play the file as it is
+/// (win/conv.rs), its playlist shared on `server`; None when it goes as it is or cannot be converted. `failed`: the
+/// codec the TV said it cannot decode.
+#[cfg(windows)]
+fn converted(
+    base: &Value,
+    file: &Path,
+    welcome: &Value,
+    failed: Option<&str>,
+    server: &FileServer,
+) -> Option<Value> {
+    use crate::win::conv;
+    static TOOLS: std::sync::OnceLock<conv::Tools> = std::sync::OnceLock::new();
+    let tools = TOOLS.get_or_init(conv::Tools::here);
+    match conv::prepare(file, welcome, 0, failed, tools) {
+        Ok(Some((job, probed))) => {
+            let j = job.clone();
+            let url = server.share_made(
+                "index.m3u8",
+                conv::HLS_MIME,
+                Arc::new(move |what: &str, head: bool| conv::answer(&j, what, head)),
+            );
+            let mut m = base.clone();
+            m["via"] = json!("sender");
+            m["src"] = json!([conv::src(&url, &probed, &job.plan)]);
+            Some(m)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("[luch-win] {}: not converted: {e}", file.display());
+            None
+        }
+    }
+}
+
+/// Only the Windows build has the converter's FFmpeg: elsewhere (the tests on other systems) a file goes as it is.
+#[cfg(not(windows))]
+fn converted(
+    _base: &Value,
+    _file: &Path,
+    _welcome: &Value,
+    _failed: Option<&str>,
+    _server: &FileServer,
+) -> Option<Value> {
+    None
 }
 
 /// Shows `files` on the receiver at `to` and serves them until it is done with them: Back on the remote, the end
@@ -751,14 +913,40 @@ pub fn run_media(
     })?;
     let me = ch.local_ip().map_err(|e| e.to_string())?;
     let server = FileServer::start(me, *to.ip()).map_err(|e| format!("file server: {e}"))?;
-    let mut msg = message(files, |p, m| server.share(p, m))?;
+    let mut base = message(files, |p, m| server.share(p, m))?;
     let extra = extra();
-    if let (Some(m), Some(x)) = (msg.as_object_mut(), extra.as_object()) {
+    if let (Some(m), Some(x)) = (base.as_object_mut(), extra.as_object()) {
         if m.get("t").and_then(Value::as_str) == Some("media") {
             m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
     }
-    shown_until(&mut ch, &msg, step, stop)?;
+    // A local file the TV cannot play as it is goes converted (PROTOCOL.md 4b); once more, converted to fit, when the
+    // TV says it cannot decode it after all, at once or while playing.
+    let file = (base["t"] == "media").then(|| media_file(files)).flatten();
+    let mut msg = base.clone();
+    let mut tried = false;
+    if let Some(f) = &file {
+        if let Some(m) = converted(&base, f, &ch.welcome, None, &server) {
+            (msg, tried) = (m, true);
+        }
+    }
+    let ready = format!("{}_ready", msg["t"].as_str().unwrap_or(""));
+    let mut refused = None;
+    let first = match taken_why(&mut ch, &msg, &ready, step, &mut refused) {
+        Err(e) => match (&file, cannot_decode(refused.as_ref())) {
+            (Some(f), Some(codec)) if !tried => {
+                let m = converted(&base, f, &ch.welcome, Some(&codec), &server).ok_or(e)?;
+                tried = true;
+                msg = m;
+                taken(&mut ch, &msg, &ready, step)
+            }
+            _ => Err(e),
+        },
+        r => r,
+    }?;
+    if first == Taken::NotShown {
+        late(&mut ch, &msg, &ready, step, stop)?;
+    }
     watch(Heard::Taken(ch.writer()));
     // The TV pings while it shows something: 35 s of silence is a TV gone (PROTOCOL.md 3).
     loop {
@@ -767,6 +955,34 @@ pub fn run_media(
             return Ok(());
         }
         match ch.recv(Duration::from_millis(250)) {
+            // The TV found out while playing that it cannot decode it: once more, converted, from where it was. Not
+            // told to `watch` when it goes (a cannot_decode is not yet a refusal, PROTOCOL.md 4p).
+            Ok(Some(v))
+                if v["t"] == "media_state"
+                    && v["state"] == "error"
+                    && !tried
+                    && file.is_some()
+                    && cannot_decode(Some(&v)).is_some() =>
+            {
+                tried = true;
+                let codec = cannot_decode(Some(&v)).unwrap_or_default();
+                let again = converted(
+                    &base,
+                    file.as_ref().unwrap(),
+                    &ch.welcome,
+                    Some(&codec),
+                    &server,
+                );
+                match again {
+                    Some(mut m) => {
+                        if let Some(pos) = v["pos"].as_f64().filter(|p| *p > 0.0) {
+                            m["start"] = json!(pos);
+                        }
+                        ch.send(&m).map_err(|e| e.to_string())?;
+                    }
+                    None => watch(Heard::Line(&v)),
+                }
+            }
             // Another device stopped it (PROTOCOL.md 4o): the person is told who.
             Ok(Some(v)) if v["t"] == "stop" && v["reason"] == "stopped_elsewhere" => {
                 watch(Heard::Line(&v));

@@ -1,8 +1,10 @@
 #!/bin/sh
 # Builds the part of FFmpeg luch-win links in statically for its receiver (src/win/ffdec.c, src/win/decode.rs):
 # libavcodec and libavutil with only the H.264, HEVC and AV1 decoders and their D3D11VA hardware paths, and dav1d for
-# AV1 on the processor. LGPL: no --enable-gpl, no --enable-nonfree. (The sender needs none of it: the graphics
-# drivers' own Media Foundation encoders do H.264, HEVC and AV1.)
+# AV1 on the processor. LGPL: no --enable-gpl, no --enable-nonfree. And the converter's (src/win/conv.c, luchd's
+# conv.c: a file the TV cannot play as it is, PROTOCOL.md 4b): libavformat, libswscale and libswresample, the
+# demuxers and decoders of what people play, Media Foundation's hardware encoders for the picture, FFmpeg's own AAC
+# and AC-3 for the sound, and the MP4 muxer of the HLS pieces; the same set as luch-linux's CI builds for luchd.
 #
 #   ffmpeg/build.sh [TARGET]        TARGET: x86_64-pc-windows-gnu (the default)
 #
@@ -73,12 +75,19 @@ PKG_CONFIG_PATH="$OUT/lib/pkgconfig" PKG_CONFIG_LIBDIR="$OUT/lib/pkgconfig" ./co
     --pkg-config=pkg-config --pkg-config-flags=--static \
     --enable-static --disable-shared --disable-programs --disable-doc --disable-debug \
     --disable-autodetect --disable-everything --disable-network \
-    --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample \
-    --enable-w32threads --enable-d3d11va --enable-libdav1d \
+    --disable-avdevice --disable-avfilter --enable-swscale --enable-swresample \
+    --enable-w32threads --enable-d3d11va --enable-libdav1d --enable-mediafoundation \
     --enable-decoder=h264,hevc,av1,libdav1d \
+    --enable-decoder=vp8,vp9,mpeg1video,mpeg2video,mpeg4,msmpeg4v3,vc1,wmv3,theora,mjpeg,aac,aac_latm,ac3,eac3,dca \
+    --enable-decoder=truehd,mlp,mp3,mp2,opus,vorbis,flac,alac,wmav2,wmapro,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le \
+    --enable-decoder=pcm_s16be,pcm_bluray,pcm_dvd \
+    --enable-encoder=h264_mf,hevc_mf,av1_mf,aac,ac3 \
+    --enable-protocol=file --enable-demuxer=matroska,mov,mpegts,avi,flv,mpegps,asf,ogg,mp3,flac,wav,aac \
+    --enable-muxer=mp4 \
+    --enable-parser=h264,hevc,vp8,vp9,av1,mpegvideo,mpeg4video,vc1,aac,ac3,dca,mlp,mpegaudio,opus,vorbis,flac \
     --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2 \
     >"$WORK/configure.log" || { tail -30 "$WORK/configure.log" "ffbuild/config.log" >&2; exit 1; }
-for want in h264_d3d11va2 hevc_d3d11va2 av1_d3d11va2 libdav1d; do
+for want in h264_d3d11va2 hevc_d3d11va2 av1_d3d11va2 libdav1d h264_mf hevc_mf matroska; do
     grep -q "$want" "$WORK/configure.log" || { echo "configure left out $want" >&2; exit 1; }
 done
 make -j"$JOBS" >"$WORK/make.log" 2>&1 || { tail -30 "$WORK/make.log" >&2; exit 1; }

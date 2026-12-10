@@ -9,6 +9,7 @@ pub mod audio;
 pub mod browser;
 pub mod calibrate;
 pub mod code;
+pub mod conv;
 pub mod convert;
 pub mod dda;
 pub mod decode;
