@@ -75,8 +75,9 @@ pub fn take(
 /// show for each, instead of the TV's keys and mouse silently doing nothing (as luchd's and the Mac's `Cannot`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Cannot {
-    /// The window in front or under the pointer runs as administrator (a higher integrity level), or is otherwise
-    /// closed to Luch, and Luch does not: UIPI drops the input. The program's name, as its file is called, if known.
+    /// The window in front or under the pointer runs as administrator while Luch does not (a higher integrity
+    /// level), or its process refuses Luch altogether (SYSTEM, another account's): UIPI drops the input. The
+    /// program's name, as its file is called, when it is known (an elevated one of this account).
     Elevated(Option<String>),
     /// The secure desktop is up (a UAC prompt, the lock screen, Ctrl+Alt+Del): only SYSTEM reaches it.
     SecureDesktop,
@@ -97,16 +98,17 @@ impl Cannot {
         match (self, ru) {
             (Cannot::Elevated(None), false) => (
                 format!("{tv} cannot control a program here"),
-                "A program run as administrator is in front or under the pointer, and Windows lets only a program \
-                 that runs as administrator too control it. Use this PC's own keyboard and mouse there, or start \
-                 Luch as administrator."
+                "A program with higher rights than Luch (run as administrator, for example) is in front or under \
+                 the pointer, and Windows does not let Luch control it. Use this PC's own keyboard and mouse there; \
+                 for a program run as administrator, starting Luch as administrator helps too."
                     .to_string(),
             ),
             (Cannot::Elevated(None), true) => (
                 format!("{tv} не может управлять программой"),
-                "Впереди или под указателем программа, запущенная от имени администратора, а Windows даёт управлять \
-                 ею только программе, которая тоже запущена от имени администратора. Воспользуйтесь там клавиатурой \
-                 и мышью этого ПК или запустите Луч от имени администратора."
+                "Впереди или под указателем программа с более высокими правами, чем у Луча (например, запущенная от \
+                 имени администратора), и Windows не даёт Лучу ею управлять. Воспользуйтесь там клавиатурой и мышью \
+                 этого ПК; для программы, запущенной от имени администратора, поможет и запуск Луча от имени \
+                 администратора."
                     .to_string(),
             ),
             (Cannot::Elevated(Some(app)), false) => (

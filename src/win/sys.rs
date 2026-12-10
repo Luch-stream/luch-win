@@ -21,12 +21,12 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
-    DF_ALLOWOTHERACCOUNTHOOK,
+    CloseDesktop, GetThreadDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
+    DESKTOP_READOBJECTS, DF_ALLOWOTHERACCOUNTHOOK,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateWaitableTimerExW,
-    GetCurrentProcess, SetPriorityClass, SetWaitableTimer, WaitForSingleObject,
+    GetCurrentProcess, GetCurrentThreadId, SetPriorityClass, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, HIGH_PRIORITY_CLASS, INFINITE, NORMAL_PRIORITY_CLASS,
     TIMER_ALL_ACCESS,
 };
@@ -373,7 +373,8 @@ pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)>
 }
 
 pub fn follow_input_desktop() -> bool {
-    // SAFETY: the desktop handle is closed after use; SetThreadDesktop keeps its own reference.
+    // SAFETY: a desktop a thread uses cannot be closed: the new one is closed only when the switch failed, the one
+    // the thread had before (GetThreadDesktop) after a switch; the first, the process's own, is left alone.
     unsafe {
         let Ok(d) = OpenInputDesktop(
             DF_ALLOWOTHERACCOUNTHOOK,
@@ -382,22 +383,31 @@ pub fn follow_input_desktop() -> bool {
         ) else {
             return false;
         };
-        let ok = SetThreadDesktop(d).is_ok();
-        let _ = CloseDesktop(d);
-        ok
+        let before = GetThreadDesktop(GetCurrentThreadId()).ok();
+        if SetThreadDesktop(d).is_err() {
+            let _ = CloseDesktop(d);
+            return false;
+        }
+        let mut opened = OPENED.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = before.filter(|b| opened.contains(&(b.0 as usize))) {
+            let _ = CloseDesktop(b);
+            opened.retain(|h| *h != b.0 as usize);
+        }
+        opened.push(d.0 as usize);
+        true
     }
 }
+
+/// The desktop handles `follow_input_desktop` opened and a thread still uses: only these are Luch's to close (the
+/// one a thread starts on belongs to the process).
+static OPENED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether this process can open the desktop that takes input now: not while the secure desktop of a UAC prompt or
 /// the lock screen is up (only SYSTEM opens that). Only looks: the thread's desktop stays as it is.
 pub fn input_desktop_opens() -> bool {
     // SAFETY: the handle is closed at once; nothing else is done with it.
     unsafe {
-        match OpenInputDesktop(
-            DF_ALLOWOTHERACCOUNTHOOK,
-            false,
-            DESKTOP_ACCESS_FLAGS(0x0001),
-        ) {
+        match OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, false, DESKTOP_READOBJECTS) {
             Ok(d) => {
                 let _ = CloseDesktop(d);
                 true

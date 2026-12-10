@@ -384,7 +384,7 @@ impl Link {
                             ) {
                                 let outs: Vec<Out> =
                                     events.iter().flat_map(|e| inj.apply(e)).collect();
-                                if !said && granted && buf[0] == wire::KIND_INPUT {
+                                if !said && granted && buf[..n].first() == Some(&wire::KIND_INPUT) {
                                     said = true;
                                     eprintln!("[luch-win] the TV's input arrives");
                                 }
@@ -523,8 +523,13 @@ fn elevated_aimed() -> Option<Option<String>> {
     /// The process of a window when it is above Luch: Some(its name, if Luch may read it).
     fn above(pid: u32) -> Option<Option<String>> {
         // SAFETY: the handle is closed below. Not even this much access: closed to Luch, so above it.
-        let Ok(p) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-            return Some(None);
+        let p = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(p) => p,
+            // Refused: another account's administrator, SYSTEM. Gone meanwhile (or anything else): nothing known.
+            Err(e) if e.code() == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() => {
+                return Some(None)
+            }
+            Err(_) => return None,
         };
         let up = elevated(p);
         let mut buf = [0u16; 512];
@@ -554,10 +559,13 @@ fn elevated_aimed() -> Option<Option<String>> {
     // SAFETY: no pointers but locals.
     let windows = unsafe {
         let mut at = windows::Win32::Foundation::POINT::default();
-        let under = GetCursorPos(&mut at)
-            .ok()
-            .map(|_| GetAncestor(WindowFromPoint(at), GA_ROOT));
-        [Some(GetForegroundWindow()), under]
+        // UIPI goes by the process of the window hit, which may differ from its top window's.
+        let hit = GetCursorPos(&mut at).ok().map(|_| WindowFromPoint(at));
+        [
+            Some(GetForegroundWindow()),
+            hit,
+            hit.map(|w| GetAncestor(w, GA_ROOT)),
+        ]
     };
     // SAFETY: no arguments.
     let me = unsafe { GetCurrentProcessId() };
