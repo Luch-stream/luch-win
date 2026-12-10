@@ -373,7 +373,8 @@ fn lists_tracks(v: &Value) -> bool {
 /// Moves the show from the TV named `from` to the one named `to` (4p): the new TV is started with `plan` as of
 /// the moment it is sent, its tracks asked once a state of it lists them, and the old one stopped only once the
 /// new one plays or holds it paused. A refusal, or `timeout` from its taking without playing, stops the new one
-/// and leaves the old one as it was. `over` hears how it went at once; the new TV's tracks may be waited for
+/// and leaves the old one as it was; a start it never took (refused outright) is not stopped, as whatever it shows
+/// then is not this move's. `over` hears how it went at once; the new TV's tracks may be waited for
 /// after that.
 pub fn run(
     from: &str,
@@ -391,7 +392,9 @@ pub fn run(
     let first = plan();
     let mut tracked =
         new.keeps_own_tracks() || (first.audio.is_none() && first.sub == Sub::Unknown);
-    let mut apply = |did: Vec<Did>, new: &mut dyn NewTv, old: &mut dyn OldTv| {
+    // Whether the new TV took the start (it said so, or told a state of it): only what this move started is stopped.
+    let mut started = false;
+    let mut apply = |did: Vec<Did>, started: bool, new: &mut dyn NewTv, old: &mut dyn OldTv| {
         for d in did {
             match d {
                 Did::StartNew => {
@@ -399,13 +402,14 @@ pub fn run(
                     new.start(Box::new(move || extra(&plan())), tx.clone())
                 }
                 Did::StopOld => old.stop(),
-                Did::StopNew => new.stop(),
+                Did::StopNew if started => new.stop(),
+                Did::StopNew => {}
                 Did::Say(s) => words = s,
             }
         }
     };
     let mut deadline: Option<Instant> = None;
-    apply(h.start(), new, old);
+    apply(h.start(), started, new, old);
     let mut ok = false;
     while !h.over() {
         if old.gone() {
@@ -413,16 +417,18 @@ pub fn run(
         }
         // Checked before each message too: states that keep coming do not hold the time off.
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            apply(h.timeout(), new, old);
+            apply(h.timeout(), started, new, old);
             continue;
         }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let did = match rx.recv_timeout(left.unwrap_or(timeout).min(Duration::from_millis(200))) {
             Ok(News::Taken) => {
+                started = true;
                 deadline.get_or_insert_with(|| Instant::now() + timeout);
                 continue;
             }
             Ok(News::State(v)) => {
+                started = true;
                 if !tracked && lists_tracks(&v) {
                     tracked = true;
                     new.tracks(&tracks(&first, &v));
@@ -436,7 +442,7 @@ pub fn run(
             // The new TV's side is gone without a word.
             Err(mpsc::RecvTimeoutError::Disconnected) => h.failed(None),
         };
-        apply(did, new, old);
+        apply(did, started, new, old);
     }
     let moved = Moved { ok, words };
     over(&moved);
@@ -957,9 +963,10 @@ mod tests {
             m.words,
             "Could not move to Bedroom TV: The TV is busy. Still on Living room TV."
         );
-        assert_eq!(log, ["start_new {}", "stop_new"]);
-        // An error state, with its own words; an end without any.
-        let (m, _) = moved(
+        // Refused outright, it never took the start: whatever it shows is someone else's and goes on (4p).
+        assert_eq!(log, ["start_new {}"]);
+        // An error state, with its own words; an end without any. Taken, the show there is this move's: stopped.
+        let (m, log) = moved(
             vec![
                 News::Taken,
                 News::State(json!({"state": "error", "detail": "no codec"})),
@@ -969,6 +976,7 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(m.words.contains(": no codec. Still on"), "{}", m.words);
+        assert_eq!(log, ["start_new {}", "stop_new"]);
         let (m, _) = moved(
             vec![state("ended")],
             &Plan::default(),
