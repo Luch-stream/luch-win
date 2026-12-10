@@ -690,6 +690,43 @@ pub fn run_to(
     ui: &mut dyn crate::control::PairUi,
     step: &mut dyn FnMut(Step),
 ) -> Result<(), String> {
+    run_media(
+        target,
+        from,
+        files,
+        &|| json!({}),
+        id,
+        host,
+        ui,
+        step,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+}
+
+/// What a cast tells while it lasts, for a show moved to another TV (handover.rs): its connection's writer once the
+/// TV has taken it (commands for its tracks go on it), then every line the TV sends.
+pub enum Heard<'a> {
+    Taken(crate::control::Stream),
+    Line(&'a Value),
+}
+
+/// `run_to`, with `extra` put into the message (a moved show's `start`, `rate`, `paused`, made once the TV is
+/// connected and paired), what the TV says told to `watch`, and `stop` set here ending it: the TV is sent `stop`
+/// and the files are no longer served.
+#[allow(clippy::too_many_arguments)]
+pub fn run_media(
+    target: &crate::control::Target,
+    from: Option<Ipv4Addr>,
+    files: &[PathBuf],
+    extra: &dyn Fn() -> Value,
+    id: &str,
+    host: &str,
+    ui: &mut dyn crate::control::PairUi,
+    step: &mut dyn FnMut(Step),
+    watch: &mut dyn FnMut(Heard),
+    stop: &AtomicBool,
+) -> Result<(), String> {
     let to = target.to;
     for f in files {
         if !f.is_file() {
@@ -714,20 +751,37 @@ pub fn run_to(
     })?;
     let me = ch.local_ip().map_err(|e| e.to_string())?;
     let server = FileServer::start(me, *to.ip()).map_err(|e| format!("file server: {e}"))?;
-    let msg = message(files, |p, m| server.share(p, m))?;
-    shown(&mut ch, &msg, step)?;
+    let mut msg = message(files, |p, m| server.share(p, m))?;
+    let extra = extra();
+    if let (Some(m), Some(x)) = (msg.as_object_mut(), extra.as_object()) {
+        if m.get("t").and_then(Value::as_str) == Some("media") {
+            m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+    shown_until(&mut ch, &msg, step, stop)?;
+    watch(Heard::Taken(ch.writer()));
+    // The TV pings while it shows something: 35 s of silence is a TV gone (PROTOCOL.md 3).
     loop {
-        match ch.recv(Duration::from_secs(35)) {
+        if stop.load(Ordering::Relaxed) {
+            let _ = ch.send(&json!({"t": "stop"}));
+            return Ok(());
+        }
+        match ch.recv(Duration::from_millis(250)) {
             // Another device stopped it (PROTOCOL.md 4o): the person is told who.
             Ok(Some(v)) if v["t"] == "stop" && v["reason"] == "stopped_elsewhere" => {
+                watch(Heard::Line(&v));
                 return Err(format!(
                     "{STOPPED_ELSEWHERE}: {}",
                     crate::show::who_stopped(&v)
-                ))
+                ));
             }
-            Ok(Some(v)) if v["t"] == "stop" || v["t"] == "bye" => return Ok(()),
-            Ok(Some(_)) => {}
+            Ok(Some(v)) if v["t"] == "stop" || v["t"] == "bye" => {
+                watch(Heard::Line(&v));
+                return Ok(());
+            }
+            Ok(Some(v)) => watch(Heard::Line(&v)),
             Ok(None) => return Ok(()),
+            Err(e) if timed_out(&e) && ch.quiet() < Duration::from_secs(35) => {}
             Err(e) if timed_out(&e) => return Ok(()),
             Err(e) => return Err(e.to_string()),
         }

@@ -192,6 +192,20 @@ impl Player {
         interval: Option<f64>,
         tell: Arc<dyn Fn(Value) + Send + Sync>,
     ) -> Result<String, String> {
+        self.start_at(row, d, what, interval, &json!({}), tell)
+    }
+
+    /// `start`, with `extra` put into a video's or a sound's message: a moved show's `start` and `paused`
+    /// (handover.rs).
+    pub fn start_at(
+        &self,
+        row: &str,
+        d: &Device,
+        what: What,
+        interval: Option<f64>,
+        extra: &Value,
+        tell: Arc<dyn Fn(Value) + Send + Sync>,
+    ) -> Result<String, String> {
         if matches!(d.control, Control::Mice) {
             return Err(format!(
                 "{} is a Miracast sink: it shows a mirrored screen, not files or links",
@@ -208,7 +222,12 @@ impl Player {
             Some(IpAddr::V4(a)) => a,
             _ => return Err(format!("{}: no way to it from this PC", d.name)),
         };
-        let (msg, serves) = message(what, me, tv, &self.fetch, self.pages.as_ref())?;
+        let (mut msg, serves) = message(what, me, tv, &self.fetch, self.pages.as_ref())?;
+        if let (Some(m), Some(x)) = (msg.as_object_mut(), extra.as_object()) {
+            if m.get("t").and_then(Value::as_str) == Some("media") {
+                m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
         let deck = match &serves {
             Serves::Slides(_, deck) => Some(deck.clone()),
             _ => None,
