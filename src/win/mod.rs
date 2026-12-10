@@ -19,6 +19,7 @@ pub mod http;
 pub mod input;
 pub mod media;
 pub mod mf;
+pub mod p2p;
 pub mod pdf;
 pub mod play;
 pub mod present;

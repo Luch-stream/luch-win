@@ -206,7 +206,7 @@ impl Player {
         extra: &Value,
         tell: Arc<dyn Fn(Value) + Send + Sync>,
     ) -> Result<String, String> {
-        if matches!(d.control, Control::Mice) {
+        if matches!(d.control, Control::Mice | Control::WifiDirect { .. }) {
             return Err(format!(
                 "{} is a Miracast sink: it shows a mirrored screen, not files or links",
                 d.name

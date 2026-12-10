@@ -8,7 +8,7 @@ repository = "https://github.com/Luch-stream/luch-win"
 
 [dependencies]
 # The protocol, shared with luchd and luchctl (luch-linux), at the commit this sender was made against.
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "52d7e9fbef85e9e0cf19fc68f5d1b098bac3d2ac" }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "efb74c5b91c2834acb2cb03a499a2e5fe02ae45a" }
 serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 # Pairing and sealed media (pair.rs, tx.rs): the same crypto as luchd.
@@ -39,7 +39,7 @@ audiopus_sys = { version = "0.2.2", features = ["static"] }
 # The Miracast tests stop the clock to step past a sink's wait (tvs/wfd/tests.rs), as luchd's do.
 tokio = { version = "1", features = ["test-util"] }
 # What the receiver sends is checked against the protocol's JSON Schemas (receiver/tests.rs).
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "52d7e9fbef85e9e0cf19fc68f5d1b098bac3d2ac", features = ["schema"] }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "efb74c5b91c2834acb2cb03a499a2e5fe02ae45a", features = ["schema"] }
 
 # Printing into a closed pipe (LUCH-49): the test is its own main, since the test harness itself prints.
 [[test]]
@@ -55,6 +55,8 @@ cc = "1"
 audiopus_sys = { version = "0.2.2", features = ["static"] }
 # `#[implement]` (win/speakers.rs: the completion handler of process loopback's activation) names this crate.
 windows-core = "0.62"
+# The Wi-Fi Direct watcher's list of properties (win/p2p.rs): the crate `windows` takes its collections from.
+windows-collections = "0.3"
 
 # The capture, encode and audio code. Everything else builds and tests on Linux.
 [target.'cfg(windows)'.dependencies.windows]
@@ -115,6 +117,9 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Data_Pdf",
+    # The Wi-Fi Direct watcher (win/p2p.rs): Miracast TVs nearby while the menu is open.
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",

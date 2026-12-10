@@ -123,6 +123,40 @@ So a Miracast TV's row has *Windows' Connect (Win+K)…*: it opens that panel
 (`ms-settings-connectabledevices:devicediscovery`) and says in a notification to pick the TV there. Windows then
 mirrors by itself, without Luch's encoder settings, and *Stop Showing* does not reach it.
 
+### Over Wi-Fi Direct: found here, shown by Windows
+
+What an app may do is find the TVs: Windows lists Wi-Fi Direct peers (`WiFiDirectDevice.GetDeviceSelector` for
+association endpoints, a `DeviceWatcher` with `System.Devices.WiFiDirect.InformationElements`), each with the vendor
+IEs it sent. `src/win/p2p.rs` is that watcher; `src/tvs/p2p.rs` reads the IEs with luchd's own reader
+(`luch_proto::wfd`) and makes the rows:
+
+- a **sink** (its WFD IE says so) is a Miracast row of its own, or a way of the TV's LAN row when its WFD IE gives its
+  LAN address (subelement 8);
+- one that also says where it is as an **MS-MICE** sink (Windows' Wireless Display, a Surface Hub: host name and
+  addresses in the WSC vendor extension, MS-MICE 2.2.8) is mirrored over MICE at that address with luch-win's own
+  encoder, as if found over mDNS (and not twice when mDNS found it too);
+- a peer that answered **without a WFD IE** but may be a screen (its WSC category a display or a multimedia device;
+  without a category, anything that does not name itself a printer) is listed too, marked "maybe a screen": the
+  Wi-Fi Display spec lets a sink leave its IE out of the answer to a probe without one, and Windows' probes may carry
+  none (whether they do is not documented);
+- sources (phones, PCs casting), printers and phones by their category are not listed.
+
+*Show Screen* on a Wi-Fi Direct-only row opens Windows' Connect as above, with the TV's name in the notification.
+
+**When it searches** (luchd's rule, `luch_proto::scout`, the same numbers): only while the tray's menu is open, and
+after *Search Again* (one burst, though the menu has closed); a 12 s burst when the menu opens, then 8 s every 42 s,
+every 75 s after 2 minutes, none after 5 minutes without anything done; the watcher stopped when the menu closes,
+and never started while something is shown from this PC. A search takes the Wi-Fi off its network's channel for
+moments (luchd's docs/wifi-direct.md has the costs); Windows decides how its radio searches (no "social channels
+only" as in wpa_supplicant), so the bursts are the only control. A tray menu is drawn when it opens and not after:
+TVs heard while it is open are in the next one; a sighting is kept 5 minutes. *Look for Miracast TVs While This Menu
+Is Open* switches it off (`miracast_search` in the settings file). A PC without Wi-Fi Direct (no such adapter, or
+the class missing) says why once, under that item, and is not asked again until Luch restarts.
+
+Not checked on hardware yet: whether an unpackaged program gets the watcher's results (the capability `proximity`
+is needed only by packaged apps, by the documentation), what Windows' probes carry, and which TVs show up. That needs
+a Windows PC with Wi-Fi and a Miracast TV with Screen Mirroring open.
+
 ## The screen over DLNA (the last resort)
 
 DLNA has no mirroring. A TV that has nothing else is given this PC's screen as an endless live "video": the screen is

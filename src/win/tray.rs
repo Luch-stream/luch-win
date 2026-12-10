@@ -65,6 +65,8 @@ const ID_UPDATE_AUTO: usize = 24;
 const ID_RECEIVE_PCM: usize = 25;
 /// Report a Problem… (report_form.rs).
 const ID_REPORT_PROBLEM: usize = 26;
+/// Looking for Miracast TVs over Wi-Fi Direct while the menu is open (win/p2p.rs).
+const ID_MIRACAST_SEARCH: usize = 27;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
@@ -157,6 +159,10 @@ struct Words {
     stop: &'static str,
     search: &'static str,
     watch: &'static str,
+    /// The setting for the Wi-Fi Direct search, and the mark of a TV it heard without its Miracast details.
+    miracast_search: &'static str,
+    maybe_screen: &'static str,
+    no_wifi_direct: &'static str,
     autostart: &'static str,
     explorer: &'static str,
     quit: &'static str,
@@ -250,6 +256,9 @@ const EN: Words = Words {
     stop: "Stop Showing",
     search: "Search Again",
     watch: "Watch the TV's Heat",
+    miracast_search: "Look for Miracast TVs While This Menu Is Open",
+    maybe_screen: "maybe a screen",
+    no_wifi_direct: "This PC does not search over Wi-Fi Direct",
     autostart: "Start with Windows",
     explorer: "Add \"Show on TV\" to Explorer's Menu",
     quit: "Quit Luch",
@@ -367,6 +376,9 @@ const RU: Words = Words {
     stop: "Остановить показ",
     search: "Искать ещё раз",
     watch: "Следить за нагревом ТВ",
+    miracast_search: "Искать Miracast-ТВ, пока открыто это меню",
+    maybe_screen: "возможно, экран",
+    no_wifi_direct: "Этот ПК не ищет по Wi-Fi Direct",
     autostart: "Запускать вместе с Windows",
     explorer: "Добавить «Показать на ТВ» в меню Проводника",
     quit: "Выйти из Luch",
@@ -517,6 +529,8 @@ struct Shared {
     session: Option<Session>,
     notes: Vec<(String, String, bool)>,
     watch_device: bool,
+    /// Miracast TVs looked for over Wi-Fi Direct while the menu is open (win/p2p.rs): on unless turned off.
+    miracast_search: bool,
     /// This PC's sound on the TV too: on unless the person turned it off.
     no_sound: bool,
     /// This PC as a receiver too (receive.rs), while the tray runs.
@@ -579,6 +593,7 @@ impl Default for Shared {
             web: false,
             group_here: false,
             auto_update: true,
+            miracast_search: true,
             update_checked: 0,
             update_told: String::new(),
             ran: String::new(),
@@ -703,6 +718,7 @@ fn load_settings() {
     s.web = v["web_receiver"].as_bool().unwrap_or(false);
     s.group_here = v["group_here"].as_bool().unwrap_or(false);
     s.auto_update = v["auto_update"].as_bool().unwrap_or(true);
+    s.miracast_search = v["miracast_search"].as_bool().unwrap_or(true);
     s.update_checked = v["update_checked"].as_u64().unwrap_or(0);
     s.update_told = v["update_told"].as_str().unwrap_or("").to_string();
     s.ran = v["ran"].as_str().unwrap_or("").to_string();
@@ -734,6 +750,7 @@ fn save_settings() {
             "web_receiver": s.web,
             "group_here": s.group_here,
             "auto_update": s.auto_update,
+            "miracast_search": s.miracast_search,
             "update_checked": s.update_checked,
             "update_told": s.update_told,
             "ran": s.ran,
@@ -1577,17 +1594,30 @@ fn other_ways(menu: HMENU, first: usize, ways: &[(&str, Vec<String>)], used: &st
     }
 }
 
-/// The TVs without Luch heard lately.
+/// The TVs without Luch heard lately: on the LAN, and Miracast TVs over Wi-Fi Direct (tvs/p2p.rs).
 fn others_now() -> Vec<crate::tvs::Device> {
     let now = Instant::now();
-    shared()
+    let mut lan: Vec<crate::tvs::Device> = shared()
         .lock()
         .unwrap()
         .others
         .iter()
         .filter(|(_, at)| now.duration_since(*at) < KEEP)
         .map(|(d, _)| d.clone())
-        .collect()
+        .collect();
+    let p2p = crate::tvs::p2p::devices(&super::p2p::seen(), &lan);
+    lan.extend(p2p);
+    lan
+}
+
+/// Whether the Wi-Fi Direct search may run: the setting.
+fn miracast_search_on() -> bool {
+    shared().lock().unwrap().miracast_search
+}
+
+/// Whether something is shown from here: the radio stays on its channel then.
+fn showing_now() -> bool {
+    shared().lock().unwrap().session.is_some()
 }
 
 /// What a way does here, for its line in "Other ways…" and the row's badges.
@@ -1813,7 +1843,14 @@ fn other_rows_menu(
             } else {
                 ""
             };
-            let name = crate::levels::with_name(&first.name, &row_levels(row));
+            let mut name = crate::levels::with_name(&first.name, &row_levels(row));
+            // Heard over Wi-Fi Direct without its Miracast details: maybe a screen, said so.
+            if row
+                .iter()
+                .all(|d| d.control == crate::tvs::Control::WifiDirect { possible: true })
+            {
+                name = format!("{name} · {}", w.maybe_screen);
+            }
             let label = format!("{mark}{name}\t{badges}");
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
             way_icon(menu, auto);
@@ -2103,6 +2140,11 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
 
 /// `start_other` of one `window`, or as a show moved here (`start_session_as`).
 fn start_other_as(d: crate::tvs::Device, sound_only: bool, window: Option<isize>, moved: bool) {
+    // Over Wi-Fi Direct only Windows shows to a Miracast TV: its Connect panel, the TV to pick there.
+    if matches!(d.control, crate::tvs::Control::WifiDirect { .. }) {
+        open_connect(&d.name);
+        return;
+    }
     std::thread::spawn(move || {
         stop_session();
         let signals = Arc::new(Signals::default());
@@ -2522,6 +2564,18 @@ fn show_menu() {
         let allow_input = shared().lock().unwrap().allow_input;
         add(menu, ID_INPUT, w.allow_input, allow_input, true);
         add(menu, ID_WATCH, w.watch, watch, true);
+        let miracast = shared().lock().unwrap().miracast_search;
+        add(menu, ID_MIRACAST_SEARCH, w.miracast_search, miracast, true);
+        // This PC cannot search over Wi-Fi Direct: why, under the setting.
+        if let Some(why) = super::p2p::cannot().filter(|_| miracast) {
+            add(
+                menu,
+                0,
+                &format!("{}: {why}", w.no_wifi_direct),
+                false,
+                false,
+            );
+        }
         add(
             menu,
             ID_RECEIVE,
@@ -2622,6 +2676,8 @@ fn show_menu() {
         let _ = GetCursorPos(&mut at);
         // The menu closes when clicked elsewhere only if our window is in front (a documented quirk).
         let _ = SetForegroundWindow(hwnd());
+        // While the menu is open, Miracast TVs are looked for over Wi-Fi Direct (win/p2p.rs); they are in the next one.
+        super::p2p::menu(true);
         let cmd = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
@@ -2631,6 +2687,7 @@ fn show_menu() {
             hwnd(),
             None,
         );
+        super::p2p::menu(false);
         let _ = PostMessageW(Some(hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         if let Some(b) = (cmd.0 as usize)
@@ -3306,6 +3363,16 @@ fn run_command(
             let (lock, cv) = search_now();
             *lock.lock().unwrap() = true;
             cv.notify_one();
+            // Miracast TVs over Wi-Fi Direct too: a burst now, though the menu has closed.
+            if miracast_search_on() {
+                super::p2p::asked();
+            }
+        }
+        ID_MIRACAST_SEARCH => {
+            let mut s = shared().lock().unwrap();
+            s.miracast_search = !s.miracast_search;
+            drop(s);
+            save_settings();
         }
         ID_WATCH => {
             let mut s = shared().lock().unwrap();
@@ -4332,6 +4399,10 @@ pub fn run() -> Result<(), String> {
         show_icon(true);
         std::thread::spawn(search_loop);
         std::thread::spawn(update_loop);
+        super::p2p::start(super::p2p::Hooks {
+            enabled: miracast_search_on,
+            busy: showing_now,
+        });
         // The ask port: a paired TV's request for this screen asked here, its report offered.
         std::thread::spawn(|| match super::start_asks(Arc::new(AskHost)) {
             Ok(a) => *ASKS.lock().unwrap() = Some(a),
