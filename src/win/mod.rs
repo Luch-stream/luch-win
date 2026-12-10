@@ -18,6 +18,8 @@ pub mod http;
 pub mod input;
 pub mod media;
 pub mod mf;
+#[cfg(test)]
+mod move_test;
 pub mod pdf;
 pub mod play;
 pub mod present;
@@ -490,9 +492,12 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
-    let (pic, first) = Picture::with_capture(o)?;
+    let (pic, first) = Picture::with_capture_or_later(o)?;
     let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
-    let screen = crate::pipeline::Capture::size(&first);
+    let screen = match &first {
+        Some(c) => crate::pipeline::Capture::size(c),
+        None => pic.desktop_size()?,
+    };
 
     let id = sender_id();
     let target = crate::control::Target {
@@ -602,6 +607,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             &mut || ui.asking_on_tv(&tv),
         )
         .map_err(|e| format!("start: {e}"))?;
+    // The TV took it: a show moved here ends the old session now (PROTOCOL.md 4p).
+    signals
+        .started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     // The TV's input on this PC (PROTOCOL.md 4i): its token, and whether it is granted now, shared by the reader of
     // the channel (which answers `input_request`) and the reader of the datagrams.
     let tv_input = geo.filter(|_| crate::input::offered(&ch.welcome));
@@ -677,7 +686,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     // with each new start.
     // What is shown, for the TV's input to follow: another monitor's once the picture is on a new device.
     let shown = Arc::new(std::sync::Mutex::new(pic.shown()));
-    let (pic, first) = (RefCell::new(pic), RefCell::new(Some(first)));
+    let (pic, first) = (RefCell::new(pic), RefCell::new(first));
     let ready = RefCell::new(ready);
     // The session's numbers, once a second: to the receiver (`sender_stats`, PROTOCOL.md 4) and to the latency lab.
     let stats = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
@@ -1060,6 +1069,41 @@ impl Picture {
         )
     }
 
+    /// `with_capture`, or the picture alone while another session of this process duplicates the monitor: a show
+    /// moved to another TV (PROTOCOL.md 4p) runs alongside the old one until the new TV takes it, and Windows lets a
+    /// process duplicate a monitor once. Its capture is opened then (`open` waits for the old one to let go).
+    pub fn with_capture_or_later(o: &Options) -> Result<(Self, Option<Source>), String> {
+        let t = std::time::Instant::now();
+        let made = crate::pipeline::remake_while_lost(
+            crate::pipeline::REMAKE_TRIES,
+            crate::pipeline::REMAKE_PAUSE,
+            || {
+                let p = Picture::new(o)?;
+                let c = p.open_within(std::time::Duration::ZERO)?;
+                Ok((p, c))
+            },
+        );
+        match made {
+            Ok((p, c)) => Ok((p, Some(c))),
+            Err(e) if o.window.is_none() && dda::held_here(&e) => {
+                eprintln!(
+                    "[luch-win] the monitor is shown to another TV ({e}, {} ms): its picture once that one ends",
+                    t.elapsed().as_millis()
+                );
+                Ok((Picture::new(o)?, None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The monitor's (or the window's) size as the desktop has it, without a capture.
+    pub fn desktop_size(&self) -> Result<(u32, u32), String> {
+        self.geo
+            .filter(|g| g.width > 0 && g.height > 0)
+            .map(|g| (g.width as u32, g.height as u32))
+            .ok_or_else(|| "the monitor's size: not known".to_string())
+    }
+
     /// What is shown, for following where it is (win/input.rs).
     pub fn shown(&self) -> input::Shown {
         match self.window {
@@ -1072,9 +1116,25 @@ impl Picture {
     }
 
     pub fn open(&self) -> Result<Source, String> {
+        self.open_within(dda::HELD_WAIT)
+    }
+
+    /// `open`, the monitor waited for `wait` at most while another session of this process holds it.
+    fn open_within(&self, wait: std::time::Duration) -> Result<Source, String> {
         match self.window {
             Some(h) => wgc::Wgc::open(&self.dev, &self.ctx, h).map(Source::Window),
-            None => dda::Dda::open(&self.dev, &self.ctx, &self.output).map(Source::Screen),
+            None => {
+                // Held by another session of this process for a moment more: the one a move ends (`with_capture_or_later`).
+                let since = std::time::Instant::now();
+                loop {
+                    match dda::Dda::open(&self.dev, &self.ctx, &self.output) {
+                        Err(e) if dda::held_here(&e) && since.elapsed() < wait => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        r => return r.map(Source::Screen),
+                    }
+                }
+            }
         }
     }
 }
@@ -1159,6 +1219,10 @@ pub fn run_sound_only(
             &mut || ui.asking_on_tv(&tv),
         )
         .map_err(|e| format!("start: {e}"))?;
+    // The TV took it: a show moved here ends the old session now (PROTOCOL.md 4p).
+    signals
+        .started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     if ready.audio_port == 0 {
         return Err(format!("{tv} gave no port for the sound"));
     }

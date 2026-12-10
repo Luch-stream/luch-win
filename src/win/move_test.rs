@@ -1,0 +1,256 @@
+//! A screen moved to another TV on a real Windows desktop (PROTOCOL.md 4p): two sessions of this PC's screen, each
+//! with its own Desktop Duplication and encoder, to Luch receivers of this crate run here over loopback, with no
+//! window and no question on the screen. Ignored: it needs the logged-in desktop (`cargo test -- --ignored`).
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use luch_proto::msg::Welcome;
+
+use crate::handover::{mirror, End};
+use crate::pipeline::Signals;
+use crate::receiver::media::{AudioOut, VideoOut};
+use crate::receiver::{caps, Answer, Config, Host, Prompt, Receiver, Start};
+
+/// A receiver whose person answers the Allow after `after`, and whose screen counts the pictures.
+struct Tv {
+    answer: Answer,
+    after: Duration,
+    pictures: Arc<Mutex<usize>>,
+}
+
+struct Answered(Answer, Instant);
+
+impl Prompt for Answered {
+    fn answer(&self) -> Option<Answer> {
+        (Instant::now() >= self.1).then_some(self.0)
+    }
+}
+
+struct Counted(Arc<Mutex<usize>>);
+
+impl VideoOut for Counted {
+    fn frame(&mut self, _au: &[u8], _idr: bool) -> Result<bool, String> {
+        *self.0.lock().unwrap() += 1;
+        Ok(true)
+    }
+    fn idle(&mut self) -> Option<&'static str> {
+        None
+    }
+    fn decoder(&self) -> String {
+        "counted".into()
+    }
+}
+
+impl Host for Tv {
+    fn caps(&self) -> Welcome {
+        caps::of(&[], &[crate::codec::Codec::Avc], (1920, 1080, 60), false)
+    }
+    fn ask_allow(&self, _who: &str) -> Box<dyn Prompt> {
+        Box::new(Answered(self.answer, Instant::now() + self.after))
+    }
+    fn show_code(&self, _who: &str, _code: &str) -> Box<dyn Prompt> {
+        Box::new(Answered(Answer::Deny, Instant::now()))
+    }
+    fn video(&self, _s: &Start) -> Result<Box<dyn VideoOut>, String> {
+        Ok(Box::new(Counted(self.pictures.clone())))
+    }
+    fn audio(&self, _s: &Start) -> Result<Box<dyn AudioOut>, String> {
+        Err("no sound here".into())
+    }
+}
+
+fn tv(name: &str, answer: Answer, after: Duration) -> (Receiver, Arc<Mutex<usize>>) {
+    let pictures = Arc::new(Mutex::new(0));
+    let dir = std::env::temp_dir().join(format!("luch-move-test-{name}-{}", std::process::id()));
+    let r = Receiver::start(
+        Config {
+            id: format!("00000000-0000-4000-8000-00000000000{}", name.len() % 10),
+            name: name.into(),
+            model: "Test".into(),
+            port: 0,
+            tls_port: 0,
+            media_port: 0,
+            dir,
+        },
+        Arc::new(Tv {
+            answer,
+            after,
+            pictures: pictures.clone(),
+        }),
+    )
+    .unwrap();
+    (r, pictures)
+}
+
+/// A session of the whole screen, no sound, to `r` as a guest (its plain port's Allow), on its own thread; its end
+/// kept as the tray keeps it.
+fn session(r: &Receiver, name: &str) -> (Arc<Signals>, Arc<End>, std::thread::JoinHandle<()>) {
+    let o = crate::cli::Options {
+        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, r.port()),
+        // loopback alone, here and on the receivers: no firewall question on the screen
+        from: Some(Ipv4Addr::LOCALHOST),
+        output: 0,
+        codec: String::new(),
+        size: None,
+        quality: None,
+        kbps: 0,
+        watch_device: false,
+        receiver_id: String::new(),
+        receiver_name: name.into(),
+        tls_port: 0,
+        guest: true,
+        sound: false,
+        sound_format: crate::sound_format::Choice::Auto,
+        input: false,
+        window: None,
+        latency: false,
+    };
+    let (signals, end) = (Arc::new(Signals::default()), Arc::new(End::default()));
+    let (s, e) = (signals.clone(), end.clone());
+    let run = std::thread::spawn(move || {
+        let r = super::run_with(&o, s, &mut crate::control::Nobody);
+        *e.lock().unwrap() = Some(r.err());
+    });
+    (signals, end, run)
+}
+
+fn count(p: &Arc<Mutex<usize>>) -> usize {
+    *p.lock().unwrap()
+}
+
+fn until(what: &str, within: Duration, ok: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !ok() {
+        assert!(t.elapsed() < within, "never: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn log(t: Instant, what: &str) {
+    println!("[{:>6} ms] {what}", t.elapsed().as_millis());
+}
+
+#[test]
+#[ignore = "needs the logged-in Windows desktop"]
+fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
+    let t = Instant::now();
+    let (a, a_pics) = tv("Living room TV", Answer::Allow, Duration::ZERO);
+    // The new TV's person allows it after 3 s: both sessions capture this screen meanwhile.
+    let (b, b_pics) = tv("Den", Answer::Allow, Duration::from_secs(3));
+    let (c, c_pics) = tv("Kitchen TV", Answer::Deny, Duration::from_secs(1));
+
+    let (old, old_end, old_run) = session(&a, "Living room TV");
+    until("pictures on the old TV", Duration::from_secs(20), || {
+        count(&a_pics) >= 30
+    });
+    log(
+        t,
+        &format!("old session on Living room TV: {} pictures", count(&a_pics)),
+    );
+
+    // Moved to Den: the old session goes on while Den asks its person.
+    let (new, new_end, new_run) = session(&b, "Den");
+    let watch = {
+        let (new, new_end, old) = (new.clone(), new_end.clone(), old.clone());
+        std::thread::spawn(move || {
+            mirror(
+                "Living room TV",
+                "Den",
+                &new,
+                &new_end,
+                &old,
+                crate::handover::TIMEOUT,
+            )
+        })
+    };
+    let mut seen = Vec::new();
+    while !new.started.load(Ordering::Relaxed) && !watch.is_finished() {
+        seen.push((count(&a_pics), old.stop.load(Ordering::Relaxed)));
+        log(
+            t,
+            &format!(
+                "starting on Den; Living room TV at {} pictures",
+                count(&a_pics)
+            ),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            old_end.lock().unwrap().is_none() || new.started.load(Ordering::Relaxed),
+            "the old session ended before the new TV took it"
+        );
+    }
+    assert!(seen.len() >= 4, "the new TV took it too soon: {seen:?}");
+    assert!(seen.iter().all(|(_, stopped)| !stopped), "{seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[1].0 > w[0].0),
+        "the old TV kept getting pictures while the new one started: {seen:?}"
+    );
+    let m = watch.join().unwrap();
+    log(t, &format!("{} (ok: {})", m.words, m.ok));
+    log(
+        t,
+        &format!(
+            "the new session's end so far: {:?}",
+            new_end.lock().unwrap()
+        ),
+    );
+    assert_eq!((m.ok, m.words.as_str()), (true, "Moved to Den"));
+    old_run.join().unwrap();
+    log(
+        t,
+        &format!("old session ended: {:?}", old_end.lock().unwrap()),
+    );
+    assert!(old.moved.load(Ordering::Relaxed));
+    let a_after = count(&a_pics);
+    until("pictures on Den", Duration::from_secs(20), || {
+        count(&b_pics) >= 30
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(count(&a_pics), a_after, "nothing more to the old TV");
+    log(
+        t,
+        &format!(
+            "Den at {} pictures, Living room TV stays at {a_after}",
+            count(&b_pics)
+        ),
+    );
+
+    // Then moved to the Kitchen TV, whose person denies it: Den goes on as it was.
+    let (k, k_end, k_run) = session(&c, "Kitchen TV");
+    let m = mirror(
+        "Den",
+        "Kitchen TV",
+        &k,
+        &k_end,
+        &new,
+        crate::handover::TIMEOUT,
+    );
+    log(t, &format!("{} (ok: {})", m.words, m.ok));
+    assert!(!m.ok);
+    assert!(
+        m.words.starts_with("Could not move to Kitchen TV: "),
+        "{}",
+        m.words
+    );
+    assert!(m.words.ends_with(". Still on Den."), "{}", m.words);
+    k_run.join().unwrap();
+    assert_eq!(count(&c_pics), 0);
+    let before = count(&b_pics);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(count(&b_pics) > before + 10, "Den still gets pictures");
+    assert!(!new.stop.load(Ordering::Relaxed));
+    log(
+        t,
+        &format!("Den still on: {before} -> {} pictures", count(&b_pics)),
+    );
+
+    new.stop.store(true, Ordering::Relaxed);
+    new_run.join().unwrap();
+    log(t, &format!("ended: {:?}", new_end.lock().unwrap()));
+    for r in [a, b, c] {
+        r.stop();
+    }
+}

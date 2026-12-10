@@ -33,8 +33,11 @@ impl WinSource {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let (pic, first) = Picture::with_capture(o)?;
-        let screen = first.size();
+        let (pic, first) = Picture::with_capture_or_later(o)?;
+        let screen = match first {
+            Some(c) => c.size(),
+            None => pic.desktop_size()?,
+        };
         Ok(WinSource {
             o: o.clone(),
             screen,
@@ -74,16 +77,21 @@ impl Source for WinSource {
                 let _session = sys::SessionGuard::start();
                 let _mmcss = sys::Mmcss::capture();
                 let set_up = || -> Result<_, String> {
-                    let (pic, first) = Picture::with_capture(&o)?;
+                    // The monitor still shown to the TV a move leaves (PROTOCOL.md 4p): captured once that ends.
+                    let (pic, first) = Picture::with_capture_or_later(&o)?;
+                    let size = match &first {
+                        Some(c) => c.size(),
+                        None => pic.desktop_size()?,
+                    };
                     let mut s = LowLatency::new(e.width, e.height, e.fps, crate::codec::Codec::Avc);
                     s.kbps = e.kbps;
                     s.baseline = e.baseline;
-                    let enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, first.size(), &s, pic.vendor)
+                    let enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, size, &s, pic.vendor)
                         .map_err(|e| format!("encoder: {e}"))?;
                     eprintln!(
                         "[luch-win] TV picture: {}x{} -> {}x{} H.264{} {} kbit/s with {}",
-                        first.size().0,
-                        first.size().1,
+                        size.0,
+                        size.1,
                         e.width,
                         e.height,
                         if e.baseline { " baseline" } else { "" },
@@ -101,6 +109,27 @@ impl Source for WinSource {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
+                };
+                // Held by the session a move ends: waited for, for as long as this one runs (the new TV may take
+                // the show only once it plays, as a DLNA TV does).
+                let first = match first {
+                    Some(c) => c,
+                    None => loop {
+                        if signals.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        match pic.open_within(std::time::Duration::ZERO) {
+                            Err(e) if super::dda::held_here(&e) => {
+                                std::thread::sleep(std::time::Duration::from_millis(50))
+                            }
+                            Err(e) => {
+                                eprintln!("[luch-win] TV picture: {e}");
+                                signals.fail(format!("Screen capture stopped: {e}"));
+                                return;
+                            }
+                            Ok(c) => break c,
+                        }
+                    },
                 };
                 let clock = sys::Qpc::new();
                 // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).

@@ -227,6 +227,15 @@ impl Dda {
     }
 }
 
+/// DuplicateOutput refused because this process duplicates the monitor already (Windows answers E_INVALIDARG):
+/// another session of it shows the same screen, as one moved to another TV does until the new TV takes it.
+pub fn held_here(e: &str) -> bool {
+    e.starts_with("DuplicateOutput") && e.contains("0x80070057")
+}
+
+/// How long a capture waits for the session a move ended to let go of the monitor (the tray's stop waits 3 s).
+pub const HELD_WAIT: Duration = Duration::from_secs(5);
+
 impl Capture for Dda {
     type Frame = ID3D11Texture2D;
 

@@ -623,18 +623,96 @@ fn failed(component: &str, title: &str, who: &str, e: &str) {
     note(title, &text, true);
 }
 
-/// A screen or a sound moved to `to` that did not start there (PROTOCOL.md 4p): reported as `failed` does, said
-/// as the move's failure (the session on the old TV has ended already, as this PC holds one).
-fn move_failed(component: &str, to: &str, e: &str) {
-    crate::crash::private(to);
-    if !crate::pair::persons_answer(e) {
-        crate::crash::error(component, e);
+/// A screen or a sound moved here from the session on another TV (PROTOCOL.md 4p): the new session runs alongside
+/// it, and becomes the tray's session only once the new TV took it (`crate::handover::mirror`).
+struct Moving {
+    /// The old TV's name.
+    from: String,
+    old: Arc<Signals>,
+}
+
+/// A session starting: the tray's session at once, or for a move (`moving`) only once the new TV took it, and the
+/// old one stopped then; a move that fails leaves the old one as it was. The move's words said either way. What
+/// the new session's thread keeps of its end, for the move to see.
+fn begin(entry: Session, moving: Option<Moving>) -> Arc<crate::handover::End> {
+    let end = Arc::new(crate::handover::End::default());
+    let Some(m) = moving else {
+        stop_session();
+        shared().lock().unwrap().session = Some(entry);
+        return end;
+    };
+    let kept = end.clone();
+    std::thread::spawn(move || {
+        let (to, new) = (entry.name.clone(), entry.signals.clone());
+        let moved =
+            crate::handover::mirror(&m.from, &to, &new, &kept, &m.old, crate::handover::TIMEOUT);
+        if moved.ok {
+            // Under the tray's lock, as `ended` lets go of it: one that ended meanwhile is not put back.
+            let mut s = shared().lock().unwrap();
+            if kept.lock().unwrap().is_none() {
+                s.session = Some(entry);
+            }
+        }
+        crate::crash::private(&to);
+        note(
+            if moved.ok { "Luch" } else { words().failed },
+            &crate::handover::said(&moved.words, ru()),
+            !moved.ok,
+        );
+    });
+    end
+}
+
+/// The end of a session, `r` its error: kept for a move, and the tray's entry let go of if it is still this one's.
+/// False when the session is not to say how it ended: a move stopped it (the move says it), or it was a move's new
+/// session that never started (its failure is the move's, and is reported here).
+fn ended(
+    signals: &Arc<Signals>,
+    end: &crate::handover::End,
+    r: Option<&str>,
+    moving: bool,
+    component: &str,
+) -> bool {
+    *end.lock().unwrap() = Some(r.map(str::to_string));
+    {
+        let mut s = shared().lock().unwrap_or_else(|p| p.into_inner());
+        if s.session
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(&m.signals, signals))
+        {
+            s.session = None;
+        }
     }
-    note(
-        words().failed,
-        &crate::handover::mirror_failed(to, e, ru()),
-        true,
-    );
+    if signals.moved.load(Ordering::Relaxed) {
+        return false;
+    }
+    if moving && !signals.started.load(Ordering::Relaxed) {
+        if let Some(e) = r.filter(|e| !crate::pair::persons_answer(e)) {
+            crate::crash::error(component, e);
+        }
+        return false;
+    }
+    true
+}
+
+/// What a move picked in the menu starts from: the tray's session, the one the menu showed. Gone meanwhile: a
+/// stopped one, so the move's words do not speak of it.
+fn moving_from() -> Moving {
+    let s = shared().lock().unwrap();
+    match s.session.as_ref() {
+        Some(m) => Moving {
+            from: m.name.clone(),
+            old: m.signals.clone(),
+        },
+        None => {
+            let old = Arc::new(Signals::default());
+            old.stop.store(true, Ordering::Relaxed);
+            Moving {
+                from: String::new(),
+                old,
+            }
+        }
+    }
 }
 
 /// A show that did not go on: nobody opened it on the TV (said plainly, not under "failed"), stopped here (nothing
@@ -1236,17 +1314,17 @@ fn stop_session() {
 }
 
 fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
-    start_session_as(tv, sound_only, window, None, false);
+    start_session_as(tv, sound_only, window, None, None);
 }
 
-/// A session; `asked`: the name of the TV that asked for this screen (PROTOCOL.md 4n); `moved`: a show moved here
-/// from another TV, whose session ended for it, so a failure says the move failed (PROTOCOL.md 4p).
+/// A session; `asked`: the name of the TV that asked for this screen (PROTOCOL.md 4n); `moving`: a show moved here
+/// from another TV (PROTOCOL.md 4p, `begin`).
 fn start_session_as(
     tv: Tv,
     sound_only: bool,
     window: Option<isize>,
     asked: Option<String>,
-    moved: bool,
+    moving: Option<Moving>,
 ) {
     let Tv {
         name,
@@ -1255,19 +1333,22 @@ fn start_session_as(
         tls_port,
     } = tv;
     std::thread::spawn(move || {
-        stop_session();
         let signals = Arc::new(Signals::default());
-        shared().lock().unwrap().session = Some(Session {
-            name: name.clone(),
-            to,
-            sound_only,
-            window,
-            web: None,
-            group: false,
-            tv: None,
-            asked,
-            signals: signals.clone(),
-        });
+        let is_move = moving.is_some();
+        let end = begin(
+            Session {
+                name: name.clone(),
+                to,
+                sound_only,
+                window,
+                web: None,
+                group: false,
+                tv: None,
+                asked,
+                signals: signals.clone(),
+            },
+            moving,
+        );
         signals
             .allow_input
             .store(shared().lock().unwrap().allow_input, Ordering::Relaxed);
@@ -1291,7 +1372,10 @@ fn start_session_as(
         } else {
             super::run_with(&o, signals.clone(), &mut TrayUi)
         };
-        shared().lock().unwrap().session = None;
+        let e = r.as_ref().err().map(|e| e.to_string());
+        if !ended(&signals, &end, e.as_deref(), is_move, "session") {
+            return;
+        }
         // The TV ended it because nobody opened it there (screen_not_shown), or another device stopped it
         // (stopped_elsewhere, PROTOCOL.md 4o: who did): said so, not "ended".
         let reason = signals.stop_reason.lock().unwrap().clone();
@@ -1303,7 +1387,6 @@ fn start_session_as(
                     .unwrap_or_else(|| w.ended.to_string()),
                 false,
             ),
-            Err(e) if moved => move_failed("session", &name, &e.to_string()),
             Err(e) => failed("session", w.failed, &name, &e.to_string()),
         }
     });
@@ -2098,29 +2181,37 @@ impl crate::tvs::show::Ui for TvUi {
 
 /// Mirrors to (or, `sound_only`, plays this PC's sound on) a TV without Luch, in place of any session running.
 fn start_other(d: crate::tvs::Device, sound_only: bool) {
-    start_other_as(d, sound_only, None, false);
+    start_other_as(d, sound_only, None, None);
 }
 
 /// `start_other` of one `window`, or as a show moved here (`start_session_as`).
-fn start_other_as(d: crate::tvs::Device, sound_only: bool, window: Option<isize>, moved: bool) {
+fn start_other_as(
+    d: crate::tvs::Device,
+    sound_only: bool,
+    window: Option<isize>,
+    moving: Option<Moving>,
+) {
     std::thread::spawn(move || {
-        stop_session();
         let signals = Arc::new(Signals::default());
+        let is_move = moving.is_some();
         let to = match d.address {
             std::net::IpAddr::V4(a) => SocketAddrV4::new(a, d.port),
             std::net::IpAddr::V6(_) => SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
         };
-        shared().lock().unwrap().session = Some(Session {
-            name: d.name.clone(),
-            to,
-            sound_only,
-            window,
-            web: None,
-            group: false,
-            tv: Some(d.id.clone()),
-            asked: None,
-            signals: signals.clone(),
-        });
+        let end = begin(
+            Session {
+                name: d.name.clone(),
+                to,
+                sound_only,
+                window,
+                web: None,
+                group: false,
+                tv: Some(d.id.clone()),
+                asked: None,
+                signals: signals.clone(),
+            },
+            moving,
+        );
         note("", "", false); // the icon turns amber
         let w = words();
         let run = || -> Result<String, String> {
@@ -2152,19 +2243,18 @@ fn start_other_as(d: crate::tvs::Device, sound_only: bool, window: Option<isize>
         // A panic in the protocol code ends this session like an error, never leaving the tray "in session".
         let r = crate::crash::caught(run);
         // Only this session's own entry: one started meanwhile (stop_session waits 3 s at most) stays.
-        {
-            let mut s = shared().lock().unwrap_or_else(|p| p.into_inner());
-            if s.session
-                .as_ref()
-                .is_some_and(|m| Arc::ptr_eq(&m.signals, &signals))
-            {
-                s.session = None;
-            }
+        if !ended(
+            &signals,
+            &end,
+            r.as_ref().err().map(String::as_str),
+            is_move,
+            "tv",
+        ) {
+            return;
         }
         match r {
             Ok(why) if why == "stopped" => note(&d.name, w.ended, false),
             Ok(why) => note(&d.name, &format!("{}: {why}", w.ended), false),
-            Err(e) if moved => move_failed("tv", &d.name, &e),
             Err(e) => failed("tv", w.failed, &d.name, &e),
         }
     });
@@ -2842,8 +2932,8 @@ fn move_menu(sub: HMENU, from: &str, kind: &'static str, window: Option<isize>, 
     }
 }
 
-/// A move picked in the menu. A screen or a sound: this PC holds one session, so the new one replaces the old
-/// (start_session and start_other end it first) and a failure says the move failed. A file: `move_media`.
+/// A move picked in the menu. A screen or a sound: the new session alongside the old one until the new TV takes it
+/// (`begin`). A file: `move_media`.
 fn move_show(m: MoveItem) {
     if m.kind == "media" {
         std::thread::spawn(move || move_media(m));
@@ -2853,11 +2943,11 @@ fn move_show(m: MoveItem) {
     let way = crate::handover::way_for(m.kind, &m.to.tv(m.kind), &crate::handover::MIRRORS);
     match (&m.to, way.as_deref()) {
         (Dest::Luch(tv, _), Some("luch")) => {
-            start_session_as(tv.clone(), sound_only, m.window, None, true)
+            start_session_as(tv.clone(), sound_only, m.window, None, Some(moving_from()))
         }
         (_, Some(way)) => {
             if let Some(d) = m.to.device(way, m.kind) {
-                start_other_as(d, sound_only, m.window, true);
+                start_other_as(d, sound_only, m.window, Some(moving_from()));
             }
         }
         _ => {}
@@ -3882,7 +3972,7 @@ impl crate::ask::Host for AskHost {
                         &super::screen_ask::words().showing.replace("{tv}", &name),
                         false,
                     );
-                    start_session_as(t, false, None, Some(name), false);
+                    start_session_as(t, false, None, Some(name), None);
                     return;
                 }
                 if i == 0 {
