@@ -1,6 +1,6 @@
 [package]
 name = "luch-win"
-version = "0.6.4"
+version = "0.7.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Luch sender for Windows: Desktop Duplication -> D3D11 NV12 -> hardware H.264/HEVC/AV1 -> Luch v1 UDP"
@@ -8,7 +8,7 @@ repository = "https://github.com/Luch-stream/luch-win"
 
 [dependencies]
 # The protocol, shared with luchd and luchctl (luch-linux), at the commit this sender was made against.
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "c321c8c9e33b8fbd070c4a1f330be53469c229fe" }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "16e1fb521ac256a7b94a0039090a40ada7dd52ea" }
 serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 # Pairing and sealed media (pair.rs, tx.rs): the same crypto as luchd.
@@ -39,7 +39,7 @@ audiopus_sys = { version = "0.2.2", features = ["static"] }
 # The Miracast tests stop the clock to step past a sink's wait (tvs/wfd/tests.rs), as luchd's do.
 tokio = { version = "1", features = ["test-util"] }
 # What the receiver sends is checked against the protocol's JSON Schemas (receiver/tests.rs).
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "c321c8c9e33b8fbd070c4a1f330be53469c229fe", features = ["schema"] }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "16e1fb521ac256a7b94a0039090a40ada7dd52ea", features = ["schema"] }
 
 # Printing into a closed pipe (LUCH-49): the test is its own main, since the test harness itself prints.
 [[test]]
