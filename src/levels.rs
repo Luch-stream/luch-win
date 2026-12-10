@@ -425,9 +425,17 @@ impl Board {
     /// not (the plain port's welcome: a TV this PC is not paired with, or a paired TV whose TLS refused this PC,
     /// which a forgotten pairing or another certificate does), its levels are taken and what it showed is forgotten
     /// (its buttons would go nowhere): it shows as to an unpaired sender, busy or none at most (PROTOCOL.md 4o).
+    /// A plain answer that comes while a session to the TV is open (the query was claimed before it opened) takes
+    /// only the levels: the session's own welcome and pushes say what it shows.
     pub fn asked(&self, key: &str, w: &Value, show_counts: bool) -> bool {
+        let session = key
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| connected(a.ip()))
+            || crate::show::own_open(key);
         if show_counts {
             self.welcome(key, w)
+        } else if session {
+            self.update(key, |l| l.apply_welcome(w))
         } else {
             // Taken as an unpaired sender sees it: busy or none at most, so its last show and buttons are not
             // kept.
@@ -952,6 +960,28 @@ mod tests {
         h.join().unwrap();
         b.asked("tv", &w, counts);
         assert_eq!(b.row_text("tv", "s"), "🔊 20%");
+    }
+
+    /// A short query's plain answer that comes while a session to the TV is open (asked before it opened) leaves the
+    /// session's show alone: only its levels are taken. Once the TV is no longer connected, it is taken as busy.
+    #[test]
+    fn a_late_plain_answer_leaves_a_connected_tvs_show_alone() {
+        let b = Board::default();
+        let key = "10.66.0.1:47800";
+        let ip: std::net::IpAddr = "10.66.0.1".parse().unwrap();
+        b.welcome(
+            key,
+            &json!({"t": "welcome", "show": {"kind": "media", "from": {"id": "x", "name": "Phone"},
+                "title": "Film", "can": ["stop"]}}),
+        );
+        let plain = json!({"t": "welcome", "volume": {"level": 15, "muted": false}, "show": {"kind": "busy"}});
+        let session = Busy::new(ip);
+        b.asked(key, &plain, false);
+        assert_eq!(b.row_text(key, "s"), "🔊 15% · ▶ showing Film from Phone");
+        assert_eq!(b.show(key).buttons().len(), 1);
+        drop(session);
+        b.asked(key, &plain, false);
+        assert_eq!(b.row_text(key, "s"), "🔊 15% · ▶ busy");
     }
 
     #[test]
