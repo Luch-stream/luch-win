@@ -477,7 +477,8 @@ fn lists_tracks(v: &Value) -> bool {
 /// Moves the show from the TV named `from` to the one named `to` (4p): the new TV is started with `plan` as of
 /// the moment it is sent, its tracks asked once a state of it lists them, and the old one stopped only once the
 /// new one plays or holds it paused. A refusal, or `timeout` from its taking without playing, stops the new one
-/// and leaves the old one as it was. `over` hears how it went at once; the new TV's tracks may be waited for
+/// and leaves the old one as it was; a start it never took (refused outright) is not stopped, as whatever it shows
+/// then is not this move's. `over` hears how it went at once; the new TV's tracks may be waited for
 /// after that.
 pub fn run(
     from: &str,
@@ -495,7 +496,9 @@ pub fn run(
     let first = plan();
     let mut tracked =
         new.keeps_own_tracks() || (first.audio.is_none() && first.sub == Sub::Unknown);
-    let mut apply = |did: Vec<Did>, new: &mut dyn NewTv, old: &mut dyn OldTv| {
+    // Whether the new TV took the start (it said so, or told a state of it): only what this move started is stopped.
+    let mut started = false;
+    let mut apply = |did: Vec<Did>, started: bool, new: &mut dyn NewTv, old: &mut dyn OldTv| {
         for d in did {
             match d {
                 Did::StartNew => {
@@ -503,13 +506,14 @@ pub fn run(
                     new.start(Box::new(move || extra(&plan())), tx.clone())
                 }
                 Did::StopOld => old.stop(),
-                Did::StopNew => new.stop(),
+                Did::StopNew if started => new.stop(),
+                Did::StopNew => {}
                 Did::Say(s) => words = s,
             }
         }
     };
     let mut deadline: Option<Instant> = None;
-    apply(h.start(), new, old);
+    apply(h.start(), started, new, old);
     let mut ok = false;
     while !h.over() {
         if old.gone() {
@@ -517,16 +521,18 @@ pub fn run(
         }
         // Checked before each message too: states that keep coming do not hold the time off.
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            apply(h.timeout(), new, old);
+            apply(h.timeout(), started, new, old);
             continue;
         }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let did = match rx.recv_timeout(left.unwrap_or(timeout).min(Duration::from_millis(200))) {
             Ok(News::Taken) => {
+                started = true;
                 deadline.get_or_insert_with(|| Instant::now() + timeout);
                 continue;
             }
             Ok(News::State(v)) => {
+                started = true;
                 if !tracked && lists_tracks(&v) {
                     tracked = true;
                     new.tracks(&tracks(&first, &v));
@@ -540,7 +546,7 @@ pub fn run(
             // The new TV's side is gone without a word.
             Err(mpsc::RecvTimeoutError::Disconnected) => h.failed(None),
         };
-        apply(did, new, old);
+        apply(did, started, new, old);
     }
     let moved = Moved { ok, words };
     over(&moved);
@@ -720,11 +726,52 @@ impl<'a> PlayerNew<'a> {
     }
 }
 
+/// What a player's start tells a move: its taking first, once, before any state of it, which may come while
+/// its start still returns (a stop then is a failure of a start that was taken, and is stopped).
+#[derive(Clone)]
+struct Told(Arc<Mutex<(mpsc::Sender<News>, bool)>>);
+
+impl Told {
+    fn new(news: mpsc::Sender<News>) -> Told {
+        Told(Arc::new(Mutex::new((news, false))))
+    }
+
+    /// `taken`: whether this says the start was taken (a state of it, or its start returned well).
+    fn send(&self, taken: bool, n: Option<News>) {
+        let mut t = self.0.lock().unwrap();
+        if taken && !t.1 {
+            t.1 = true;
+            let _ = t.0.send(News::Taken);
+        }
+        if let Some(n) = n {
+            let _ = t.0.send(n);
+        }
+    }
+
+    /// A state of the show it started.
+    fn state(&self, v: &Value) {
+        let n = match v["state"].as_str() {
+            Some("stopped") => News::Failed(None),
+            _ => News::State(v.clone()),
+        };
+        self.send(true, Some(n));
+    }
+
+    /// How its start returned.
+    fn started(&self, r: &Result<String, String>) {
+        self.send(
+            r.is_ok(),
+            r.as_ref().err().map(|e| News::Failed(Some(e.clone()))),
+        );
+    }
+}
+
 impl NewTv for PlayerNew<'_> {
     fn start(&mut self, extra: Extra, news: mpsc::Sender<News>) {
-        let (told, tell) = (Mutex::new(news.clone()), self.tell.clone());
+        let (told, tell) = (Told::new(news), self.tell.clone());
         let extra = extra();
         self.rate = extra["rate"].as_f64().unwrap_or(1.0);
+        let by_state = told.clone();
         let r = self.player.start_at(
             &self.row,
             &self.device,
@@ -732,19 +779,12 @@ impl NewTv for PlayerNew<'_> {
             None,
             &extra,
             Arc::new(move |v: Value| {
-                let n = match v["state"].as_str() {
-                    Some("stopped") => News::Failed(None),
-                    _ => News::State(v.clone()),
-                };
-                let _ = told.lock().unwrap().send(n);
+                by_state.state(&v);
                 tell(v);
             }),
         );
         self.started = r.is_ok();
-        let _ = news.send(match r {
-            Ok(_) => News::Taken,
-            Err(e) => News::Failed(Some(e)),
-        });
+        told.started(&r);
     }
 
     // Cast takes the old show's tracks by its own ids; DLNA and AirPlay keep their own (4p).
@@ -1057,9 +1097,10 @@ mod tests {
             m.words,
             "Could not move to Bedroom TV: The TV is busy. Still on Living room TV."
         );
-        assert_eq!(log, ["start_new {}", "stop_new"]);
-        // An error state, with its own words; an end without any.
-        let (m, _) = moved(
+        // Refused outright, it never took the start: whatever it shows is someone else's and goes on (4p).
+        assert_eq!(log, ["start_new {}"]);
+        // An error state, with its own words; an end without any. Taken, the show there is this move's: stopped.
+        let (m, log) = moved(
             vec![
                 News::Taken,
                 News::State(json!({"state": "error", "detail": "no codec"})),
@@ -1069,6 +1110,7 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(m.words.contains(": no codec. Still on"), "{}", m.words);
+        assert_eq!(log, ["start_new {}", "stop_new"]);
         let (m, _) = moved(
             vec![state("ended")],
             &Plan::default(),
@@ -1157,6 +1199,45 @@ mod tests {
             m.words
         );
         assert_eq!(log, ["start_new {}", "stop_new"]);
+    }
+
+    #[test]
+    fn a_new_tv_that_took_the_start_and_then_failed_is_stopped() {
+        let (m, log) = moved(
+            vec![News::Taken, News::Failed(Some("The TV went away.".into()))],
+            &Plan::default(),
+            false,
+            Duration::from_secs(5),
+        );
+        assert!(!m.ok);
+        assert_eq!(
+            m.words,
+            "Could not move to Bedroom TV: The TV went away. Still on Living room TV."
+        );
+        assert_eq!(log, ["start_new {}", "stop_new"]);
+    }
+
+    #[test]
+    fn a_player_that_started_is_taken_before_anything_it_says() {
+        let all = |rx: &mpsc::Receiver<News>| rx.try_iter().collect::<Vec<_>>();
+        // Its state comes while its start returns: taken first, then the stop, and taken once only.
+        let (tx, rx) = mpsc::channel();
+        let told = Told::new(tx);
+        told.state(&json!({"state": "stopped"}));
+        told.started(&Ok(String::new()));
+        assert_eq!(all(&rx), [News::Taken, News::Failed(None)]);
+        let (tx, rx) = mpsc::channel();
+        let told = Told::new(tx);
+        told.started(&Ok(String::new()));
+        told.state(&json!({"state": "playing"}));
+        assert_eq!(
+            all(&rx),
+            [News::Taken, News::State(json!({"state": "playing"}))]
+        );
+        // A start it refused is not taken.
+        let (tx, rx) = mpsc::channel();
+        Told::new(tx).started(&Err("busy".into()));
+        assert_eq!(all(&rx), [News::Failed(Some("busy".into()))]);
     }
 
     #[test]
