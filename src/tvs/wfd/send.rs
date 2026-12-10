@@ -159,8 +159,9 @@ impl Sender {
         if !self.knobs.aac || self.paused() {
             return;
         }
-        let now = self.now();
         let mut st = self.st.lock().unwrap();
+        // Read under the lock: another thread's later time is never written before this one's (timing subtracts).
+        let now = self.now();
         let st = &mut *st;
         let t = self.on_clock(st, pts_us, now);
         self.timing(st, now, false);
@@ -255,8 +256,9 @@ impl crate::tvs::MediaSink for Sender {
             return;
         }
         self.need_idr.store(false, Ordering::Relaxed);
-        let now = self.now();
         let mut st = self.st.lock().unwrap();
+        // Read under the lock: another thread's later time is never written before this one's (timing subtracts).
+        let now = self.now();
         let st = &mut *st;
         let t = self.on_clock(st, pts_us, now);
         // A keyframe starts with fresh tables, so a sink that just joined has everything in one burst.
@@ -288,8 +290,9 @@ impl crate::tvs::MediaSink for Sender {
         if !self.knobs.audio || self.paused() {
             return;
         }
-        let now = self.now();
         let mut st = self.st.lock().unwrap();
+        // Read under the lock: another thread's later time is never written before this one's (timing subtracts).
+        let now = self.now();
         let st = &mut *st;
         // The time of the first sample still waiting in `pcm`.
         let waiting = (st.pcm.len() / 4) as u64 * 1_000_000 / 48_000;
