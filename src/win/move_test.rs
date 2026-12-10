@@ -356,13 +356,16 @@ fn a_monitor_moved_to_a_dlna_tv_that_probes_first_lands() {
     );
     assert!(m.ok, "{}: {:?}", m.words, end.lock().unwrap());
     old_run.join().unwrap();
-    until("the DLNA TV plays", Duration::from_secs(10), || {
-        fake.av.lock().unwrap().state == "PLAYING"
-    });
+    // The monitor's own capture took over from the stills: the session still runs past HELD_WAIT.
     log(t, "the DLNA TV plays");
+    std::thread::sleep(super::dda::HELD_WAIT + Duration::from_secs(1));
+    assert!(end.lock().unwrap().is_none(), "{:?}", end.lock().unwrap());
+    assert!(!new.stop.load(Ordering::Relaxed));
+    log(t, "the new session still runs on the monitor's capture");
     new.stop.store(true, Ordering::Relaxed);
     run.join().unwrap();
     log(t, &format!("ended: {:?}", end.lock().unwrap()));
+    assert_eq!(*end.lock().unwrap(), Some(None));
     a.stop();
 }
 

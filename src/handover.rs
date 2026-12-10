@@ -110,9 +110,18 @@ pub fn plain_why(e: &str) -> String {
         .into();
     }
     if crate::pair::persons_answer(e) {
-        // Told as it is, without the protocol's detail some carry at the end in brackets.
-        let e = e.trim().trim_end_matches('.');
-        return without_brackets(e).trim_end_matches('.').to_string();
+        // Told as it is, without the step it failed at in front and the protocol's detail in brackets at the end.
+        let mut e = e.trim().trim_end_matches('.');
+        while let Some(rest) = ["control channel: ", "start: ", "cast: ", "tv: "]
+            .iter()
+            .find_map(|p| e.strip_prefix(p))
+        {
+            e = rest;
+        }
+        let plain = without_brackets(e).trim_end_matches('.').trim();
+        if !plain.is_empty() {
+            return plain.to_string();
+        }
     }
     "it did not start".into()
 }
@@ -1805,6 +1814,11 @@ mod tests {
             plain_why("Living room TV refused the connection"),
             "Living room TV refused the connection"
         );
+        assert_eq!(
+            plain_why("control channel: Den refused the connection (os error 10061)"),
+            "Den refused the connection"
+        );
+        assert_eq!(plain_why("(no code was typed)"), "it did not start");
         assert_eq!(
             plain_why(&format!(
                 "Living room TV {} (SetAVTransportURI: UPnP error 714 (Illegal MIME-type))",

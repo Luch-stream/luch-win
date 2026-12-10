@@ -1105,11 +1105,23 @@ impl Picture {
     }
 
     /// The monitor's (or the window's) size as the desktop has it, without a capture.
+    /// A monitor's as Desktop Duplication gives it: its mode, unrotated (a portrait monitor's turned back).
     pub fn desktop_size(&self) -> Result<(u32, u32), String> {
-        self.geo
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+        };
+        let (w, h) = self
+            .geo
             .filter(|g| g.width > 0 && g.height > 0)
             .map(|g| (g.width as u32, g.height as u32))
-            .ok_or_else(|| "the monitor's size: not known".to_string())
+            .ok_or_else(|| "the monitor's size: not known".to_string())?;
+        // SAFETY: a COM call on a valid output; the description is an owned value.
+        let turned = self.window.is_none()
+            && unsafe { self.output.GetDesc() }.is_ok_and(|d| {
+                d.Rotation == DXGI_MODE_ROTATION_ROTATE90
+                    || d.Rotation == DXGI_MODE_ROTATION_ROTATE270
+            });
+        Ok(if turned { (h, w) } else { (w, h) })
     }
 
     /// What is shown, for following where it is (win/input.rs).

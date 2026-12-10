@@ -151,6 +151,15 @@ impl Source for WinSource {
                             },
                         );
                         match r {
+                            // Another size than the desktop said (the mode changed meanwhile): scaled into the
+                            // stream's frame, as a capture opened again is.
+                            Ok(Some(c)) if c.size() != size => {
+                                if let Err(e) = enc.new_input(c.size()) {
+                                    signals.fail(format!("Screen capture stopped: {e}"));
+                                    return;
+                                }
+                                c
+                            }
                             Ok(Some(c)) => c,
                             Ok(None) => return,
                             Err(e) => {
