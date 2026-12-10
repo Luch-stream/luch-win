@@ -1466,10 +1466,12 @@ mod tests {
                            "format": {"codec": AVC}});
         // Whether an encoder of this PC opens for the picture: Media Foundation's are compiled in everywhere, a
         // hardware one is there or not.
-        let can = matches!(
-            prepare(&media("clip-dts.mkv"), &tv, 0, Some(AVC), &Tools::here()),
-            Ok(Some(_))
-        );
+        // What it is converted to: another codec where this PC encodes one (H.264 again, by OpenH264, where only
+        // that opens: the TV may yet decode H.264 at another profile or size).
+        let made = prepare(&media("clip-dts.mkv"), &tv, 0, Some(AVC), &Tools::here());
+        let can = matches!(made, Ok(Some(_)));
+        let other = matches!(&made, Ok(Some((j, _))) if j.plan.video.as_ref().is_some_and(|v| v.codec != AVC));
+        drop(made);
         if !can {
             eprintln!("[luch-win] NOT TESTED: no hardware encoder opens on this PC, the film is not sent again");
         }
@@ -1488,10 +1490,12 @@ mod tests {
                     "its first piece made"
                 );
                 assert_eq!(sent[1]["src"][0]["mime"], HLS);
-                assert_ne!(
-                    sent[1]["src"][0]["codec"], "avc",
-                    "another codec than the one that failed"
-                );
+                if other {
+                    assert_ne!(
+                        sent[1]["src"][0]["codec"], "avc",
+                        "another codec than the one that failed"
+                    );
+                }
                 if !at_once {
                     assert_eq!(sent[1]["start"], 3.0, "from where it was");
                 }
