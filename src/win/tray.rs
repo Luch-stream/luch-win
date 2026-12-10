@@ -3006,7 +3006,7 @@ fn move_media(m: MoveItem) {
                 &super::host_name(),
                 flag.clone(),
             );
-            new.ui = Some(Box::new(TrayUi));
+            new.ui = Some(Box::new(TrayUi::new()));
             let (k, f) = (key.clone(), flag.clone());
             new.heard = Arc::new(move |v| shows.heard(&k, &f, v));
             let (k, f, mv, tv_name) = (key.clone(), flag.clone(), moved.clone(), tv.name.clone());
