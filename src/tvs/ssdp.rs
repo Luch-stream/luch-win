@@ -121,10 +121,18 @@ pub async fn search(
     Ok(found)
 }
 
+/// How long a renderer's description may take. (In tests a minute: the fake renderer on a busy machine is slow, not
+/// gone.)
+const DESCRIBE_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(3)
+};
+
 /// Fetches a renderer's description (from `local`, this PC's address on its network) and makes a device of it; None
 /// unless it has an AVTransport.
 pub async fn describe(location: &str, local: Option<IpAddr>) -> Result<Option<Device>, String> {
-    let res = super::http::get(location, local, Duration::from_secs(3), MAX_DESCRIPTION).await?;
+    let res = super::http::get(location, local, DESCRIBE_WAIT, MAX_DESCRIPTION).await?;
     if !res.ok() {
         return Err(format!("{location}: HTTP {}", res.status));
     }

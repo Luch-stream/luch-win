@@ -46,6 +46,9 @@ pub const SLIDE_WIDTH: u32 = 1920;
 struct Deck {
     pages: Arc<dyn Pages>,
     dir: PathBuf,
+    /// One picture made at a time (as luchd's `Slides`): the next page made ahead and the same page asked for meanwhile
+    /// would write one `.part` and the second rename would find it gone.
+    busy: std::sync::Mutex<()>,
 }
 
 impl Deck {
@@ -57,6 +60,10 @@ impl Deck {
     fn make(&self, n: usize) -> Result<(), String> {
         let path = self.path(n);
         if n >= self.pages.count() || path.exists() {
+            return Ok(());
+        }
+        let _one = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if path.exists() {
             return Ok(());
         }
         let png = self.pages.picture(n, SLIDE_WIDTH)?;
@@ -463,7 +470,11 @@ fn message(
                 let dir =
                     std::env::temp_dir().join(format!("luch-slides-{}", crate::cast::token()));
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let deck = Arc::new(Deck { pages, dir });
+                let deck = Arc::new(Deck {
+                    pages,
+                    dir,
+                    busy: Default::default(),
+                });
                 let name = pdf
                     .file_stem()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1303,11 +1314,13 @@ mod tests {
             Ok(still::I420::filled(w, h, (bytes[2], 128, 128)))
         }));
         let rt = fakes();
+        // A small screen keeps the stills cheap: a debug build's I_PCM pictures and AES on a busy machine.
         let f = rt.block_on(fake::Fake::start(fake::Config {
             tv: true,
             old_way: true,
             raw_pairing: true,
             lose: None,
+            screen: (320, 180),
             ..Default::default()
         }));
         let ft: u64 = 0x1E_527F_FFF7 | 1 << 27;
@@ -1349,9 +1362,9 @@ mod tests {
             (first["photos"].as_u64(), first["photo_index"].as_u64()),
             (Some(2), Some(0))
         );
-        // Up to 15 s: the old way's FairPlay setup is slow in a debug build on a loaded machine.
+        // Up to a minute: the old way's FairPlay setup is slow in a debug build on a loaded machine.
         let frames = |n: usize| {
-            for _ in 0..1500 {
+            for _ in 0..6000 {
                 if f.log.lock().unwrap().frames.len() >= n {
                     return;
                 }

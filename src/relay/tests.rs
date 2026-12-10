@@ -163,11 +163,14 @@ fn ranges_redirects_and_whose_links_they_are() {
     .unwrap();
     let theirs = other.share(&format!("{base}/v/seg.ts"), &[]);
     assert_eq!(get(&theirs, None).0, 403);
-    // Gone with its cast.
+    // Gone with its cast: its port closed once it is dropped.
     let addr = r.shared.addr;
     drop(r);
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(TcpStream::connect(addr).is_err() || get(&link, None).0 != 200);
+    // Another test's relay may take the freed port at once: then the link is no longer served there.
+    assert!(
+        TcpStream::connect(addr).is_err() || get(&link, None).0 != 200,
+        "{link} still taken"
+    );
 }
 
 #[test]

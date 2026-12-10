@@ -1,7 +1,14 @@
 //! The Miracast source against real sinks' answers (golden M3s), its transport stream taken apart, and whole sessions
 //! with the strict fake sink on localhost (fake_sink.rs).
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
+    time::Duration,
+};
 
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
@@ -519,7 +526,16 @@ fn knobs() -> Knobs {
 /// them a millisecond a step from where it is, each step's media reaching it up to 8 ms late (a fixed pattern, as a
 /// capture thread's come), whatever the test machine does meanwhile; each step waits a millisecond of real time too,
 /// so that the sink reads the stream as it comes.
-pub(crate) fn play(s: &Sender, clock: &std::sync::atomic::AtomicU64, secs: f64, t0_us: u64) {
+///
+/// Never more than 64 KB ahead of what `taken` says the sink took in: a sink thread the machine holds up would
+/// otherwise lose packets from its socket's buffer.
+pub(crate) fn play(
+    s: &Sender,
+    clock: &std::sync::atomic::AtomicU64,
+    secs: f64,
+    t0_us: u64,
+    taken: &dyn Fn() -> u64,
+) {
     use std::sync::atomic::Ordering::Relaxed;
     let base = clock.load(Relaxed);
     let (mut frame, mut pcm_at) = (0u64, 0u64);
@@ -527,6 +543,14 @@ pub(crate) fn play(s: &Sender, clock: &std::sync::atomic::AtomicU64, secs: f64, 
     let end = (secs * 1e6) as u64;
     let (mut now, mut step) = (0u64, 0u64);
     while now < end {
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while s.counters.bytes.load(Relaxed) > taken() + 16 * 1024 {
+            assert!(
+                std::time::Instant::now() < until,
+                "the sink took nothing in for a minute"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let late = (step * 7_919 % 9) * 1_000;
         clock.fetch_max(base + now + late, Relaxed);
         while pcm_at <= now {
@@ -547,14 +571,40 @@ pub(crate) fn play(s: &Sender, clock: &std::sync::atomic::AtomicU64, secs: f64, 
     }
 }
 
+/// The sink's side of `play`: the stream taken apart until `done` and its socket quiet, what it took in counted in
+/// `got` as it comes (however long a loaded machine holds this thread up, it never stops early).
+fn capture_paced(
+    sock: &std::net::UdpSocket,
+    got: &std::sync::atomic::AtomicU64,
+    done: &std::sync::atomic::AtomicBool,
+) -> fake_sink::Ts {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut t = fake_sink::Ts::default();
+    let mut b = [0u8; 2048];
+    loop {
+        match sock.recv(&mut b) {
+            Ok(n) => {
+                t.rtp(&b[..n]);
+                got.store(t.bytes, SeqCst);
+            }
+            Err(_) if done.load(SeqCst) => break,
+            Err(_) => {}
+        }
+    }
+    t.finish();
+    t
+}
+
 /// The rules are the stream's, on the sender's own clock, which the test moves (`play`): a test thread a loaded
 /// machine holds up neither breaks them nor hides a break.
 #[test]
 fn a_second_of_a_session_keeps_every_timing_rule() {
     let (s, clock, rx) = sender_on_test_clock(knobs());
+    let (got, done) = (AtomicU64::new(0), AtomicBool::new(false));
     let t = std::thread::scope(|sc| {
-        let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play(&s, &clock, 1.0, 5_000_000);
+        let cap = sc.spawn(|| capture_paced(&rx, &got, &done));
+        play(&s, &clock, 1.0, 5_000_000, &|| got.load(SeqCst));
+        done.store(true, SeqCst);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);
@@ -607,11 +657,14 @@ fn a_second_of_a_session_keeps_every_timing_rule() {
 #[test]
 fn a_capture_started_again_does_not_start_the_stream_over() {
     let (s, clock, rx) = sender_on_test_clock(knobs());
+    let (got, done) = (AtomicU64::new(0), AtomicBool::new(false));
     let t = std::thread::scope(|sc| {
-        let cap = sc.spawn(|| fake_sink::capture(&rx, |_| false));
-        play(&s, &clock, 0.3, 50_000_000);
+        let cap = sc.spawn(|| capture_paced(&rx, &got, &done));
+        let taken = || got.load(SeqCst);
+        play(&s, &clock, 0.3, 50_000_000, &taken);
         // The capture's running time starts at zero again (mirror.rs restarted the pipeline).
-        play(&s, &clock, 0.3, 0);
+        play(&s, &clock, 0.3, 0, &taken);
+        done.store(true, SeqCst);
         cap.join().unwrap()
     });
     assert!(t.errors.is_empty(), "{:?}", t.errors);
@@ -734,9 +787,13 @@ async fn a_samsung_over_mice_plays_asks_for_a_keyframe_and_is_torn_down() {
     // The picture flows; the TV asks for a keyframe (M13), which comes as mirror.rs' `keyframe`.
     let ts = fake_sink::capture_in_background(rtp);
     let feeding = tokio::task::spawn_blocking({
-        let media = media.clone();
+        let (media, ts) = (media.clone(), ts.clone());
         // The session's sender is on the wall clock: the clock moved here is no one's.
-        move || play(&media, &Default::default(), 0.4, 1_000_000)
+        move || {
+            play(&media, &Default::default(), 0.4, 1_000_000, &|| {
+                ts.lock().unwrap().bytes
+            })
+        }
     });
     sink.todo.send(Do::IdrRequest).unwrap();
     event(&mut ev, |v| v["t"] == "keyframe").await;
