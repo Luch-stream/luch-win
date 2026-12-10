@@ -192,6 +192,10 @@ int luch_conv_probe(const char *path, LuchProbe *out, char *err, size_t en) {
         else snprintf(t->codec, sizeof t->codec, "audio/x-ffmpeg-%s", avcodec_get_name(p->codec_id));
         t->ch = p->ch_layout.nb_channels;
         t->index = (int)i;
+        const AVDictionaryEntry *lang = av_dict_get(ic->streams[i]->metadata, "language", NULL, 0);
+        if (lang && strcmp(lang->value, "und")) copy_str(t->lang, sizeof t->lang, lang->value);
+        const AVDictionaryEntry *title = av_dict_get(ic->streams[i]->metadata, "title", NULL, 0);
+        if (title) copy_str(t->title, sizeof t->title, title->value);
         webm &= p->codec_id == AV_CODEC_ID_OPUS || p->codec_id == AV_CODEC_ID_VORBIS;
     }
     copy_str(out->container, sizeof out->container, container_mime(ic, webm));
@@ -584,7 +588,7 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     if (open_input(&c->ic, path, err, en) < 0) goto fail;
     c->origin = c->ic->start_time != AV_NOPTS_VALUE ? c->ic->start_time / (double)AV_TIME_BASE : 0;
     c->tol = cfg->tol > 0 ? cfg->tol : 0.25;
-    int v = av_find_best_stream(c->ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    int v = cfg->novideo ? -1 : av_find_best_stream(c->ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (v >= 0 && !(c->ic->streams[v]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
         c->v.in = v;
         c->v.ist = c->ic->streams[v];

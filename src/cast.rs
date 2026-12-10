@@ -809,6 +809,10 @@ pub fn init_codecs(init: &[u8]) -> Vec<String> {
     luch_proto::convert::init_codecs(init)
 }
 
+/// A converted film's master playlist, every sound track an audio rendition (conv::Job::master), and the name each
+/// is listed under: luch-proto's, for the parity runner's driver (spec/codecs.json's `masters`).
+pub use luch_proto::convert::{alt_name, master_playlist_alts, AudioAlt};
+
 /// The local file a cast's `media` plays: the first video or sound among `files`, as `message` picks it.
 pub(crate) fn media_file(files: &[PathBuf]) -> Option<PathBuf> {
     files

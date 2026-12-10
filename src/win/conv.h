@@ -12,6 +12,8 @@ typedef struct {
     char codec[48];  // Media3's MIME type: audio/ac3, audio/vnd.dts...
     int ch;
     int index;       // the stream's index in the file
+    char lang[8];    // its language tag as the file gives it (ISO 639-2 or BCP 47); empty when none
+    char title[64];  // its title; empty when none
 } LuchTrack;
 
 typedef struct {
@@ -37,6 +39,7 @@ typedef struct {
     int audio;         // the sound's stream index; -1 none
     double seg;        // a re-encoded picture's pieces, seconds
     double tol;        // a copied keyframe this far before a boundary starts the next piece
+    int novideo;       // 1: the sound alone (an HLS audio rendition)
 } LuchConvCfg;
 
 typedef struct LuchConv LuchConv;

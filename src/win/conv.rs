@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use luch_proto::convert::{Encoders, Plan, Probe, SoundTrack, VideoTrack, Way, AC3, HLS};
+use luch_proto::convert::{self, Encoders, Plan, Probe, SoundTrack, VideoTrack, Way, AC3, HLS};
 use luch_proto::session::{AV1, AVC, HEVC};
 use serde_json::{json, Value};
 
@@ -37,6 +37,8 @@ struct CTrack {
     codec: [c_char; 48],
     ch: c_int,
     index: c_int,
+    lang: [c_char; 8],
+    title: [c_char; 64],
 }
 
 #[repr(C)]
@@ -71,6 +73,7 @@ struct CCfg {
     audio: c_int,
     seg: f64,
     tol: f64,
+    novideo: c_int,
 }
 
 #[repr(C)]
@@ -134,6 +137,8 @@ fn c_path(p: &Path) -> Result<CString, String> {
 pub struct Probed {
     pub probe: Probe,
     pub streams: Vec<i32>,
+    /// Each sound track's language and title as the file tags them (empty when not).
+    pub names: Vec<(String, String)>,
 }
 
 pub fn probe(path: &Path) -> Result<Probed, String> {
@@ -169,6 +174,10 @@ pub fn probe(path: &Path) -> Result<Probed, String> {
                 .collect(),
         },
         streams: out.a[..n].iter().map(|t| t.index).collect(),
+        names: out.a[..n]
+            .iter()
+            .map(|t| (text(&t.lang), text(&t.title)))
+            .collect(),
     })
 }
 
@@ -331,6 +340,17 @@ impl Tools {
 /// nothing; a piece out of range, or one past the source's real end with nothing in it, is not there.
 pub fn answer(job: &Job, what: &str, head: bool) -> (u16, &'static str, Arc<Vec<u8>>) {
     let none = || (404, "", Arc::new(Vec::new()));
+    // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
+    if let Some((part, rest)) = what.split_once('/') {
+        return match job.part(part) {
+            Some(Ok(p)) => answer(&p, rest, head),
+            Some(Err(e)) => {
+                eprintln!("[luch-win] conversion: {what}: {e}");
+                (503, "", Arc::new(Vec::new()))
+            }
+            None => none(),
+        };
+    }
     if what == "index.m3u8" {
         return (200, HLS_MIME, Arc::new(job.playlist().into_bytes()));
     }
@@ -418,7 +438,10 @@ fn bandwidth(path: &Path, probed: &Probed, plan: &Plan) -> u64 {
 pub struct Job {
     shared: Arc<(Mutex<State>, Condvar)>,
     starts: Vec<f64>,
+    tol: f64,
     dur: f64,
+    /// Its other parts when the file has several sound tracks (`part`).
+    alts: Option<Alts>,
     /// Its peak rate in bits a second and its picture's size, as a master playlist says them.
     bandwidth: u64,
     size: Option<(u32, u32)>,
@@ -464,6 +487,20 @@ impl Drop for Conv {
     }
 }
 
+/// What a job's renditions are made from, when the file has more than one sound track: every one to choose from in
+/// the master playlist (EXT-X-MEDIA), each its own job, made when first asked for (PROTOCOL.md 4b).
+struct Alts {
+    path: std::path::PathBuf,
+    probed: Probed,
+    plan: Plan,
+    tools: Tools,
+    /// Each track's sound as the plan would convert it with that track chosen.
+    sounds: Vec<Option<convert::SoundOut>>,
+    /// The track played unless another is chosen.
+    default: usize,
+    made: Mutex<HashMap<String, Arc<Job>>>,
+}
+
 impl Job {
     /// Opens the conversion (an encoder that will not open fails here, before the TV is told of it) and starts its
     /// thread.
@@ -472,7 +509,34 @@ impl Job {
         probed: &Probed,
         plan: Plan,
         track: usize,
+        welcome: &Value,
         tools: &Tools,
+    ) -> Result<Arc<Job>, String> {
+        Job::open(
+            path,
+            probed,
+            plan,
+            Some(track),
+            false,
+            tools,
+            None,
+            Some(welcome),
+        )
+    }
+
+    /// `start` for a part of it: `audio` the sound track (None: none), `novideo` without the picture, `at` the pieces'
+    /// starts and tolerance when they must be another job's (a rendition's pieces line up with the picture's).
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        path: &Path,
+        probed: &Probed,
+        plan: Plan,
+        audio: Option<usize>,
+        novideo: bool,
+        tools: &Tools,
+        at: Option<(Vec<f64>, f64)>,
+        // The receiver's welcome: given, a file of several sound tracks offers each (`part`).
+        welcome: Option<&Value>,
     ) -> Result<Arc<Job>, String> {
         let mut cfg: CCfg = CCfg {
             venc: [0; 32],
@@ -485,16 +549,15 @@ impl Job {
             aenc: [0; 16],
             ch: 2,
             akbps: 192,
-            audio: probed
-                .streams
-                .get(track)
-                .or(probed.streams.first())
+            audio: audio
+                .and_then(|t| probed.streams.get(t).or(probed.streams.first()))
                 .copied()
                 .unwrap_or(-1),
             seg: PIECE_S,
             tol: 0.25,
+            novideo: novideo as c_int,
         };
-        if let Some(v) = &plan.video {
+        if let (Some(v), false) = (&plan.video, novideo) {
             let name = tools
                 .name(&v.codec)
                 .ok_or_else(|| format!("no encoder for {}", v.codec))?;
@@ -506,32 +569,64 @@ impl Job {
             cfg.kbps = v.kbps as c_int;
             cfg.fps = v.fps;
         }
-        if let Some(s) = &plan.sound {
+        if let (Some(s), Some(_)) = (&plan.sound, audio) {
             // AC-3 where this FFmpeg has its encoder; else AAC stereo.
             let ac3 = s.codec == AC3 && has_encoder("ac3");
             put(&mut cfg.aenc, if ac3 { "ac3" } else { "aac" });
             cfg.ch = if ac3 { s.ch as c_int } else { 2 };
             cfg.akbps = if ac3 { s.kbps as c_int } else { 192 };
         }
-        let copied_video = probed.probe.v.is_some() && plan.video.is_none();
-        let k = if copied_video {
-            Some(keys(path)?)
-        } else {
-            None
+        let (starts, tol) = match at {
+            Some(a) => a,
+            None => {
+                let copied_video = probed.probe.v.is_some() && plan.video.is_none();
+                let k = if copied_video {
+                    Some(keys(path)?)
+                } else {
+                    None
+                };
+                starts(probed.probe.dur, k.as_deref())
+            }
         };
-        let (starts, tol) = starts(probed.probe.dur, k.as_deref());
         cfg.tol = tol;
         let p = c_path(path)?;
+        // A film of several sound tracks, the whole of it (not a part): each to choose from in the master playlist.
+        let several =
+            audio.is_some() && !novideo && probed.probe.v.is_some() && probed.streams.len() > 1;
+        let alts = welcome.filter(|_| several).map(|welcome| {
+            let hw = tools.mimes();
+            let enc = Encoders {
+                hw: &hw,
+                ten_bit: &[],
+            };
+            Alts {
+                path: path.to_path_buf(),
+                probed: probed.clone(),
+                plan: plan.clone(),
+                tools: tools.clone(),
+                sounds: (0..probed.streams.len())
+                    .map(|k| convert::plan(welcome, &probed.probe, k, &enc).sound)
+                    .collect(),
+                default: audio.unwrap_or(0),
+                made: Mutex::default(),
+            }
+        });
         let job = Arc::new(Job {
             shared: Arc::default(),
             starts: starts.clone(),
+            tol,
             dur: probed.probe.dur,
             bandwidth: bandwidth(path, probed, &plan),
-            size: plan.video.as_ref().map(|v| (v.w, v.h)).or(probed
-                .probe
-                .v
-                .as_ref()
-                .map(|v| (v.w, v.h))),
+            size: (!novideo)
+                .then(|| {
+                    plan.video.as_ref().map(|v| (v.w, v.h)).or(probed
+                        .probe
+                        .v
+                        .as_ref()
+                        .map(|v| (v.w, v.h)))
+                })
+                .flatten(),
+            alts,
             plan,
         });
         let shared = job.shared.clone();
@@ -558,6 +653,41 @@ impl Job {
         Ok(job)
     }
 
+    /// A rendition of this job, made when first asked for: `v` the picture alone, `a<k>` sound track k alone; None
+    /// when it has none such (one sound track, or no such track).
+    pub fn part(&self, name: &str) -> Option<Result<Arc<Job>, String>> {
+        let a = self.alts.as_ref()?;
+        let mut made = a.made.lock().unwrap();
+        if let Some(j) = made.get(name) {
+            return Some(Ok(j.clone()));
+        }
+        let at = Some((self.starts.clone(), self.tol));
+        let job = if name == "v" {
+            Job::open(
+                &a.path,
+                &a.probed,
+                a.plan.clone(),
+                None,
+                false,
+                &a.tools,
+                at,
+                None,
+            )
+        } else {
+            let k: usize = name.strip_prefix('a')?.parse().ok()?;
+            let sound = a.sounds.get(k)?.clone();
+            let plan = Plan {
+                video: None,
+                sound,
+                ..a.plan.clone()
+            };
+            Job::open(&a.path, &a.probed, plan, Some(k), true, &a.tools, at, None)
+        };
+        Some(job.inspect(|j| {
+            made.insert(name.to_string(), j.clone());
+        }))
+    }
+
     pub fn playlist(&self) -> String {
         playlist(&self.starts, self.dur)
     }
@@ -565,12 +695,59 @@ impl Job {
     /// The master playlist naming `index.m3u8` with its codecs (from the init piece, made first if need be), its
     /// rate and size: what a Cast TV is given (PROTOCOL.md 4b).
     pub fn master(&self, wait: Duration) -> Result<String, String> {
-        let init = self.init(wait)?;
-        Ok(luch_proto::convert::master_playlist(
-            "index.m3u8",
-            &luch_proto::convert::init_codecs(&init),
+        let Some(a) = &self.alts else {
+            let init = self.init(wait)?;
+            return Ok(convert::master_playlist(
+                "index.m3u8",
+                &convert::init_codecs(&init),
+                self.bandwidth,
+                self.size,
+            ));
+        };
+        // Several sound tracks: the picture alone (v/), each track its own rendition (a<k>/), the codecs from each
+        // part's init piece (none at all when one cannot be named).
+        let mut codecs = Vec::new();
+        let mut named = true;
+        let mut one = |part: &str| -> Result<(), String> {
+            let job = self.part(part).ok_or("no such part")??;
+            let c = convert::init_codecs(&job.init(wait)?);
+            named &= !c.is_empty();
+            for c in c {
+                if !codecs.contains(&c) {
+                    codecs.push(c);
+                }
+            }
+            Ok(())
+        };
+        one("v")?;
+        let mut alts = Vec::new();
+        for (k, sound) in a.probed.probe.a.iter().enumerate() {
+            one(&format!("a{k}"))?;
+            let (lang, title) = a.probed.names.get(k).cloned().unwrap_or_default();
+            let ch = a.sounds[k].as_ref().map_or(sound.ch, |s| {
+                if s.codec == AC3 && has_encoder("ac3") {
+                    s.ch
+                } else {
+                    2
+                }
+            });
+            alts.push(convert::AudioAlt {
+                name: convert::alt_name(&title, &lang, k + 1),
+                lang,
+                channels: ch,
+                uri: format!("a{k}/index.m3u8"),
+                default: k == a.default,
+            });
+        }
+        if !named {
+            codecs.clear();
+        }
+        Ok(convert::master_playlist_alts(
+            "v/index.m3u8",
+            &codecs,
             self.bandwidth,
             self.size,
+            &alts,
         ))
     }
 
@@ -753,7 +930,7 @@ pub fn prepare(
             return Ok(None);
         }
         let codec = plan.video.as_ref().map(|v| v.codec.clone());
-        match Job::start(path, &probed, plan.clone(), track, &left) {
+        match Job::start(path, &probed, plan.clone(), track, welcome, &left) {
             Ok(job) => {
                 eprintln!(
                     "[luch-win] {}: converted ({:?}: {}){}",
@@ -824,6 +1001,7 @@ mod tests {
             "clip-ts.ts" => include_bytes!("../../tests/media/clip-ts.ts"),
             "clip-ac3-late.mkv" => include_bytes!("../../tests/media/clip-ac3-late.mkv"),
             "clip-hevc.mkv" => include_bytes!("../../tests/media/clip-hevc.mkv"),
+            "clip-two-sounds.mkv" => include_bytes!("../../tests/media/clip-two-sounds.mkv"),
             _ => panic!("no film {name}"),
         };
         // One thread a codec: the rest of the tests (timing ones among them) run beside these.
@@ -1074,6 +1252,62 @@ mod tests {
         for (i, p) in pieces.iter().enumerate() {
             assert!(mdat(p).len() > 1000, "piece {i}");
         }
+    }
+
+    /// A film of two sound tracks: its master playlist offers both (EXT-X-MEDIA, named and tagged as the file has
+    /// them, the chosen one the default) beside the picture alone, each part made when asked for, its playlist the
+    /// whole one's (PROTOCOL.md 4b). luchd's every_sound_track_is_offered_beside_the_picture.
+    #[test]
+    fn every_sound_track_is_offered_beside_the_picture() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let (job, probed) = prepare(
+            &media("clip-two-sounds.mkv"),
+            &tv,
+            1,
+            None,
+            &Tools::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            probed.names,
+            [
+                ("eng".to_string(), "English".to_string()),
+                ("fre".to_string(), "Français".to_string())
+            ]
+        );
+        let text = |what: &str| {
+            let (status, _, b) = answer(&job, what, false);
+            assert_eq!(status, 200, "{what}");
+            String::from_utf8(b.to_vec()).unwrap()
+        };
+        let master = text("master.m3u8");
+        assert!(
+            master.contains(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"eng\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"1\",URI=\"a0/index.m3u8\"\n"
+            ),
+            "{master}"
+        );
+        assert!(
+            master.contains("NAME=\"Français\",LANGUAGE=\"fre\",DEFAULT=YES"),
+            "{master}"
+        );
+        assert!(master.contains(",AUDIO=\"a\"\nv/index.m3u8\n"), "{master}");
+        assert!(
+            master.contains("CODECS=\"hvc1.1.6.L60.90,mp4a.40.2\""),
+            "{master}"
+        );
+        assert_eq!(text("v/index.m3u8"), job.playlist());
+        assert_eq!(text("a0/index.m3u8"), job.playlist());
+        let piece = |what: &str| answer(&job, what, false).2.to_vec();
+        assert_eq!(
+            convert::init_codecs(&piece("v/init.mp4")),
+            ["hvc1.1.6.L60.90"]
+        );
+        assert_eq!(convert::init_codecs(&piece("a0/init.mp4")), ["mp4a.40.2"]);
+        assert!(!piece("a1/1.m4s").is_empty() && !piece("v/1.m4s").is_empty());
+        assert_eq!(answer(&job, "a7/index.m3u8", false).0, 404, "no such track");
     }
 
     /// HEVC copied into the pieces is tagged hvc1, as Apple's players need (AirPlay, an Apple TV 4K).
