@@ -263,10 +263,9 @@ pub fn device_lost(error: &str) -> bool {
         .any(|hr| error.contains(hr))
 }
 
-/// An encoder that gives no first picture of the show (parameter sets alone do not count) this long after it began,
-/// with the screen on and what is shown on it, is nudged: a keyframe asked for and, while no picture was captured
-/// yet, the capture opened again (which gives the screen's picture at once). Again after each `PROBE_MS` with nothing;
-/// after `NUDGES` unanswered it has broken, and the next rung goes on (PROTOCOL.md 4, "When sound comes and no
+/// An encoder that gives no first picture of the show (parameter sets alone do not count) this long after it was given
+/// its first, with the screen on and what is shown on it, is nudged: a keyframe asked for. Again after each `PROBE_MS`
+/// with nothing; after `NUDGES` unanswered it has broken, and the next rung goes on (PROTOCOL.md 4, "When sound comes and no
 /// picture": a TV got the sound and never a picture, LUCH-3).
 pub const FIRST_MS: u64 = 3000;
 pub const PROBE_MS: u64 = 2000;

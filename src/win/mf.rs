@@ -810,7 +810,10 @@ impl MfEncoder {
             _ => {}
         }
         let p = self.encode_from(Some(frame), idr)?;
-        self.started = true;
+        // Parameter sets alone are no picture of the show: a failure after them is still a refusal at the start.
+        if ladder::has_picture(self.codec_of, &p.data) {
+            self.started = true;
+        }
         self.shown += 1;
         Ok(p)
     }

@@ -176,39 +176,25 @@ where
     let mut counts = Counts::default();
     let mut idr = true;
     let ms = || clock.now_us() / 1000;
-    // The encoder's first picture, waited for while what is shared is on the screen (PROTOCOL.md 4, LUCH-3).
-    let mut first = crate::ladder::FirstPicture::new(ms());
+    // The encoder's first picture, waited for from the first picture it is given, while what is shared is on the
+    // screen (PROTOCOL.md 4, LUCH-3). Before a picture is captured nothing is the encoder's to answer for.
+    let mut first: Option<crate::ladder::FirstPicture> = None;
     while !signals.stop.load(Ordering::Relaxed) {
         let next = cap.next(repeat);
         // The control thread may have stopped the session while we waited.
         if signals.stop.load(Ordering::Relaxed) {
             break;
         }
-        if !first.seen() {
-            match first.quiet(ms(), cap.shown()) {
+        if let Some(f) = first.as_mut().filter(|f| !f.seen()) {
+            match f.quiet(ms(), cap.shown()) {
                 crate::ladder::Verdict::Fine => {}
                 crate::ladder::Verdict::Broken => return Err(crate::ladder::no_first_picture()),
                 crate::ladder::Verdict::Nudge => {
                     idr = true;
-                    let fresh = last.is_none() && matches!(next, Err(CaptureError::Timeout));
                     eprintln!(
-                        "[luch-win] no first picture out of {} yet: a keyframe asked for{}",
-                        enc.name(),
-                        if fresh {
-                            ", the capture opened again"
-                        } else {
-                            ""
-                        }
+                        "[luch-win] no first picture out of {} yet: a keyframe asked for",
+                        enc.name()
                     );
-                    if fresh {
-                        // A capture opened anew gives the screen's picture at once.
-                        drop(cap);
-                        cap = open()?;
-                        size = cap.size();
-                        enc.new_input(size)?;
-                        counts.reopened += 1;
-                        continue;
-                    }
                 }
             }
         }
@@ -258,10 +244,12 @@ where
             Err(CaptureError::Fatal(e)) => return Err(e),
         };
         idr |= signals.want_idr.swap(false, Ordering::Relaxed);
+        let given = ms();
         let pkt = enc.encode(&frame, idr)?;
         idr = false;
-        if !first.seen() && enc.picture(&pkt) {
-            first.picture();
+        let f = first.get_or_insert_with(|| crate::ladder::FirstPicture::new(given));
+        if !f.seen() && enc.picture(&pkt) {
+            f.picture();
         }
         let host = (clock.now_us().saturating_sub(captured_us) / 100).min(u16::MAX as u64) as u16;
         counts.encoded += 1;
@@ -984,12 +972,29 @@ mod tests {
     /// LUCH-3: a show that gets no first picture with the screen on is nudged (the capture opened again, a keyframe
     /// asked for) after 3 s, then every 2 s, and after 3 nudges it breaks so the ladder's next rung goes on.
     #[test]
-    fn no_first_picture_with_the_screen_on_is_nudged_then_broken() {
+    fn no_captured_picture_is_waited_for_not_held_against_the_encoder() {
+        // The encoder was never given a picture: nothing of it is the encoder's to break for (no refusal kept, no
+        // encoder warning, no software rung tried every 9 s).
         let steps = (0..400).map(|_| Step::Timeout).collect();
         let (r, sent, opened) = run(steps, None);
-        assert_eq!(r.unwrap_err(), crate::ladder::no_first_picture());
+        assert_eq!(r.unwrap().encoded, 0);
         assert!(sent.is_empty());
-        assert_eq!(opened, 4, "opened once and again at each of the 3 nudges");
+        assert_eq!(opened, 1);
+    }
+
+    /// The deadline counts from the first picture the encoder was given, not from the show's start.
+    #[test]
+    fn the_first_picture_is_waited_for_from_the_first_picture_given() {
+        let mut steps: Vec<Step> = (0..200).map(|_| Step::Timeout).collect();
+        // 6.6 s with nothing captured, then pictures of parameter sets alone every 33 ms, for 2.5 s.
+        steps.extend((0..75).map(|i| Step::Frame(0, 7_000_000 + i * 33_333)));
+        let (r, sent, _, _) = run_with(steps, None, false);
+        assert_eq!(
+            r.unwrap().encoded,
+            75,
+            "not broken: 2.5 s since the first picture given"
+        );
+        assert_eq!(sent.iter().filter(|s| s.1).count(), 1, "no nudge yet");
     }
 
     /// The time the screen is off or the shared window hidden counts for nothing: nothing new is drawn then.
