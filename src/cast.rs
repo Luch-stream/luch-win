@@ -845,13 +845,16 @@ pub(crate) fn converted(
 }
 
 /// A moved show's `start` (where the old TV was when it was asked) moved on by `took`, the time its conversion took
-/// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning.
+/// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning. Only for a
+/// moved show: the callers apply it when `extra` (a move's) gave the start.
 pub fn started_later(msg: &mut Value, took: Duration) {
     if msg["paused"] == true {
         return;
     }
     if let Some(at) = msg["start"].as_f64().filter(|s| *s > 0.0) {
-        msg["start"] = json!(at + took.as_secs_f64() * msg["rate"].as_f64().unwrap_or(1.0));
+        // To the millisecond (PROTOCOL.md 4p).
+        let later = at + took.as_secs_f64() * msg["rate"].as_f64().unwrap_or(1.0);
+        msg["start"] = json!((later * 1000.0).round() / 1000.0);
     }
 }
 
@@ -1014,7 +1017,10 @@ pub fn run_media(
         let began = Instant::now();
         if let (Some(m), _) = converting(&mut ch, &base, f, None, &server) {
             (msg, tried) = (m, true);
-            started_later(&mut msg, began.elapsed());
+            // A moved show's start (only a move gives one in `extra`) moves on by the conversion's time.
+            if !extra["start"].is_null() {
+                started_later(&mut msg, began.elapsed());
+            }
         }
     }
     let ready = format!("{}_ready", msg["t"].as_str().unwrap_or(""));

@@ -201,12 +201,17 @@ pub fn has_encoder(name: &str) -> bool {
 }
 
 /// Whether the encoder `name` opens on this PC: Media Foundation's are built in whether or not the graphics driver
-/// has one behind them. Opened and let go on this thread, COM held meanwhile (see `Com`).
+/// has one behind them. Opened and let go on a thread of its own, COM held meanwhile (see `Com`).
 pub fn encoder_opens(name: &str) -> bool {
-    let _com = Com::here();
     let n = CString::new(name).unwrap_or_default();
-    // SAFETY: a valid C string.
-    unsafe { luch_conv_encoder_opens(n.as_ptr()) == 1 }
+    // On a thread of its own, in COM's multithreaded apartment whatever the caller's apartment is.
+    std::thread::spawn(move || {
+        let _com = Com::here();
+        // SAFETY: a valid C string.
+        unsafe { luch_conv_encoder_opens(n.as_ptr()) == 1 }
+    })
+    .join()
+    .unwrap_or(false)
 }
 
 /// COM (multithreaded) held by a thread that opens or closes a converter: Media Foundation's encoders take it as they
