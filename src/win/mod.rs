@@ -492,7 +492,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
-    let (pic, first) = Picture::with_capture_or_later(o)?;
+    let later = signals.handover.load(std::sync::atomic::Ordering::Relaxed);
+    let (pic, first) = Picture::with_capture_or_later(o, later)?;
     let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
     let screen = match &first {
         Some(c) => crate::pipeline::Capture::size(c),
@@ -1072,7 +1073,14 @@ impl Picture {
     /// `with_capture`, or the picture alone while another session of this process duplicates the monitor: a show
     /// moved to another TV (PROTOCOL.md 4p) runs alongside the old one until the new TV takes it, and Windows lets a
     /// process duplicate a monitor once. Its capture is opened then (`open` waits for the old one to let go).
-    pub fn with_capture_or_later(o: &Options) -> Result<(Self, Option<Source>), String> {
+    /// Only for a move (`later`): otherwise `with_capture`, its error as it is.
+    pub fn with_capture_or_later(
+        o: &Options,
+        later: bool,
+    ) -> Result<(Self, Option<Source>), String> {
+        if !later {
+            return Self::with_capture(o).map(|(p, c)| (p, Some(c)));
+        }
         let t = std::time::Instant::now();
         let made = crate::pipeline::remake_while_lost(
             crate::pipeline::REMAKE_TRIES,

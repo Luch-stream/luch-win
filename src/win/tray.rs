@@ -515,6 +515,9 @@ struct Shared {
     /// TVs without Luch heard lately: Chromecasts, AirPlay devices, Miracast sinks on the LAN (tvs/mdns.rs).
     others: Vec<(crate::tvs::Device, Instant)>,
     session: Option<Session>,
+    /// A screen or a sound being moved (PROTOCOL.md 4p): its new session's signals and the old one's, until the new
+    /// TV takes it or not. One at a time; a Stop or another start calls it off.
+    moving: Option<(Arc<Signals>, Arc<Signals>)>,
     notes: Vec<(String, String, bool)>,
     watch_device: bool,
     /// This PC's sound on the TV too: on unless the person turned it off.
@@ -562,6 +565,7 @@ impl Default for Shared {
             found: Vec::new(),
             others: Vec::new(),
             session: None,
+            moving: None,
             notes: Vec::new(),
             watch_device: false,
             no_sound: false,
@@ -629,6 +633,8 @@ struct Moving {
     /// The old TV's name.
     from: String,
     old: Arc<Signals>,
+    /// The new session's.
+    new: Arc<Signals>,
 }
 
 /// A session starting: the tray's session at once, or for a move (`moving`) only once the new TV took it, and the
@@ -646,10 +652,25 @@ fn begin(entry: Session, moving: Option<Moving>) -> Arc<crate::handover::End> {
         let (to, new) = (entry.name.clone(), entry.signals.clone());
         let moved =
             crate::handover::mirror(&m.from, &to, &new, &kept, &m.old, crate::handover::TIMEOUT);
-        if moved.ok {
+        {
             // Under the tray's lock, as `ended` lets go of it: one that ended meanwhile is not put back.
             let mut s = shared().lock().unwrap();
-            if kept.lock().unwrap().is_none() {
+            let ours = s.moving.as_ref().is_some_and(|(n, _)| Arc::ptr_eq(n, &new));
+            // Still the tray's session the move began from (or none left): else something else started meanwhile.
+            let free = s
+                .session
+                .as_ref()
+                .is_none_or(|x| Arc::ptr_eq(&x.signals, &m.old));
+            if ours {
+                s.moving = None;
+            }
+            if !ours || (moved.ok && !free) {
+                // Called off (Stop, another start): the new one goes too, and the move says nothing.
+                new.moved.store(true, Ordering::Relaxed);
+                new.stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            if moved.ok && kept.lock().unwrap().is_none() {
                 s.session = Some(entry);
             }
         }
@@ -674,15 +695,9 @@ fn ended(
     component: &str,
 ) -> bool {
     *end.lock().unwrap() = Some(r.map(str::to_string));
-    {
-        let mut s = shared().lock().unwrap_or_else(|p| p.into_inner());
-        if s.session
-            .as_ref()
-            .is_some_and(|m| Arc::ptr_eq(&m.signals, signals))
-        {
-            s.session = None;
-        }
-    }
+    // Over: a move from it sees it gone (it is not said to be still on).
+    signals.stop.store(true, Ordering::Relaxed);
+    let_go(signals);
     if signals.moved.load(Ordering::Relaxed) {
         return false;
     }
@@ -695,24 +710,36 @@ fn ended(
     true
 }
 
-/// What a move picked in the menu starts from: the tray's session, the one the menu showed. Gone meanwhile: a
-/// stopped one, so the move's words do not speak of it.
-fn moving_from() -> Moving {
-    let s = shared().lock().unwrap();
-    match s.session.as_ref() {
-        Some(m) => Moving {
-            from: m.name.clone(),
-            old: m.signals.clone(),
-        },
+/// The tray's session let go of, if it is still the one of `signals` (a move may have put another in its place).
+fn let_go(signals: &Arc<Signals>) {
+    let mut s = shared().lock().unwrap_or_else(|p| p.into_inner());
+    if s.session
+        .as_ref()
+        .is_some_and(|m| Arc::ptr_eq(&m.signals, signals))
+    {
+        s.session = None;
+    }
+}
+
+/// What a move picked in the menu starts from: the tray's session, the one the menu showed (gone meanwhile: a
+/// stopped one, so the move's words do not speak of it), kept as the tray's move. None while another one is.
+fn moving_from() -> Option<Moving> {
+    let mut s = shared().lock().unwrap();
+    if s.moving.is_some() {
+        return None;
+    }
+    let (from, old) = match s.session.as_ref() {
+        Some(m) => (m.name.clone(), m.signals.clone()),
         None => {
             let old = Arc::new(Signals::default());
             old.stop.store(true, Ordering::Relaxed);
-            Moving {
-                from: String::new(),
-                old,
-            }
+            (String::new(), old)
         }
-    }
+    };
+    let new = Arc::new(Signals::default());
+    new.handover.store(true, Ordering::Relaxed);
+    s.moving = Some((new.clone(), old.clone()));
+    Some(Moving { from, old, new })
 }
 
 /// A show that did not go on: nobody opened it on the TV (said plainly, not under "failed"), stopped here (nothing
@@ -1298,6 +1325,11 @@ fn pick_at_start(found: &[Tv], last: Option<&(String, String, SocketAddrV4)>) ->
 
 /// Ends the running session, if any, and waits a moment for it to let go of the screen and the encoder.
 fn stop_session() {
+    // A move under way is called off: its new session ends, and says nothing.
+    if let Some((new, _)) = shared().lock().unwrap().moving.take() {
+        new.moved.store(true, Ordering::Relaxed);
+        new.stop.store(true, Ordering::Relaxed);
+    }
     let signals = shared()
         .lock()
         .unwrap()
@@ -1333,7 +1365,7 @@ fn start_session_as(
         tls_port,
     } = tv;
     std::thread::spawn(move || {
-        let signals = Arc::new(Signals::default());
+        let signals = moving.as_ref().map_or_else(Arc::default, |m| m.new.clone());
         let is_move = moving.is_some();
         let end = begin(
             Session {
@@ -1555,11 +1587,11 @@ fn start_group(list: Vec<Tv>) {
             plan.sound_only,
             here,
             &o,
-            signals,
+            signals.clone(),
             &mut TrayUi,
             Arc::new(|text: &str| note(words().calibrate, text, false)),
         );
-        shared().lock().unwrap().session = None;
+        let_go(&signals);
         match r {
             Ok(()) => note(&name, w.ended, false),
             Err(e) => failed("session", w.failed, &name, &e.to_string()),
@@ -2192,7 +2224,7 @@ fn start_other_as(
     moving: Option<Moving>,
 ) {
     std::thread::spawn(move || {
-        let signals = Arc::new(Signals::default());
+        let signals = moving.as_ref().map_or_else(Arc::default, |m| m.new.clone());
         let is_move = moving.is_some();
         let to = match d.address {
             std::net::IpAddr::V4(a) => SocketAddrV4::new(a, d.port),
@@ -2222,7 +2254,7 @@ fn start_other_as(
                 tls_port: 0,
             };
             let o = session_options(&tv, window);
-            let src = Arc::new(super::tvs::WinSource::new(&o)?);
+            let src = Arc::new(super::tvs::WinSource::new_as(&o, is_move)?);
             let opts = crate::tvs::show::Options {
                 sound: o.sound,
                 sound_only,
@@ -2941,16 +2973,23 @@ fn move_show(m: MoveItem) {
     }
     let sound_only = m.kind == "audio";
     let way = crate::handover::way_for(m.kind, &m.to.tv(m.kind), &crate::handover::MIRRORS);
-    match (&m.to, way.as_deref()) {
+    let start: Box<dyn FnOnce(Moving)> = match (&m.to, way.as_deref()) {
         (Dest::Luch(tv, _), Some("luch")) => {
-            start_session_as(tv.clone(), sound_only, m.window, None, Some(moving_from()))
+            let (tv, window) = (tv.clone(), m.window);
+            Box::new(move |mv| start_session_as(tv, sound_only, window, None, Some(mv)))
         }
-        (_, Some(way)) => {
-            if let Some(d) = m.to.device(way, m.kind) {
-                start_other_as(d, sound_only, m.window, Some(moving_from()));
+        (_, Some(way)) => match m.to.device(way, m.kind) {
+            Some(d) => {
+                let window = m.window;
+                Box::new(move |mv| start_other_as(d, sound_only, window, Some(mv)))
             }
-        }
-        _ => {}
+            None => return,
+        },
+        _ => return,
+    };
+    match moving_from() {
+        Some(mv) => start(mv),
+        None => note(&m.to.name(), crate::handover::moving_already(ru()), true),
     }
 }
 
@@ -3823,8 +3862,8 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
             },
             None,
         );
-        let r = super::web::run_session(&b, &o, signals);
-        shared().lock().unwrap().session = None;
+        let r = super::web::run_session(&b, &o, signals.clone());
+        let_go(&signals);
         let w = words();
         match r {
             Ok(()) => note(&name, w.ended, false),

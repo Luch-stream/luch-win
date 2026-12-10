@@ -25,15 +25,22 @@ pub struct WinSource {
     screen: (u32, u32),
     software_only: bool,
     clock: sys::Qpc,
+    /// Started for a move: may wait for the monitor the old session still captures.
+    handover: bool,
 }
 
 impl WinSource {
     /// The monitor (or the window) of `o`, its size read now.
     pub fn new(o: &Options) -> Result<Self, String> {
+        Self::new_as(o, false)
+    }
+
+    /// `new`, for a move (`handover`, PROTOCOL.md 4p): the monitor may still be captured by the old session.
+    pub fn new_as(o: &Options, handover: bool) -> Result<Self, String> {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let (pic, first) = Picture::with_capture_or_later(o)?;
+        let (pic, first) = Picture::with_capture_or_later(o, handover)?;
         let screen = match first {
             Some(c) => c.size(),
             None => pic.desktop_size()?,
@@ -43,6 +50,7 @@ impl WinSource {
             screen,
             software_only: mf::software_only(pic.vendor),
             clock: sys::Qpc::new(),
+            handover,
         })
     }
 }
@@ -66,7 +74,7 @@ impl Source for WinSource {
         signals: Arc<Signals>,
         mut on: OnAu,
     ) -> Result<JoinHandle<()>, String> {
-        let o = self.o.clone();
+        let (o, handover) = (self.o.clone(), self.handover);
         // The encoder is made on the thread that uses it; whether it could be is sent back before frames flow.
         let (ready_tx, ready) = mpsc::channel::<Result<(), String>>();
         let t = std::thread::Builder::new()
@@ -78,7 +86,7 @@ impl Source for WinSource {
                 let _mmcss = sys::Mmcss::capture();
                 let set_up = || -> Result<_, String> {
                     // The monitor still shown to the TV a move leaves (PROTOCOL.md 4p): captured once that ends.
-                    let (pic, first) = Picture::with_capture_or_later(&o)?;
+                    let (pic, first) = Picture::with_capture_or_later(&o, handover)?;
                     let size = match &first {
                         Some(c) => c.size(),
                         None => pic.desktop_size()?,
@@ -112,14 +120,24 @@ impl Source for WinSource {
                 };
                 // Held by the session a move ends: waited for, for as long as this one runs (the new TV may take
                 // the show only once it plays, as a DLNA TV does).
+                let mut taken: Option<std::time::Instant> = None;
                 let first = match first {
                     Some(c) => c,
                     None => loop {
-                        if signals.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        if signals.stop.load(Relaxed) {
                             return;
                         }
+                        // Once the new TV took it the old session lets go: waited for HELD_WAIT more at most.
+                        if signals.started.load(Relaxed) {
+                            taken.get_or_insert_with(std::time::Instant::now);
+                        }
                         match pic.open_within(std::time::Duration::ZERO) {
-                            Err(e) if super::dda::held_here(&e) => {
+                            Err(e)
+                                if super::dda::held_here(&e)
+                                    && taken
+                                        .is_none_or(|t| t.elapsed() < super::dda::HELD_WAIT) =>
+                            {
                                 std::thread::sleep(std::time::Duration::from_millis(50))
                             }
                             Err(e) => {

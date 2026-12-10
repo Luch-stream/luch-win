@@ -87,7 +87,11 @@ fn tv(name: &str, answer: Answer, after: Duration) -> (Receiver, Arc<Mutex<usize
 
 /// A session of the whole screen, no sound, to `r` as a guest (its plain port's Allow), on its own thread; its end
 /// kept as the tray keeps it.
-fn session(r: &Receiver, name: &str) -> (Arc<Signals>, Arc<End>, std::thread::JoinHandle<()>) {
+fn session(
+    r: &Receiver,
+    name: &str,
+    handover: bool,
+) -> (Arc<Signals>, Arc<End>, std::thread::JoinHandle<()>) {
     let o = crate::cli::Options {
         to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, r.port()),
         // loopback alone, here and on the receivers: no firewall question on the screen
@@ -109,6 +113,8 @@ fn session(r: &Receiver, name: &str) -> (Arc<Signals>, Arc<End>, std::thread::Jo
         latency: false,
     };
     let (signals, end) = (Arc::new(Signals::default()), Arc::new(End::default()));
+    // A move's new session, as the tray starts it (moving_from): it may start while the old one holds the monitor.
+    signals.handover.store(handover, Ordering::Relaxed);
     let (s, e) = (signals.clone(), end.clone());
     let run = std::thread::spawn(move || {
         let r = super::run_with(&o, s, &mut crate::control::Nobody);
@@ -142,7 +148,7 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
     let (b, b_pics) = tv("Den", Answer::Allow, Duration::from_secs(3));
     let (c, c_pics) = tv("Kitchen TV", Answer::Deny, Duration::from_secs(1));
 
-    let (old, old_end, old_run) = session(&a, "Living room TV");
+    let (old, old_end, old_run) = session(&a, "Living room TV", false);
     until("pictures on the old TV", Duration::from_secs(20), || {
         count(&a_pics) >= 30
     });
@@ -152,7 +158,7 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
     );
 
     // Moved to Den: the old session goes on while Den asks its person.
-    let (new, new_end, new_run) = session(&b, "Den");
+    let (new, new_end, new_run) = session(&b, "Den", true);
     let watch = {
         let (new, new_end, old) = (new.clone(), new_end.clone(), old.clone());
         std::thread::spawn(move || {
@@ -219,7 +225,7 @@ fn a_moved_screen_runs_alongside_the_old_one_until_the_new_tv_takes_it() {
     );
 
     // Then moved to the Kitchen TV, whose person denies it: Den goes on as it was.
-    let (k, k_end, k_run) = session(&c, "Kitchen TV");
+    let (k, k_end, k_run) = session(&c, "Kitchen TV", true);
     let m = mirror(
         "Den",
         "Kitchen TV",

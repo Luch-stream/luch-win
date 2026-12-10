@@ -82,6 +82,9 @@ pub struct Signals {
     /// Ended by a move (PROTOCOL.md 4p): the old session once the new TV took the show, or a new one that did not
     /// start in time. The move's words are said, not this session's own end.
     pub moved: AtomicBool,
+    /// Started for a move (PROTOCOL.md 4p): it may start while the old session still captures the monitor, and
+    /// capture it once that one lets go (win: Picture::with_capture_or_later).
+    pub handover: AtomicBool,
 }
 
 impl Signals {
