@@ -72,6 +72,13 @@ pub struct Tv {
     pub pings_from_sender: u32,
     /// Every LOAD's contentId, in order.
     pub loads: Vec<String>,
+    /// Every LOAD as it came, and the start of what a live one (streamType LIVE) gave when fetched.
+    pub loaded: Vec<Value>,
+    /// How long a LOAD takes to answer (a receiver buffering a live stream that has stopped).
+    pub load_takes: Duration,
+    /// Set: a LOAD is answered as already over, IDLE with this reason (a receiver that cannot play it).
+    pub load_ends: Option<&'static str>,
+    pub live_fetches: Vec<super::fake_dlna::Fetch>,
     /// What is loaded is a picture (streamType NONE): it stays on the screen, no time passes.
     still: bool,
     /// A status to push to the sender now (the TV's remote, the end of the video).
@@ -371,18 +378,34 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
         let url = v["media"]["contentId"].as_str()?.to_string();
         let ok_stream =
             ["BUFFERED", "LIVE", "NONE"].contains(&v["media"]["streamType"].as_str().unwrap_or(""));
-        // The page's <video> asks for the start of the file.
-        let video = super::http::request(
-            "GET",
-            &url,
-            &[("Range", "bytes=0-")],
-            &[],
-            None,
-            Duration::from_secs(5),
-            64 << 20,
-        )
-        .await;
-        let fetched = video.as_ref().is_ok_and(|r| r.ok());
+        let wait = {
+            let mut t = tv.lock().unwrap();
+            t.loaded.push(v.clone());
+            t.load_takes
+        };
+        tokio::time::sleep(wait).await;
+        let fetched = if v["media"]["streamType"] == "LIVE" {
+            // A live stream has no end: the page's <audio> plays what comes; the start of it is kept.
+            let f = super::fake_dlna::peek(&url).await;
+            let ok = f.as_ref().is_ok_and(|f| f.status == 200);
+            if let Ok(f) = f {
+                tv.lock().unwrap().live_fetches.push(f);
+            }
+            ok
+        } else {
+            // The page's <video> asks for the start of the file.
+            let video = super::http::request(
+                "GET",
+                &url,
+                &[("Range", "bytes=0-")],
+                &[],
+                None,
+                Duration::from_secs(5),
+                64 << 20,
+            )
+            .await;
+            video.as_ref().is_ok_and(|r| r.ok())
+        };
         if !ok_stream || !fetched || v["media"]["contentType"].as_str().is_none() {
             return Some(json!({"type": "LOAD_FAILED", "requestId": id}));
         }
@@ -437,7 +460,11 @@ async fn media(ty: &str, id: u64, v: &Value, tv: &Mutex<Tv>) -> Option<Value> {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        if v["autoplay"].as_bool().unwrap_or(true) {
+        if let Some(r) = t.load_ends {
+            t.state = "IDLE";
+            t.idle_reason = Some(r);
+            t.since = None;
+        } else if v["autoplay"].as_bool().unwrap_or(true) {
             t.state = "PLAYING";
             t.since = Some(Instant::now());
         } else {

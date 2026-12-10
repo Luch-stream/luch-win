@@ -1652,6 +1652,7 @@ mod tests {
                     format!("http://127.0.0.1:{port}/rc"),
                     "urn:schemas-upnp-org:service:RenderingControl:1".into(),
                 )),
+                sink: Vec::new(),
             },
         };
         let out = Out::default();

@@ -318,7 +318,8 @@ fn mirroring_takes_cast_then_miracast_then_airplay() {
 fn dlna_mirrors_last_and_only_when_nothing_else_does() {
     let alone = group([entry(Kind::Dlna, "dlna:a", "192.168.1.80")]);
     assert_eq!(best_for(&alone[0], "mirror").unwrap().id, "dlna:a");
-    assert!(best_for(&alone[0], "audio").is_none());
+    // Its sound alone goes as a live stream of sound (live_sound.rs), seconds late.
+    assert_eq!(best_for(&alone[0], "audio").unwrap().id, "dlna:a");
     assert!(can(&alone[0]).contains(&"mirror"));
     for other in [Kind::Cast, Kind::Miracast, Kind::AirPlay] {
         let tv = group([
@@ -336,9 +337,16 @@ fn dlna_mirrors_last_and_only_when_nothing_else_does() {
                 "{other:?}"
             );
         }
-        assert_ne!(
-            mirror_way(&tv[0], "dlna:b", "audio").map(|w| w.kind),
-            Some(Kind::Dlna)
+        // The sound goes the TV's faster way; a Miracast TV's (Miracast takes no sound alone) by DLNA.
+        let sound = if other == Kind::Miracast {
+            Kind::Dlna
+        } else {
+            other
+        };
+        assert_eq!(
+            best_for(&tv[0], "audio").map(|w| w.kind),
+            Some(sound),
+            "{other:?}"
         );
     }
     let speaker = Entry {
@@ -370,6 +378,7 @@ fn the_list_marks_a_dlna_screen_as_slow() {
             av_transport: "http://192.168.1.83:1400/av".into(),
             av_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
             rendering: None,
+            sink: Vec::new(),
         },
     };
     let lines = media::listing(&[dlna], &[]);
@@ -1444,4 +1453,54 @@ async fn a_dlna_tv_tells_its_volume_through_rendering_control() {
             .any(|a| a.contains("Play") || a.contains("SetAVTransportURI")),
         "{acts:?}"
     );
+}
+
+/// Cast speakers and speaker groups: a group is a row of its own even at its leader's address (a TV's or a
+/// speaker's), every speaker row has no screen and comes after the TVs, and each says how far behind it plays.
+#[test]
+fn cast_speakers_and_groups_are_rows_of_their_own_and_say_their_delay() {
+    let cast = |id: &str, model: &str, ca: &str, port: u16| {
+        let txt = txt_map(&[
+            format!("id={id}").into_bytes(),
+            format!("fn=Room {id}").into_bytes(),
+            format!("md={model}").into_bytes(),
+            format!("ca={ca}").into_bytes(),
+        ]);
+        mdns::device("192.168.1.60", port, &txt).unwrap()
+    };
+    let tv = cast("tv", "Chromecast", "4101", 8009);
+    let group = cast("grp", live_sound::CAST_GROUP_MODEL, "199172", 32100);
+    let mini = cast("mini", "Google Nest Mini", "199172", 8009);
+    // A Luch receiver at the group's leader's address takes the TV's ways, never the group.
+    let (luch, rest) = rows(&[group.address], &[group.clone(), tv.clone()]);
+    assert_eq!(luch[0].iter().map(|d| &d.id).collect::<Vec<_>>(), [&tv.id]);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0][0].id, group.id);
+    let (_, rows) = rows(&[], &[group.clone(), tv.clone()]);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0][0].id, tv.id, "the TV first");
+    assert_eq!(rows[1].len(), 1);
+    assert_eq!(rows[1][0].id, group.id);
+    let g = Entry::from(&group);
+    assert!(!g.screen && g.can == ["audio", "volume"]);
+    assert_eq!(sound_ms(&g), Some(live_sound::CAST_HTTP_MS));
+    let m = Entry::from(&mini);
+    assert!(!m.screen);
+    assert_eq!(sound_ms(&m), Some(live_sound::CAST_STREAM_MS));
+    assert_eq!(
+        sound_ms(&Entry::from(&tv)),
+        None,
+        "a TV's sound is no speaker's"
+    );
+    let row = &group_of(&[mini]);
+    assert_eq!(screen(row), Some(false));
+    assert_eq!(best_for(row, "audio").map(|e| e.kind), Some(Kind::Cast));
+    assert!(
+        best_for(row, "media").is_none(),
+        "no files to a Cast speaker"
+    );
+}
+
+fn group_of(ds: &[Device]) -> Group {
+    group(ds.iter().map(Entry::from)).remove(0)
 }

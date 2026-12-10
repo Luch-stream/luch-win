@@ -625,10 +625,62 @@ pub async fn wake(d: &Device) -> Result<(), String> {
     Ok(())
 }
 
+/// Closes the Default Media Receiver on `d` if it runs there, on a connection of its own: what a session that was
+/// let go of, or that failed, left launched.
+pub async fn close_receiver(d: &Device) -> Result<(), String> {
+    timeout(Duration::from_secs(5), async {
+        let mut ch = Channel::open(d).await.map_err(|e| e.to_string())?;
+        ch.send(PLATFORM, NS_CONNECTION, &json!({"type": "CONNECT"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = ch
+            .request(PLATFORM, NS_RECEIVER, json!({"type": "GET_STATUS"}))
+            .await
+            .map_err(|e| e.to_string())?;
+        let v = ch.answer(id, Duration::from_secs(3)).await?;
+        match app_in(&v, DEFAULT_MEDIA_RECEIVER) {
+            Some((app, transport)) => ch.close_app(&app, &transport).await,
+            None => {
+                let _ = ch
+                    .send(PLATFORM, NS_CONNECTION, &json!({"type": "CLOSE"}))
+                    .await;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "the Chromecast did not answer".to_string())?
+}
+
 /// Launches the Default Media Receiver on `d` and loads `m`; returns once it plays or buffers.
 pub async fn play(
     d: &Device,
     m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(d, m, false).await
+}
+
+/// The LOAD of this PC's sound as a live stream (live_sound.rs): a LIVE stream of music, with no duration.
+pub fn load_live(m: &Media, session: &str) -> Value {
+    let mut v = load(m, session);
+    v["media"]["streamType"] = json!("LIVE");
+    v["media"]["metadata"]["metadataType"] = json!(3);
+    v
+}
+
+/// Launches the Default Media Receiver on `d` (a speaker group, a speaker) and plays this PC's sound from the live
+/// stream `m` links to; returns once it plays or buffers.
+pub async fn play_live(
+    d: &Device,
+    m: Media,
+) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
+    play_with(d, m, true).await
+}
+
+async fn play_with(
+    d: &Device,
+    m: Media,
+    live: bool,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let Launched {
         mut ch,
@@ -638,19 +690,39 @@ pub async fn play(
     } = launch(d, DEFAULT_MEDIA_RECEIVER, json!({})).await?;
     let io = |e: io::Error| e.to_string();
     let id = ch
-        .request(&transport, NS_MEDIA, load(&m, &app_session))
+        .request(
+            &transport,
+            NS_MEDIA,
+            if live {
+                load_live(&m, &app_session)
+            } else {
+                load(&m, &app_session)
+            },
+        )
         .await
-        .map_err(io)?;
-    let first = ch.answer(id, Duration::from_secs(30)).await?;
-    if first["type"] != "MEDIA_STATUS" {
-        return Err(format!(
+        .map_err(io);
+    let first = match id {
+        Ok(id) => ch.answer(id, Duration::from_secs(30)).await,
+        Err(e) => Err(e),
+    };
+    let why = match &first {
+        Ok(v) if v["type"] == "MEDIA_STATUS" => None,
+        Ok(v) => Some(format!(
             "the Chromecast could not play it: {}",
-            first["reason"]
-                .as_str()
-                .or(first["type"].as_str())
-                .unwrap_or("?")
-        ));
+            v["reason"].as_str().or(v["type"].as_str()).unwrap_or("?")
+        )),
+        Err(e) => Some(e.clone()),
+    };
+    // A load that failed leaves nothing launched behind it; not one another sender's LOAD cancelled (the app plays
+    // theirs now).
+    if let Some(why) = why {
+        let taken = first.as_ref().is_ok_and(|v| v["type"] == "LOAD_CANCELLED");
+        if !taken {
+            ch.close_app(&app_session, &transport).await;
+        }
+        return Err(why);
     }
+    let first = first.unwrap_or_default();
     let (s, mut ends, states) = session();
     let mut p = Player {
         ch,
@@ -667,7 +739,14 @@ pub async fn play(
     };
     match p.status(&first, &mut ends.tell) {
         // Over before it began (a picture shown and done, an error): the session ends with this.
-        Ending::Yes(why) => ends.tell.stopped(why),
+        Ending::Yes(why) => {
+            // A live stream the receiver could not play: its app is closed, as for a refused LOAD; not when another
+            // sender's LOAD took it ("replaced"), whose media the app now plays.
+            if live && why != "replaced" {
+                p.ch.close_app(&p.app_session, &p.transport).await;
+            }
+            ends.tell.stopped(why)
+        }
         Ending::No => {
             tokio::spawn(p.run(ends));
         }

@@ -261,7 +261,7 @@ pub fn other_command(c: &crate::cli::Other) -> Result<(), String> {
         dir: crate::pair::config_dir().map_err(|e| e.to_string())?,
         cast_way: all
             .iter()
-            .find(|x| x.kind == crate::tvs::Kind::Cast && x.address == d.address)
+            .find(|x| x.control == crate::tvs::Control::Cast && x.address == d.address)
             .cloned(),
     };
     let t0 = std::time::Instant::now();

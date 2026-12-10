@@ -22,16 +22,22 @@ pub const TYPES: [&str; 5] = [
 /// `ca` bit: the device shows video (speakers and speaker groups do not).
 const VIDEO_OUT: u32 = 1;
 
-/// A Chromecast from its resolved address, port and TXT; None for one without an id or without a screen.
+/// A Chromecast from its resolved address, port and TXT; None for one without an id. One without a screen (a
+/// speaker, or a speaker group: model "Google Cast Group") takes this PC's sound only.
 pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option<Device> {
     let id = txt.get("id").filter(|s| !s.is_empty())?;
     let ca: u32 = txt
         .get("ca")
         .and_then(|c| c.parse().ok())
         .unwrap_or(VIDEO_OUT);
-    if ca & VIDEO_OUT == 0 {
-        return None;
-    }
+    let model = txt.get("md").cloned().unwrap_or_default();
+    let control = if ca & VIDEO_OUT == 0 {
+        Control::CastSpeaker {
+            group: model == super::live_sound::CAST_GROUP_MODEL,
+        }
+    } else {
+        Control::Cast
+    };
     Some(Device {
         id: format!("cast:{id}"),
         kind: Kind::Cast,
@@ -39,11 +45,11 @@ pub fn device(address: &str, port: u16, txt: &HashMap<String, String>) -> Option
             .get("fn")
             .cloned()
             .unwrap_or_else(|| "Chromecast".into()),
-        model: txt.get("md").cloned().unwrap_or_default(),
+        model,
         address: address.parse().ok()?,
         port,
         local: None,
-        control: Control::Cast,
+        control,
     })
 }
 
@@ -124,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_txt_record_makes_a_chromecast_and_speakers_are_left_out() {
+    fn a_txt_record_makes_a_chromecast_and_a_speaker_and_a_group() {
         let txt = crate::tvs::txt_map(&[
             b"id=1c4f3a2b9d8e7f60a1b2c3d4e5f60718".to_vec(),
             b"cd=0A1B2C3D4E5F".to_vec(),
@@ -141,9 +147,18 @@ mod tests {
             (d.address.to_string().as_str(), d.port),
             ("192.168.1.41", 8009)
         );
+        assert_eq!(d.control, Control::Cast);
         let mut speaker = txt.clone();
         speaker.insert("ca".into(), "199172".into()); // audio, no video bit
-        assert!(device("192.168.1.42", 8009, &speaker).is_none());
+        speaker.insert("md".into(), "Google Nest Mini".into());
+        let s = device("192.168.1.42", 8009, &speaker).unwrap();
+        assert_eq!(s.control, Control::CastSpeaker { group: false });
+        let mut group = speaker.clone();
+        group.insert("md".into(), "Google Cast Group".into());
+        group.insert("id".into(), "9a8b".into());
+        let g = device("192.168.1.42", 32187, &group).unwrap();
+        assert_eq!(g.control, Control::CastSpeaker { group: true });
+        assert_eq!((g.id.as_str(), g.port), ("cast:9a8b", 32187));
         let mut no_id = txt;
         no_id.remove("id");
         assert!(device("192.168.1.41", 8009, &no_id).is_none());
