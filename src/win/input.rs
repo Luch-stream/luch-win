@@ -611,3 +611,58 @@ impl Drop for Link {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On the PC (`--ignored`, in a person's session, not elevated): what the TV's input would be aimed at now, and
+    /// what the person would be told. `LUCH_EXPECT`: `none`, `secure`, or `above:<file name>` (an administrator's
+    /// window put under the pointer by the test's script).
+    #[test]
+    #[ignore]
+    fn what_the_input_is_aimed_at_now() {
+        let opens = crate::win::sys::input_desktop_opens();
+        let above = elevated_aimed();
+        let now = input::Cannot::of(opens, above.as_ref().map(Option::as_deref));
+        eprintln!("the input desktop opens: {opens}; above Luch: {above:?}; told: {now:?}");
+        if let Some(c) = &now {
+            let (title, text) = c.words("Living room TV", false);
+            eprintln!("{title}: {text}");
+        }
+        match std::env::var("LUCH_EXPECT").as_deref() {
+            Ok("none") => assert_eq!(now, None),
+            Ok("secure") => assert_eq!(now, Some(input::Cannot::SecureDesktop)),
+            Ok(e) if e.starts_with("above:") => assert_eq!(
+                now,
+                Some(input::Cannot::Elevated(Some(
+                    e["above:".len()..].to_string()
+                )))
+            ),
+            _ => {}
+        }
+    }
+
+    /// On the PC (`--ignored`): following the input desktop again and again, and looking at it, leaves no handle
+    /// behind (a desktop a thread uses cannot be closed: the one it left is).
+    #[test]
+    #[ignore]
+    fn following_the_input_desktop_keeps_no_handles() {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let count = || {
+            let mut n = 0u32;
+            // SAFETY: the pseudo handle of this process and a local for the count.
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.unwrap();
+            n
+        };
+        assert!(crate::win::sys::follow_input_desktop());
+        let before = count();
+        for _ in 0..200 {
+            assert!(crate::win::sys::follow_input_desktop());
+            assert!(crate::win::sys::input_desktop_opens());
+        }
+        let after = count();
+        eprintln!("handles: {before} before, {after} after 200 follows and looks");
+        assert!(after <= before + 5, "{before} -> {after}");
+    }
+}
