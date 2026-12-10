@@ -728,6 +728,10 @@ impl Encoder for MfEncoder {
         &self.name
     }
 
+    fn picture(&self, p: &Packet) -> bool {
+        ladder::has_picture(self.codec_of, &p.data)
+    }
+
     fn new_input(&mut self, size: (u32, u32)) -> Result<(), String> {
         // Drawn over the whole frame, as at the start; the old capture's input views (and textures) let go.
         self.conv = self

@@ -263,6 +263,140 @@ pub fn device_lost(error: &str) -> bool {
         .any(|hr| error.contains(hr))
 }
 
+/// An encoder that gives no first picture of the show (parameter sets alone do not count) this long after it began,
+/// with the screen on and what is shown on it, is nudged: a keyframe asked for and, while no picture was captured
+/// yet, the capture opened again (which gives the screen's picture at once). Again after each `PROBE_MS` with nothing;
+/// after `NUDGES` unanswered it has broken, and the next rung goes on (PROTOCOL.md 4, "When sound comes and no
+/// picture": a TV got the sound and never a picture, LUCH-3).
+pub const FIRST_MS: u64 = 3000;
+pub const PROBE_MS: u64 = 2000;
+pub const NUDGES: u32 = 3;
+
+/// The words of an encoder that gave no first picture: `failed` takes them as the encoder's.
+pub const NO_FIRST: &str = "no first picture";
+
+/// What `FirstPicture::quiet` says to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Fine,
+    Nudge,
+    Broken,
+}
+
+/// The first-picture deadline of one encoder at work (`pump`): times in ms on the caller's clock. Time with the
+/// screen off or the shared window hidden counts for nothing: nothing new is drawn then, whoever encodes it.
+#[derive(Debug)]
+pub struct FirstPicture {
+    seen: bool,
+    from: u64,
+    nudged_at: Option<u64>,
+    nudged: u32,
+}
+
+impl FirstPicture {
+    /// A new encoder at work: its first picture is waited for from `now`.
+    pub fn new(now: u64) -> Self {
+        FirstPicture {
+            seen: false,
+            from: now,
+            nudged_at: None,
+            nudged: 0,
+        }
+    }
+
+    /// A picture came out of it.
+    pub fn picture(&mut self) {
+        self.seen = true;
+    }
+
+    /// Whether one came yet.
+    pub fn seen(&self) -> bool {
+        self.seen
+    }
+
+    /// No picture this time round; `shown`: the screen is on and what is shared is on it.
+    pub fn quiet(&mut self, now: u64, shown: bool) -> Verdict {
+        if self.seen {
+            return Verdict::Fine;
+        }
+        if !shown {
+            *self = FirstPicture::new(now);
+            return Verdict::Fine;
+        }
+        match self.nudged_at {
+            None if now.saturating_sub(self.from) <= FIRST_MS => Verdict::Fine,
+            Some(t) if now.saturating_sub(t) <= PROBE_MS => Verdict::Fine,
+            Some(_) if self.nudged >= NUDGES => Verdict::Broken,
+            _ => {
+                self.nudged += 1;
+                self.nudged_at = Some(now);
+                Verdict::Nudge
+            }
+        }
+    }
+}
+
+/// Why an encoder broke that gave no first picture.
+pub fn no_first_picture() -> String {
+    format!(
+        "{NO_FIRST} in {} s with the screen on, {NUDGES} keyframes asked for brought none",
+        (FIRST_MS + NUDGES as u64 * PROBE_MS) / 1000
+    )
+}
+
+/// Whether an access unit of `codec` holds a picture: a slice (H.264, HEVC) or a frame (AV1), not parameter sets or
+/// headers alone.
+pub fn has_picture(codec: Codec, au: &[u8]) -> bool {
+    match codec {
+        Codec::Av1 => {
+            // Low-overhead OBUs, each with its size: a frame, a frame header or a tile group is a picture.
+            let mut i = 0;
+            while i < au.len() {
+                let h = au[i];
+                let kind = (h >> 3) & 0x0F;
+                if matches!(kind, 3 | 4 | 6) {
+                    return true;
+                }
+                i += 1 + usize::from(h & 0x04 != 0);
+                if h & 0x02 == 0 {
+                    return false; // no size: the rest is this OBU
+                }
+                let (mut size, mut shift) = (0usize, 0);
+                loop {
+                    let Some(&b) = au.get(i) else { return false };
+                    i += 1;
+                    size |= usize::from(b & 0x7F) << shift;
+                    shift += 7;
+                    if b & 0x80 == 0 || shift > 56 {
+                        break;
+                    }
+                }
+                i = i.saturating_add(size);
+            }
+            false
+        }
+        _ => {
+            let mut i = 0;
+            while i + 3 < au.len() {
+                if au[i..i + 3] == [0, 0, 1] {
+                    let b = au[i + 3];
+                    let vcl = match codec {
+                        Codec::Hevc => (b >> 1) & 0x3F < 32,
+                        _ => matches!(b & 0x1F, 1..=5),
+                    };
+                    if vcl {
+                        return true;
+                    }
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            false
+        }
+    }
+}
+
 /// What ended a show's loop, for its ladder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failed {
@@ -282,7 +416,9 @@ pub fn failed(error: &str, own: Option<&str>, started: bool) -> Option<Failed> {
     if device_lost(error) {
         return Some(Failed::MidShow(error.to_string()));
     }
-    let encoders = own == Some(error) && first_picture_refusal(error);
+    // An encoder whose first picture never came (pump's FirstPicture) is broken by the pump, not by its own call.
+    let encoders =
+        (own == Some(error) || error.starts_with(NO_FIRST)) && first_picture_refusal(error);
     match (started, encoders) {
         (false, true) => Some(Failed::AtStart(error.to_string())),
         (true, true) => Some(Failed::MidShow(error.to_string())),
@@ -425,6 +561,75 @@ mod tests {
             Codec::Hevc => vec!["NVIDIA HEVC".into(), "AMD HEVC".into()],
             Codec::Avc => vec!["NVIDIA H.264".into(), "AMD H.264".into()],
         }
+    }
+
+    /// LUCH-3: an encoder that gives no first picture with the screen on is nudged after FIRST_MS, again after each
+    /// PROBE_MS, and broken after NUDGES unanswered; the time the screen is off or the window hidden counts for
+    /// nothing; a picture ends it all.
+    #[test]
+    fn no_first_picture_is_nudged_then_broken() {
+        let mut f = FirstPicture::new(0);
+        assert_eq!(f.quiet(3000, true), Verdict::Fine);
+        assert_eq!(f.quiet(3001, true), Verdict::Nudge);
+        assert_eq!(f.quiet(5000, true), Verdict::Fine);
+        assert_eq!(f.quiet(5002, true), Verdict::Nudge);
+        assert_eq!(f.quiet(7003, true), Verdict::Nudge);
+        assert_eq!(f.quiet(9003, true), Verdict::Fine);
+        assert_eq!(f.quiet(9004, true), Verdict::Broken);
+        assert!(no_first_picture().starts_with("no first picture in 9 s"));
+
+        let mut f = FirstPicture::new(0);
+        assert_eq!(f.quiet(2000, true), Verdict::Fine);
+        assert_eq!(
+            f.quiet(60_000, false),
+            Verdict::Fine,
+            "hidden: nothing drawn"
+        );
+        assert_eq!(
+            f.quiet(62_000, true),
+            Verdict::Fine,
+            "counted from the screen on"
+        );
+        assert_eq!(f.quiet(63_001, true), Verdict::Nudge);
+        f.picture();
+        assert_eq!(f.quiet(100_000, true), Verdict::Fine);
+        assert!(f.seen());
+    }
+
+    /// The pump's break is the encoder's, before its first picture a refusal at the start.
+    #[test]
+    fn no_first_picture_is_the_encoders_failure() {
+        let e = no_first_picture();
+        assert_eq!(failed(&e, None, false), Some(Failed::AtStart(e.clone())));
+        assert_eq!(
+            failed(&e, Some("other"), true),
+            Some(Failed::MidShow(e.clone()))
+        );
+    }
+
+    /// Parameter sets are no picture; a slice or a frame is.
+    #[test]
+    fn parameter_sets_alone_are_no_picture() {
+        let sps_pps = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3];
+        assert!(!has_picture(Codec::Avc, &sps_pps));
+        let idr = [&sps_pps[..], &[0, 0, 1, 0x65, 0x88]].concat();
+        assert!(has_picture(Codec::Avc, &idr));
+        assert!(has_picture(Codec::Avc, &[0, 0, 0, 1, 0x41, 0x9a]));
+        // HEVC: VPS 32, SPS 33, PPS 34; IDR_W_RADL 19.
+        let ps = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1];
+        assert!(!has_picture(Codec::Hevc, &ps));
+        assert!(has_picture(
+            Codec::Hevc,
+            &[&ps[..], &[0, 0, 1, 0x26, 1, 0xaf]].concat()
+        ));
+        // AV1: a temporal delimiter (2) and a sequence header (1), sized; then a frame (6).
+        let headers = [0x12, 0x00, 0x0A, 0x02, 0xAA, 0xBB];
+        assert!(!has_picture(Codec::Av1, &headers));
+        assert!(has_picture(
+            Codec::Av1,
+            &[&headers[..], &[0x32, 0x01, 0x10]].concat()
+        ));
+        assert!(!has_picture(Codec::Avc, &[]));
     }
 
     #[test]
