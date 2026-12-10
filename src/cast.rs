@@ -308,6 +308,15 @@ impl FileServer {
         url
     }
 
+    /// Serves the shared link `url` (a converted playlist's) under `mime` from now on: the name a DLNA TV was told in
+    /// its DIDL, which some compare with the answer's Content-Type. Its playlists only; its pieces keep their own.
+    pub fn set_mime(&self, url: &str, mime: &str) {
+        let Some(t) = self.token_of(url) else { return };
+        if let Some(e) = self.files.lock().unwrap().get_mut(&t) {
+            e.mime = mime.to_string();
+        }
+    }
+
     /// Ends the conversion shared by `share_made`: its job let go, its links answered no more.
     pub fn end_made(&self) {
         self.files.lock().unwrap().retain(|_, e| e.made.is_none());
@@ -440,6 +449,12 @@ fn serve(s: TcpStream, files: &Files) -> io::Result<()> {
         let rest = rest.split_once('/').map(|(_, r)| r).unwrap_or("");
         let rest = rest.split('?').next().unwrap_or("");
         let (status, mime, body) = made(rest, method == "HEAD");
+        // A playlist under the name it was told (set_mime), when one was.
+        let mime = if mime.ends_with("mpegurl") && e.mime.ends_with("mpegurl") {
+            e.mime.as_str()
+        } else {
+            mime
+        };
         let status = match status {
             200 => "200 OK",
             404 => "404 Not Found",
@@ -1277,6 +1292,39 @@ mod tests {
 
     /// What TVs without Luch ask of the file server (luchd's cast.rs test of the same name): DLNA's content features,
     /// CORS for a Chromecast's page (and its preflight), WebVTT made of SubRip, a header added for one link.
+    #[test]
+    fn a_made_playlist_is_served_under_the_name_told() {
+        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let url = srv.share_made(
+            "index.m3u8",
+            "application/vnd.apple.mpegurl",
+            Arc::new(|what: &str, _head: bool| {
+                let mime = if what.ends_with(".m3u8") {
+                    "application/vnd.apple.mpegurl"
+                } else {
+                    "video/mp4"
+                };
+                (200, mime, Arc::new(b"#EXTM3U\n".to_vec()))
+            }),
+        );
+        assert!(get(&url, "")
+            .0
+            .contains("Content-Type: application/vnd.apple.mpegurl\r\n"));
+        srv.set_mime(&url, "application/x-mpegurl");
+        for name in ["index.m3u8", "master.m3u8"] {
+            let (head, _) = get(&url.replace("index.m3u8", name), "");
+            assert!(
+                head.contains("Content-Type: application/x-mpegurl\r\n"),
+                "{name}: {head}"
+            );
+        }
+        let (head, _) = get(&url.replace("index.m3u8", "init.mp4"), "");
+        assert!(
+            head.contains("Content-Type: video/mp4\r\n"),
+            "pieces keep theirs: {head}"
+        );
+    }
+
     #[test]
     fn tvs_get_dlna_features_cors_and_webvtt() {
         let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();

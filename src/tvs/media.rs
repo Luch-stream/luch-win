@@ -291,6 +291,10 @@ impl Player {
                 .as_ref()
                 .is_some_and(|f| !crate::cast::mime(f).starts_with("audio/"));
             if let Some(name) = hls_name(sink, video) {
+                // Served under the name it is told, which some TVs compare.
+                if let Serves::Files(srv) = &serves {
+                    srv.set_mime(&m.url, &name);
+                }
                 m.mime = name;
             }
         }
