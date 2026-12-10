@@ -554,9 +554,13 @@ typedef struct Track {
     Cue *cues;
     int n, cap;
     // A picture track (PGS, DVD's, DVB's): its packets written as they are into a Matroska file of it alone.
+    // One that fails is left out (no file), the others go on; so is one with nothing in it.
     AVFormatContext *mks;
     Mem mem;
     int64_t shift;  // the film's start in the track's time base: its times from the film's start
+    int pic;        // a picture track (mks may be gone: it failed)
+    int64_t npk;    // packets written
+    int64_t last;   // the last one's dts (a muxer refuses one going back: such a one is left out)
 } Track;
 
 static int cue_cmp(const void *a, const void *b) {
@@ -747,10 +751,16 @@ static int mks_packet(Track *t, AVPacket *pkt) {
     if (pkt->dts != AV_NOPTS_VALUE) pkt->dts -= t->shift;
     int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
     if (ts < 0) return 0;
+    // A packet whose time goes back (a wrap, a jump in the film) is left out: the muxer would refuse it.
+    int64_t dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : ts;
+    if (t->npk && dts < t->last) return 0;
+    t->last = dts;
     pkt->stream_index = 0;
     pkt->pos = -1;
     av_packet_rescale_ts(pkt, t->st->time_base, t->mks->streams[0]->time_base);
-    return av_write_frame(t->mks, pkt);
+    int r = av_write_frame(t->mks, pkt);
+    if (r >= 0) t->npk++;
+    return r;
 }
 
 // Picture track `t`'s file ended (its index and length written), handed over in memory free() lets go of.
@@ -797,8 +807,14 @@ int luch_conv_vtt(const char *path, const int *index, int n, const volatile int 
         }
         tracks[k].index = i;
         tracks[k].st = ic->streams[i];
-        if (is_picture_sub(id) && (r = mks_open(&tracks[k], ic->start_time, err, en)) < 0) goto done;
+        tracks[k].pic = is_picture_sub(id);
+        // A picture track that cannot be made is left out, the others go on.
+        if (tracks[k].pic && mks_open(&tracks[k], ic->start_time, err, en) < 0) {
+            fprintf(stderr, "[conv] picture subtitles of stream %d left out: %s\n", i, err);
+            mks_free(&tracks[k]);
+        }
     }
+    r = 0;
     for (unsigned i = 0; i < ic->nb_streams; i++) {
         int asked = 0;
         for (int k = 0; k < n; k++) asked |= tracks[k].index == (int)i;
@@ -806,15 +822,19 @@ int luch_conv_vtt(const char *path, const int *index, int n, const volatile int 
     }
     // The same origin as the pieces' (luch_conv_open): the input's start.
     double origin = ic->start_time != AV_NOPTS_VALUE ? ic->start_time / (double)AV_TIME_BASE : 0;
-    int said = 0;  // err says why already
     while ((r = av_read_frame(ic, pkt)) >= 0) {
         if (stop && *stop) { av_packet_unref(pkt); r = AVERROR_EXIT; break; }
         int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
         for (int k = 0; k < n && ts != AV_NOPTS_VALUE && pkt->data; k++) {
             if (pkt->stream_index != tracks[k].index) continue;
-            if (tracks[k].mks) {
-                int w = mks_packet(&tracks[k], pkt);
-                if (w < 0) { say(err, en, "matroska", w); r = w; said = 1; }
+            if (tracks[k].pic) {
+                int w = tracks[k].mks ? mks_packet(&tracks[k], pkt) : 0;
+                if (w < 0) {
+                    char e[128];
+                    av_strerror(w, e, sizeof e);
+                    fprintf(stderr, "[conv] picture subtitles of stream %d left out: %s\n", tracks[k].index, e);
+                    mks_free(&tracks[k]);
+                }
                 break;
             }
             if (add_cue(&tracks[k], pkt, origin) < 0) r = AVERROR(ENOMEM);
@@ -826,10 +846,15 @@ int luch_conv_vtt(const char *path, const int *index, int n, const volatile int 
     if (r == AVERROR_EOF) r = 0;
     else if (r == AVERROR_EXIT) snprintf(err, en, "stopped");
     else if (r == AVERROR(ENOMEM)) snprintf(err, en, "out of memory");
-    else if (r < 0 && !said) say(err, en, "read", r);
+    else if (r < 0) say(err, en, "read", r);
     for (int k = 0; k < n && r >= 0; k++) {
-        out[k] = tracks[k].mks ? mks_close(&tracks[k], &len[k]) : track_vtt(&tracks[k], &len[k]);
-        if (!out[k]) { snprintf(err, en, tracks[k].mks ? "matroska: not written" : "out of memory"); r = AVERROR(ENOMEM); }
+        // A picture track left out, or with nothing in it: no file (out NULL, len 0).
+        if (tracks[k].pic) {
+            if (tracks[k].mks && tracks[k].npk) out[k] = mks_close(&tracks[k], &len[k]);
+            continue;
+        }
+        out[k] = track_vtt(&tracks[k], &len[k]);
+        if (!out[k]) { snprintf(err, en, "out of memory"); r = AVERROR(ENOMEM); }
     }
     if (r < 0)
         for (int k = 0; k < n; k++) { free(out[k]); out[k] = NULL; len[k] = 0; }

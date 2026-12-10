@@ -86,7 +86,8 @@ int luch_conv_encoder_opens(const char *name, const char *device, int bits);
 // one (SubRip, ASS/SSA, MP4's timed text, WebVTT) as one WebVTT file, its cue times from the film's start, mapped by
 // X-TIMESTAMP-MAP onto the pieces' (moved on by LUCH_CONV_SHIFT), in UTF-8; each picture one (PGS, DVD's, DVB's) as a
 // Matroska file of that track alone, its packets as they are, their times from the film's start, its language, title
-// and default and forced marks as the film's. out[k] is len[k] bytes, let go of with luch_conv_free. `stop`, when not NULL, is looked at between packets: once it is non-zero, the read ends with
+// and default and forced marks as the film's; a picture one with nothing in it, or that cannot be written, is no file
+// (out[k] NULL, len[k] 0) and the others still come. out[k] is len[k] bytes, let go of with luch_conv_free. `stop`, when not NULL, is looked at between packets: once it is non-zero, the read ends with
 // an error. 0, or a negative error (with nothing to let go of).
 int luch_conv_vtt(const char *path, const int *index, int n, const volatile int *stop, char **out, size_t *len,
                   char *err, size_t en);
