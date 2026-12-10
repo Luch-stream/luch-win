@@ -987,8 +987,9 @@ impl Player {
         {
             Ok(r) => r,
             Err(e) => {
-                self.detail = format!("the TV went away: {e}");
-                return Some("gone");
+                let (why, detail) = poll_lost(&e);
+                self.detail = detail;
+                return Some(why);
             }
         };
         let p = match plist::decode(&r.body) {
@@ -1239,6 +1240,19 @@ impl Player {
     }
 }
 
+/// AirPlay 1's `/playback-info` could not be asked: a TV that closed the connection ended the playing itself (on its
+/// remote: an AirPlay 1 receiver has no other way to say so; LUCH-3P), one that went silent or broke it went away.
+fn poll_lost(e: &str) -> (&'static str, String) {
+    if e.starts_with(rtsp::CLOSED) {
+        (
+            "receiver",
+            "the TV ended the session (on its remote, or another device took it over)".into(),
+        )
+    } else {
+        ("gone", format!("the TV went away: {e}"))
+    }
+}
+
 async fn recv_timing(t: &Option<UdpSocket>, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
     match t {
         Some(t) => t.recv_from(buf).await.ok(),
@@ -1281,6 +1295,18 @@ fn udp_on(local: IpAddr) -> std::io::Result<UdpSocket> {
 
 #[cfg(test)]
 mod tests {
+    /// LUCH-3P: an AirPlay 1 TV that closes the connection at `GET /playback-info` stopped it on its remote; one that
+    /// does not answer went away.
+    #[test]
+    fn a_closed_poll_is_the_tvs_own_stop() {
+        let (why, detail) = super::poll_lost(&format!("{} GET", super::rtsp::CLOSED));
+        assert_eq!(why, "receiver");
+        assert!(detail.contains("ended the session"), "{detail}");
+        let (why, detail) = super::poll_lost("the device did not answer GET");
+        assert_eq!(why, "gone");
+        assert!(detail.contains("did not answer GET"), "{detail}");
+    }
+
     use super::*;
 
     #[test]

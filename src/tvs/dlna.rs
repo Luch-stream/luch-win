@@ -47,6 +47,16 @@ pub fn envelope(ty: &str, action: &str, args: &[(&str, &str)]) -> String {
     )
 }
 
+/// How long `action` may take to answer. A TV fetches the link before it answers SetAVTransportURI and starts it
+/// before it answers Play: a slow one, or one on Wi-Fi with a far server, takes over 5 s for that (LUCH-3S: "no
+/// answer in 5 s" from a TV that would have played). Everything else is answered at once.
+pub fn answer_within(action: &str) -> Duration {
+    match action {
+        "SetAVTransportURI" | "SetNextAVTransportURI" | "Play" => Duration::from_secs(20),
+        _ => Duration::from_secs(5),
+    }
+}
+
 impl Soap {
     pub fn new(url: &str, ty: &str, local: Option<IpAddr>) -> Soap {
         Soap {
@@ -68,7 +78,7 @@ impl Soap {
             ],
             envelope(&self.ty, action, args).as_bytes(),
             self.local,
-            Duration::from_secs(5),
+            answer_within(action),
             1 << 20,
         )
         .await
@@ -724,6 +734,58 @@ async fn volume(rc: &Soap, v: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_waited_for_longer_than_a_question() {
+        assert_eq!(answer_within("SetAVTransportURI"), Duration::from_secs(20));
+        assert_eq!(answer_within("Play"), Duration::from_secs(20));
+        assert_eq!(answer_within("GetTransportInfo"), Duration::from_secs(5));
+        assert_eq!(answer_within("GetPositionInfo"), Duration::from_secs(5));
+        assert!(answer_within("SetAVTransportURI") < START_WITHIN);
+    }
+
+    /// LUCH-3S: a TV that fetches the link for 6 s before it answers SetAVTransportURI is waited for.
+    #[tokio::test]
+    async fn a_tv_that_fetches_the_link_before_it_answers_is_waited_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upnp/control/avtr", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 8192];
+            while !String::from_utf8_lossy(&got).contains("</s:Envelope>") {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let body = "<s:Envelope><s:Body><u:SetAVTransportURIResponse/></s:Body></s:Envelope>";
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+        let av = Soap::new(&url, "urn:schemas-upnp-org:service:AVTransport:1", None);
+        let r = av
+            .call(
+                "SetAVTransportURI",
+                &[
+                    ("InstanceID", "0"),
+                    ("CurrentURI", "http://127.0.0.1/t/a.mp4"),
+                    ("CurrentURIMetaData", ""),
+                ],
+            )
+            .await;
+        assert!(r.is_ok(), "{r:?}");
+    }
 
     #[test]
     fn the_envelope_is_the_one_uda_spells() {

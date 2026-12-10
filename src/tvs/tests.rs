@@ -1504,3 +1504,33 @@ fn cast_speakers_and_groups_are_rows_of_their_own_and_say_their_delay() {
 fn group_of(ds: &[Device]) -> Group {
     group(ds.iter().map(Entry::from)).remove(0)
 }
+
+/// LUCH-3P: a play the TV stopped on its remote, played to its end or stopped here is no failure; one the TV could
+/// not play, or a TV that went away, is.
+#[test]
+fn a_play_ends_in_failure_only_when_it_failed() {
+    let stopped = |reason: &str, detail: &str| json!({"t": "media_state", "state": "stopped", "reason": reason, "detail": detail});
+    let on_remote = stopped(
+        "receiver",
+        "the TV ended the session (on its remote, or another device took it over)",
+    );
+    assert_eq!(play_ended(&on_remote, None), Ok(()));
+    assert_eq!(play_ended(&stopped("ended", ""), None), Ok(()));
+    assert_eq!(play_ended(&stopped("sender", ""), None), Ok(()));
+    assert_eq!(play_ended(&stopped("replaced", ""), None), Ok(()));
+    assert_eq!(
+        play_ended(&on_remote, Some("the TV could not play it")),
+        Err("the TV could not play it".into())
+    );
+    assert_eq!(
+        play_ended(
+            &stopped("gone", "the TV went away: the device did not answer GET"),
+            None
+        ),
+        Err("the TV went away: the device did not answer GET".into())
+    );
+    assert_eq!(
+        play_ended(&json!({"state": "stopped", "reason": "gone"}), None),
+        Err("the TV went away".into())
+    );
+}

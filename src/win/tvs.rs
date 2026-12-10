@@ -380,6 +380,8 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
         crate::ways::name(d.kind.way(), false)
     );
     let mut last = String::new();
+    // What the TV said went wrong, if it did: the play's end is a failure then.
+    let mut failure: Option<String> = None;
     loop {
         if CTRL_C.swap(false, Ordering::Relaxed) {
             player.stop(&row);
@@ -390,12 +392,16 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
         let line = match v["state"].as_str().unwrap_or("") {
             "stopped" => {
                 eprintln!("stopped ({})", v["reason"].as_str().unwrap_or("?"));
-                return match v["detail"].as_str() {
-                    Some(d) => Err(d.to_string()),
-                    None => Ok(()),
-                };
+                if let Some(d) = v["detail"].as_str().filter(|d| !d.is_empty()) {
+                    eprintln!("{d}");
+                }
+                return crate::tvs::play_ended(&v, failure.as_deref());
             }
-            "error" => format!("error: {}", v["detail"].as_str().unwrap_or("?")),
+            "error" => {
+                let d = v["detail"].as_str().unwrap_or("?").to_string();
+                failure = Some(d.clone());
+                format!("error: {d}")
+            }
             s => match (v["photo_index"].as_u64(), v["photos"].as_u64()) {
                 (Some(i), Some(n)) => format!("{s}: photo {} of {n}", i + 1),
                 _ => match (v["pos"].as_f64(), v["dur"].as_f64()) {

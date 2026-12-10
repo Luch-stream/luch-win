@@ -113,6 +113,8 @@ pub struct Client {
 }
 
 /// How long one answer may take.
+/// The start of the error when the device closed the connection (it ended it, rather than went silent).
+pub const CLOSED: &str = "the device closed the connection at";
 pub const ANSWER_IN: Duration = Duration::from_secs(8);
 
 impl Client {
@@ -226,7 +228,7 @@ impl Client {
                 .map_err(|_| format!("the device did not answer {method}"))?
                 .map_err(|e| format!("the connection broke: {e}"))?;
             if n == 0 {
-                return Err(format!("the device closed the connection at {method}"));
+                return Err(format!("{CLOSED} {method}"));
             }
             match &mut self.chan {
                 Some(c) => {
