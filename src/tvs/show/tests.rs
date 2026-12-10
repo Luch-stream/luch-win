@@ -880,3 +880,139 @@ async fn a_live_load_over_at_once_closes_the_player_unless_another_sender_took_i
         feeder.join().unwrap();
     }
 }
+
+// ---------- a screen moved to another TV (PROTOCOL.md 4p) ----------
+
+/// The old show for a move: the screen on a fake Chromecast, its pictures counted.
+async fn cast_showing(
+    name: &str,
+) -> (
+    FakeCast,
+    Arc<Signals>,
+    tokio::task::JoinHandle<Result<String, String>>,
+) {
+    let fake = FakeCast::start(600.0).await;
+    let txt = txt_map(&[
+        b"id=1c4f".to_vec(),
+        format!("fn={name}").into_bytes(),
+        b"ca=4101".to_vec(),
+    ]);
+    let d = crate::tvs::mdns::device("127.0.0.1", fake.port, &txt).unwrap();
+    let (signals, _src, run) = start(d, options(&temp_dir(name)), Arc::default());
+    until("pictures on the old TV", || pictures(&fake) >= 10).await;
+    (fake, signals, run)
+}
+
+fn pictures(fake: &FakeCast) -> usize {
+    fake.mirrored().map_or(0, |m| {
+        let m = m.lock().unwrap();
+        m.of(m.video).len()
+    })
+}
+
+/// The new show of a move started alongside the old one, its end kept for the watcher; and the watcher.
+fn moved_to(
+    d: Device,
+    dir: &str,
+    old: &Arc<Signals>,
+) -> (
+    Arc<Signals>,
+    tokio::task::JoinHandle<Result<String, String>>,
+    tokio::task::JoinHandle<crate::handover::Moved>,
+) {
+    let (signals, _src, run) = start(d, options(&temp_dir(dir)), Arc::default());
+    let end = Arc::new(crate::handover::End::default());
+    let kept = {
+        let end = end.clone();
+        tokio::spawn(async move {
+            let r = run.await.unwrap();
+            *end.lock().unwrap() = Some(r.clone().err());
+            r
+        })
+    };
+    let watch = {
+        let (new, old) = (signals.clone(), old.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::handover::mirror(
+                "Living room TV",
+                "Den",
+                &new,
+                &end,
+                &old,
+                Duration::from_secs(10),
+            )
+        })
+    };
+    (signals, kept, watch)
+}
+
+/// The screen moved from a Chromecast to a slow DLNA TV: the Chromecast keeps getting pictures while the new TV is
+/// still answering Play, and is stopped (its app closed) only once the new TV shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_screen_stays_on_the_old_tv_until_the_new_one_shows_it() {
+    let (old_tv, old, old_run) = cast_showing("Living room TV").await;
+    let (new_tv, d) = dlna_tv().await;
+    new_tv.av.lock().unwrap().play_takes = Duration::from_millis(1500);
+    let (new, new_run, watch) = moved_to(d, "move-new", &old);
+    until("the new TV asked to play", || {
+        !new_tv.av.lock().unwrap().uri.is_empty()
+    })
+    .await;
+    let before = pictures(&old_tv);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !new.started.load(Ordering::Relaxed),
+        "the new TV has not answered yet"
+    );
+    assert!(
+        pictures(&old_tv) > before,
+        "the old TV still gets pictures while the new one starts"
+    );
+    let m = watch.await.unwrap();
+    assert_eq!((m.ok, m.words.as_str()), (true, "Moved to Den"));
+    assert!(old.moved.load(Ordering::Relaxed));
+    let r = tokio::time::timeout(Duration::from_secs(10), old_run)
+        .await
+        .expect("the old session did not end")
+        .unwrap();
+    assert_eq!(r.unwrap(), "stopped");
+    assert!(
+        old_tv.tv.lock().unwrap().app.is_none(),
+        "the old TV's app is closed"
+    );
+    until("the new TV plays", || {
+        new_tv.av.lock().unwrap().state == "PLAYING"
+    })
+    .await;
+    assert_eq!(stop(&new, new_run).await.unwrap(), "stopped");
+}
+
+/// The new TV refuses the screen: the old one is never stopped and keeps getting pictures; the person is told where
+/// the screen still is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_move_leaves_the_screen_on_the_old_tv() {
+    let (old_tv, old, old_run) = cast_showing("Living room TV").await;
+    let (new_tv, d) = dlna_tv().await;
+    new_tv.av.lock().unwrap().refuse.push("video/mp2t".into());
+    let (_new, new_run, watch) = moved_to(d, "move-refused", &old);
+    let m = watch.await.unwrap();
+    assert!(!m.ok);
+    assert!(
+        m.words.starts_with("Could not move to Den: "),
+        "{}",
+        m.words
+    );
+    assert!(
+        m.words.ends_with(". Still on Living room TV."),
+        "{}",
+        m.words
+    );
+    assert!(new_run.await.unwrap().is_err());
+    let before = pictures(&old_tv);
+    until("more pictures on the old TV", || {
+        pictures(&old_tv) > before + 5
+    })
+    .await;
+    assert!(!old.stop.load(Ordering::Relaxed) && !old.moved.load(Ordering::Relaxed));
+    assert_eq!(stop(&old, old_run).await.unwrap(), "stopped");
+}

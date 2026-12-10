@@ -124,6 +124,12 @@ pub struct Options {
 /// The largest picture any way is sent at: what every one of them takes.
 const MAX: (u32, u32) = (1920, 1080);
 const FPS: u32 = 60;
+/// The TV shows it: said to `ui`, and kept in `signals.started` (a move ends the old session then).
+fn showing(ui: &Arc<dyn Ui>, signals: &Arc<Signals>, s: Step) {
+    signals.started.store(true, Ordering::Relaxed);
+    ui.step(s);
+}
+
 /// How often a stop asked here (`signals.stop`) is looked for.
 const LOOK: Duration = Duration::from_millis(50);
 
@@ -349,10 +355,14 @@ async fn cast(
         .await
         .map_err(|e| format!("{}: {e}", d.name))?;
     started(&s.cmd, &mut s.events, s.media.audio.is_some()).await?;
-    ui.step(Step::Showing {
-        way: Kind::Cast,
-        sound_only: s.codec.is_none(),
-    });
+    showing(
+        ui,
+        signals,
+        Step::Showing {
+            way: Kind::Cast,
+            sound_only: s.codec.is_none(),
+        },
+    );
     let mut threads = Threads::default();
     if let Some(v) = s.media.video.clone() {
         let e = Encode {
@@ -537,10 +547,14 @@ async fn speaker(
         }
     };
     ls::playing(&d.id, Some(session.clone()));
-    ui.step(Step::Showing {
-        way,
-        sound_only: true,
-    });
+    showing(
+        ui,
+        signals,
+        Step::Showing {
+            way,
+            sound_only: true,
+        },
+    );
     // Its states until it ends: an error it tells (it could not play, did not start) ends the session as an error.
     let mut failed: Option<String> = None;
     let end: Option<String> = loop {
@@ -652,10 +666,14 @@ async fn miracast(
     let (ev_tx, mut events) = broadcast::channel(64);
     let session = tokio::spawn(wfd::serve(opened, cmd_rx, ev_tx));
     started(&cmd, &mut events, false).await?;
-    ui.step(Step::Showing {
-        way: Kind::Miracast,
-        sound_only: false,
-    });
+    showing(
+        ui,
+        signals,
+        Step::Showing {
+            way: Kind::Miracast,
+            sound_only: false,
+        },
+    );
     let mut threads = Threads::default();
     let s = sink.clone();
     let on: OnAu = Box::new(move |a: Au| s.video(&a.data, a.idr, a.pts_us));
@@ -759,10 +777,14 @@ async fn dlna(
             return Err(e);
         }
     };
-    ui.step(Step::Showing {
-        way: Kind::Dlna,
-        sound_only: false,
-    });
+    showing(
+        ui,
+        signals,
+        Step::Showing {
+            way: Kind::Dlna,
+            sound_only: false,
+        },
+    );
     let started = Instant::now();
     let (mut played, mut failures) = (false, 0);
     let mut tick = tokio::time::interval(DLNA_POLL);
@@ -940,10 +962,14 @@ async fn airplay(
             async move { ap::Session::start(&t, &auth, &ap::Options::default()).await }
         })
         .await?;
-        ui.step(Step::Showing {
-            way: Kind::AirPlay,
-            sound_only: true,
-        });
+        showing(
+            ui,
+            signals,
+            Step::Showing {
+                way: Kind::AirPlay,
+                sound_only: true,
+            },
+        );
         threads.add(
             src.sound(signals.clone(), airplay_sound(pcm_tx, src.clone())),
             "the sound",
@@ -967,10 +993,14 @@ async fn airplay(
             "[luch-win] {}: AirPlay mirroring ({}, {}x{} on a {}x{} screen, {} ms ahead)",
             d.name, s.how, s.size.0, s.size.1, s.canvas.width, s.canvas.height, s.latency.video_ms
         );
-        ui.step(Step::Showing {
-            way: Kind::AirPlay,
-            sound_only: false,
-        });
+        showing(
+            ui,
+            signals,
+            Step::Showing {
+                way: Kind::AirPlay,
+                sound_only: false,
+            },
+        );
         let e = Encode {
             width: s.size.0,
             height: s.size.1,

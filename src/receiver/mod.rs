@@ -333,8 +333,14 @@ impl Receiver {
     }
 }
 
+/// On every address; in this crate's tests on loopback alone, which no firewall asks about.
 fn listen(port: u16) -> io::Result<TcpListener> {
-    let any = |p| TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], p)));
+    let on = if cfg!(test) {
+        [127, 0, 0, 1]
+    } else {
+        [0, 0, 0, 0]
+    };
+    let any = |p| TcpListener::bind(SocketAddr::from((on, p)));
     let l = any(port).or_else(|_| any(0))?;
     // Polled, so `stop` ends the loop without a connection to wake it.
     l.set_nonblocking(true)?;

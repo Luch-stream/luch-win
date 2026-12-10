@@ -76,6 +76,12 @@ pub struct Signals {
     /// Who stopped the show from another device (`stopped_elsewhere`, PROTOCOL.md 4o): their name as one short plain
     /// line, empty when the TV did not say.
     pub stopped_by: std::sync::Mutex<Option<String>>,
+    /// The TV took the session's start (its ready, another way's first showing): a show moved here ends the old
+    /// session only then (PROTOCOL.md 4p, handover.rs).
+    pub started: AtomicBool,
+    /// Ended by a move (PROTOCOL.md 4p): the old session once the new TV took the show, or a new one that did not
+    /// start in time. The move's words are said, not this session's own end.
+    pub moved: AtomicBool,
 }
 
 impl Signals {

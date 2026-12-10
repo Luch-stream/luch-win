@@ -134,23 +134,6 @@ pub fn said(s: &str, ru: bool) -> String {
     }
 }
 
-/// A mirror moved by a sender that holds one session only (4p): the old one has ended already, so the failure
-/// says only why.
-pub fn mirror_failed(to: &str, why: &str, ru: bool) -> String {
-    let mut h = Handover::new("", to);
-    h.old_gone();
-    h.start();
-    let words = h
-        .failed(Some(why))
-        .into_iter()
-        .find_map(|d| match d {
-            Did::Say(s) => Some(s),
-            _ => None,
-        })
-        .unwrap_or_default();
-    said(&words, ru)
-}
-
 // ---- This PC's own shows ----
 
 /// One show this PC started, kept to move it: what it shows, how, and what its TV last said of it.
@@ -362,6 +345,59 @@ pub trait OldTv {
 pub struct Moved {
     pub ok: bool,
     pub words: String,
+}
+
+/// How a moved screen's or sound's new session ended, as its thread keeps it: `None` while it runs; its error, or
+/// `Some(None)` when it ended without one.
+pub type End = Mutex<Option<Option<String>>>;
+
+/// A screen or a sound moved (PROTOCOL.md 4p): the new session (`new`, its end kept in `end`) runs alongside the old
+/// one (`old`) until the new TV takes it (`new.started`), and only then is the old one stopped. Its error, its end
+/// or `timeout` before then leave the old one as it was (a new one still starting is stopped). Ended meanwhile, the
+/// old one is not spoken of. Both stopped here are marked `moved`. Watched until it is over; the words in English.
+pub fn mirror(
+    from: &str,
+    to: &str,
+    new: &crate::pipeline::Signals,
+    end: &End,
+    old: &crate::pipeline::Signals,
+    timeout: Duration,
+) -> Moved {
+    let mut h = Handover::new(from, to);
+    h.start();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if old.stop.load(Ordering::Relaxed) {
+            h.old_gone();
+        }
+        let taken = new.started.load(Ordering::Relaxed);
+        let did = if taken {
+            h.new_state("playing", None)
+        } else if let Some(e) = end.lock().unwrap().clone() {
+            h.failed(e.as_deref())
+        } else if Instant::now() >= deadline {
+            h.timeout()
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let mut words = String::new();
+        for d in &did {
+            match d {
+                Did::StopOld => {
+                    old.moved.store(true, Ordering::Relaxed);
+                    old.stop.store(true, Ordering::Relaxed);
+                }
+                Did::StopNew => {
+                    new.moved.store(true, Ordering::Relaxed);
+                    new.stop.store(true, Ordering::Relaxed);
+                }
+                Did::Say(s) => words = s.clone(),
+                Did::StartNew => {}
+            }
+        }
+        return Moved { ok: taken, words };
+    }
 }
 
 fn lists_tracks(v: &Value) -> bool {
@@ -776,11 +812,7 @@ mod tests {
         );
         assert_eq!(said("Moved to Den", false), "Moved to Den");
         assert_eq!(
-            mirror_failed("Den", "busy.", false),
-            "Could not move to Den: busy."
-        );
-        assert_eq!(
-            mirror_failed("Den", "", true),
+            said("Could not move to Den: it did not start.", true),
             "Не удалось перенести на Den: не запустилось."
         );
     }
@@ -1582,5 +1614,114 @@ mod tests {
             "the row's own show was stopped"
         );
         player.stop("cast:abc");
+    }
+
+    // ---- a screen or a sound moved: the new session alongside the old one ----
+
+    use crate::pipeline::Signals;
+
+    fn watch(
+        new: &Arc<Signals>,
+        end: &Arc<End>,
+        old: &Arc<Signals>,
+        timeout: Duration,
+    ) -> std::thread::JoinHandle<Moved> {
+        let (new, end, old) = (new.clone(), end.clone(), old.clone());
+        std::thread::spawn(move || mirror("Living room TV", "Den", &new, &end, &old, timeout))
+    }
+
+    /// The old session is left running while the new one starts, and stopped (marked moved) once the new TV took it.
+    #[test]
+    fn a_moved_screen_stops_the_old_session_once_the_new_tv_takes_it() {
+        let (new, old, end) = (
+            Arc::new(Signals::default()),
+            Arc::new(Signals::default()),
+            Arc::new(End::default()),
+        );
+        let w = watch(&new, &end, &old, Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!old.stop.load(Ordering::Relaxed), "still on the old TV");
+        new.started.store(true, Ordering::Relaxed);
+        let m = w.join().unwrap();
+        assert_eq!((m.ok, m.words.as_str()), (true, "Moved to Den"));
+        assert!(old.stop.load(Ordering::Relaxed) && old.moved.load(Ordering::Relaxed));
+        assert!(!new.stop.load(Ordering::Relaxed) && !new.moved.load(Ordering::Relaxed));
+    }
+
+    /// A refusal leaves the old session as it was, and says where the show still is.
+    #[test]
+    fn a_refused_move_leaves_the_old_session_running() {
+        let (new, old, end) = (
+            Arc::new(Signals::default()),
+            Arc::new(Signals::default()),
+            Arc::new(End::default()),
+        );
+        let w = watch(&new, &end, &old, Duration::from_secs(5));
+        *end.lock().unwrap() = Some(Some("start: busy.".into()));
+        let m = w.join().unwrap();
+        assert!(!m.ok);
+        assert_eq!(
+            m.words,
+            "Could not move to Den: start: busy. Still on Living room TV."
+        );
+        assert!(!old.stop.load(Ordering::Relaxed) && !old.moved.load(Ordering::Relaxed));
+        // Ended without an error before it started: a refusal too.
+        let (new, end) = (Arc::new(Signals::default()), Arc::new(End::default()));
+        *end.lock().unwrap() = Some(None);
+        let m = watch(&new, &end, &old, Duration::from_secs(5))
+            .join()
+            .unwrap();
+        assert_eq!(
+            m.words,
+            "Could not move to Den: it did not start. Still on Living room TV."
+        );
+        assert!(!old.stop.load(Ordering::Relaxed));
+    }
+
+    /// A new session that does not start in time is stopped (marked moved, so it says nothing of its own end).
+    #[test]
+    fn a_new_session_that_does_not_start_in_time_is_stopped() {
+        let (new, old, end) = (
+            Arc::new(Signals::default()),
+            Arc::new(Signals::default()),
+            Arc::new(End::default()),
+        );
+        let m = watch(&new, &end, &old, Duration::from_millis(300))
+            .join()
+            .unwrap();
+        assert!(!m.ok);
+        assert_eq!(
+            m.words,
+            "Could not move to Den: it did not start within 30 s. Still on Living room TV."
+        );
+        assert!(new.stop.load(Ordering::Relaxed) && new.moved.load(Ordering::Relaxed));
+        assert!(!old.stop.load(Ordering::Relaxed));
+    }
+
+    /// The old session ended meanwhile: neither stopped again nor said to be still on.
+    #[test]
+    fn an_old_session_that_ended_meanwhile_is_not_spoken_of() {
+        let (new, old, end) = (
+            Arc::new(Signals::default()),
+            Arc::new(Signals::default()),
+            Arc::new(End::default()),
+        );
+        old.stop.store(true, Ordering::Relaxed);
+        *end.lock().unwrap() = Some(Some("busy".into()));
+        let m = watch(&new, &end, &old, Duration::from_secs(5))
+            .join()
+            .unwrap();
+        assert_eq!(m.words, "Could not move to Den: busy.");
+        assert!(!old.moved.load(Ordering::Relaxed));
+        let (new, end) = (Arc::new(Signals::default()), Arc::new(End::default()));
+        new.started.store(true, Ordering::Relaxed);
+        let m = watch(&new, &end, &old, Duration::from_secs(5))
+            .join()
+            .unwrap();
+        assert_eq!((m.ok, m.words.as_str()), (true, "Moved to Den"));
+        assert!(
+            !old.moved.load(Ordering::Relaxed),
+            "not stopped by the move"
+        );
     }
 }
