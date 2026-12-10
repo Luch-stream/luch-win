@@ -498,9 +498,12 @@ pub fn mirror(
             h.old_gone();
         }
         let taken = new.started.load(Ordering::Relaxed);
+        // Read and let go at once: a guard in the `if let` below would be held through the wait (edition 2021),
+        // keeping the session's thread from writing its end.
+        let ended = end.lock().unwrap().clone();
         let did = if taken {
             h.new_state("playing", None)
-        } else if let Some(e) = end.lock().unwrap().clone() {
+        } else if let Some(e) = ended {
             if let Some(raw) = &e {
                 eprintln!("[luch-win] the move to {to} did not start: {raw}");
             }
@@ -1995,6 +1998,31 @@ mod tests {
                 ),
                 format!("Не удалось перенести на Den: {ru}. Всё ещё на Hall.")
             );
+        }
+    }
+
+    /// A new session that ends while the move is watched is seen at once: the watcher never holds its end while
+    /// it waits (a refusal was once seen only when the 30 s ran out, the session's thread kept from writing it).
+    #[test]
+    fn a_new_session_that_ends_while_watched_is_seen_at_once() {
+        for _ in 0..5 {
+            let (new, old, end) = (
+                Arc::new(Signals::default()),
+                Arc::new(Signals::default()),
+                Arc::new(End::default()),
+            );
+            let w = watch(&new, &end, &old, Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(100));
+            let at = Instant::now();
+            *end.lock().unwrap() = Some(Some("start: busy".into()));
+            let written = at.elapsed();
+            let m = w.join().unwrap();
+            assert!(
+                written < Duration::from_millis(200),
+                "the end waited {written:?}"
+            );
+            assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+            assert!(!m.words.contains("30 s"), "{}", m.words);
         }
     }
 }
