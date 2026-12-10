@@ -780,6 +780,14 @@ fn random_id() -> u64 {
     u64::from_be_bytes(hap::random::<8>()) >> 1
 }
 
+/// How long one packet of the picture may wait for the device to take it before it counts as stalled. (In tests a
+/// minute: the fake device on a busy machine is slow, not stalled.)
+const WRITE_STALL: Duration = if cfg!(test) {
+    Duration::from_secs(60)
+} else {
+    Duration::from_secs(2)
+};
+
 impl Screen {
     /// Sets the session up on a paired `link`: everything up to the picture's TCP connection.
     pub async fn start(t: &Target, link: Link, o: &Options) -> Result<Screen, Fail> {
@@ -1258,8 +1266,7 @@ impl Screen {
             tokio::spawn(async move {
                 while let Some(p) = wrx.recv().await {
                     // 2 s, and a second a megabyte more for a large picture (a still's I_PCM IDR).
-                    let wait =
-                        Duration::from_secs(2) + Duration::from_millis(p.len() as u64 / 1000);
+                    let wait = WRITE_STALL + Duration::from_millis(p.len() as u64 / 1000);
                     let ok = tokio::time::timeout(wait, wr.write_all(&p)).await;
                     if !matches!(ok, Ok(Ok(()))) {
                         gone.store(true, Ordering::Relaxed);

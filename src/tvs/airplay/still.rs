@@ -20,7 +20,7 @@ use std::{
 };
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{
     screen::{self, Frame, Options, Screen},
@@ -713,7 +713,7 @@ pub async fn show(
     let screen = Screen::start(t, link, &o).await?;
     let size = screen.size;
     let mut index = index.min(count - 1);
-    let mut img = picture(&load, &render, &coder, index, size)
+    let img = picture(&load, &render, &coder, index, size)
         .await
         .map_err(Fail::Other)?;
     let (s, mut ends, states) = tv::session();
@@ -742,28 +742,11 @@ pub async fn show(
             )
             .await
         });
-        // Which of the picture's two IDRs goes next: they take turns, also across pictures (every pair has the same
-        // two ids, the coder's, so the one after the other always differs from the one sent before).
-        let mut idr = 0usize;
-        // Each time a few in a row: XGIMI's decoder (OMX.MS.AVC) shows a picture only once two more have come
-        // after it, and a still otherwise waits there for the next turn or the 10 s again.
-        let send = async |img: &[Vec<u8>; 2], idr: &mut usize| {
-            for k in 0..BURST {
-                if k > 0 {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                }
-                *idr = 1 - *idr;
-                let _ = frames
-                    .send(Frame {
-                        data: img[*idr].clone(),
-                        at: Instant::now(),
-                    })
-                    .await;
-            }
-        };
-        send(&img, &mut idr).await;
-        let mut again = tokio::time::interval(AGAIN);
-        again.reset();
+        // The picture shown now, sent by a task of its own (`bursts`): a turn or a stop is answered at once however
+        // slowly the device takes the pictures, and asks to send it again (the device's keyframe requests, each
+        // frame the full queue dropped) that come while it is being sent are one more send, not one each.
+        let (shown, bursts) = watch::channel(Arc::new(img));
+        let bursts = tokio::spawn(burst(bursts, frames));
         let (reason, detail) = loop {
             tokio::select! {
                 a = ends.asks.recv() => {
@@ -792,9 +775,8 @@ pub async fn show(
                                     if n != index {
                                         match picture(&load, &render, &coder, n, size).await {
                                             Ok(p) => {
-                                                (img, index) = (p, n);
-                                                send(&img, &mut idr).await;
-                                                again.reset();
+                                                index = n;
+                                                shown.send_replace(Arc::new(p));
                                                 ends.tell.with("photo_index", json!(index));
                                                 Ok(json!({}))
                                             }
@@ -817,10 +799,9 @@ pub async fn show(
                     }
                 }
                 Some(()) = keyframes.recv() => {
-                    send(&img, &mut idr).await;
-                    again.reset();
+                    while keyframes.try_recv().is_ok() {}
+                    shown.send_modify(|_| {});
                 }
-                _ = again.tick() => send(&img, &mut idr).await,
                 end = &mut run => {
                     let end = end.unwrap_or_else(|e| screen::End::new("error", &e.to_string()));
                     eprintln!("[luch-win] {name}: the photo's mirroring ended ({end})");
@@ -833,9 +814,44 @@ pub async fn show(
                 }
             }
         };
+        bursts.abort();
         ends.tell.stopped_because(reason, &detail);
     });
     Ok((s, states))
+}
+
+/// Sends the picture `shown` holds: at once, again each time it changes or is asked for again (a send already asked
+/// for while one goes is the one next), and every `AGAIN` besides. A burst is cut short by a newer picture.
+async fn burst(mut shown: watch::Receiver<Arc<[Vec<u8>; 2]>>, frames: mpsc::Sender<Frame>) {
+    // Which of the picture's two IDRs goes next: they take turns, also across pictures (every pair has the same
+    // two ids, the coder's, so the one after the other always differs from the one sent before).
+    let mut idr = 0usize;
+    shown.mark_changed();
+    loop {
+        tokio::select! {
+            r = shown.changed() => if r.is_err() { return },
+            _ = tokio::time::sleep(AGAIN) => {}
+        }
+        let img = shown.borrow_and_update().clone();
+        // Each time a few in a row: XGIMI's decoder (OMX.MS.AVC) shows a picture only once two more have come
+        // after it, and a still otherwise waits there for the next turn or the 10 s again.
+        for k in 0..BURST {
+            if k > 0 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if shown.has_changed().unwrap_or(true) {
+                    break;
+                }
+            }
+            idr = 1 - idr;
+            let f = Frame {
+                data: img[idr].clone(),
+                at: Instant::now(),
+            };
+            if frames.send(f).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 type AirAsks = mpsc::Sender<(AirAsk, tokio::sync::oneshot::Sender<Result<Value, String>>)>;

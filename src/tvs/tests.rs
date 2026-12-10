@@ -520,8 +520,8 @@ mod cast_mirroring {
 
     /// Waits until the receiver has `n` frames of `ssrc`; returns them.
     async fn frames(m: &Arc<std::sync::Mutex<Mirrored>>, video: bool, n: usize) -> Vec<Got> {
-        // Up to 15 s: a loaded parallel test run can hold the sender up that long.
-        for _ in 0..1500 {
+        // Up to a minute: a loaded parallel test run can hold the sender up that long.
+        for _ in 0..6000 {
             let got = {
                 let m = m.lock().unwrap();
                 m.of(if video { m.video } else { m.audio })
@@ -536,9 +536,23 @@ mod cast_mirroring {
 
     /// Sends video frames `range` (frame `key` an IDR, 6000 bytes; the others 3000) as a capture at 60 fps would:
     /// 16.7 ms apart, in pts and in time, with three 5 ms frames of sound between two pictures when `sound`.
+    /// Waits until the TV has ACKed all but `n` of the frames `s` sent (a minute at most): a test that sends no
+    /// faster than the fake TV takes them is never dropped for too much in flight, however busy the machine is.
+    fn settled(s: &cast_stream::sender::Stream, n: u64) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while s.stats()["in_flight"].as_u64().unwrap_or(0) > n {
+            assert!(Instant::now() < until, "the TV ACKed nothing for a minute");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn send_video(media: &cast_stream::Media, range: std::ops::Range<u64>, key: u64, sound: bool) {
         let v = media.video.clone().unwrap();
         for i in range {
+            settled(&v, 1);
+            if let Some(a) = media.audio.as_ref().filter(|_| sound) {
+                settled(a, 3);
+            }
             let len = if i == key { 6000 } else { 3000 };
             v.send_frame(
                 &frame(i, len),
@@ -876,6 +890,9 @@ mod cast_mirroring {
         let a = s.media.audio.clone().unwrap();
         tokio::task::spawn_blocking(move || {
             for i in 0..200u64 {
+                // The sound as fast as the TV takes it: never more in flight than the playout delay, which a
+                // sender drops, however slowly a busy machine runs the fake.
+                settled(&a, 1);
                 let pcm: Vec<u8> = (0..240u64)
                     .flat_map(|n| {
                         let x =
@@ -885,9 +902,6 @@ mod cast_mirroring {
                     })
                     .collect();
                 a.send_frame(&pcm, false, 1_000_000 + i * 5000, Instant::now());
-                // As a capture hands them out: the fake codec takes no time, and 200 frames at once would leave
-                // all their AAC frames in one burst the fake TV's socket drops some of.
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         })
         .await

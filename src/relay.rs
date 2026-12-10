@@ -77,11 +77,23 @@ struct Shared {
 /// The relay of one cast; dropped, it stops serving.
 pub struct Relay {
     shared: Arc<Shared>,
+    /// The thread that takes the TV's connections: it holds the port.
+    accepting: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Relay {
+    /// Its links go with it, and its port is closed once this returns (its thread looks every 50 ms): a TV's next
+    /// request is refused, not taken by a thread on its way out.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some(t) = self.accepting.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -102,7 +114,7 @@ impl Relay {
             stop: AtomicBool::new(false),
         });
         let s = shared.clone();
-        std::thread::spawn(move || {
+        let accepting = std::thread::spawn(move || {
             while !s.stop.load(Ordering::Relaxed) {
                 match l.accept() {
                     Ok((c, peer)) => {
@@ -115,7 +127,10 @@ impl Relay {
                 }
             }
         });
-        Ok(Relay { shared })
+        Ok(Relay {
+            shared,
+            accepting: Some(accepting),
+        })
     }
 
     /// Our link for `url`, fetched with `headers`.

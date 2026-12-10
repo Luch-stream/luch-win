@@ -606,6 +606,8 @@ pub struct Ts {
     pub nulls: usize,
     pub rtp_seqs: Vec<u16>,
     pub ssrcs: Vec<u32>,
+    /// The RTP payload taken in, in bytes (the sender's `counters.bytes` once all came).
+    pub bytes: u64,
     cc: HashMap<u16, u8>,
     open: HashMap<u16, Pes>,
 }
@@ -618,6 +620,7 @@ impl Ts {
                 .push(format!("not RTP/MP2T: {:02x?}", &p[..p.len().min(4)]));
             return;
         }
+        self.bytes += p.len() as u64 - 12;
         self.rtp_seqs.push(u16::from_be_bytes([p[2], p[3]]));
         let ssrc = u32::from_be_bytes([p[8], p[9], p[10], p[11]]);
         if !self.ssrcs.contains(&ssrc) {

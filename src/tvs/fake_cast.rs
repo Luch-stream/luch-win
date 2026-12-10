@@ -778,8 +778,15 @@ fn feedback(s: &Taken) -> Vec<u8> {
                 more: 0,
             }),
             Some(f) => {
+                // The newest frame's packets after the last one that came may be on their way still (the sender sends
+                // a frame's packets in order, a frame after the last): only those before it are missing.
+                let upto = if id == s.newest {
+                    f.have.keys().max().copied().unwrap_or(0)
+                } else {
+                    f.last
+                };
                 nacks.extend(
-                    (0..=f.last)
+                    (0..=upto)
                         .filter(|p| !f.have.contains_key(p))
                         .map(|p| rtcp::Nack {
                             frame: id as u8,
