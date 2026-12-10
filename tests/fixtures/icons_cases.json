@@ -1,0 +1,587 @@
+{
+ "about": "Which symbolic icon every platform draws for the same thing (luch-linux assets/transports, icons.json: one drawing per id, copied into each app by its sync.py and checked by check-icons.py). Three tables, each run by every platform's own code (copied into its tests as icons_cases.json): `tray`, the tray or menu-bar mark from what is going on (the first of attention, busy, paused, showing, receiving; idle when none); `kind`, a device's kind from its row (`screen: false` a speaker, `group` a group, then by its name and model, the first that matches of: a Steam Deck a console, a projector, a computer, a phone or tablet; else a TV for a receiver, a computer for a sender. Matching: the text is lower-cased without the locale (Java Locale.ROOT: no Turkish dotless i), a word of `words` matches anywhere in it, except one of `whole_words`, which must be a whole token; tokens are the runs of 0-9, a-z, _ and Cyrillic а-я ё і ї є ґ, anything else separates them; `row`, the icon at the start of a row of the device list (showing and paused: state-paused; showing: state-showing; off on the network: state-asleep; a group: kind-group; else the icon of the way the row would use, way-<way> (an id of luch-linux ways.json), where the row shows its way (GNOME, the Mac, Windows); a row without a way (Android's lists, the KDE widget, Decky, luch-gui) starts with the device's kind (the `kind` rule, as a receiver)). GNOME (extension.js, rows.js), luchd's tray (tray.rs), the KDE widget, the Mac (menu bar, TV rows), Windows (tray, menu), Android (notifications, quick-settings tiles, lists), the browser extension's toolbar and the Decky plugin all use these ids; where a platform has no place for an id, `not_here` names the ids and why.",
+ "ids": {
+  "tray": [
+   "tray-idle",
+   "tray-showing",
+   "tray-receiving",
+   "tray-busy",
+   "tray-attention",
+   "tray-paused"
+  ],
+  "kind": [
+   "kind-tv",
+   "kind-projector",
+   "kind-speaker",
+   "kind-group",
+   "kind-computer",
+   "kind-phone",
+   "kind-console"
+  ],
+  "state": [
+   "state-showing",
+   "state-paused",
+   "state-asleep"
+  ]
+ },
+ "words": {
+  "console": [
+   "steam deck",
+   "steamdeck",
+   "deck"
+  ],
+  "projector": [
+   "projector",
+   "проектор",
+   "проєктор",
+   "xgimi",
+   "mogo"
+  ],
+  "computer": [
+   "laptop",
+   "macbook",
+   "imac",
+   "mac mini",
+   "macmini",
+   "mac studio",
+   "macstudio",
+   "chromebook",
+   "pixelbook",
+   "galaxy book",
+   "desktop",
+   "linux",
+   "windows",
+   "thinkpad",
+   "ноутбук",
+   "компьютер",
+   "pc",
+   "mac"
+  ],
+  "phone": [
+   "phone",
+   "smartphone",
+   "телефон",
+   "pixel",
+   "iphone",
+   "ipad",
+   "galaxy",
+   "tablet",
+   "планшет"
+  ],
+  "whole_words": [
+   "pc",
+   "mac",
+   "deck",
+   "phone"
+  ],
+  "order": [
+   "console",
+   "projector",
+   "computer",
+   "phone"
+  ]
+ },
+ "not_here": {
+  "luchd-tray": {
+   "ids": [
+    "tray-idle",
+    "tray-busy",
+    "tray-attention",
+    "tray-paused",
+    "tray-receiving"
+   ],
+   "why": "luchd's tray icon is there only while something is shown (tray-showing); luch-recv has no tray"
+  },
+  "gnome": {
+   "ids": [
+    "tray-receiving",
+    "tray-paused",
+    "state-paused"
+   ],
+   "why": "the top bar does not know when luch-recv shows a sender, and luchd's Devices tells no show's paused state; busy is only a show's steps over Wi-Fi Direct"
+  },
+  "kde-widget": {
+   "ids": [
+    "tray-paused",
+    "tray-receiving"
+   ],
+   "why": "luchctl's list says showing or not"
+  },
+  "browser-extension": {
+   "ids": [
+    "tray-busy",
+    "tray-attention",
+    "tray-receiving"
+   ],
+   "why": "the extension knows its casts' states only"
+  },
+  "decky": {
+   "ids": [
+    "tray-showing",
+    "tray-busy",
+    "tray-attention",
+    "tray-paused",
+    "tray-receiving"
+   ],
+   "why": "Decky draws the Quick Access tab's icon once"
+  },
+  "android": {
+   "ids": [
+    "state-asleep",
+    "kind-group",
+    "kind-speaker"
+   ],
+   "why": "no rows for TVs that are off or for groups; a Luch receiver row has no screen field"
+  },
+  "windows": {
+   "ids": [
+    "tray-busy",
+    "tray-paused",
+    "state-paused"
+   ],
+   "why": "the Windows sender knows no starting or paused state of a show"
+  }
+ },
+ "tray": [
+  {
+   "id": "nothing",
+   "now": {},
+   "want": "tray-idle"
+  },
+  {
+   "id": "showing",
+   "now": {
+    "showing": true
+   },
+   "want": "tray-showing"
+  },
+  {
+   "id": "receiving",
+   "now": {
+    "receiving": true
+   },
+   "want": "tray-receiving"
+  },
+  {
+   "id": "showing-and-receiving",
+   "now": {
+    "showing": true,
+    "receiving": true
+   },
+   "want": "tray-showing"
+  },
+  {
+   "id": "starting",
+   "now": {
+    "busy": true
+   },
+   "want": "tray-busy"
+  },
+  {
+   "id": "starting-a-second-while-showing",
+   "now": {
+    "showing": true,
+    "busy": true
+   },
+   "want": "tray-busy"
+  },
+  {
+   "id": "paused",
+   "now": {
+    "showing": true,
+    "paused": true
+   },
+   "want": "tray-paused"
+  },
+  {
+   "id": "pairing-code-while-idle",
+   "now": {
+    "attention": true
+   },
+   "want": "tray-attention"
+  },
+  {
+   "id": "failure-while-showing",
+   "now": {
+    "showing": true,
+    "attention": true
+   },
+   "want": "tray-attention"
+  },
+  {
+   "id": "everything",
+   "now": {
+    "showing": true,
+    "receiving": true,
+    "busy": true,
+    "paused": true,
+    "attention": true
+   },
+   "want": "tray-attention"
+  }
+ ],
+ "kind": [
+  {
+   "id": "plain-tv",
+   "row": {
+    "name": "Living Room",
+    "model": "BRAVIA 4K"
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "android-tv-is-no-phone",
+   "row": {
+    "name": "Android TV",
+    "model": "SHIELD"
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "projector-by-model",
+   "row": {
+    "name": "Bedroom",
+    "model": "XGIMI MoGo 4 Laser"
+   },
+   "role": "receiver",
+   "want": "kind-projector"
+  },
+  {
+   "id": "projector-in-russian",
+   "row": {
+    "name": "Проектор",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-projector"
+  },
+  {
+   "id": "speaker-no-screen",
+   "row": {
+    "name": "Kitchen",
+    "model": "HomePod",
+    "screen": false
+   },
+   "role": "receiver",
+   "want": "kind-speaker"
+  },
+  {
+   "id": "speaker-wins-over-words",
+   "row": {
+    "name": "Projector speaker",
+    "model": "",
+    "screen": false
+   },
+   "role": "receiver",
+   "want": "kind-speaker"
+  },
+  {
+   "id": "group",
+   "row": {
+    "name": "Everywhere",
+    "model": "",
+    "group": true
+   },
+   "role": "receiver",
+   "want": "kind-group"
+  },
+  {
+   "id": "steam-deck",
+   "row": {
+    "name": "steamdeck",
+    "model": ""
+   },
+   "role": "sender",
+   "want": "kind-console"
+  },
+  {
+   "id": "steam-deck-spaced",
+   "row": {
+    "name": "Anton's Steam Deck",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-console"
+  },
+  {
+   "id": "decker-is-no-deck",
+   "row": {
+    "name": "Decker TV",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "pixel-phone",
+   "row": {
+    "name": "Pixel 10 Pro XL",
+    "model": ""
+   },
+   "role": "sender",
+   "want": "kind-phone"
+  },
+  {
+   "id": "ipad",
+   "row": {
+    "name": "iPad Pro",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-phone"
+  },
+  {
+   "id": "macbook",
+   "row": {
+    "name": "MacBook Air",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "mac-word",
+   "row": {
+    "name": "Anton's Mac",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "machine-is-no-mac",
+   "row": {
+    "name": "Machine room",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "pc-word",
+   "row": {
+    "name": "Gaming PC",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "upc-is-no-pc",
+   "row": {
+    "name": "UPC box",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "unknown-sender-is-a-computer",
+   "row": {
+    "name": "toxblh-arrow",
+    "model": ""
+   },
+   "role": "sender",
+   "want": "kind-computer"
+  },
+  {
+   "id": "unknown-receiver-is-a-tv",
+   "row": {
+    "name": "toxblh-arrow",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "laptop-in-russian",
+   "row": {
+    "name": "Ноутбук Антона",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "upper-case-i-without-locale",
+   "row": {
+    "name": "IPAD PRO",
+    "model": ""
+   },
+   "role": "sender",
+   "want": "kind-phone"
+  },
+  {
+   "id": "upper-case-windows",
+   "row": {
+    "name": "WINDOWS-BOX",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "headphones-are-no-phone",
+   "row": {
+    "name": "Headphones",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "pixelbook-is-a-computer",
+   "row": {
+    "name": "Pixelbook Go",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "galaxy-book-is-a-computer",
+   "row": {
+    "name": "Galaxy Book4",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "galaxy-tab-is-a-phone-or-tablet",
+   "row": {
+    "name": "Galaxy Tab S9",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-phone"
+  },
+  {
+   "id": "macmini-hostname",
+   "row": {
+    "name": "macmini",
+    "model": ""
+   },
+   "role": "sender",
+   "want": "kind-computer"
+  },
+  {
+   "id": "pc-with-digits-is-no-token",
+   "row": {
+    "name": "PC2",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "pc-after-underscore-is-no-token",
+   "row": {
+    "name": "my_pc",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-tv"
+  },
+  {
+   "id": "pc-after-a-dash",
+   "row": {
+    "name": "home-pc",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "accented-letter-separates",
+   "row": {
+    "name": "macé",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  }
+ ],
+ "row": [
+  {
+   "id": "idle-luch-tv",
+   "row": {
+    "way": "luch"
+   },
+   "want": "way-luch"
+  },
+  {
+   "id": "idle-cast-tv",
+   "row": {
+    "way": "cast"
+   },
+   "want": "way-cast"
+  },
+  {
+   "id": "idle-speaker-keeps-its-way",
+   "row": {
+    "way": "airplay",
+    "screen": false
+   },
+   "want": "way-airplay"
+  },
+  {
+   "id": "showing",
+   "row": {
+    "way": "luch",
+    "showing": true
+   },
+   "want": "state-showing"
+  },
+  {
+   "id": "paused",
+   "row": {
+    "way": "cast",
+    "showing": true,
+    "paused": true
+   },
+   "want": "state-paused"
+  },
+  {
+   "id": "asleep",
+   "row": {
+    "way": "luch",
+    "asleep": true
+   },
+   "want": "state-asleep"
+  },
+  {
+   "id": "group-idle",
+   "row": {
+    "group": true
+   },
+   "want": "kind-group"
+  },
+  {
+   "id": "group-showing",
+   "row": {
+    "group": true,
+    "showing": true
+   },
+   "want": "state-showing"
+  },
+  {
+   "id": "idle-without-way-is-its-kind",
+   "row": {
+    "name": "Bedroom",
+    "model": "XGIMI MoGo 4"
+   },
+   "want": "kind-projector"
+  },
+  {
+   "id": "idle-speaker-without-way",
+   "row": {
+    "name": "Kitchen",
+    "screen": false
+   },
+   "want": "kind-speaker"
+  }
+ ]
+}

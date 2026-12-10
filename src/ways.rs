@@ -153,7 +153,12 @@ pub fn icon_png(way: &str, size: u32) -> Option<&'static [u8]> {
 
 /// A way's icon as premultiplied BGRA pixels, top row first, for a 32-bit DIB: (width, height, pixels).
 pub fn icon_bgra(way: &str, size: u32) -> Option<(u32, u32, Vec<u32>)> {
-    let (w, h, rgba) = decode_png(icon_png(way, size)?)?;
+    png_bgra(icon_png(way, size)?)
+}
+
+/// One of our PNGs as premultiplied BGRA pixels, top row first, for a 32-bit DIB: (width, height, pixels).
+pub fn png_bgra(data: &[u8]) -> Option<(u32, u32, Vec<u32>)> {
+    let (w, h, rgba) = decode_png(data)?;
     let px = rgba
         .as_chunks::<4>()
         .0

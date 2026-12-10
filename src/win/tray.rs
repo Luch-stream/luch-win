@@ -16,8 +16,7 @@ use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP,
+    CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -1031,15 +1030,16 @@ fn taskbar() -> Taskbar {
     }
 }
 
-/// The mark's colour: light on a dark taskbar, near black on a light one, amber while showing (a darker amber on a
-/// light taskbar, where the bright one fades), the theme's text colour in high contrast.
-fn mark_color(bar: Taskbar, active: bool) -> (u32, u32, u32) {
-    match (bar, active) {
-        (Taskbar::Contrast(c), _) => (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF),
-        (Taskbar::Dark, false) => (0xF2, 0xF2, 0xF2),
-        (Taskbar::Dark, true) => (0xFF, 0xB0, 0x20),
-        (Taskbar::Light, false) => (0x1C, 0x1C, 0x1C),
-        (Taskbar::Light, true) => (0xB8, 0x62, 0x00),
+/// Whether the taskbar wants the white mark (`tray-*-dark.ico`): a dark one, or a high-contrast theme whose text is
+/// light; else the black one. Windows does not tint a tray icon itself.
+fn white_mark(bar: Taskbar) -> bool {
+    match bar {
+        Taskbar::Dark => true,
+        Taskbar::Light => false,
+        Taskbar::Contrast(c) => {
+            let (r, g, b) = (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF);
+            299 * r + 587 * g + 114 * b > 128_000
+        }
     }
 }
 
@@ -1059,70 +1059,39 @@ fn tray_icon_size() -> i32 {
     }
 }
 
-/// Luch's mark, drawn at `size` pixels: a dot with a wave on each side, in the colour `mark_color` gives.
-fn icon(size: i32, active: bool) -> HICON {
-    let n = size.max(16) as usize;
-    let (r, g, b) = mark_color(taskbar(), active);
-    let mut px = vec![0u32; n * n];
-    let c = (n as f32 - 1.0) / 2.0;
-    let unit = n as f32 / 2.0;
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (x as f32 - c, y as f32 - c);
-            let d = (dx * dx + dy * dy).sqrt() / unit;
-            let side = dx.abs() / unit;
-            // coverage of the dot, and of two arcs left and right of it (within ±50° of the horizontal)
-            let mut a: f32 = (0.22 - d) * unit + 0.5;
-            if dy.abs() < dx.abs() * 1.2 && side > 0.25 {
-                for ring in [0.55f32, 0.88] {
-                    a = a.max(0.10 * unit - (d - ring).abs() * unit + 0.5);
-                }
-            }
-            let a = a.clamp(0.0, 1.0);
-            let al = (a * 255.0) as u32;
-            let pm = |v: u32| v * al / 255;
-            px[y * n + x] = (al << 24) | (pm(r) << 16) | (pm(g) << 8) | pm(b);
-        }
-    }
-    // SAFETY: a top-down 32-bit DIB section of n x n filled from `px`, and an all-zero mask; the icon copies both.
+/// Luch's mark in the state `id` (crate::icons::tray), at `size` pixels, black or white for the taskbar: the
+/// .ico of luch-linux's icons (assets/icons/), the image nearest that size scaled by Windows.
+fn icon(size: i32, id: &str) -> HICON {
+    let n = size.max(16);
+    let ico = crate::icons::tray_ico(id, white_mark(taskbar()))
+        .or_else(|| crate::icons::tray_ico("tray-idle", false))
+        .unwrap_or_default();
+    let Some(png) = crate::icons::ico_image(ico, n as u32) else {
+        // SAFETY: a system icon, no pointers.
+        return unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+    };
+    // SAFETY: one PNG image of an icon (Vista and later take PNG here), read and copied by the call.
     unsafe {
-        let mut bits = std::ptr::null_mut();
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: n as i32,
-                biHeight: -(n as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let Ok(color) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            return LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-        };
-        std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, n * n);
-        let mask_bits = vec![0u8; n * n / 8 + n];
-        let mask = CreateBitmap(
-            n as i32,
-            n as i32,
-            1,
-            1,
-            Some(mask_bits.as_ptr() as *const _),
-        );
-        let info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask,
-            hbmColor: color,
-        };
-        let h = CreateIconIndirect(&info).unwrap_or_default();
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        h
+        CreateIconFromResourceEx(png, true, 0x0003_0000, n, n, LR_DEFAULTCOLOR)
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
     }
+}
+
+/// A pairing code or the TV's Allow is asked, or the TV waits for its person to open the show: the mark says `!`
+/// (each flow's TrayUi holds its part).
+static ATTENTION: crate::icons::Attention = crate::icons::Attention::new();
+
+/// The tray's state now (luch-parity spec/icons.json `tray`).
+fn tray_state() -> &'static str {
+    let receiving = receiving_now();
+    let showing = shared().lock().unwrap().session.is_some() || CASTS.load(Ordering::Relaxed) > 0;
+    crate::icons::tray(crate::icons::Now {
+        showing,
+        receiving,
+        attention: ATTENTION.on(),
+        ..Default::default()
+    })
 }
 
 fn wide<const N: usize>(text: &str) -> [u16; N] {
@@ -1144,9 +1113,8 @@ fn base_data() -> NOTIFYICONDATAW {
 
 /// The icon and its tooltip as things are now.
 fn show_icon(add: bool) {
-    let s = shared().lock().unwrap();
     let w = words();
-    let tip = match &s.session {
+    let tip = match &shared().lock().unwrap().session {
         Some(m) => format!("Luch: {} {}", w.showing_on, m.name),
         None => "Luch".into(),
     };
@@ -1154,9 +1122,8 @@ fn show_icon(add: bool) {
     let mut d = base_data();
     d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     d.uCallbackMessage = WM_TRAY;
-    d.hIcon = icon(size, s.session.is_some());
+    d.hIcon = icon(size, tray_state());
     d.szTip = wide(&tip);
-    drop(s);
     // SAFETY: a complete NOTIFYICONDATAW for our window.
     unsafe {
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &d);
@@ -1271,21 +1238,58 @@ fn wake_tv(id: String, name: String) {
     });
 }
 
-/// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window.
-struct TrayUi;
+/// The tray's side of pairing: what the TV asks, in a notification; the code it shows, in a small window. One per
+/// flow (a show, a cast, a command): what it asks of the person shows as the mark's `!` until answered, and goes
+/// with it however the flow ends.
+struct TrayUi(crate::icons::Asking<'static>);
+
+impl TrayUi {
+    fn new() -> Self {
+        TrayUi(crate::icons::Asking::new(&ATTENTION))
+    }
+}
+
+impl Drop for TrayUi {
+    fn drop(&mut self) {
+        self.0.answered();
+        self.0.shown();
+        note("", "", false);
+    }
+}
 
 impl crate::control::PairUi for TrayUi {
     fn asking_on_tv(&mut self, tv: &str) {
+        self.0.asking_on_tv();
         note(tv, words().allow, false);
     }
+    fn answered(&mut self, _tv: &str) {
+        self.0.answered();
+        note("", "", false);
+    }
     fn code(&mut self, tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
-        super::code::ask_code(tv, gone)
+        let code = {
+            let _typing = ATTENTION.hold();
+            note("", "", false); // the mark says `!`
+            super::code::ask_code(tv, gone)
+        };
+        note("", "", false);
+        code
     }
     fn paired(&mut self, tv: &str) {
+        self.0.answered();
         note(tv, words().paired, false);
     }
     fn not_shown(&mut self, tv: &str) {
+        self.0.not_shown();
         note(tv, crate::tvs::words::get(ru()).not_shown, true);
+    }
+    fn shown_late(&mut self, _tv: &str) {
+        self.0.shown();
+        note("", "", false);
+    }
+    fn nobody_opened(&mut self, _tv: &str) {
+        self.0.shown();
+        note("", "", false);
     }
 }
 
@@ -1427,7 +1431,7 @@ fn start_session_as(
             shared().lock().unwrap().last = Some((id.clone(), name.clone(), to));
             save_settings();
         }
-        note("", "", false); // the icon turns amber
+        note("", "", false); // the mark shows its dot
         let o = session_options(
             &Tv {
                 name: name.clone(),
@@ -1439,9 +1443,9 @@ fn start_session_as(
         );
         let w = words();
         let r = if sound_only {
-            super::run_sound_only(&o, signals.clone(), &mut TrayUi)
+            super::run_sound_only(&o, signals.clone(), &mut TrayUi::new())
         } else {
-            super::run_with(&o, signals.clone(), &mut TrayUi)
+            super::run_with(&o, signals.clone(), &mut TrayUi::new())
         };
         let e = r.as_ref().err().map(|e| e.to_string());
         if !ended(&signals, &end, e.as_deref(), is_move, "session") {
@@ -1627,7 +1631,7 @@ fn start_group(list: Vec<Tv>) {
             here,
             &o,
             signals.clone(),
-            &mut TrayUi,
+            &mut TrayUi::new(),
             Arc::new(|text: &str| note(words().calibrate, text, false)),
         );
         let_go(&signals);
@@ -1652,16 +1656,35 @@ fn add(menu: HMENU, id: usize, text: &str, checked: bool, enabled: bool) {
     let _ = unsafe { AppendMenuW(menu, flags, id, &HSTRING::from(text)) };
 }
 
-/// A way's icon as a menu bitmap at the size of small icons on this screen, made once and kept for the menu's life.
-fn way_bitmap(way: &str) -> Option<HBITMAP> {
+/// Whether the tray's menus want white icons: a high-contrast theme whose menu text is light. Else they are Windows'
+/// light menus, and the icons black.
+fn menu_white() -> bool {
+    if !matches!(taskbar(), Taskbar::Contrast(_)) {
+        return false;
+    }
+    // SAFETY: no pointers.
+    let text = unsafe {
+        windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_MENUTEXT)
+    };
+    white_mark(Taskbar::Contrast(text))
+}
+
+/// An icon as a menu bitmap at the size of small icons on this screen, made once and kept for the menu's life: a way
+/// (`way-<way>`, in its colour) or a kind's or state's (crate::icons, in the menu's text colour, `menu_white`).
+fn icon_bitmap(id: &str) -> Option<HBITMAP> {
     static MADE: OnceLock<Mutex<Vec<(String, isize)>>> = OnceLock::new();
     let made = MADE.get_or_init(Default::default);
-    if let Some((_, h)) = made.lock().unwrap().iter().find(|(w, _)| w == way) {
+    let white = !id.starts_with("way-") && menu_white();
+    let key = format!("{id}{}", if white { ":white" } else { "" });
+    if let Some((_, h)) = made.lock().unwrap().iter().find(|(w, _)| *w == key) {
         return Some(HBITMAP(*h as *mut _));
     }
     // SAFETY: no arguments.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
-    let (w, h, px) = crate::ways::icon_bgra(way, size)?;
+    let (w, h, px) = match id.strip_prefix("way-") {
+        Some(way) => crate::ways::icon_bgra(way, size)?,
+        None => crate::icons::menu_bgra(id, white, size)?,
+    };
     // SAFETY: a top-down 32-bit DIB section of w x h, filled from `px` (premultiplied BGRA, as menus draw it).
     let bitmap = unsafe {
         let mut bits = std::ptr::null_mut();
@@ -1681,15 +1704,18 @@ fn way_bitmap(way: &str) -> Option<HBITMAP> {
         std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u32, px.len());
         b
     };
-    made.lock()
-        .unwrap()
-        .push((way.to_string(), bitmap.0 as isize));
+    made.lock().unwrap().push((key, bitmap.0 as isize));
     Some(bitmap)
 }
 
 /// Puts a way's icon on the item appended last to `menu`.
 fn way_icon(menu: HMENU, way: &str) {
-    let Some(bitmap) = way_bitmap(way) else {
+    row_icon(menu, &format!("way-{way}"));
+}
+
+/// Puts the icon `id` (crate::icons::row: a way's, a state's, a kind's) on the item appended last to `menu`.
+fn row_icon(menu: HMENU, id: &str) {
+    let Some(bitmap) = icon_bitmap(id) else {
         return;
     };
     // SAFETY: a menu of ours; the bitmap lives as long as the program.
@@ -1995,7 +2021,12 @@ fn other_rows_menu(
             }
             let label = format!("{mark}{name}\t{badges}");
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
-            way_icon(menu, auto);
+            let shown = crate::icons::Row {
+                way: auto,
+                showing: on || playing_other(&first.id),
+                ..Default::default()
+            };
+            row_icon(menu, &crate::icons::row(shown));
         }
     }
 }
@@ -2329,7 +2360,7 @@ fn start_other_as(
             },
             moving,
         );
-        note("", "", false); // the icon turns amber
+        note("", "", false); // the mark shows its dot
         let w = words();
         let run = || -> Result<String, String> {
             let tv = Tv {
@@ -2593,7 +2624,12 @@ fn show_menu() {
                 format!("{name}\t{note}")
             };
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
-            way_icon(menu, way);
+            let shown = crate::icons::Row {
+                way,
+                showing: on.is_some(),
+                ..Default::default()
+            };
+            row_icon(menu, &crate::icons::row(shown));
         }
         other_rows_menu(
             menu,
@@ -2640,6 +2676,12 @@ fn show_menu() {
                 sub.0 as usize,
                 &HSTRING::from(format!("{name} · {}", w.off)),
             );
+            let off = crate::icons::Row {
+                way: "luch",
+                asleep: true,
+                ..Default::default()
+            };
+            row_icon(menu, &crate::icons::row(off));
         }
         separator(menu);
         if showing.is_some() {
@@ -2663,6 +2705,11 @@ fn show_menu() {
             .collect();
         let several = list.len() + airplay_speakers(&luch).len() >= 2;
         add(menu, ID_GROUP, w.several, false, several);
+        let group = crate::icons::Row {
+            group: true,
+            ..Default::default()
+        };
+        row_icon(menu, &crate::icons::row(group));
         separator(menu);
         let (output, codec) = {
             let s = shared().lock().unwrap();
@@ -3194,7 +3241,7 @@ fn move_media(m: MoveItem) {
                 &super::host_name(),
                 flag.clone(),
             );
-            new.ui = Some(Box::new(TrayUi));
+            new.ui = Some(Box::new(TrayUi::new()));
             let (k, f) = (key.clone(), flag.clone());
             new.heard = Arc::new(move |v| shows.heard(&k, &f, v));
             let (k, f, mv, tv_name) = (key.clone(), flag.clone(), moved.clone(), tv.name.clone());
@@ -3292,7 +3339,7 @@ fn tv_command(tv: Tv, msg: serde_json::Value) {
             &super::host_name(),
             &msg,
             answers,
-            &mut TrayUi,
+            &mut TrayUi::new(),
         ) {
             Ok(v) if v["t"] == "sleeping" => note(&tv.name, w.turned_off, false),
             Ok(v) => {
@@ -3439,7 +3486,7 @@ fn present_files(tv: Tv) {
         };
         let _casting = Casting::start();
         let stop = Arc::new(AtomicBool::new(QUITTING.load(Ordering::Relaxed)));
-        if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi, stop) {
+        if let Err(e) = super::present::run(&target, None, &files, &mut TrayUi::new(), stop) {
             show_failed("present", &tv.name, &e.to_string());
         }
     });
@@ -3468,6 +3515,8 @@ fn show_files(tv: Tv) {
         let flag = crate::handover::kind_of(&files)
             .map(|k| shows.keep(&key, k, &files, "luch", &tv.name, &serde_json::json!({})))
             .unwrap_or_default();
+        // The show's own asks (the TV's Allow, its person to open it): the mark's `!` until answered or the cast ends.
+        let mut show = TrayUi::new();
         let r = crate::cast::run_media(
             &target,
             None,
@@ -3475,13 +3524,21 @@ fn show_files(tv: Tv) {
             &|| serde_json::json!({}),
             &id,
             &super::host_name(),
-            &mut TrayUi,
+            &mut TrayUi::new(),
             &mut |step| match step {
-                crate::cast::Step::WaitingForAllow => note(&tv.name, words().allow, false),
+                crate::cast::Step::WaitingForAllow => {
+                    show.0.asking_on_tv();
+                    note(&tv.name, words().allow, false)
+                }
                 crate::cast::Step::NotShown(_) => {
+                    show.0.not_shown();
                     note(&tv.name, crate::tvs::words::get(ru()).not_shown, true)
                 }
-                crate::cast::Step::Showing(_) => {}
+                crate::cast::Step::Showing(_) => {
+                    show.0.answered();
+                    show.0.shown();
+                    note("", "", false)
+                }
             },
             &mut |h| {
                 if let crate::cast::Heard::Line(v) = h {
@@ -3491,6 +3548,7 @@ fn show_files(tv: Tv) {
             &flag,
         );
         shows.ended(&key, &flag);
+        drop(show);
         if let Err(e) = r {
             show_failed("cast", &tv.name, &e);
         }
@@ -3862,6 +3920,16 @@ fn run_command(
 // ---- this PC as a receiver ------------------------------------------------------------------------------------
 
 /// The receiver while "Receive on This PC" is on.
+/// Whether a sender shows on this PC now, without the receiver's own lock (set_receiving holds that across the
+/// receiver's start and stop): the check it left when it started.
+fn receiving_now() -> bool {
+    let check = RECEIVER_BUSY.lock().unwrap().clone();
+    check.is_some_and(|busy| busy())
+}
+
+type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+static RECEIVER_BUSY: Mutex<Option<BusyCheck>> = Mutex::new(None);
+
 fn receiving() -> &'static Mutex<Option<super::receive::Running>> {
     static R: OnceLock<Mutex<Option<super::receive::Running>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(None))
@@ -3878,7 +3946,10 @@ fn set_receiving(on: bool) {
                 ..Default::default()
             };
             match super::receive::start(&o, Box::new(|who, what| note(who, what, false))) {
-                Ok(run) => *r = Some(run),
+                Ok(run) => {
+                    *RECEIVER_BUSY.lock().unwrap() = Some(run.receiver.busy_check());
+                    *r = Some(run);
+                }
                 Err(e) => {
                     failed("receive", words().receive_failed, "", &e);
                     shared().lock().unwrap().receive = false;
@@ -3888,9 +3959,11 @@ fn set_receiving(on: bool) {
             }
         }
         (false, true) => {
+            *RECEIVER_BUSY.lock().unwrap() = None;
             if let Some(run) = r.take() {
                 run.stop();
             }
+            note("", "", false); // the mark says "receiving" no more
         }
         _ => {}
     }
@@ -4151,6 +4224,7 @@ struct Casting;
 impl Casting {
     fn start() -> Casting {
         CASTS.fetch_add(1, Ordering::Relaxed);
+        note("", "", false); // the mark shows its dot
         Casting
     }
 }
@@ -4158,6 +4232,7 @@ impl Casting {
 impl Drop for Casting {
     fn drop(&mut self) {
         CASTS.fetch_sub(1, Ordering::Relaxed);
+        note("", "", false);
     }
 }
 
@@ -4165,11 +4240,7 @@ impl Drop for Casting {
 fn idle() -> bool {
     shared().lock().unwrap().session.is_none()
         && CASTS.load(Ordering::Relaxed) == 0
-        && !receiving()
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|r| r.receiver.busy())
+        && !receiving_now()
 }
 
 fn with_version(text: &str, v: impl std::fmt::Display) -> String {
@@ -4626,5 +4697,43 @@ mod tests {
         // Neither known: the person's own (the one tray there was before).
         assert!(!separate_profile("", ""));
         assert!(!separate_profile(roaming, ""));
+    }
+
+    /// Every state's mark loads as an icon of the size asked, from either .ico (Windows reads their PNG images).
+    #[test]
+    fn every_tray_mark_loads_at_the_tray_sizes() {
+        for id in crate::icons::TRAY {
+            for size in [16, 20, 24, 32, 40] {
+                let h = icon(size, id);
+                assert!(!h.is_invalid(), "{id} {size}");
+                let mut info = ICONINFO::default();
+                // SAFETY: an icon of ours; the bitmaps it gives are freed below.
+                unsafe {
+                    GetIconInfo(h, &mut info).unwrap();
+                    let mut bm = windows::Win32::Graphics::Gdi::BITMAP::default();
+                    windows::Win32::Graphics::Gdi::GetObjectW(
+                        info.hbmColor.into(),
+                        std::mem::size_of_val(&bm) as i32,
+                        Some(&mut bm as *mut _ as *mut _),
+                    );
+                    assert_eq!((bm.bmWidth, bm.bmHeight), (size, size), "{id}");
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(info.hbmColor.into());
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(info.hbmMask.into());
+                    let _ = DestroyIcon(h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_light_high_contrast_text_takes_the_white_mark() {
+        assert!(white_mark(Taskbar::Dark));
+        assert!(!white_mark(Taskbar::Light));
+        assert!(white_mark(Taskbar::Contrast(0x00FF_FFFF)));
+        assert!(!white_mark(Taskbar::Contrast(0)));
+        assert!(
+            white_mark(Taskbar::Contrast(0x0000_FFFF)),
+            "yellow text, as High Contrast Black has"
+        );
     }
 }

@@ -342,8 +342,23 @@ impl Receiver {
     }
 
     /// A sender is showing something here now.
+    /// A sender shows here now: a session whose picture the person has not closed (its slot stays until the
+    /// sender's connection goes, its `stop` set).
     pub fn busy(&self) -> bool {
-        self.srv.session.lock().unwrap().is_some()
+        self.busy_check()()
+    }
+
+    /// `busy` for a caller that must not wait on the handle (the tray's mark, drawn on its window's thread while
+    /// the receiver may be starting or stopping): asks the server itself, a moment's lock.
+    pub fn busy_check(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let srv = self.srv.clone();
+        Arc::new(move || {
+            srv.session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| !r.stop.load(Ordering::Relaxed))
+        })
     }
 
     pub fn tls_port(&self) -> u16 {
