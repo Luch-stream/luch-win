@@ -237,6 +237,8 @@ pub struct Channel {
     /// The TV's key on the levels' board (levels::key): what it says of its levels and its show goes there, as the
     /// short query leaves it alone meanwhile.
     key: String,
+    /// When the TV last said anything, its pings too.
+    heard: std::time::Instant,
 }
 
 impl Channel {
@@ -250,6 +252,7 @@ impl Channel {
             welcome,
             busy: crate::levels::Busy::new((*to.ip()).into()),
             key,
+            heard: std::time::Instant::now(),
         }
     }
 }
@@ -690,6 +693,7 @@ impl Channel {
             let Some(v) = self.rd.next(Some(wait))? else {
                 return Ok(None);
             };
+            self.heard = std::time::Instant::now();
             if v["t"] == "ping" {
                 self.send(&json!({"t": "pong", "n": v["n"]}))?;
                 continue;
@@ -698,6 +702,11 @@ impl Channel {
             crate::show::session_heard(&self.key, &v);
             return Ok(Some(v));
         }
+    }
+
+    /// How long ago the TV last said anything (a ping too).
+    pub fn quiet(&self) -> Duration {
+        self.heard.elapsed()
     }
 
     /// This computer's address as the receiver sees it: where it fetches cast files from.
