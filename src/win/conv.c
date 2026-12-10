@@ -12,6 +12,7 @@
 #include <libavutil/audio_fifo.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -279,6 +280,8 @@ typedef struct Lane {
     int done;          // no more output
     // video
     struct SwsContext *sws;
+    struct SwsContext *sws_out;  // HDR to SDR: tone-mapped RGB into the encoder's format
+    AVFrame *rgb;                // HDR to SDR: the picture in RGB at the encoder's size, tone-mapped in place
     AVBufferRef *hw_frames;
     int64_t next_force;  // the next segment's start in the encoder's time base
     int frame_n;
@@ -308,6 +311,7 @@ struct LuchConv {
     int seek_st;       // the stream sought by: the picture's, even when it is not made (-1: the default)
     int failed;        // a write of this piece failed
     double last_end;   // where the run's previous piece ended, seconds (-inf before its first)
+    struct Tonemap *tm;  // HDR to SDR's tables, made on the first such picture
 };
 
 // How far before a boundary a packet (other than a copied keyframe) already belongs to the next piece: the same
@@ -367,6 +371,61 @@ void luch_conv_threads(int n) { threads = n; }
 
 static int is_hw(const char *enc) { return strstr(enc, "_vaapi") != NULL; }
 
+
+// The decoder's pick of the formats it offers: VA-API's surfaces when offered (the hardware decodes this stream),
+// else its first software one. A hardware decoder that then will not start is left out by FFmpeg and asked again.
+static enum AVPixelFormat pick_vaapi(AVCodecContext *x, const enum AVPixelFormat *fmts) {
+    for (const enum AVPixelFormat *f = fmts; *f != AV_PIX_FMT_NONE; f++)
+        if (*f == AV_PIX_FMT_VAAPI) return *f;
+    for (const enum AVPixelFormat *f = fmts; *f != AV_PIX_FMT_NONE; f++) {
+        const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(*f);
+        if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *f;
+    }
+    (void)x;
+    return AV_PIX_FMT_NONE;
+}
+
+// The options an encoder `venc` is opened with for `bits` (8 or 10); the software format its pictures come in.
+static enum AVPixelFormat encoder_opts(AVCodecContext *e, const char *venc, int bits) {
+    enum AVPixelFormat sw = bits > 8 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    if (!strcmp(venc, "libx264")) {
+        sw = AV_PIX_FMT_YUV420P;
+        av_opt_set(e->priv_data, "preset", "veryfast", 0);
+        av_opt_set(e->priv_data, "forced-idr", "1", 0);
+    } else if (!strcmp(venc, "libopenh264")) {
+        sw = AV_PIX_FMT_YUV420P;
+    } else if (strstr(venc, "_nvenc")) {
+        av_opt_set(e->priv_data, "preset", "p4", 0);
+        av_opt_set(e->priv_data, "forced-idr", "1", 0);
+    } else if (strstr(venc, "_videotoolbox")) {
+        av_opt_set(e->priv_data, "realtime", "0", 0);
+        av_opt_set(e->priv_data, "allow_sw", "0", 0);
+        if (bits > 8 && strstr(venc, "hevc")) av_opt_set(e->priv_data, "profile", "main10", 0);
+    } else if (strstr(venc, "_mf")) {
+        av_opt_set(e->priv_data, "hw_encoding", "1", 0);
+        av_opt_set(e->priv_data, "rate_control", "cbr", 0);
+    }
+    return sw;
+}
+
+// VA-API surfaces of `sw`'s layout on `dev` for the encoder `e` (its size set), into `out`.
+static int vaapi_frames(AVBufferRef *dev, AVCodecContext *e, enum AVPixelFormat sw, AVBufferRef **out) {
+    *out = av_hwframe_ctx_alloc(dev);
+    if (!*out) return AVERROR(ENOMEM);
+    AVHWFramesContext *f = (AVHWFramesContext *)(*out)->data;
+    f->format = AV_PIX_FMT_VAAPI;
+    f->sw_format = sw;
+    f->width = e->width;
+    f->height = e->height;
+    f->initial_pool_size = 8;
+    int r = av_hwframe_ctx_init(*out);
+    if (r < 0) return r;
+    e->pix_fmt = AV_PIX_FMT_VAAPI;
+    e->hw_frames_ctx = av_buffer_ref(*out);
+    av_opt_set_int(e->priv_data, "async_depth", 4, 0);
+    return 0;
+}
+
 static int open_video_encoder(LuchConv *c, char *err, size_t en) {
     LuchConvCfg *g = &c->cfg;
     const AVCodec *codec = avcodec_find_encoder_by_name(g->venc);
@@ -398,42 +457,15 @@ static int open_video_encoder(LuchConv *c, char *err, size_t en) {
         e->colorspace = AVCOL_SPC_BT709;
     }
     e->color_range = AVCOL_RANGE_MPEG;
-    enum AVPixelFormat sw = g->bits > 8 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
-    if (!strcmp(g->venc, "libx264")) {
-        sw = AV_PIX_FMT_YUV420P;
-        av_opt_set(e->priv_data, "preset", "veryfast", 0);
-        av_opt_set(e->priv_data, "forced-idr", "1", 0);
-    } else if (!strcmp(g->venc, "libopenh264")) {
-        sw = AV_PIX_FMT_YUV420P;
-    } else if (strstr(g->venc, "_nvenc")) {
-        av_opt_set(e->priv_data, "preset", "p4", 0);
-        av_opt_set(e->priv_data, "forced-idr", "1", 0);
-    } else if (strstr(g->venc, "_videotoolbox")) {
-        av_opt_set(e->priv_data, "realtime", "0", 0);
-        av_opt_set(e->priv_data, "allow_sw", "0", 0);
-        if (g->bits > 8 && strstr(g->venc, "hevc")) av_opt_set(e->priv_data, "profile", "main10", 0);
-    } else if (strstr(g->venc, "_mf")) {
-        av_opt_set(e->priv_data, "hw_encoding", "1", 0);
-        av_opt_set(e->priv_data, "rate_control", "cbr", 0);
-    }
+    enum AVPixelFormat sw = encoder_opts(e, g->venc, g->bits);
     if (is_hw(g->venc)) {
         // The device is opened once: every run (each seek) makes only a new encoder on it.
         int r = 0;
         if (!c->hw_dev)
             r = av_hwdevice_ctx_create(&c->hw_dev, AV_HWDEVICE_TYPE_VAAPI, g->device[0] ? g->device : NULL, NULL, 0);
         if (r < 0) { say(err, en, "VA-API device", r); return r; }
-        c->v.hw_frames = av_hwframe_ctx_alloc(c->hw_dev);
-        AVHWFramesContext *f = (AVHWFramesContext *)c->v.hw_frames->data;
-        f->format = AV_PIX_FMT_VAAPI;
-        f->sw_format = sw;
-        f->width = g->w;
-        f->height = g->h;
-        f->initial_pool_size = 8;
-        r = av_hwframe_ctx_init(c->v.hw_frames);
+        r = vaapi_frames(c->hw_dev, e, sw, &c->v.hw_frames);
         if (r < 0) { say(err, en, "VA-API frames", r); return r; }
-        e->pix_fmt = AV_PIX_FMT_VAAPI;
-        e->hw_frames_ctx = av_buffer_ref(c->v.hw_frames);
-        av_opt_set_int(e->priv_data, "async_depth", 4, 0);
     } else {
         e->pix_fmt = sw;
     }
@@ -448,13 +480,20 @@ static int open_video_encoder(LuchConv *c, char *err, size_t en) {
     return 0;
 }
 
-static int open_decoder(AVStream *st, AVCodecContext **out, char *err, size_t en) {
+// `hw`: a VA-API device to decode on where the GPU decodes the stream (else in software, as without it).
+static int open_decoder(AVStream *st, AVBufferRef *hw, AVCodecContext **out, char *err, size_t en) {
     const AVCodec *d = avcodec_find_decoder(st->codecpar->codec_id);
     if (!d) { snprintf(err, en, "no decoder for %s", avcodec_get_name(st->codecpar->codec_id)); return AVERROR_DECODER_NOT_FOUND; }
     AVCodecContext *x = avcodec_alloc_context3(d);
     avcodec_parameters_to_context(x, st->codecpar);
     x->pkt_timebase = st->time_base;
     x->thread_count = threads;
+    if (hw) {
+        x->hw_device_ctx = av_buffer_ref(hw);
+        x->get_format = pick_vaapi;
+        // Room for the frames the encoder still holds besides the decoder's own references.
+        x->extra_hw_frames = 8;
+    }
     int r = avcodec_open2(x, d, NULL);
     if (r < 0) { avcodec_free_context(&x); say(err, en, "decoder", r); return r; }
     *out = x;
@@ -642,11 +681,18 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     }
     cfg = &c->cfg;
     if (c->v.in >= 0 && cfg->venc[0]) {
-        if (open_decoder(c->v.ist, &c->v.dec, err, en) < 0) goto fail;
         if (open_video_encoder(c, err, en) < 0) goto fail;
+        // On the GPU where it decodes the stream: the encoder's VA-API device, else the one named (an NVENC or
+        // software encode on a machine whose GPU still decodes); in software when none opens.
+#ifdef __linux__
+        if (!c->hw_dev && cfg->device[0] &&
+            av_hwdevice_ctx_create(&c->hw_dev, AV_HWDEVICE_TYPE_VAAPI, cfg->device, NULL, 0) < 0)
+            c->hw_dev = NULL;
+#endif
+        if (open_decoder(c->v.ist, c->hw_dev, &c->v.dec, err, en) < 0) goto fail;
     }
     if (c->a.in >= 0 && cfg->aenc[0]) {
-        if (open_decoder(c->a.ist, &c->a.dec, err, en) < 0) goto fail;
+        if (open_decoder(c->a.ist, NULL, &c->a.dec, err, en) < 0) goto fail;
         if (open_sound_encoder(c, err, en) < 0) goto fail;
     }
     if (open_muxer(c, err, en) < 0) goto fail;
@@ -726,6 +772,124 @@ static void drain_encoder(LuchConv *c, Lane *l) {
     }
 }
 
+// HDR to SDR (an HDR10 or HLG picture re-encoded in 8 bits, for a screen that shows no HDR): linear light from PQ or
+// HLG, its highlights rolled off (extended Reinhard, the picture's peak to SDR white, HDR's reference white of 203
+// nits a little under it), BT.2020's colours into BT.709's, then BT.709's 2.4 gamma. The same tables on every sender.
+#define TM_IN 4096   // the input table's steps (12 bits of each 16-bit channel)
+#define TM_OUT 4096  // the output gamma's steps over 0..1
+typedef struct Tonemap {
+    int trc;              // the source's transfer: AVCOL_TRC_SMPTE2084 or AVCOL_TRC_ARIB_STD_B67
+    float lin[TM_IN];     // code (12 bits) to linear light, in units of 203 nits
+    uint16_t gam[TM_OUT + 1];  // linear 0..1 to 16-bit BT.709 gamma
+    float peak;           // the picture's peak in units of 203 nits
+} Tonemap;
+
+static double pq_to_nits(double e) {
+    const double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    double p = pow(e, 1 / m2);
+    double n = p - c1 > 0 ? p - c1 : 0;
+    return 10000 * pow(n / (c2 - c3 * p), 1 / m1);
+}
+
+static double hlg_to_nits(double e) {
+    // HLG's inverse OETF, then its OOTF for a 1000-nit display (gamma 1.2, on each channel: close enough here).
+    const double a = 0.17883277, b = 0.28466892, cc = 0.55991073;
+    double s = e <= 0.5 ? e * e / 3 : (exp((e - cc) / a) + b) / 12;
+    return 1000 * pow(s, 1.2);
+}
+
+static void tonemap_init(Tonemap *t, int trc, double peak_nits) {
+    t->trc = trc;
+    for (int i = 0; i < TM_IN; i++) {
+        double e = (i + 0.5) / TM_IN;
+        t->lin[i] = (float)((trc == AVCOL_TRC_ARIB_STD_B67 ? hlg_to_nits(e) : pq_to_nits(e)) / 203.0);
+    }
+    t->peak = (float)((peak_nits > 0 ? peak_nits : 1000) / 203.0);
+    if (t->peak < 1) t->peak = 1;
+    for (int i = 0; i <= TM_OUT; i++) t->gam[i] = (uint16_t)lrint(65535 * pow((double)i / TM_OUT, 1 / 2.4));
+}
+
+// One pixel, 16-bit BT.2020 RGB coded in PQ or HLG to 16-bit BT.709 SDR RGB.
+static void tonemap_px(const Tonemap *t, uint16_t *px) {
+    float r = t->lin[px[0] >> 4], g = t->lin[px[1] >> 4], b = t->lin[px[2] >> 4];
+    // Its brightest channel rolled off; the others kept in proportion (no hue shift).
+    float m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    if (m > 0) {
+        float p2 = t->peak * t->peak;
+        float k = (1 + m / p2) / (1 + m);
+        r *= k, g *= k, b *= k;
+    }
+    // BT.2020 to BT.709 (ITU-R BT.2087), then out of gamut clipped.
+    float o[3] = {1.6605f * r - 0.5876f * g - 0.0728f * b, -0.1246f * r + 1.1329f * g - 0.0083f * b,
+                  -0.0182f * r - 0.1006f * g + 1.1187f * b};
+    for (int i = 0; i < 3; i++) {
+        float v = o[i] < 0 ? 0 : o[i] > 1 ? 1 : o[i];
+        px[i] = t->gam[(int)(v * TM_OUT + 0.5f)];
+    }
+}
+
+// For a test: the tone map of one 16-bit BT.2020 pixel (`trc` 16: PQ, 18: HLG) to 16-bit BT.709 SDR.
+void luch_conv_tonemap_px(int trc, double peak_nits, uint16_t px[3]) {
+    static Tonemap t;
+    tonemap_init(&t, trc, peak_nits);
+    tonemap_px(&t, px);
+}
+
+static int is_hdr_trc(int trc) { return trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67; }
+
+// The picture's peak in nits: its content light level, else its mastering display's, else 1000.
+static double peak_of(const AVStream *st) {
+    const AVCodecParameters *p = st->codecpar;
+    const AVPacketSideData *cll =
+        av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    if (cll && ((const AVContentLightMetadata *)cll->data)->MaxCLL > 0)
+        return ((const AVContentLightMetadata *)cll->data)->MaxCLL;
+    const AVPacketSideData *md =
+        av_packet_side_data_get(p->coded_side_data, p->nb_coded_side_data, AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    if (md) {
+        const AVMasteringDisplayMetadata *m = (const AVMasteringDisplayMetadata *)md->data;
+        if (m->has_luminance && av_q2d(m->max_luminance) > 0) return av_q2d(m->max_luminance);
+    }
+    return 1000;
+}
+
+// `f` into `sf` (the encoder's format and size) through RGB, tone-mapped: an HDR picture going out in 8 bits.
+static int scale_tonemapped(LuchConv *c, AVFrame *f, AVFrame *sf) {
+    Lane *l = &c->v;
+    LuchConvCfg *g = &c->cfg;
+    if (!c->tm || c->tm->trc != (int)f->color_trc) {
+        if (!c->tm) c->tm = malloc(sizeof *c->tm);
+        if (!c->tm) return -1;
+        tonemap_init(c->tm, f->color_trc, peak_of(l->ist));
+    }
+    if (!l->rgb) {
+        l->rgb = av_frame_alloc();
+        l->rgb->format = AV_PIX_FMT_RGB48LE;
+        l->rgb->width = g->w;
+        l->rgb->height = g->h;
+        if (av_frame_get_buffer(l->rgb, 0) < 0) { av_frame_free(&l->rgb); return -1; }
+    }
+    l->sws = sws_getCachedContext(l->sws, f->width, f->height, f->format, g->w, g->h, AV_PIX_FMT_RGB48LE,
+                                  SWS_BILINEAR, NULL, NULL, NULL);
+    l->sws_out = sws_getCachedContext(l->sws_out, g->w, g->h, AV_PIX_FMT_RGB48LE, g->w, g->h, sf->format,
+                                      SWS_POINT, NULL, NULL, NULL);
+    if (!l->sws || !l->sws_out) return -1;
+    // The source's matrix (BT.2020, its range) in; BT.709's, limited range, out.
+    int in_full = f->color_range == AVCOL_RANGE_JPEG;
+    sws_setColorspaceDetails(l->sws, sws_getCoefficients(SWS_CS_BT2020), in_full, sws_getCoefficients(SWS_CS_DEFAULT),
+                             1, 0, 1 << 16, 1 << 16);
+    sws_setColorspaceDetails(l->sws_out, sws_getCoefficients(SWS_CS_DEFAULT), 1, sws_getCoefficients(SWS_CS_ITU709),
+                             0, 0, 1 << 16, 1 << 16);
+    av_frame_make_writable(l->rgb);
+    sws_scale(l->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, l->rgb->data, l->rgb->linesize);
+    for (int y = 0; y < g->h; y++) {
+        uint16_t *row = (uint16_t *)(l->rgb->data[0] + (size_t)y * l->rgb->linesize[0]);
+        for (int x = 0; x < g->w; x++) tonemap_px(c->tm, row + 3 * x);
+    }
+    sws_scale(l->sws_out, (const uint8_t *const *)l->rgb->data, l->rgb->linesize, 0, g->h, sf->data, sf->linesize);
+    return 0;
+}
+
 static void encode_picture(LuchConv *c, AVFrame *f) {
     Lane *l = &c->v;
     LuchConvCfg *g = &c->cfg;
@@ -737,13 +901,31 @@ static void encode_picture(LuchConv *c, AVFrame *f) {
     // A halved rate keeps every other picture.
     double src_fps = av_q2d(l->ist->avg_frame_rate.num ? l->ist->avg_frame_rate : l->ist->r_frame_rate);
     if (g->fps > 0 && src_fps > g->fps * 1.5 && (l->frame_n++ % 2)) return;
+    // Decoded on the GPU: read back for scaling (NV12, or P010 for 10 bits), the encoder's upload after as for any.
+    AVFrame *down = NULL;
+    if (f->format == AV_PIX_FMT_VAAPI) {
+        down = av_frame_alloc();
+        if (!down || av_hwframe_transfer_data(down, f, 0) < 0 || av_frame_copy_props(down, f) < 0) {
+            av_frame_free(&down);
+            return;
+        }
+        f = down;
+    }
     AVFrame *sf = c->sframe;
     av_frame_make_writable(sf);
-    // Rebuilt when the source's size or format changes midway (a recording's channel change).
-    l->sws = sws_getCachedContext(l->sws, f->width, f->height, f->format, g->w, g->h, sf->format, SWS_BILINEAR, NULL,
-                                  NULL, NULL);
-    if (!l->sws) return;
-    sws_scale(l->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, sf->data, sf->linesize);
+    int ok;
+    if (g->bits <= 8 && is_hdr_trc(f->color_trc != AVCOL_TRC_UNSPECIFIED ? f->color_trc : l->ist->codecpar->color_trc)) {
+        if (f->color_trc == AVCOL_TRC_UNSPECIFIED) f->color_trc = l->ist->codecpar->color_trc;
+        ok = scale_tonemapped(c, f, sf) == 0;
+    } else {
+        // Rebuilt when the source's size or format changes midway (a recording's channel change).
+        l->sws = sws_getCachedContext(l->sws, f->width, f->height, f->format, g->w, g->h, sf->format, SWS_BILINEAR,
+                                      NULL, NULL, NULL);
+        if (l->sws) sws_scale(l->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, sf->data, sf->linesize);
+        ok = l->sws != NULL;
+    }
+    av_frame_free(&down);
+    if (!ok) return;
     AVFrame *in = sf;
     AVFrame *hw = NULL;
     if (l->hw_frames) {
@@ -984,6 +1166,8 @@ void luch_conv_close(LuchConv *c) {
         avcodec_free_context(&l->dec);
         avcodec_free_context(&l->enc);
         sws_freeContext(l->sws);
+        sws_freeContext(l->sws_out);
+        av_frame_free(&l->rgb);
         swr_free(&l->swr);
         if (l->fifo) av_audio_fifo_free(l->fifo);
         av_buffer_unref(&l->hw_frames);
@@ -1000,15 +1184,17 @@ void luch_conv_close(LuchConv *c) {
     av_buffer_unref(&c->hw_dev);
     free(c->buf);
     free(c->init);
+    free(c->tm);
     free(c);
 }
 
 // Whether this build of FFmpeg has the encoder `name` (and could open it at 1280x720: hardware may be missing).
 int luch_conv_has_encoder(const char *name) { return avcodec_find_encoder_by_name(name) != NULL; }
 
-/* Whether the encoder `name` opens here (a hardware one built in may have no device or driver behind it): a 720p
-   encoder made as open_video_encoder makes it for 8 bits, then let go. OpenH264, built in, opens anywhere. */
-int luch_conv_encoder_opens(const char *name) {
+/* Whether the encoder `name` opens here for `bits` (8, or 10: HDR kept): a hardware one built in may have no device,
+   driver or 10-bit profile behind it. A 720p encoder made as open_video_encoder makes it (on the VA-API render node
+   `device` for a VA-API one, NULL its default), then let go. */
+int luch_conv_encoder_opens(const char *name, const char *device, int bits) {
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec) return 0;
     AVCodecContext *e = avcodec_alloc_context3(codec);
@@ -1019,13 +1205,24 @@ int luch_conv_encoder_opens(const char *name) {
     e->time_base = (AVRational){1, 30};
     e->bit_rate = 4000000;
     e->max_b_frames = 0;
-    // OpenH264 takes planar 4:2:0 only, as open_video_encoder gives it.
-    e->pix_fmt = !strcmp(name, "libopenh264") ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
-    if (strstr(name, "_mf")) {
-        av_opt_set(e->priv_data, "hw_encoding", "1", 0);
-        av_opt_set(e->priv_data, "rate_control", "cbr", 0);
+    if (bits > 8) {
+        e->color_primaries = AVCOL_PRI_BT2020;
+        e->color_trc = AVCOL_TRC_SMPTE2084;
+        e->colorspace = AVCOL_SPC_BT2020_NCL;
     }
-    int ok = avcodec_open2(e, codec, NULL) >= 0;
+    enum AVPixelFormat sw = encoder_opts(e, name, bits);
+    AVBufferRef *dev = NULL, *frames = NULL;
+    int ok = 1;
+    if (is_hw(name)) {
+        ok = av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, device && device[0] ? device : NULL, NULL, 0) >= 0 &&
+             vaapi_frames(dev, e, sw, &frames) >= 0;
+    } else {
+        e->pix_fmt = sw;
+    }
+    // A software format the encoder does not take (10 bits on an 8-bit one) fails here.
+    ok = ok && avcodec_open2(e, codec, NULL) >= 0;
     avcodec_free_context(&e);
+    av_buffer_unref(&frames);
+    av_buffer_unref(&dev);
     return ok;
 }
