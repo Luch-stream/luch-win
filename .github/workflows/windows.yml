@@ -108,6 +108,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { components: clippy, rustfmt }
       - uses: Swatinem/rust-cache@v2
+      # assets/icons and assets/ways are luch-linux's icons (assets/transports) at the commit icons.copies names.
+      - name: The icons are luch-linux's
+        run: |
+          python3 check-icons.py
+          rev=$(awk '/^source /{print $3}' icons.copies)
+          git init -q /tmp/linux && git -C /tmp/linux fetch -q --depth 1 https://github.com/Luch-stream/luch-linux.git "$rev"
+          git -C /tmp/linux checkout -q FETCH_HEAD
+          python3 check-icons.py --against /tmp/linux/assets/transports
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings

@@ -51,6 +51,7 @@ pub mod frames;
 pub mod gather;
 pub mod h264;
 pub mod handover;
+pub mod icons;
 pub mod input;
 pub mod ladder;
 pub mod latency;

@@ -25,6 +25,14 @@ jobs:
             --target x86_64-pc-windows-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v4
+      # assets/icons and assets/ways are luch-linux's icons (assets/transports) at the commit icons.copies names.
+      - name: The icons are luch-linux's
+        run: |
+          python3 check-icons.py
+          rev=$(awk '/^source /{print $3}' icons.copies)
+          git init -q /tmp/linux && git -C /tmp/linux fetch -q --depth 1 https://altlinux.space/Luch/luch-linux.git "$rev"
+          git -C /tmp/linux checkout -q FETCH_HEAD
+          python3 check-icons.py --against /tmp/linux/assets/transports
       - name: Test
         run: cargo test --locked
       - name: FFmpeg
