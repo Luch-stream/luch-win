@@ -20,7 +20,7 @@ jobs:
       - name: Install tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 cmake nsis zip nasm meson ninja-build
+          apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake nsis zip nasm meson ninja-build
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
             --target x86_64-pc-windows-gnu
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"

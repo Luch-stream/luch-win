@@ -690,6 +690,26 @@ receivers take no new start): only that codec's encoders take over there. The lo
 [luch-win] video/avc goes on with Microsoft H.264 encoder (software): no new start, a keyframe first
 ```
 
+**Sound and no picture (luch-android PROTOCOL.md 4, "When sound comes and no picture").** The sender: a show that
+has no first picture out of its encoder 3 s after the encoder was given its first, with the screen on and the shared
+window not minimized (`Capture::shown`: Desktop Duplication and Windows.Graphics.Capture ask `sys::capture_now`), asks
+for a keyframe; again every 2 s; after 3 nudges it breaks with `no first picture in 9 s …`, which the ladder takes as
+the encoder's (`ladder::FirstPicture`). Before anything is captured nothing counts against the encoder. An access unit of parameter sets
+alone is no picture (`ladder::has_picture`). Every `sender_stats` carries `capture`: `screen`, `app_hidden` (the one
+shared window minimized, `IsIconic`) or `screen_off` (the display off, from GUID_CONSOLE_DISPLAY_STATE, or the input
+desktop not this session's: locked, another user); while no frame goes for 1.5 s a `sender_stats` of `fps` 0 with the
+capture goes once a second, and a shared window still minimized after a second is told in the tray's notification
+(`CaptureWatch`). The receiver (`receiver::no_picture`, luch-parity's spec/no_picture.json): sound or `sender_stats`
+and no video datagram in the first 5 s of a session says why over the middle of the picture (en, ru, uk, it), in the
+log and in `%APPDATA%\Luch\receiver-last-session.txt` (begun at each start with its UTC time and no sender's name,
+dropped when the receiver starts), which a problem report's about.txt carries; the words go when the picture comes:
+
+```
+[luch-win] no picture 5 s after the start: not_made; sound packets 250, video datagrams 0, sender says fps 0, capture screen
+[luch-win] video from 192.168.1.5:50000, 7210 ms after the start: the picture came late, after the TV said it had none
+[luch-win] session: 412 pictures in 14 s (…), … datagrams=5120 sound=2800
+```
+
 A refusal at the start is said as `encoder video/av01 … refused at start: …; next …`. This PC's receiver says a later
 `start` of a session as `start again in this session: video/hevc 1920x1080 -> video/avc 1920x1080; decoder reopened`.
 

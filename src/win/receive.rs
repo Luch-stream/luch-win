@@ -73,6 +73,18 @@ pub fn words() -> &'static Words {
     }
 }
 
+/// Windows' language as receiver::no_picture::words takes it: en, ru, uk or it.
+pub fn lang() -> &'static str {
+    // SAFETY: no arguments.
+    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    match lang & 0x3FF {
+        0x19 => "ru",
+        0x22 => "uk",
+        0x10 => "it",
+        _ => "en",
+    }
+}
+
 /// The receiver's id, made once and kept, apart from the sender's: a sender pins receivers by id.
 pub fn receiver_id() -> String {
     let file = std::env::var_os("APPDATA")
@@ -189,6 +201,10 @@ impl Host for WinHost {
 
     fn now_playing(&self, v: &Value) {
         super::view::now_playing(v);
+    }
+
+    fn no_picture(&self, said: Option<(receiver::no_picture::Why, &str)>) {
+        super::view::notice(said.map(|(why, who)| receiver::no_picture::words(why, who, lang())));
     }
 
     fn event(&self, e: Event) {

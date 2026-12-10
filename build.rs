@@ -52,10 +52,13 @@ fn main() {
         "swscale",
         "swresample",
         "dav1d",
+        "openh264",
         "avutil",
     ] {
         println!("cargo:rustc-link-lib=static={l}");
     }
+    // OpenH264's C++ runtime, from the cross compiler's own (linked in, not bundled: rustc does not search its paths).
+    println!("cargo:rustc-link-lib=static:-bundle=stdc++");
     // Media Foundation's encoders (h264_mf, hevc_mf, av1_mf).
     for l in ["bcrypt", "ole32", "user32", "mfplat", "mfuuid", "strmiids"] {
         println!("cargo:rustc-link-lib=dylib={l}");

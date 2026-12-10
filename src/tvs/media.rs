@@ -105,6 +105,16 @@ struct Playing {
     _serves: Arc<Serves>,
 }
 
+impl Playing {
+    /// Its conversion no longer served, at once: not when the session says stopped (one that never does would keep
+    /// it, its pieces in memory, served).
+    fn end_made(&self) {
+        if let Serves::Files(srv) = &*self._serves {
+            srv.end_made();
+        }
+    }
+}
+
 /// The sessions of the TVs without Luch, by row (the id the caller names the TV by), on a runtime of their own.
 pub struct Player {
     rt: tokio::runtime::Runtime,
@@ -239,13 +249,27 @@ impl Player {
                 m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));
             }
         }
+        // What can fail cheaply fails before a conversion is begun: the message, an AirPlay TV with no way here.
+        Media::from_message(&msg)?;
+        if matches!(d.control, Control::AirPlay(_)) && self.airplay.is_none() {
+            return Err(format!(
+                "{}: AirPlay plays no files or links from here",
+                d.name
+            ));
+        }
         // A local file the TV cannot play as it is goes converted, planned from what such a TV plays (PROTOCOL.md 4b,
         // "Cast, AirPlay and DLNA TVs"); its job goes with the session's file server.
         let mut converted = false;
+        let orig = msg.clone();
         if let (Some(f), Serves::Files(srv), Some(w)) = (&file, &serves, welcome_of(d)) {
             if msg["t"] == "media" {
+                let began = std::time::Instant::now();
                 if let Some(c) = crate::cast::converted(&msg, f, &w, None, srv) {
                     (msg, converted) = (c, true);
+                    // A moved show's start (only a move gives one in `extra`) moves on by the conversion's time.
+                    if !extra["start"].is_null() {
+                        crate::cast::started_later(&mut msg, began.elapsed());
+                    }
                 }
             }
         }
@@ -263,7 +287,14 @@ impl Player {
         m.fmp4 = converted;
         // A DLNA TV is told the playlist under the name its sink gave HLS (x-mpegurl or Apple's).
         if let (true, Control::Dlna { sink, .. }) = (converted, &d.control) {
-            if let Some(name) = hls_name(sink) {
+            let video = file
+                .as_ref()
+                .is_some_and(|f| !crate::cast::mime(f).starts_with("audio/"));
+            if let Some(name) = hls_name(sink, video) {
+                // Served under the name it is told, which some TVs compare.
+                if let Serves::Files(srv) = &serves {
+                    srv.set_mime(&m.url, &name);
+                }
                 m.mime = name;
             }
         }
@@ -278,6 +309,17 @@ impl Player {
             m.subs
                 .retain(|s| s.mime.contains("vtt") || s.url.to_ascii_lowercase().contains(".vtt"));
         }
+        // A DLNA TV that refuses the converted playlist (a SOAP error for SetAVTransportURI or Play) gets the file as
+        // it is, once (PROTOCOL.md 4b): told ready, its links shared now.
+        let as_it_is = match (&serves, &d.control) {
+            (Serves::Files(srv), Control::Dlna { .. }) if converted => {
+                let mut o = Media::from_message(&orig)?;
+                dlna::prepare(srv, &o);
+                o.fmp4 = false;
+                Some(o)
+            }
+            _ => None,
+        };
         let mut album = album::from_message(&msg)
             .ok()
             .filter(|a| a.items.len() > 1 || interval.is_some());
@@ -318,13 +360,26 @@ impl Player {
             }
             _ => None,
         };
+        let serves2 = serves.clone();
         let (session, states) = self.rt.block_on(async move {
             let (s, st) = match (album, airplay) {
                 (_, Some((info, us, photos, http, cast))) => {
                     airplay_play(&d2, &info, &us, m, photos, http, cast).await?
                 }
                 (Some(a), None) => super::show_photos(&d2, a).await?,
-                (None, None) => super::play(&d2, m).await?,
+                (None, None) => match (super::play(&d2, m).await, as_it_is) {
+                    (Err(e), Some(o)) => {
+                        eprintln!(
+                            "[luch-win] {}: the converted playlist refused ({e}): the file as it is",
+                            d2.name
+                        );
+                        if let Serves::Files(srv) = &*serves2 {
+                            srv.end_made();
+                        }
+                        super::play(&d2, o).await?
+                    }
+                    (r, _) => r?,
+                },
             };
             Ok::<_, String>(match interval {
                 Some(secs) if kind == "photo" => {
@@ -341,6 +396,8 @@ impl Player {
             },
         );
         if let Some(old) = old {
+            // Another conversion of this row's ended with it (its own server's: this one's is new).
+            old.end_made();
             let _ = self.rt.block_on(async {
                 tokio::time::timeout(ANSWER, old.session.ask(Ask::Leave)).await
             });
@@ -400,7 +457,9 @@ impl Player {
     /// Ends what plays on `row` (the TV stops).
     pub fn stop(&self, row: &str) -> Option<Result<Value, String>> {
         let r = self.ask(row, Ask::Stop);
-        self.sessions.lock().unwrap().remove(row);
+        if let Some(p) = self.sessions.lock().unwrap().remove(row) {
+            p.end_made();
+        }
         r
     }
 
@@ -432,14 +491,21 @@ pub fn welcome_of(d: &Device) -> Option<Value> {
 }
 
 /// How a DLNA sink names HLS, among `http-get` entries: Apple's name or one of the x-mpegurl ones.
-fn hls_name(sink: &[String]) -> Option<String> {
-    sink.iter()
+fn hls_name(sink: &[String], video: bool) -> Option<String> {
+    let names: Vec<String> = sink
+        .iter()
         .filter_map(|e| {
             let mut f = e.split(':');
             (f.next()? == "http-get").then_some(())?;
             f.nth(1).map(str::to_ascii_lowercase)
         })
-        .find(|m| m.ends_with("mpegurl"))
+        .filter(|m| m.ends_with("mpegurl") && (!video || !m.starts_with("audio/")))
+        .collect();
+    ["application/vnd.apple.mpegurl", "application/x-mpegurl"]
+        .iter()
+        .find_map(|want| names.iter().find(|m| m == want))
+        .or(names.first())
+        .cloned()
 }
 
 /// The Luch message for `what` and what serves its links to `tv` from `me`.
@@ -920,21 +986,77 @@ mod tests {
     fn a_dlna_tv_names_hls_its_own_way() {
         let sink = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            hls_name(&sink(&[
-                "http-get:*:video/mp4:*",
-                "http-get:*:application/x-mpegURL:*"
-            ]))
+            hls_name(
+                &sink(&[
+                    "http-get:*:video/mp4:*",
+                    "http-get:*:application/x-mpegURL:*"
+                ]),
+                true
+            )
             .as_deref(),
             Some("application/x-mpegurl")
         );
         assert_eq!(
-            hls_name(&sink(&["http-get:*:application/vnd.apple.mpegurl:*"])).as_deref(),
+            hls_name(&sink(&["http-get:*:application/vnd.apple.mpegurl:*"]), true).as_deref(),
             Some("application/vnd.apple.mpegurl")
         );
         assert_eq!(
-            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"])),
+            hls_name(&sink(&["rtsp-rtp-udp:*:application/x-mpegurl:*"]), true),
             None
         );
+        // An audio/ name listed first is passed over for a video (a TV would take it for music), kept for sound.
+        let both = sink(&[
+            "http-get:*:audio/x-mpegurl:*",
+            "http-get:*:application/x-mpegurl:*",
+        ]);
+        assert_eq!(
+            hls_name(&both, true).as_deref(),
+            Some("application/x-mpegurl")
+        );
+        assert_eq!(hls_name(&sink(&["http-get:*:audio/mpegurl:*"]), true), None);
+        assert_eq!(
+            hls_name(&sink(&["http-get:*:audio/mpegurl:*"]), false).as_deref(),
+            Some("audio/mpegurl")
+        );
+    }
+
+    /// A DLNA TV that lists HLS but refuses the converted playlist gets the file as it is, once (PROTOCOL.md 4b). Only
+    /// the Windows build converts: elsewhere the file goes as it is at once.
+    #[test]
+    fn a_dlna_tv_that_refuses_the_playlist_gets_the_file_as_it_is() {
+        let rt = fakes();
+        let fake = rt.block_on(FakeRenderer::start(30.0));
+        {
+            let mut av = fake.av.lock().unwrap();
+            av.sink = vec![
+                "http-get:*:video/mp4:*".into(),
+                "http-get:*:application/x-mpegurl:*".into(),
+            ];
+            av.refuse = vec!["application/x-mpegurl".into()];
+        }
+        let d = rt
+            .block_on(ssdp::describe(&fake.location, None))
+            .unwrap()
+            .unwrap();
+        let film = temp("Film.mkv", include_bytes!("../../tests/media/clip-dts.mkv"));
+        let p = Player::new().unwrap();
+        let (tell, states) = heard();
+        p.start("dlna:row", &d, What::Files(vec![film]), None, tell)
+            .unwrap();
+        until(&states, |v| v["state"] == "playing");
+        assert!(fake.av.lock().unwrap().uri.ends_with("/Film.mkv"));
+        let sets = fake
+            .actions()
+            .iter()
+            .filter(|a| *a == "SetAVTransportURI")
+            .count();
+        assert_eq!(
+            sets,
+            if cfg!(windows) { 2 } else { 1 },
+            "{:?}",
+            fake.actions()
+        );
+        p.stop("dlna:row");
     }
 
     /// A film a Cast TV cannot play as it is (DTS sound) goes converted, as fMP4 pieces of a playlist served here;
@@ -962,7 +1084,10 @@ mod tests {
         until(&states, |v| v["state"] == "playing");
         let url = fake.tv.lock().unwrap().loads[0].clone();
         if cfg!(windows) {
-            assert!(url.ends_with("/index.m3u8"), "{url}");
+            assert!(
+                url.ends_with("/master.m3u8"),
+                "by its master playlist: {url}"
+            );
         } else {
             assert!(url.ends_with("/Film.mkv"), "{url}");
         }

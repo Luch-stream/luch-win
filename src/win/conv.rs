@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use luch_proto::convert::{Encoders, Plan, Probe, SoundTrack, VideoTrack, Way, AC3, HLS};
+use luch_proto::convert::{self, Encoders, Plan, Probe, SoundTrack, VideoTrack, Way, AC3, HLS};
 use luch_proto::session::{AV1, AVC, HEVC};
 use serde_json::{json, Value};
 
@@ -37,6 +37,8 @@ struct CTrack {
     codec: [c_char; 48],
     ch: c_int,
     index: c_int,
+    lang: [c_char; 8],
+    title: [c_char; 128],
 }
 
 #[repr(C)]
@@ -71,6 +73,7 @@ struct CCfg {
     audio: c_int,
     seg: f64,
     tol: f64,
+    novideo: c_int,
 }
 
 #[repr(C)]
@@ -106,6 +109,8 @@ extern "C" {
     ) -> c_int;
     fn luch_conv_close(c: *mut CConv);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
+    fn luch_conv_encoder_opens(name: *const c_char, device: *const c_char, bits: c_int) -> c_int;
+    fn luch_conv_tonemap_px(trc: c_int, peak_nits: f64, px: *mut u16);
     #[cfg(test)]
     fn luch_conv_threads(n: c_int);
 }
@@ -133,6 +138,8 @@ fn c_path(p: &Path) -> Result<CString, String> {
 pub struct Probed {
     pub probe: Probe,
     pub streams: Vec<i32>,
+    /// Each sound track's language and title as the file tags them (empty when not).
+    pub names: Vec<(String, String)>,
 }
 
 pub fn probe(path: &Path) -> Result<Probed, String> {
@@ -168,6 +175,10 @@ pub fn probe(path: &Path) -> Result<Probed, String> {
                 .collect(),
         },
         streams: out.a[..n].iter().map(|t| t.index).collect(),
+        names: out.a[..n]
+            .iter()
+            .map(|t| (text(&t.lang), text(&t.title)))
+            .collect(),
     })
 }
 
@@ -193,10 +204,56 @@ pub fn keys(path: &Path) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
+/// The tone map of one 16-bit BT.2020 RGB pixel coded in PQ (`trc` 16) or HLG (18) to 16-bit BT.709 SDR, for a
+/// picture whose peak is `peak_nits` (for tests and the parity runner's driver, spec/convert.json's `tonemap`).
+pub fn tonemap_px(trc: i32, peak_nits: f64, px: [u16; 3]) -> [u16; 3] {
+    let mut px = px;
+    // SAFETY: three u16s, written in place.
+    unsafe { luch_conv_tonemap_px(trc, peak_nits, px.as_mut_ptr()) };
+    px
+}
+
 pub fn has_encoder(name: &str) -> bool {
     let n = CString::new(name).unwrap_or_default();
     // SAFETY: a valid C string.
     unsafe { luch_conv_has_encoder(n.as_ptr()) == 1 }
+}
+
+/// Whether the encoder `name` opens on this PC for `bits` (8, or 10: HDR kept): Media Foundation's are built in
+/// whether or not the graphics driver has one behind them. Opened and let go on a thread of its own, COM held
+/// meanwhile (see `Com`).
+pub fn encoder_opens(name: &str, bits: u32) -> bool {
+    let n = CString::new(name).unwrap_or_default();
+    // On a thread of its own, in COM's multithreaded apartment whatever the caller's apartment is.
+    std::thread::spawn(move || {
+        let _com = Com::here();
+        // SAFETY: valid C strings.
+        unsafe { luch_conv_encoder_opens(n.as_ptr(), c"".as_ptr(), bits as c_int) == 1 }
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+/// COM (multithreaded) held by a thread that opens or closes a converter: Media Foundation's encoders take it as they
+/// open and let it go as they close, so the converter is opened, reopened (each seek) and closed on one thread, its
+/// worker, which holds COM of its own throughout.
+struct Com(bool);
+
+impl Com {
+    fn here() -> Com {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        // SAFETY: paired with CoUninitialize in Drop, on this thread, when it took.
+        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: this thread's own CoInitializeEx above.
+            unsafe { windows::Win32::System::Com::CoUninitialize() }
+        }
+    }
 }
 
 /// Where the pieces start: every PIECE_S seconds for a re-encoded picture (cut there exactly), else at the first
@@ -252,23 +309,32 @@ pub fn playlist(starts: &[f64], dur: f64) -> String {
 pub struct Tools {
     /// Per video MIME type, its hardware encoder's FFmpeg name.
     pub hw: Vec<(&'static str, &'static str)>,
-    /// H.264 on the processor: none here (kept for luchd's shape of the job).
+    /// H.264 on the processor: OpenH264 (SOFT_H264) where it opens.
     pub soft: Option<&'static str>,
     /// No device to name: Media Foundation finds the adapter itself.
     pub device: String,
+    /// The video MIME types of `hw` that also encode in 10 bits (HDR kept for a screen that shows it).
+    pub ten_bit: Vec<&'static str>,
 }
 
+/// H.264 on the processor: OpenH264 (BSD-2), built into luch-win's FFmpeg (ffmpeg/build.sh).
+pub const SOFT_H264: &str = "libopenh264";
+
 impl Tools {
-    /// Media Foundation's hardware encoders built in, the best codec first. Whether the graphics driver has one shows
-    /// when it opens: `prepare` leaves one that will not for the next.
+    /// Media Foundation's hardware encoders that open on this PC (the graphics driver has one behind it), the best
+    /// codec first, and OpenH264 for H.264 on the processor where none of them opens (a PC without a GPU's encoder, a
+    /// Windows Server without its media features); `prepare` still leaves one that will not open for a file for the
+    /// next.
     pub fn here() -> Tools {
         Tools {
             hw: [(AV1, "av1_mf"), (HEVC, "hevc_mf"), (AVC, "h264_mf")]
                 .into_iter()
-                .filter(|(_, n)| has_encoder(n))
+                .filter(|(_, n)| encoder_opens(n, 8))
                 .collect(),
-            soft: None,
+            soft: Some(SOFT_H264).filter(|n| encoder_opens(n, 8)),
             device: String::new(),
+            // FFmpeg's Media Foundation encoders take 8-bit pictures only (NV12): none in 10 bits yet.
+            ten_bit: Vec::new(),
         }
     }
 
@@ -289,8 +355,32 @@ impl Tools {
 /// nothing; a piece out of range, or one past the source's real end with nothing in it, is not there.
 pub fn answer(job: &Job, what: &str, head: bool) -> (u16, &'static str, Arc<Vec<u8>>) {
     let none = || (404, "", Arc::new(Vec::new()));
+    // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
+    if let Some((part, rest)) = what.split_once('/') {
+        return match job.part(part) {
+            Some(Ok(p)) => answer(&p, rest, head),
+            Some(Err(e)) => {
+                eprintln!("[luch-win] conversion: {what}: {e}");
+                (503, "", Arc::new(Vec::new()))
+            }
+            None => none(),
+        };
+    }
     if what == "index.m3u8" {
         return (200, HLS_MIME, Arc::new(job.playlist().into_bytes()));
+    }
+    if what == "master.m3u8" {
+        if head {
+            return (200, HLS_MIME, Arc::new(Vec::new()));
+        }
+        // Its codecs are read from the init piece, made first.
+        return match job.master(WAIT) {
+            Ok(m) => (200, HLS_MIME, Arc::new(m.into_bytes())),
+            Err(e) => {
+                eprintln!("[luch-win] conversion: {what}: {e}");
+                (503, "", Arc::new(Vec::new()))
+            }
+        };
     }
     let piece = what
         .strip_suffix(".m4s")
@@ -343,11 +433,33 @@ pub fn src(url: &str, probed: &Probed, plan: &Plan) -> Value {
     s
 }
 
+/// The peak rate a conversion of `path` is told at in a master playlist: what it is re-encoded at, else the file's
+/// own mean rate with room for its peaks (half as much again). luchd's conv::bandwidth.
+fn bandwidth(path: &Path, probed: &Probed, plan: &Plan) -> u64 {
+    let sound = plan.sound.as_ref().map_or(192, |s| s.kbps.max(96)) as u64 * 1000;
+    if let Some(v) = &plan.video {
+        return v.kbps as u64 * 1000 + sound;
+    }
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let dur = probed.probe.dur;
+    if dur > 0.0 && bytes > 0 {
+        (bytes as f64 * 8.0 / dur * 1.5) as u64
+    } else {
+        8_000_000
+    }
+}
+
 /// A file's conversion, made piece by piece on its own thread as the TV asks.
 pub struct Job {
     shared: Arc<(Mutex<State>, Condvar)>,
     starts: Vec<f64>,
+    tol: f64,
     dur: f64,
+    /// Its other parts when the file has several sound tracks (`part`).
+    alts: Option<Alts>,
+    /// Its peak rate in bits a second and its picture's size, as a master playlist says them.
+    bandwidth: u64,
+    size: Option<(u32, u32)>,
     /// Made pieces and bytes, for the log and tests.
     pub plan: Plan,
 }
@@ -390,6 +502,20 @@ impl Drop for Conv {
     }
 }
 
+/// What a job's renditions are made from, when the file has more than one sound track: every one to choose from in
+/// the master playlist (EXT-X-MEDIA), each its own job, made when first asked for (PROTOCOL.md 4b).
+struct Alts {
+    path: std::path::PathBuf,
+    probed: Probed,
+    plan: Plan,
+    tools: Tools,
+    /// Each track's sound as the plan would convert it with that track chosen.
+    sounds: Vec<Option<convert::SoundOut>>,
+    /// The track played unless another is chosen.
+    default: usize,
+    made: Mutex<HashMap<String, Arc<Job>>>,
+}
+
 impl Job {
     /// Opens the conversion (an encoder that will not open fails here, before the TV is told of it) and starts its
     /// thread.
@@ -398,7 +524,34 @@ impl Job {
         probed: &Probed,
         plan: Plan,
         track: usize,
+        welcome: &Value,
         tools: &Tools,
+    ) -> Result<Arc<Job>, String> {
+        Job::open(
+            path,
+            probed,
+            plan,
+            Some(track),
+            false,
+            tools,
+            None,
+            Some(welcome),
+        )
+    }
+
+    /// `start` for a part of it: `audio` the sound track (None: none), `novideo` without the picture, `at` the pieces'
+    /// starts and tolerance when they must be another job's (a rendition's pieces line up with the picture's).
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        path: &Path,
+        probed: &Probed,
+        plan: Plan,
+        audio: Option<usize>,
+        novideo: bool,
+        tools: &Tools,
+        at: Option<(Vec<f64>, f64)>,
+        // The receiver's welcome: given, a file of several sound tracks offers each (`part`).
+        welcome: Option<&Value>,
     ) -> Result<Arc<Job>, String> {
         let mut cfg: CCfg = CCfg {
             venc: [0; 32],
@@ -411,16 +564,15 @@ impl Job {
             aenc: [0; 16],
             ch: 2,
             akbps: 192,
-            audio: probed
-                .streams
-                .get(track)
-                .or(probed.streams.first())
+            audio: audio
+                .and_then(|t| probed.streams.get(t).or(probed.streams.first()))
                 .copied()
                 .unwrap_or(-1),
             seg: PIECE_S,
             tol: 0.25,
+            novideo: novideo as c_int,
         };
-        if let Some(v) = &plan.video {
+        if let (Some(v), false) = (&plan.video, novideo) {
             let name = tools
                 .name(&v.codec)
                 .ok_or_else(|| format!("no encoder for {}", v.codec))?;
@@ -432,46 +584,197 @@ impl Job {
             cfg.kbps = v.kbps as c_int;
             cfg.fps = v.fps;
         }
-        if let Some(s) = &plan.sound {
+        if let (Some(s), Some(_)) = (&plan.sound, audio) {
             // AC-3 where this FFmpeg has its encoder; else AAC stereo.
             let ac3 = s.codec == AC3 && has_encoder("ac3");
             put(&mut cfg.aenc, if ac3 { "ac3" } else { "aac" });
             cfg.ch = if ac3 { s.ch as c_int } else { 2 };
             cfg.akbps = if ac3 { s.kbps as c_int } else { 192 };
         }
-        let copied_video = probed.probe.v.is_some() && plan.video.is_none();
-        let k = if copied_video {
-            Some(keys(path)?)
-        } else {
-            None
+        let (starts, tol) = match at {
+            Some(a) => a,
+            None => {
+                let copied_video = probed.probe.v.is_some() && plan.video.is_none();
+                let k = if copied_video {
+                    Some(keys(path)?)
+                } else {
+                    None
+                };
+                starts(probed.probe.dur, k.as_deref())
+            }
         };
-        let (starts, tol) = starts(probed.probe.dur, k.as_deref());
         cfg.tol = tol;
         let p = c_path(path)?;
-        let mut err = [0 as c_char; 256];
-        // SAFETY: valid pointers; the converter is closed by Conv's Drop.
-        let c = unsafe { luch_conv_open(p.as_ptr(), &cfg, err.as_mut_ptr(), err.len()) };
-        if c.is_null() {
-            return Err(text(&err));
-        }
-        let conv = Conv(c);
+        // A film of several sound tracks, the whole of it (not a part): each to choose from in the master playlist.
+        let several =
+            audio.is_some() && !novideo && probed.probe.v.is_some() && probed.streams.len() > 1;
+        let alts = welcome.filter(|_| several).map(|welcome| {
+            let hw = tools.mimes();
+            let enc = Encoders {
+                hw: &hw,
+                ten_bit: &tools.ten_bit,
+            };
+            Alts {
+                path: path.to_path_buf(),
+                probed: probed.clone(),
+                plan: plan.clone(),
+                tools: tools.clone(),
+                sounds: convert::rendition_sounds(welcome, &probed.probe, &enc),
+                // The track the whole has (the first when the one asked for is none).
+                default: audio.filter(|t| *t < probed.streams.len()).unwrap_or(0),
+                made: Mutex::default(),
+            }
+        });
         let job = Arc::new(Job {
             shared: Arc::default(),
             starts: starts.clone(),
+            tol,
             dur: probed.probe.dur,
+            bandwidth: bandwidth(path, probed, &plan),
+            size: (!novideo)
+                .then(|| {
+                    plan.video.as_ref().map(|v| (v.w, v.h)).or(probed
+                        .probe
+                        .v
+                        .as_ref()
+                        .map(|v| (v.w, v.h)))
+                })
+                .flatten(),
+            alts,
             plan,
         });
         let shared = job.shared.clone();
         let dur = probed.probe.dur;
+        // Opened, reopened and closed on its worker, which holds COM throughout (L7: Media Foundation's encoders take
+        // and let go of COM on the thread that opens and closes them).
+        let (opened, open) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("luch-conv".into())
-            .spawn(move || work(conv, shared, starts, dur))
+            .spawn(move || {
+                let _com = Com::here();
+                let mut err = [0 as c_char; 256];
+                // SAFETY: valid pointers; the converter is closed by Conv's Drop, on this thread.
+                let c = unsafe { luch_conv_open(p.as_ptr(), &cfg, err.as_mut_ptr(), err.len()) };
+                if c.is_null() {
+                    let _ = opened.send(Err(text(&err)));
+                    return;
+                }
+                let _ = opened.send(Ok(()));
+                work(Conv(c), shared, starts, dur)
+            })
             .map_err(|e| e.to_string())?;
+        open.recv().map_err(|e| e.to_string())??;
         Ok(job)
+    }
+
+    /// A rendition of this job, made when first asked for: `v` the picture alone, `a<k>` sound track k alone; None
+    /// when it has none such (one sound track, or no such track).
+    pub fn part(&self, name: &str) -> Option<Result<Arc<Job>, String>> {
+        let a = self.alts.as_ref()?;
+        let mut made = a.made.lock().unwrap();
+        if let Some(j) = made.get(name) {
+            return Some(Ok(j.clone()));
+        }
+        let at = Some((self.starts.clone(), self.tol));
+        let job = if name == "v" {
+            Job::open(
+                &a.path,
+                &a.probed,
+                a.plan.clone(),
+                None,
+                false,
+                &a.tools,
+                at,
+                None,
+            )
+        } else {
+            let k: usize = name.strip_prefix('a')?.parse().ok()?;
+            // Only its one name ("a1", not "a01" nor "a+1"): each name is a job of its own.
+            if format!("a{k}") != name {
+                return None;
+            }
+            let sound = a.sounds.get(k)?.clone();
+            let plan = Plan {
+                video: None,
+                sound,
+                ..a.plan.clone()
+            };
+            Job::open(&a.path, &a.probed, plan, Some(k), true, &a.tools, at, None)
+        };
+        Some(job.inspect(|j| {
+            made.insert(name.to_string(), j.clone());
+        }))
     }
 
     pub fn playlist(&self) -> String {
         playlist(&self.starts, self.dur)
+    }
+
+    /// The master playlist naming `index.m3u8` with its codecs (from the init piece, made first if need be), its
+    /// rate and size: what a Cast TV is given (PROTOCOL.md 4b).
+    pub fn master(&self, wait: Duration) -> Result<String, String> {
+        let Some(a) = &self.alts else {
+            let init = self.init(wait)?;
+            return Ok(convert::master_playlist(
+                "index.m3u8",
+                &convert::init_codecs(&init),
+                self.bandwidth,
+                self.size,
+            ));
+        };
+        // Several sound tracks: the picture alone (v/), each track its own rendition (a<k>/), the codecs from each
+        // part's init piece (none at all when one cannot be named).
+        let mut codecs = Vec::new();
+        let mut named = true;
+        let mut one = |part: &str| -> Result<(), String> {
+            let job = self.part(part).ok_or("no such part")??;
+            let c = convert::init_codecs(&job.init(wait)?);
+            named &= !c.is_empty();
+            for c in c {
+                if !codecs.contains(&c) {
+                    codecs.push(c);
+                }
+            }
+            Ok(())
+        };
+        one("v")?;
+        let mut alts = Vec::new();
+        for (k, sound) in a.probed.probe.a.iter().enumerate() {
+            // A track that will not convert is left out (the film still plays with the others); only the one
+            // chosen is needed.
+            if let Err(e) = one(&format!("a{k}")) {
+                if k == a.default {
+                    return Err(e);
+                }
+                eprintln!("[luch-win] conversion: sound track {k} left out: {e}");
+                continue;
+            }
+            let (lang, title) = a.probed.names.get(k).cloned().unwrap_or_default();
+            let ch = a.sounds[k].as_ref().map_or(sound.ch, |s| {
+                if s.codec == AC3 && has_encoder("ac3") {
+                    s.ch
+                } else {
+                    2
+                }
+            });
+            alts.push(convert::AudioAlt {
+                name: convert::alt_name(&title, &lang, k + 1),
+                lang,
+                channels: ch,
+                uri: format!("a{k}/index.m3u8"),
+                default: k == a.default,
+            });
+        }
+        if !named {
+            codecs.clear();
+        }
+        Ok(convert::master_playlist_alts(
+            "v/index.m3u8",
+            &codecs,
+            self.bandwidth,
+            self.size,
+            &alts,
+        ))
     }
 
     pub fn pieces(&self) -> usize {
@@ -646,14 +949,15 @@ pub fn prepare(
         let hw = left.mimes();
         let enc = Encoders {
             hw: &hw,
-            ten_bit: &[],
+            ten_bit: &left.ten_bit,
         };
         let plan = crate::cast::plan(welcome, &probed.probe, track, &enc, failed);
         if plan.way == Way::Direct {
             return Ok(None);
         }
         let codec = plan.video.as_ref().map(|v| v.codec.clone());
-        match Job::start(path, &probed, plan.clone(), track, &left) {
+        let ten = plan.video.as_ref().is_some_and(|v| v.bits > 8);
+        match Job::start(path, &probed, plan.clone(), track, welcome, &left) {
             Ok(job) => {
                 eprintln!(
                     "[luch-win] {}: converted ({:?}: {}){}",
@@ -668,6 +972,11 @@ pub fn prepare(
                 return Ok(Some((job, probed)));
             }
             Err(e) => match codec {
+                // 10 bits that would not open: the same encoder in 8 next (HDR to SDR), then the next encoder.
+                Some(c) if ten && left.ten_bit.contains(&c.as_str()) => {
+                    eprintln!("[luch-win] {}: {e}; trying {c} in 8 bits", path.display());
+                    left.ten_bit.retain(|m| *m != c);
+                }
                 Some(c) if hw.contains(&c.as_str()) => {
                     eprintln!(
                         "[luch-win] {}: {e}; trying the next encoder",
@@ -724,6 +1033,8 @@ mod tests {
             "clip-ts.ts" => include_bytes!("../../tests/media/clip-ts.ts"),
             "clip-ac3-late.mkv" => include_bytes!("../../tests/media/clip-ac3-late.mkv"),
             "clip-hevc.mkv" => include_bytes!("../../tests/media/clip-hevc.mkv"),
+            "clip-two-sounds.mkv" => include_bytes!("../../tests/media/clip-two-sounds.mkv"),
+            "clip-hdr10.mkv" => include_bytes!("../../tests/media/clip-hdr10.mkv"),
             _ => panic!("no film {name}"),
         };
         // One thread a codec: the rest of the tests (timing ones among them) run beside these.
@@ -976,6 +1287,67 @@ mod tests {
         }
     }
 
+    /// A film of two sound tracks: its master playlist offers both (EXT-X-MEDIA, named and tagged as the file has
+    /// them, the chosen one the default) beside the picture alone, each part made when asked for, its playlist the
+    /// whole one's (PROTOCOL.md 4b). luchd's every_sound_track_is_offered_beside_the_picture.
+    #[test]
+    fn every_sound_track_is_offered_beside_the_picture() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let (job, probed) = prepare(
+            &media("clip-two-sounds.mkv"),
+            &tv,
+            1,
+            None,
+            &Tools::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            probed.names,
+            [
+                ("eng".to_string(), "English".to_string()),
+                ("fre".to_string(), "Français".to_string())
+            ]
+        );
+        let text = |what: &str| {
+            let (status, _, b) = answer(&job, what, false);
+            assert_eq!(status, 200, "{what}");
+            String::from_utf8(b.to_vec()).unwrap()
+        };
+        let master = text("master.m3u8");
+        assert!(
+            master.contains(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"eng\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"1\",URI=\"a0/index.m3u8\"\n"
+            ),
+            "{master}"
+        );
+        assert!(
+            master.contains("NAME=\"Français\",LANGUAGE=\"fre\",DEFAULT=YES"),
+            "{master}"
+        );
+        assert!(master.contains(",AUDIO=\"a\"\nv/index.m3u8\n"), "{master}");
+        assert!(
+            master.contains("CODECS=\"hvc1.1.6.L60.90,mp4a.40.2\""),
+            "{master}"
+        );
+        assert_eq!(text("v/index.m3u8"), job.playlist());
+        assert_eq!(text("a0/index.m3u8"), job.playlist());
+        let piece = |what: &str| answer(&job, what, false).2.to_vec();
+        assert_eq!(
+            convert::init_codecs(&piece("v/init.mp4")),
+            ["hvc1.1.6.L60.90"]
+        );
+        assert_eq!(convert::init_codecs(&piece("a0/init.mp4")), ["mp4a.40.2"]);
+        assert!(!piece("a1/1.m4s").is_empty() && !piece("v/1.m4s").is_empty());
+        assert_eq!(answer(&job, "a7/index.m3u8", false).0, 404, "no such track");
+        assert_eq!(
+            answer(&job, "a01/index.m3u8", false).0,
+            404,
+            "a track has one name"
+        );
+    }
+
     /// HEVC copied into the pieces is tagged hvc1, as Apple's players need (AirPlay, an Apple TV 4K).
     #[test]
     fn hevc_goes_as_hvc1() {
@@ -1132,10 +1504,12 @@ mod tests {
                            "format": {"codec": AVC}});
         // Whether an encoder of this PC opens for the picture: Media Foundation's are compiled in everywhere, a
         // hardware one is there or not.
-        let can = matches!(
-            prepare(&media("clip-dts.mkv"), &tv, 0, Some(AVC), &Tools::here()),
-            Ok(Some(_))
-        );
+        // What it is converted to: another codec where this PC encodes one (H.264 again, by OpenH264, where only
+        // that opens: the TV may yet decode H.264 at another profile or size).
+        let made = prepare(&media("clip-dts.mkv"), &tv, 0, Some(AVC), &Tools::here());
+        let can = matches!(made, Ok(Some(_)));
+        let other = matches!(&made, Ok(Some((j, _))) if j.plan.video.as_ref().is_some_and(|v| v.codec != AVC));
+        drop(made);
         if !can {
             eprintln!("[luch-win] NOT TESTED: no hardware encoder opens on this PC, the film is not sent again");
         }
@@ -1154,14 +1528,159 @@ mod tests {
                     "its first piece made"
                 );
                 assert_eq!(sent[1]["src"][0]["mime"], HLS);
-                assert_ne!(
-                    sent[1]["src"][0]["codec"], "avc",
-                    "another codec than the one that failed"
-                );
+                if other {
+                    assert_ne!(
+                        sent[1]["src"][0]["codec"], "avc",
+                        "another codec than the one that failed"
+                    );
+                }
                 if !at_once {
                     assert_eq!(sent[1]["start"], 3.0, "from where it was");
                 }
             }
+        }
+    }
+
+    /// HDR to SDR, a pixel: black stays black, HDR's reference white (203 nits) a little under SDR's white, the
+    /// picture's peak at SDR's white, brighter is brighter, and a BT.2020 colour BT.709 has not is clipped into it.
+    #[test]
+    fn hdr_is_tone_mapped_into_sdr() {
+        let map = tonemap_px;
+        const PQ: c_int = 16;
+        const HLG: c_int = 18;
+        assert_eq!(map(PQ, 1000.0, [0; 3]), [0; 3]);
+        let white = map(PQ, 1000.0, [38055; 3]);
+        assert!(
+            white.iter().all(|v| (49000..51000).contains(v)),
+            "{white:?}"
+        );
+        let peak = map(PQ, 1000.0, [49271; 3]);
+        assert!(peak.iter().all(|v| *v > 65000), "{peak:?}");
+        let dim = map(PQ, 1000.0, [33297; 3]);
+        assert!(dim[0] < white[0] && dim[0] > 30000, "{dim:?}");
+        // A dimmer peak (400 nits) leaves the same white brighter.
+        assert!(map(PQ, 400.0, [38055; 3])[0] > white[0]);
+        // Shadows keep their steps: 0.05, 0.1 and 0.5 nits each above black and apart.
+        let dark: Vec<u16> = [3022, 4085, 7698]
+            .iter()
+            .map(|c| map(PQ, 1000.0, [*c; 3])[0])
+            .collect();
+        assert!(
+            dark[0] > 0 && dark[0] < dark[1] && dark[1] < dark[2],
+            "{dark:?}"
+        );
+        // Pure BT.2020 green: BT.709 green, no red nor blue.
+        let green = map(PQ, 1000.0, [0, 38055, 0]);
+        assert!(
+            green[0] == 0 && green[2] == 0 && green[1] > 40000,
+            "{green:?}"
+        );
+        // HLG: its nominal white (0.75) near SDR's white, black black.
+        assert_eq!(map(HLG, 1000.0, [0; 3]), [0; 3]);
+        let hw = map(HLG, 1000.0, [49151; 3]);
+        assert!(hw.iter().all(|v| (45000..60000).contains(v)), "{hw:?}");
+    }
+
+    /// An HDR10 film re-encoded for a screen without HDR goes out in 8 bits, tagged BT.709 SDR, tone-mapped (not
+    /// the washed-out picture of PQ read as gamma).
+    #[test]
+    fn hdr_goes_to_an_sdr_screen_tone_mapped() {
+        let tools = Tools {
+            hw: Vec::new(),
+            soft: Some(SOFT_H264),
+            device: String::new(),
+            ten_bit: Vec::new(),
+        };
+        let mut tv = plain_tv();
+        tv["hw"]["play"]["video"]
+            .as_object_mut()
+            .unwrap()
+            .remove(HEVC);
+        let (job, _) = prepare(&media("clip-hdr10.mkv"), &tv, 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        let v = job.plan.video.clone().unwrap();
+        assert_eq!((v.codec.as_str(), v.bits), (AVC, 8));
+        let n = job.pieces();
+        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>());
+        let b = back.probe.v.unwrap();
+        assert_eq!((b.bits, b.hdr.as_str()), (8, ""), "SDR out");
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+    }
+
+    /// On a PC whose GPU encodes: a 10-bit HDR10 film the TV cannot play as it is is re-encoded, in 10 bits where
+    /// an encoder takes them (HDR kept for a screen that shows it; none of Media Foundation's does yet). luchd's
+    /// the_gpu_keeps_ten_bits_where_it_can. Not tested without one (CI).
+    #[test]
+    fn the_gpu_keeps_ten_bits_where_it_can() {
+        let tools = Tools::here();
+        if tools.hw.is_empty() {
+            eprintln!("[luch-win] NOT TESTED: no GPU encoder here");
+            return;
+        }
+        let rate = json!({"1080": 60, "720": 60, "480": 60});
+        // No HEVC: the film is re-encoded, to AV1 where this GPU encodes it, else to H.264.
+        let dec = |max: &str| json!({"decoder": "d", "hw": true, "max": max, "max_fps": 60, "10bit": true, "fps": rate});
+        let tv = json!({"media_types": ["video/mp4", HLS],
+          "hw": {"display": {"current": "1920x1080@60", "hdr": ["hdr10"]},
+            "play": {"v": 1, "video": {AV1: dec("1920x1080"), AVC: dec("1920x1080")},
+              "audio": {AAC: {"by": "decoder"}}}}});
+        let (job, probed) = prepare(&media("clip-hdr10.mkv"), &tv, 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        assert_eq!(probed.probe.v.as_ref().map(|v| v.bits), Some(10));
+        let v = job.plan.video.clone().unwrap();
+        let ten = tools.ten_bit.contains(&v.codec.as_str());
+        assert_eq!(
+            v.bits,
+            if ten { 10 } else { 8 },
+            "{v:?} by {:?}",
+            tools.ten_bit
+        );
+        let n = job.pieces();
+        let (back, pieces, _) = fetch_all(job, &(0..n).collect::<Vec<_>>());
+        let b = back.probe.v.unwrap();
+        assert_eq!((b.codec.as_str(), b.bits), (v.codec.as_str(), v.bits));
+        if ten {
+            assert_eq!(b.hdr, "hdr10", "HDR kept");
+        }
+        assert!(pieces.iter().all(|p| !mdat(p).is_empty()));
+        eprintln!(
+            "[luch-win] the GPU made {} {}x{} in {} bits",
+            v.codec, v.w, v.h, v.bits
+        );
+    }
+
+    /// A PC with no hardware encoder (no GPU behind Media Foundation's, as on a CI runner) still converts: H.264 on
+    /// the processor, OpenH264 built in, which this PC opens whatever it has.
+    #[test]
+    fn with_no_hardware_encoder_the_picture_goes_as_h264_on_the_processor() {
+        assert_eq!(
+            Tools::here().name(AVC).map(|n| n.is_empty()),
+            Some(false),
+            "H.264 is always there"
+        );
+        let tools = Tools {
+            hw: Vec::new(),
+            soft: Some(SOFT_H264),
+            device: String::new(),
+            ten_bit: Vec::new(),
+        };
+        let (job, _) = prepare(&media("clip-vp9.webm"), &plain_tv(), 0, None, &tools)
+            .unwrap()
+            .unwrap();
+        let v = job.plan.video.as_ref().unwrap();
+        assert_eq!(v.codec, AVC);
+        let codecs = luch_proto::convert::init_codecs(&job.init(WAIT).unwrap());
+        assert!(
+            codecs.first().is_some_and(|c| c.starts_with("avc1.")),
+            "{codecs:?}"
+        );
+        for i in 0..job.pieces() {
+            assert!(
+                !mdat(&job.piece(i, WAIT).unwrap()).is_empty(),
+                "piece {i} has pictures"
+            );
         }
     }
 

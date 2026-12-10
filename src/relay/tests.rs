@@ -166,11 +166,17 @@ fn ranges_redirects_and_whose_links_they_are() {
     // Gone with its cast: its port closed once it is dropped.
     let addr = r.shared.addr;
     drop(r);
-    // Another test's relay may take the freed port at once: then the link is no longer served there.
-    assert!(
-        TcpStream::connect(addr).is_err() || get(&link, None).0 != 200,
-        "{link} still taken"
-    );
+    // Another test's relay may take the freed port at once, or the closing one reset the asking: either way
+    // the link is no longer served there.
+    let served = || -> std::io::Result<bool> {
+        let mut s = TcpStream::connect(addr)?;
+        let path = link.splitn(4, '/').nth(3).unwrap_or_default();
+        write!(s, "GET /{path} HTTP/1.1\r\nHost: x\r\n\r\n")?;
+        let mut all = Vec::new();
+        s.read_to_end(&mut all)?;
+        Ok(all.starts_with(b"HTTP/1.1 200"))
+    };
+    assert!(!served().unwrap_or(false), "{link} still taken");
 }
 
 #[test]

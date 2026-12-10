@@ -31,6 +31,11 @@ pub trait Capture {
     type Frame: Clone;
     fn size(&self) -> (u32, u32);
     fn next(&mut self, timeout: Duration) -> Result<Captured<Self::Frame>, CaptureError>;
+    /// Whether what it shows is on the screen now (the screen on, the shared window not minimized): only then does a
+    /// show without its first picture count against its encoder (ladder::FirstPicture).
+    fn shown(&self) -> bool {
+        true
+    }
 }
 
 /// One encoded access unit, Annex-B, parameter sets inside every IDR (PROTOCOL.md section 4).
@@ -50,6 +55,10 @@ pub trait Encoder {
     /// they are scaled into the session's unchanged frame, as the first ones were. The receiver sees the same stream
     /// and size.
     fn new_input(&mut self, size: (u32, u32)) -> Result<(), String>;
+    /// Whether an access unit it gave holds a picture (parameter sets alone do not: ladder::has_picture).
+    fn picture(&self, _p: &Packet) -> bool {
+        true
+    }
 }
 
 /// Microseconds on one monotonic clock: QueryPerformanceCounter on Windows, the same clock DXGI stamps flips with.
@@ -85,6 +94,9 @@ pub struct Signals {
     /// Started for a move (PROTOCOL.md 4p): it may start while the old session still captures the monitor, and
     /// capture it once that one lets go (win: Picture::with_capture_or_later).
     pub handover: AtomicBool,
+    /// A move's new session has its picture: its capture opened (win: Picture::open_within). Its "Moved to" waits
+    /// for it, so a session that fails before says only its failure.
+    pub captured: AtomicBool,
 }
 
 impl Signals {
@@ -163,11 +175,28 @@ where
     let mut last: Option<C::Frame> = None;
     let mut counts = Counts::default();
     let mut idr = true;
+    let ms = || clock.now_us() / 1000;
+    // The encoder's first picture, waited for from the first picture it is given, while what is shared is on the
+    // screen (PROTOCOL.md 4, LUCH-3). Before a picture is captured nothing is the encoder's to answer for.
+    let mut first: Option<crate::ladder::FirstPicture> = None;
     while !signals.stop.load(Ordering::Relaxed) {
         let next = cap.next(repeat);
         // The control thread may have stopped the session while we waited.
         if signals.stop.load(Ordering::Relaxed) {
             break;
+        }
+        if let Some(f) = first.as_mut().filter(|f| !f.seen()) {
+            match f.quiet(ms(), cap.shown()) {
+                crate::ladder::Verdict::Fine => {}
+                crate::ladder::Verdict::Broken => return Err(crate::ladder::no_first_picture()),
+                crate::ladder::Verdict::Nudge => {
+                    idr = true;
+                    eprintln!(
+                        "[luch-win] no first picture out of {} yet: a keyframe asked for",
+                        enc.name()
+                    );
+                }
+            }
         }
         let (frame, captured_us) = match next {
             Ok(c) => {
@@ -215,8 +244,13 @@ where
             Err(CaptureError::Fatal(e)) => return Err(e),
         };
         idr |= signals.want_idr.swap(false, Ordering::Relaxed);
+        let given = ms();
         let pkt = enc.encode(&frame, idr)?;
         idr = false;
+        let f = first.get_or_insert_with(|| crate::ladder::FirstPicture::new(given));
+        if !f.seen() && enc.picture(&pkt) {
+            f.picture();
+        }
         let host = (clock.now_us().saturating_sub(captured_us) / 100).min(u16::MAX as u64) as u16;
         counts.encoded += 1;
         send(&pkt, captured_us, host);
@@ -771,12 +805,16 @@ mod tests {
         size: (u32, u32),
         /// The mode the next open sees.
         mode: Rc<Cell<(u32, u32)>>,
+        hidden: bool,
     }
 
     impl Capture for FakeCapture {
         type Frame = u32;
         fn size(&self) -> (u32, u32) {
             self.size
+        }
+        fn shown(&self) -> bool {
+            !self.hidden
         }
         fn next(&mut self, timeout: Duration) -> Result<Captured<u32>, CaptureError> {
             let step = self.steps.borrow_mut().pop_front();
@@ -827,6 +865,10 @@ mod tests {
             self.0.push(size);
             Ok(())
         }
+        /// Frame 0 stands for an access unit of parameter sets alone.
+        fn picture(&self, p: &Packet) -> bool {
+            p.data != [0, 0, 0, 0]
+        }
     }
 
     /// The capture sizes the encoder was told of, in order.
@@ -847,6 +889,15 @@ mod tests {
         steps: Vec<Step>,
         mid: Midway,
     ) -> (Result<Counts, String>, Vec<Sent>, usize, Sizes) {
+        run_with(steps, mid, false)
+    }
+
+    /// `run_sized`, with what is shared `hidden` (the window minimized, the screen off) all along.
+    fn run_with(
+        steps: Vec<Step>,
+        mid: Midway,
+        hidden: bool,
+    ) -> (Result<Counts, String>, Vec<Sent>, usize, Sizes) {
         let clock = FakeClock::default();
         let signals = Rc::new(Signals::default());
         let steps = Rc::new(std::cell::RefCell::new(VecDeque::from(steps)));
@@ -866,6 +917,7 @@ mod tests {
                 signals: s.clone(),
                 size: mode.get(),
                 mode: mode.clone(),
+                hidden,
             })
         };
         let mut sent = Vec::new();
@@ -915,6 +967,53 @@ mod tests {
         let (r, sent, _) = run(vec![Step::Timeout, Step::Timeout], None);
         assert_eq!(r.unwrap().encoded, 0);
         assert!(sent.is_empty());
+    }
+
+    /// LUCH-3: a show that gets no first picture with the screen on is nudged (the capture opened again, a keyframe
+    /// asked for) after 3 s, then every 2 s, and after 3 nudges it breaks so the ladder's next rung goes on.
+    #[test]
+    fn no_captured_picture_is_waited_for_not_held_against_the_encoder() {
+        // The encoder was never given a picture: nothing of it is the encoder's to break for (no refusal kept, no
+        // encoder warning, no software rung tried every 9 s).
+        let steps = (0..400).map(|_| Step::Timeout).collect();
+        let (r, sent, opened) = run(steps, None);
+        assert_eq!(r.unwrap().encoded, 0);
+        assert!(sent.is_empty());
+        assert_eq!(opened, 1);
+    }
+
+    /// The deadline counts from the first picture the encoder was given, not from the show's start.
+    #[test]
+    fn the_first_picture_is_waited_for_from_the_first_picture_given() {
+        let mut steps: Vec<Step> = (0..200).map(|_| Step::Timeout).collect();
+        // 6.6 s with nothing captured, then pictures of parameter sets alone every 33 ms, for 2.5 s.
+        steps.extend((0..75).map(|i| Step::Frame(0, 7_000_000 + i * 33_333)));
+        let (r, sent, _, _) = run_with(steps, None, false);
+        assert_eq!(
+            r.unwrap().encoded,
+            75,
+            "not broken: 2.5 s since the first picture given"
+        );
+        assert_eq!(sent.iter().filter(|s| s.1).count(), 1, "no nudge yet");
+    }
+
+    /// The time the screen is off or the shared window hidden counts for nothing: nothing new is drawn then.
+    #[test]
+    fn no_first_picture_while_hidden_is_waited_for() {
+        let steps = (0..400).map(|_| Step::Timeout).collect();
+        let (r, _, opened, _) = run_with(steps, None, true);
+        assert_eq!(r.unwrap().encoded, 0);
+        assert_eq!(opened, 1);
+    }
+
+    /// Packets of parameter sets alone are no first picture: the encoder is asked for keyframes, then broken.
+    #[test]
+    fn parameter_sets_alone_are_no_first_picture() {
+        let steps = (0..400).map(|i| Step::Frame(0, i * 33_333)).collect();
+        let (r, sent, _, _) = run_with(steps, None, false);
+        assert_eq!(r.unwrap_err(), crate::ladder::no_first_picture());
+        // The fake's frame 0 has no picture in it; three more keyframes were asked for after the first.
+        assert_eq!(sent.iter().filter(|s| s.1).count(), 4, "{:?}", &sent[..4]);
     }
 
     #[test]
@@ -1098,6 +1197,7 @@ mod tests {
                         signals: s.clone(),
                         size: (1920, 1080),
                         mode: Rc::new(Cell::new((1920, 1080))),
+                        hidden: false,
                     })
                 };
                 let mut tx = stream.get(|| {

@@ -745,6 +745,9 @@ pub struct Maker<'a> {
     pub system: crate::crash::System,
     /// Local time as file names take it: "20261128-140509".
     pub stamp: String,
+    /// What this PC's receiver said of its last session (receiver::last_session): its start, why no picture came
+    /// (PROTOCOL.md 4, "When sound comes and no picture"), its end.
+    pub received: Option<String>,
 }
 
 /// The report's facts: this PC, the program, the number, the TVs asked and what came of it.
@@ -768,6 +771,15 @@ fn about(mk: &Maker, report: &str, tvs: &[String], errors: &[String], joined: bo
     }
     for e in errors {
         t.push_str(&format!("Not asked: {e}\r\n"));
+    }
+    t
+}
+
+/// What this PC's receiver said of its last session, for about.txt.
+fn received(r: &str) -> String {
+    let mut t = "Last session received here:\r\n".to_string();
+    for line in r.lines() {
+        t.push_str(&format!("{line}\r\n"));
     }
     t
 }
@@ -838,7 +850,13 @@ pub fn make(
         0,
         (
             "about.txt".to_string(),
-            about(mk, report, &asked, &errors, joined.is_some()),
+            about(mk, report, &asked, &errors, joined.is_some())
+                // The senders' names and addresses in it are replaced, as in the TVs' logs.
+                + &mk
+                    .received
+                    .as_deref()
+                    .map(|r| redact.text(&received(r)))
+                    .unwrap_or_default(),
         ),
     );
     let mut entries: Vec<(String, Vec<u8>)> = texts

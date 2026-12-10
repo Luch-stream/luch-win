@@ -9,6 +9,7 @@ pub mod caps;
 pub mod gate;
 pub mod input;
 pub mod media;
+pub mod no_picture;
 pub mod pcm;
 pub mod playout;
 
@@ -133,6 +134,37 @@ pub trait Host: Send + Sync + 'static {
     fn event(&self, e: Event) {
         eprintln!("[luch-win] {e:?}");
     }
+    /// Why no picture came (PROTOCOL.md 4, "When sound comes and no picture"), and who shows: in plain words over
+    /// the picture until it comes; None takes the words down. Only the current session says it.
+    fn no_picture(&self, _said: Option<(no_picture::Why, &str)>) {}
+}
+
+/// What this receiver's last session said, kept in its directory for a problem report (report.rs: about.txt): its
+/// start, why no picture came if it did not, its end's line. None before any session.
+pub fn last_session(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(no_picture::LAST_SESSION))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// A line of the last session's file: `fresh` begins it anew (a start).
+fn note_session(dir: &std::path::Path, line: &str, fresh: bool) {
+    use std::io::Write;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!fresh)
+        .truncate(fresh)
+        .open(dir.join(no_picture::LAST_SESSION));
+    if let Ok(mut f) = f {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// A session's judge of a missing picture and the sender's latest stats, for its log line.
+struct Judged {
+    judge: no_picture::NoPicture,
+    stats: Option<Value>,
 }
 
 /// `start` as this receiver takes it; `decoders` are the MIME types it decodes.
@@ -227,6 +259,8 @@ struct Running {
     threads: Vec<JoinHandle<()>>,
     /// The media port the session does not use, held so that nothing else takes it meanwhile.
     _spare: Vec<UdpSocket>,
+    /// Whether its picture came, and why not (no_picture.rs): the sender's stats go in here.
+    judged: Arc<Mutex<Judged>>,
 }
 
 impl Running {
@@ -272,6 +306,8 @@ impl Receiver {
                 None
             }
         };
+        // A last session from before this receiver started is not one of its own: a report would carry it as current.
+        let _ = std::fs::remove_file(cfg.dir.join(no_picture::LAST_SESSION));
         let plain = listen(cfg.port)?;
         let secure = match &tls {
             Some(_) => Some(listen(cfg.tls_port)?),
@@ -544,7 +580,24 @@ fn lines(srv: &Arc<Server>, c: &mut Conn, rd: &mut Reader) -> io::Result<()> {
                 }
             }
             "ping" => c.stream.write_line(&json!({"t": "pong", "n": v["n"]}))?,
-            "pong" | "error" | "stats" | "sender_stats" => {}
+            "pong" | "error" | "stats" => {}
+            // The sender's figures: what its capture shows and how many frames it made, for the judge of a missing
+            // picture of its own session.
+            "sender_stats" => {
+                let judged = srv
+                    .session
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|r| r.conn == c.id)
+                    .map(|r| r.judged.clone());
+                if let Some(j) = judged {
+                    let mut j = j.lock().unwrap();
+                    j.judge
+                        .sender_stats(v["fps"].as_f64(), v["capture"].as_str());
+                    j.stats = Some(v.clone());
+                }
+            }
             "bye" => return Ok(()),
             "start" => start(srv, c, &v)?,
             "stop" => {
@@ -908,6 +961,30 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     });
     let stop = Arc::new(AtomicBool::new(false));
     let counts = Arc::new(Counts::default());
+    // What an earlier session said of its picture is not this one's.
+    srv.host.no_picture(None);
+    let began = Instant::now();
+    let judged = Arc::new(Mutex::new(Judged {
+        judge: no_picture::NoPicture::new(0),
+        stats: None,
+    }));
+    // The sender's name is not written: a problem report carries this file, and its names are not all known there.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    note_session(
+        &srv.cfg.dir,
+        &format!(
+            "{}: start from a sender: {}",
+            crate::crash::utc(secs),
+            if s.audio_only {
+                "sound only".to_string()
+            } else {
+                format!("{} {}x{}", s.codec, s.width, s.height)
+            }
+        ),
+        true,
+    );
     // This PC drives the sender when the sender can be driven and the platform captures input (its welcome says
     // `input`); the picture's window feeds it, sealed with the session's key when the sender asks.
     let input = (c.wants_input && !s.audio_only && caps.input.is_some()).then(|| {
@@ -989,18 +1066,33 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
     }
     {
         let (stop, counts, ctl) = (stop.clone(), counts.clone(), c.stream.clone());
+        let (srv, judged, name, audio_only) =
+            (srv.clone(), judged.clone(), c.name.clone(), s.audio_only);
         threads.push(std::thread::spawn(move || {
             let mut before = (0, 0, 0, 0);
             let mut t = Instant::now();
-            let began = Instant::now();
+            let mut watch = Watch::default();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
+                if !audio_only {
+                    watch.heard(&judged, &counts, began);
+                    // Each tick: a slot busy for a moment delays what is said by a tick, not a second.
+                    watch.say(&srv, &stop, &judged, &counts, began, &name);
+                }
                 if t.elapsed() >= Duration::from_secs(1) {
                     t = Instant::now();
                     let _ = ctl.write_line(&media::stats(&counts, &mut before));
                 }
             }
-            eprintln!("[luch-win] {}", media::summary(&counts, began.elapsed()));
+            let end = format!(
+                "{} datagrams={} sound={}",
+                media::summary(&counts, began.elapsed()),
+                counts.datagrams.load(Ordering::Relaxed),
+                counts.sound.load(Ordering::Relaxed)
+            );
+            eprintln!("[luch-win] {end}");
+            note_session(&srv.cfg.dir, &format!("end: {end}"), false);
+            watch.ended(&srv, &stop);
         }));
     }
     let mut ready = json!({"t": "ready", "video_port": vport, "audio_port": aport});
@@ -1018,6 +1110,7 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
         input,
         threads,
         _spare: spare,
+        judged,
     });
     c.stream.write_line(&ready)?;
     if let Some(go) = go_video {
@@ -1034,6 +1127,102 @@ fn start(srv: &Arc<Server>, c: &Conn, v: &Value) -> io::Result<()> {
         audio_only: s.audio_only,
     });
     Ok(())
+}
+
+/// A session's judge at work on its stats thread: what reached the media threads goes in, and once a second what it
+/// says is said, while the session is the current one.
+#[derive(Default)]
+struct Watch {
+    heard: bool,
+    video: bool,
+    /// Words of this session are on the screen.
+    up: bool,
+}
+
+impl Watch {
+    /// The first sound packet and the first video datagram, into the judge; the latter in the log.
+    fn heard(&mut self, judged: &Mutex<Judged>, counts: &Counts, began: Instant) {
+        let ms = |at: Instant| at.saturating_duration_since(began).as_millis() as u64;
+        if !self.heard && counts.sound.load(Ordering::Relaxed) > 0 {
+            self.heard = true;
+            judged.lock().unwrap().judge.audio(ms(Instant::now()));
+        }
+        if self.video {
+            return;
+        }
+        let first = *counts.first_video.lock().unwrap();
+        if let Some((at, from)) = first {
+            self.video = true;
+            let late = judged.lock().unwrap().judge.video(ms(at));
+            eprintln!(
+                "[luch-win] {}",
+                no_picture::video_line(from, ms(at), late.is_some())
+            );
+        }
+    }
+
+    /// What is new to say, or the words taken down when the picture came: on the screen only while this session is
+    /// the current one (a session that ended in the second before must not put its words over the next one's).
+    fn say(
+        &mut self,
+        srv: &Server,
+        stop: &Arc<AtomicBool>,
+        judged: &Mutex<Judged>,
+        counts: &Counts,
+        began: Instant,
+        name: &str,
+    ) {
+        // The slot is held while a session ends (Receiver::stop): nothing to say then.
+        let Ok(slot) = srv.session.try_lock() else {
+            return;
+        };
+        let current = slot.as_ref().is_some_and(|r| Arc::ptr_eq(&r.stop, stop))
+            && !stop.load(Ordering::Relaxed);
+        if !current {
+            return;
+        }
+        let now = began.elapsed().as_millis() as u64;
+        let mut j = judged.lock().unwrap();
+        // A datagram counted and not yet in the judge (heard() takes it at the next tick): nothing is judged on it,
+        // so no line ever says "no picture" with video datagrams in it.
+        let datagrams = counts.datagrams.load(Ordering::Relaxed);
+        if datagrams > 0 && !j.judge.got_video() {
+            return;
+        }
+        if j.judge.cleared() {
+            self.up = false;
+            srv.host.no_picture(None);
+        }
+        let Some(why) = j.judge.changed(now) else {
+            return;
+        };
+        let line = no_picture::said_line(
+            now,
+            why,
+            counts.sound.load(Ordering::Relaxed),
+            datagrams,
+            j.stats.as_ref(),
+        );
+        drop(j);
+        eprintln!("[luch-win] {line}");
+        note_session(&srv.cfg.dir, &line, false);
+        self.up = true;
+        srv.host.no_picture(Some((why, name)));
+    }
+
+    /// The session ended: its words go, unless a newer session is the current one by now.
+    fn ended(&self, srv: &Server, stop: &Arc<AtomicBool>) {
+        if !self.up {
+            return;
+        }
+        let newer = srv.session.try_lock().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|r| !Arc::ptr_eq(&r.stop, stop) && !r.stop.load(Ordering::Relaxed))
+        });
+        if !newer {
+            srv.host.no_picture(None);
+        }
+    }
 }
 
 #[cfg(test)]

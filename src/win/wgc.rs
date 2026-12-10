@@ -388,6 +388,10 @@ impl Capture for Wgc {
         self.size
     }
 
+    fn shown(&self) -> bool {
+        super::sys::capture_now(Some(self.hwnd)) == crate::monitor::Capture::Screen
+    }
+
     fn next(&mut self, timeout: Duration) -> Result<Captured<ID3D11Texture2D>, CaptureError> {
         let until = Instant::now() + timeout;
         let frame = loop {

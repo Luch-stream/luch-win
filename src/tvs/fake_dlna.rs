@@ -145,7 +145,9 @@ impl FakeRenderer {
         Self::start_with(dur, true).await
     }
 
-    /// Starts one on loopback alone, found by its location only (no SSDP, nothing a firewall asks about).
+    /// Starts one on loopback alone, found by its location only (no SSDP, nothing a firewall asks about): for the
+    /// Windows tests on a real desktop (win/move_test.rs).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub async fn start_quiet(dur: f64) -> FakeRenderer {
         Self::start_with(dur, false).await
     }
