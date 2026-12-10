@@ -382,15 +382,21 @@ pub fn listen_any(port: u16) -> io::Result<TcpListener> {
 }
 
 fn dual_stack(port: u16) -> io::Result<TcpListener> {
+    let s = dual_stack_socket()?;
+    s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+    s.listen(128)?;
+    Ok(s.into())
+}
+
+/// An IPv6 stream socket that takes IPv4 too, not bound yet: IPV6_V6ONLY set off.
+fn dual_stack_socket() -> io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     s.set_only_v6(false)?;
     // As std's TcpListener::bind: SO_REUSEADDR off Windows only (on Windows it would let another take the port).
     #[cfg(not(windows))]
     s.set_reuse_address(true)?;
-    s.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-    s.listen(128)?;
-    Ok(s.into())
+    Ok(s)
 }
 
 /// A listener on `at` (`127.0.0.1`, `::1`, an address of this computer, `::` for both families with IPV6_V6ONLY off).
@@ -677,22 +683,11 @@ mod tests {
         assert!(!same_peer(ip("192.168.1.20"), ip("192.168.1.21")));
     }
 
+    /// Windows has IPV6_V6ONLY on by default: the listeners set it off themselves (Linux also turns it on by itself
+    /// for a socket bound to one IPv6 address, so it is read before binding; `listen_any` binds `::`).
     #[test]
     fn a_v6_listener_has_v6only_off_set() {
-        use socket2::Socket;
-        // Not bound to every address here: a test asks no firewall (`listen_any` binds `::` the same way).
-        let l = dual_stack_on_loopback();
-        assert!(!Socket::from(l).only_v6().unwrap());
-    }
-
-    fn dual_stack_on_loopback() -> TcpListener {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).unwrap();
-        s.set_only_v6(false).unwrap();
-        s.bind(&SocketAddr::from((Ipv6Addr::LOCALHOST, 0)).into())
-            .unwrap();
-        s.listen(8).unwrap();
-        s.into()
+        assert!(!dual_stack_socket().unwrap().only_v6().unwrap());
     }
 
     /// One socket on `::` takes both families (on Linux, CI's and Docker's: a wildcard address asks no firewall there).
