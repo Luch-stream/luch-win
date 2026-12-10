@@ -33,7 +33,7 @@ impl WinSource {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let (_, first) = Picture::with_capture(o)?;
+        let (pic, first) = Picture::with_capture(o)?;
         let screen = first.size();
         Ok(WinSource {
             o: o.clone(),

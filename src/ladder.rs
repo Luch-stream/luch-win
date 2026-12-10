@@ -203,7 +203,8 @@ pub fn walk<E>(
             }
             Err(why) => {
                 tried.push(format!("{}: {why}", rung.label()));
-                if refused.add(&rung, &why) {
+                // A GPU that went away refuses every encoder on it: no refusal of this one kept for the process.
+                if !device_lost(&why) && refused.add(&rung, &why) {
                     new.push(Refusal { rung, why });
                 }
             }

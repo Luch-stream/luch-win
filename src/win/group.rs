@@ -77,8 +77,13 @@ pub fn run(
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
     let with_video = !sound_only && members.iter().any(|m| m.role.video());
-    let pic = with_video.then(|| Picture::new(o)).transpose()?;
-    let first = pic.as_ref().map(|p| p.open()).transpose()?;
+    let (pic, first) = match with_video {
+        true => {
+            let (p, c) = Picture::with_capture(o)?;
+            (Some(p), Some(c))
+        }
+        false => (None, None),
+    };
     let screen = first.as_ref().map(crate::pipeline::Capture::size);
     let mut first = first;
 

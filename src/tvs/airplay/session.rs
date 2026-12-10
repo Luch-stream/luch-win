@@ -383,7 +383,6 @@ fn udp_near(local: IpAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(s.into())
 }
 
-/// The device's answer as a property list.
 /// What the session's SETUP (not a stream's) answered: everything in it is optional (eventPort, timingPort,
 /// skipRecord, the screen's info), so a receiver answering 200 with no body or not a binary property list has said
 /// nothing that is needed, and the session goes on (LUCH-48: "SETUP: not a binary property list").
@@ -408,6 +407,7 @@ fn session_setup(r: &rtsp::Message, what: &str) -> Result<Plist, Fail> {
     Ok(session_answer(&r.body, what))
 }
 
+/// The device's answer as a property list.
 fn answer_plist(r: &rtsp::Message, what: &str) -> Result<Plist, Fail> {
     if r.code() != 200 {
         return Err(code_fail(r.code(), what));
