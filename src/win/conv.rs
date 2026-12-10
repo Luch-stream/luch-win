@@ -10,11 +10,16 @@ use std::{
     collections::HashMap,
     ffi::{c_char, c_int, CStr, CString},
     path::Path,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use luch_proto::convert::{self, Encoders, Plan, Probe, SoundTrack, VideoTrack, Way, AC3, HLS};
+use luch_proto::convert::{
+    self, Encoders, Plan, Probe, SoundTrack, SubTrack, VideoTrack, Way, AC3, HLS,
+};
 use luch_proto::session::{AV1, AVC, HEVC};
 use serde_json::{json, Value};
 
@@ -31,6 +36,11 @@ const KEEP_BYTES: usize = 256 << 20;
 /// How long a request for a piece waits for it.
 pub const WAIT: Duration = Duration::from_secs(60);
 const MAX_TRACKS: usize = 16;
+/// conv.h's LUCH_MAX_SUBS: the subtitle tracks LuchProbe has room for (the same size here, or C writes past it).
+const MAX_SUBS: usize = 48;
+/// Seconds every output time is moved on by (conv.h's LUCH_CONV_SHIFT).
+#[cfg(test)]
+const LUCH_SHIFT: f64 = 10.0;
 
 #[repr(C)]
 struct CTrack {
@@ -39,6 +49,16 @@ struct CTrack {
     index: c_int,
     lang: [c_char; 8],
     title: [c_char; 128],
+}
+
+#[repr(C)]
+struct CSub {
+    codec: [c_char; 48],
+    index: c_int,
+    lang: [c_char; 8],
+    title: [c_char; 128],
+    def: c_int,
+    forced: c_int,
 }
 
 #[repr(C)]
@@ -55,6 +75,8 @@ struct CProbe {
     hdr: [c_char; 8],
     na: c_int,
     a: [CTrack; MAX_TRACKS],
+    ns: c_int,
+    s: [CSub; MAX_SUBS],
 }
 
 #[repr(C)]
@@ -74,6 +96,7 @@ struct CCfg {
     seg: f64,
     tol: f64,
     novideo: c_int,
+    burn: c_int,
 }
 
 #[repr(C)]
@@ -117,6 +140,22 @@ extern "C" {
         en: usize,
     ) -> c_int;
     fn luch_conv_close(c: *mut CConv);
+    #[allow(clippy::too_many_arguments)]
+    fn luch_conv_vtt(
+        path: *const c_char,
+        index: *const c_int,
+        n: c_int,
+        stop: *const c_int,
+        out: *mut *mut c_char,
+        len: *mut usize,
+        err: *mut c_char,
+        en: usize,
+    ) -> c_int;
+    fn luch_conv_free(p: *mut std::ffi::c_void);
+    #[cfg(test)]
+    fn luch_conv_struct_size(which: c_int) -> usize;
+    #[cfg(test)]
+    fn luch_conv_blend_test(fmt: c_int, trc: c_int, out: *mut c_int);
     fn luch_conv_has_encoder(name: *const c_char) -> c_int;
     fn luch_conv_encoder_opens(name: *const c_char, device: *const c_char, bits: c_int) -> c_int;
     fn luch_conv_tonemap_px(trc: c_int, peak_nits: f64, px: *mut u16);
@@ -150,6 +189,8 @@ pub struct Probed {
     pub streams: Vec<i32>,
     /// Each sound track's language and title as the file tags them (empty when not).
     pub names: Vec<(String, String)>,
+    /// Each subtitle track's stream index in it.
+    pub sub_streams: Vec<i32>,
 }
 
 pub fn probe(path: &Path) -> Result<Probed, String> {
@@ -162,6 +203,7 @@ pub fn probe(path: &Path) -> Result<Probed, String> {
         return Err(text(&err));
     }
     let n = (out.na.max(0) as usize).min(MAX_TRACKS);
+    let ns = (out.ns.max(0) as usize).min(MAX_SUBS);
     let v = (out.vindex >= 0).then(|| VideoTrack {
         codec: text(&out.vcodec),
         profile: text(&out.vprofile),
@@ -183,13 +225,61 @@ pub fn probe(path: &Path) -> Result<Probed, String> {
                     ch: t.ch.max(0) as u32,
                 })
                 .collect(),
+            s: out.s[..ns]
+                .iter()
+                .map(|t| SubTrack {
+                    codec: text(&t.codec),
+                    lang: text(&t.lang),
+                    title: text(&t.title),
+                    default: t.def != 0,
+                    forced: t.forced != 0,
+                })
+                .collect(),
         },
         streams: out.a[..n].iter().map(|t| t.index).collect(),
+        sub_streams: out.s[..ns].iter().map(|t| t.index).collect(),
         names: out.a[..n]
             .iter()
             .map(|t| (text(&t.lang), text(&t.title)))
             .collect(),
     })
+}
+
+/// The text subtitle tracks of streams `index`, each as one WebVTT file whose cues line up with the pieces' times,
+/// read in one pass over the file; `stop` set ends it early (an error).
+pub fn vtts(path: &Path, index: &[i32], stop: &AtomicI32) -> Result<Vec<Vec<u8>>, String> {
+    let p = c_path(path)?;
+    let n = index.len();
+    let mut out: Vec<*mut c_char> = vec![std::ptr::null_mut(); n];
+    let mut len = vec![0usize; n];
+    let mut err = [0 as c_char; 256];
+    // SAFETY: valid pointers and lengths (n of each); `stop` is an i32 read by the C side between packets; what it
+    // hands back is copied, then let go of by it.
+    let r = unsafe {
+        luch_conv_vtt(
+            p.as_ptr(),
+            index.as_ptr(),
+            n as c_int,
+            stop.as_ptr(),
+            out.as_mut_ptr(),
+            len.as_mut_ptr(),
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if r < 0 {
+        return Err(text(&err));
+    }
+    Ok(out
+        .into_iter()
+        .zip(len)
+        .map(|(o, l)| {
+            // SAFETY: `l` bytes at `o`, made by luch_conv_vtt.
+            let v = unsafe { std::slice::from_raw_parts(o as *const u8, l) }.to_vec();
+            unsafe { luch_conv_free(o.cast()) };
+            v
+        })
+        .collect())
 }
 
 /// The video's keyframe times, seconds.
@@ -365,6 +455,32 @@ impl Tools {
 /// nothing; a piece out of range, or one past the source's real end with nothing in it, is not there.
 pub fn answer(job: &Job, what: &str, head: bool) -> (u16, &'static str, Arc<Vec<u8>>) {
     let none = || (404, "", Arc::new(Vec::new()));
+    // A text subtitle track's rendition (`s<k>/`): its playlist, or its one WebVTT piece made first.
+    if let Some((part, rest)) = what.split_once('/').filter(|(p, _)| p.starts_with('s')) {
+        // Asking what it is makes nothing.
+        let found = if head && rest == "0.vtt" {
+            job.sub_file(part, "index.m3u8")
+                .map(|r| r.map(|_| (Arc::new(Vec::new()), false)))
+        } else {
+            job.sub_file(part, rest)
+        };
+        return match found {
+            Some(Ok((body, list))) => (
+                200,
+                if list {
+                    HLS_MIME
+                } else {
+                    "text/vtt; charset=utf-8"
+                },
+                if head { Arc::new(Vec::new()) } else { body },
+            ),
+            Some(Err(e)) => {
+                eprintln!("[luch-win] conversion: {what}: {e}");
+                (503, "", Arc::new(Vec::new()))
+            }
+            None => none(),
+        };
+    }
     // A part of it (a film of several sound tracks: `v/` the picture alone, `a<k>/` a track): that part's job.
     if let Some((part, rest)) = what.split_once('/') {
         return match job.part(part) {
@@ -379,12 +495,13 @@ pub fn answer(job: &Job, what: &str, head: bool) -> (u16, &'static str, Arc<Vec<
     if what == "index.m3u8" {
         return (200, HLS_MIME, Arc::new(job.playlist().into_bytes()));
     }
-    if what == "master.m3u8" {
+    if what == "master.m3u8" || what == "subs.m3u8" {
         if head {
             return (200, HLS_MIME, Arc::new(Vec::new()));
         }
-        // Its codecs are read from the init piece, made first.
-        return match job.master(WAIT) {
+        // Its codecs are read from the init piece, made first. subs.m3u8 (a Luch receiver's, Job::entry): the sound
+        // chosen, in index.m3u8; master.m3u8: each a rendition.
+        return match job.master(WAIT, what == "subs.m3u8") {
             Ok(m) => (200, HLS_MIME, Arc::new(m.into_bytes())),
             Err(e) => {
                 eprintln!("[luch-win] conversion: {what}: {e}");
@@ -467,6 +584,8 @@ pub struct Job {
     dur: f64,
     /// Its other parts when the file has several sound tracks (`part`).
     alts: Option<Alts>,
+    /// Its text subtitle tracks, offered beside it (PROTOCOL.md 4b); only the whole has them, not its parts.
+    texts: Option<Texts>,
     /// Its peak rate in bits a second and its picture's size, as a master playlist says them.
     bandwidth: u64,
     size: Option<(u32, u32)>,
@@ -526,6 +645,107 @@ struct Alts {
     made: Mutex<HashMap<String, Arc<Job>>>,
 }
 
+/// A subtitle rendition's file and whether it is its playlist.
+pub type SubFile = Result<(Arc<Vec<u8>>, bool), String>;
+
+/// A conversion's text subtitle tracks, each an HLS subtitle rendition of one WebVTT piece. All are read in one pass
+/// over the file, begun with the conversion (a Matroska file is read through to find them); a request waits for it.
+struct Texts {
+    path: std::path::PathBuf,
+    /// The file's subtitle tracks, and each one's stream index.
+    subs: Vec<SubTrack>,
+    streams: Vec<i32>,
+    /// Those offered (the plan's `subs`), and the one shown first.
+    offered: Vec<usize>,
+    shown: Option<usize>,
+    made: Arc<(Mutex<TextsMade>, Condvar)>,
+    /// Set when the conversion ends: the read stops.
+    stop: Arc<AtomicI32>,
+}
+
+/// Each offered track's WebVTT (by its place among the file's subtitle tracks), or why the read failed.
+type Vtts = Result<HashMap<usize, Arc<Vec<u8>>>, String>;
+
+#[derive(Default)]
+struct TextsMade {
+    /// What the last read gave (one that failed is read again when next asked for).
+    vtt: Option<Vtts>,
+    reading: bool,
+}
+
+impl Texts {
+    /// Reads every offered track on a thread of its own, unless that is under way.
+    fn read(&self) {
+        let (m, cv) = &*self.made;
+        let mut st = m.lock().unwrap();
+        if st.reading || matches!(st.vtt, Some(Ok(_))) {
+            return;
+        }
+        st.reading = true;
+        st.vtt = None;
+        drop(st);
+        let (path, made, stop) = (self.path.clone(), self.made.clone(), self.stop.clone());
+        let ks = self.offered.clone();
+        let index: Vec<i32> = ks
+            .iter()
+            .map(|k| self.streams.get(*k).copied().unwrap_or(-1))
+            .collect();
+        let spawned = std::thread::Builder::new()
+            .name("luch-vtt".into())
+            .spawn(move || {
+                let r = vtts(&path, &index, &stop)
+                    .map(|v| ks.into_iter().zip(v.into_iter().map(Arc::new)).collect());
+                if let Err(e) = &r {
+                    eprintln!("[luchd] conversion: subtitles: {e}");
+                }
+                let (m, cv) = &*made;
+                let mut st = m.lock().unwrap();
+                st.vtt = Some(r);
+                st.reading = false;
+                cv.notify_all();
+            });
+        if let Err(e) = spawned {
+            let mut st = m.lock().unwrap();
+            st.vtt = Some(Err(e.to_string()));
+            st.reading = false;
+            cv.notify_all();
+        }
+    }
+
+    /// Track `k`'s WebVTT, waiting up to `wait` for the read (begun again if the last one failed).
+    fn vtt(&self, k: usize, wait: Duration) -> Result<Arc<Vec<u8>>, String> {
+        if matches!(self.made.0.lock().unwrap().vtt, Some(Err(_))) {
+            self.read();
+        }
+        let (m, cv) = &*self.made;
+        let until = Instant::now() + wait;
+        let mut st = m.lock().unwrap();
+        loop {
+            match &st.vtt {
+                Some(Ok(v)) => {
+                    return v
+                        .get(&k)
+                        .cloned()
+                        .ok_or_else(|| "no such subtitle track".into())
+                }
+                Some(Err(e)) if !st.reading => return Err(e.clone()),
+                _ => {}
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the subtitles took too long to read".into());
+            }
+            st = cv.wait_timeout(st, left).unwrap().0;
+        }
+    }
+}
+
+impl Drop for Texts {
+    fn drop(&mut self) {
+        self.stop.store(1, Ordering::Relaxed);
+    }
+}
+
 impl Job {
     /// Opens the conversion (an encoder that will not open fails here, before the TV is told of it) and starts its
     /// thread.
@@ -581,6 +801,13 @@ impl Job {
             seg: PIECE_S,
             tol: 0.25,
             novideo: novideo as c_int,
+            // The picture subtitle track burnt into a picture made here (not into the sound alone).
+            burn: plan
+                .burn
+                .filter(|_| !novideo)
+                .and_then(|k| probed.sub_streams.get(k))
+                .copied()
+                .unwrap_or(-1),
         };
         if let (Some(v), false) = (&plan.video, novideo) {
             let name = tools
@@ -618,6 +845,20 @@ impl Job {
         // A film of several sound tracks, the whole of it (not a part): each to choose from in the master playlist.
         let several =
             audio.is_some() && !novideo && probed.probe.v.is_some() && probed.streams.len() > 1;
+        // The whole (not a part) offers the text subtitle tracks the plan does.
+        let texts = (welcome.is_some() && !plan.subs.is_empty()).then(|| Texts {
+            path: path.to_path_buf(),
+            subs: probed.probe.s.clone(),
+            streams: probed.sub_streams.clone(),
+            offered: plan.subs.clone(),
+            shown: convert::shown_sub(&probed.probe),
+            made: Arc::default(),
+            stop: Arc::default(),
+        });
+        // Begun now: by the time the TV asks for them, a local film's are read.
+        if let Some(t) = &texts {
+            t.read();
+        }
         let alts = welcome.filter(|_| several).map(|welcome| {
             let hw = tools.mimes();
             let enc = Encoders {
@@ -651,6 +892,7 @@ impl Job {
                 })
                 .flatten(),
             alts,
+            texts,
             plan,
         });
         let shared = job.shared.clone();
@@ -720,16 +962,70 @@ impl Job {
         playlist(&self.starts, self.dur)
     }
 
+    /// The playlist a Luch receiver is sent: when the film offers subtitles, `subs.m3u8`, a master playlist of the
+    /// media playlist (the sound chosen in it, as without them) and the subtitle renditions; else the media playlist.
+    pub fn entry(&self) -> &'static str {
+        if self.texts.is_some() {
+            "subs.m3u8"
+        } else {
+            "index.m3u8"
+        }
+    }
+
+    /// A subtitle rendition's file: `part` `s<k>` (k its place among the file's subtitle tracks), `name` its playlist
+    /// (`index.m3u8`) or its one WebVTT piece (`0.vtt`, made when first asked for), with whether it is the playlist.
+    /// None when it has no such.
+    pub fn sub_file(&self, part: &str, name: &str) -> Option<SubFile> {
+        let t = self.texts.as_ref()?;
+        let k: usize = part.strip_prefix('s')?.parse().ok()?;
+        // Only its one name ("s1", not "s01" nor "s+1").
+        if format!("s{k}") != part || !t.offered.contains(&k) {
+            return None;
+        }
+        match name {
+            "index.m3u8" => Some(Ok((
+                Arc::new(convert::subs_playlist(self.dur).into_bytes()),
+                true,
+            ))),
+            "0.vtt" => Some(t.vtt(k, WAIT).map(|v| (v, false))),
+            _ => None,
+        }
+    }
+
+    /// The subtitle renditions of the master playlist.
+    fn sub_alts(&self) -> Vec<convert::SubAlt> {
+        let Some(t) = &self.texts else {
+            return Vec::new();
+        };
+        t.offered
+            .iter()
+            .filter_map(|k| {
+                let s = t.subs.get(*k)?;
+                Some(convert::SubAlt {
+                    name: convert::sub_name(&s.title, &s.lang, k + 1),
+                    lang: s.lang.clone(),
+                    uri: format!("s{k}/index.m3u8"),
+                    default: t.shown == Some(*k),
+                    forced: s.forced,
+                })
+            })
+            .collect()
+    }
+
     /// The master playlist naming `index.m3u8` with its codecs (from the init piece, made first if need be), its
     /// rate and size: what a Cast TV is given (PROTOCOL.md 4b).
-    pub fn master(&self, wait: Duration) -> Result<String, String> {
-        let Some(a) = &self.alts else {
+    /// `muxed`: the variant is `index.m3u8` even with several sound tracks (what a Luch receiver is given,
+    /// `subs.m3u8`).
+    pub fn master(&self, wait: Duration, muxed: bool) -> Result<String, String> {
+        let Some(a) = self.alts.as_ref().filter(|_| !muxed) else {
             let init = self.init(wait)?;
-            return Ok(convert::master_playlist(
+            return Ok(convert::master_playlist_subs(
                 "index.m3u8",
                 &convert::init_codecs(&init),
                 self.bandwidth,
                 self.size,
+                &[],
+                &self.sub_alts(),
             ));
         };
         // Several sound tracks: the picture alone (v/), each track its own rendition (a<k>/), the codecs from each
@@ -778,12 +1074,13 @@ impl Job {
         if !named {
             codecs.clear();
         }
-        Ok(convert::master_playlist_alts(
+        Ok(convert::master_playlist_subs(
             "v/index.m3u8",
             &codecs,
             self.bandwidth,
             self.size,
             &alts,
+            &self.sub_alts(),
         ))
     }
 
@@ -1232,6 +1529,9 @@ mod tests {
             "clip-hevc.mkv" => include_bytes!("../../tests/media/clip-hevc.mkv"),
             "clip-two-sounds.mkv" => include_bytes!("../../tests/media/clip-two-sounds.mkv"),
             "clip-hdr10.mkv" => include_bytes!("../../tests/media/clip-hdr10.mkv"),
+            "clip-subs.mkv" => include_bytes!("../../tests/media/clip-subs.mkv"),
+            "clip-subs.mp4" => include_bytes!("../../tests/media/clip-subs.mp4"),
+            "clip-subs-odd.mkv" => include_bytes!("../../tests/media/clip-subs-odd.mkv"),
             _ => panic!("no film {name}"),
         };
         // One thread a codec: the rest of the tests (timing ones among them) run beside these.
@@ -1927,5 +2227,260 @@ mod tests {
         let (status, mime, body) = answer(&job, "0.m4s", true);
         assert_eq!((status, mime, body.len()), (200, "video/iso.segment", 0));
         assert_eq!(answer(&job, "index.m3u8", false).1, HLS_MIME);
+    }
+
+    /// The structs C fills are as big here as there (a smaller one here is written past: a crash).
+    #[test]
+    fn the_c_structs_are_as_big_here() {
+        // SAFETY: no pointers.
+        let (probe, cfg) = unsafe { (luch_conv_struct_size(0), luch_conv_struct_size(1)) };
+        assert_eq!(
+            (std::mem::size_of::<CProbe>(), std::mem::size_of::<CCfg>()),
+            (probe, cfg)
+        );
+    }
+
+    fn vtt1(path: &Path, index: i32) -> Result<Vec<u8>, String> {
+        vtts(path, &[index], &AtomicI32::new(0)).map(|mut v| v.remove(0))
+    }
+
+    /// Both text tracks in one read are each as read alone; a read stopped ends with an error.
+    #[test]
+    fn subtitle_tracks_are_read_together_and_stop() {
+        let path = media("clip-subs.mkv");
+        let both = vtts(&path, &[2, 3], &AtomicI32::new(0)).unwrap();
+        assert_eq!(both, [vtt1(&path, 2).unwrap(), vtt1(&path, 3).unwrap()]);
+        assert_eq!(
+            vtts(&path, &[2], &AtomicI32::new(1)).unwrap_err(),
+            "stopped"
+        );
+    }
+
+    /// SubRip's own markup and what is only text: a "<" that starts no tag, an ASS-style override, <s> and a font's
+    /// tag, a byte that is no UTF-8.
+    #[test]
+    fn subrip_markup_and_text_apart() {
+        let out = String::from_utf8(vtt1(&media("clip-subs-odd.mkv"), 0).unwrap()).unwrap();
+        assert!(
+            out.ends_with("00:00:01.000 --> 00:00:02.000\na &lt; b and c &gt; d x y\n\u{FFFD}\n\n"),
+            "{out}"
+        );
+    }
+
+    /// A file's subtitle tracks: each one's format as Media3 names it, its language, title and marks.
+    #[test]
+    fn probe_reads_the_subtitle_tracks() {
+        let p = probe(&media("clip-subs.mkv")).unwrap();
+        let s = |codec: &str, lang: &str, title: &str, default: bool| SubTrack {
+            codec: codec.into(),
+            lang: lang.into(),
+            title: title.into(),
+            default,
+            forced: false,
+        };
+        assert_eq!(
+            p.probe.s,
+            [
+                s("application/x-subrip", "eng", "English", false),
+                s("text/x-ssa", "rus", "", false),
+                s("application/pgs", "eng", "Signs", true),
+            ]
+        );
+        assert_eq!(p.sub_streams, [2, 3, 4]);
+        let m = probe(&media("clip-subs.mp4")).unwrap();
+        assert_eq!(m.probe.s[0].codec, "application/x-quicktime-tx3g");
+    }
+
+    /// Each text format's cues as WebVTT: SubRip's italics kept and its font dropped, ASS's fields, override blocks
+    /// and drawing dropped and \N a line break, MP4's timed text without its length; the time map at the pieces'
+    /// shift, which is where the first piece's picture starts.
+    #[test]
+    fn text_subtitles_become_webvtt_on_the_pieces_times() {
+        let path = media("clip-subs.mkv");
+        // Where the first piece's picture starts (90 kHz, the picture's timescale): the shift, plus how far the
+        // picture starts after the input does (FFmpeg's older demuxers count the sound's priming before it).
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let probed = probe(&path).unwrap();
+        let plan = Plan {
+            burn: None,
+            video: None,
+            way: Way::Remux,
+            ..convert::plan(&tv, &probed.probe, 0, &Encoders::default())
+        };
+        let job = Job::start(&path, &probed, plan, 0, &tv, &Tools::default()).unwrap();
+        let p0 = job.piece(0, WAIT).unwrap();
+        let t = &tfdt(&p0)[0];
+        let start = if t[0] == 1 {
+            u64::from_be_bytes(t[4..12].try_into().unwrap())
+        } else {
+            u32::from_be_bytes(t[4..8].try_into().unwrap()) as u64
+        };
+        let mpegts = (LUCH_SHIFT * 90000.0).round() as u64;
+        // A cue's time on the map is its time in the film plus `late`, the picture's own start: so the cue at 1 s of
+        // the film is shown with the picture of 1 s.
+        let late = (start - mpegts) as f64 / 90000.0;
+        assert!(late < 0.1, "{late}");
+        let at = |t: f64| {
+            let ms = ((t + late) * 1000.0).round() as u64;
+            format!(
+                "{:02}:{:02}:{:02}.{:03}",
+                ms / 3_600_000,
+                ms / 60_000 % 60,
+                ms / 1000 % 60,
+                ms % 1000
+            )
+        };
+        let head = format!("WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:{mpegts},LOCAL:00:00:00.000\n\n");
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        assert_eq!(
+            text(vtt1(&path, 2).unwrap()),
+            format!(
+                "{head}{} --> {}\nHello <i>world</i> &amp; friends\n\n{} --> {}\nTwo lines,\nthe second\n\n",
+                at(1.0),
+                at(3.0),
+                at(5.5),
+                at(6.25)
+            )
+        );
+        assert_eq!(
+            text(vtt1(&path, 3).unwrap()),
+            format!(
+                "{head}{} --> {}\nПривет, мир\nвторая строка\n\n{} --> {}\nЗнак &lt; 5\n\n",
+                at(2.0),
+                at(4.0),
+                at(7.0),
+                at(8.0)
+            )
+        );
+        assert!(
+            vtt1(&path, 4).unwrap_err().contains("no text subtitle"),
+            "PGS is pictures"
+        );
+        assert!(text(vtt1(&media("clip-subs.mp4"), 2).unwrap())
+            .contains("\nHello world &amp; friends\n"));
+    }
+
+    /// A conversion offers the text tracks as subtitle renditions of its master playlist, which a Luch receiver is
+    /// then sent; each a playlist of one WebVTT piece.
+    #[test]
+    fn text_subtitles_are_renditions_of_the_master_playlist() {
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let probed = probe(&media("clip-subs.mkv")).unwrap();
+        // The text tracks, not the PGS one (burnt in: a_picture_track_shown_first_is_burnt_in).
+        let mut plan = convert::plan(&tv, &probed.probe, 0, &Encoders::default());
+        assert_eq!(
+            (plan.subs.as_slice(), plan.burn),
+            (&[0usize, 1][..], Some(2))
+        );
+        // Here the renditions alone, the picture copied.
+        plan.burn = None;
+        plan.video = None;
+        plan.way = Way::Remux;
+        let job = Job::start(
+            &media("clip-subs.mkv"),
+            &probed,
+            plan,
+            0,
+            &tv,
+            &Tools::default(),
+        )
+        .unwrap();
+        assert_eq!(job.entry(), "subs.m3u8");
+        let text = |what: &str| {
+            let (status, _, b) = answer(&job, what, false);
+            assert_eq!(status, 200, "{what}");
+            String::from_utf8(b.to_vec()).unwrap()
+        };
+        let master = text("master.m3u8");
+        assert!(
+            master.contains(
+                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"English\",LANGUAGE=\"eng\",DEFAULT=NO,AUTOSELECT=YES,URI=\"s0/index.m3u8\"\n\
+                 #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"s\",NAME=\"rus\",LANGUAGE=\"rus\",DEFAULT=NO,AUTOSELECT=YES,URI=\"s1/index.m3u8\"\n"
+            ),
+            "{master}"
+        );
+        assert!(
+            master.ends_with(",SUBTITLES=\"s\"\nindex.m3u8\n"),
+            "{master}"
+        );
+        // A Luch receiver's (one sound track here: the same).
+        assert_eq!(text("subs.m3u8"), master);
+        assert_eq!(answer(&job, "s1/0.vtt", false).1, "text/vtt; charset=utf-8");
+        let list = text("s1/index.m3u8");
+        assert_eq!(list, convert::subs_playlist(job.dur));
+        let cues = text("s1/0.vtt");
+        assert!(
+            cues.starts_with("WEBVTT\n") && cues.contains("Привет, мир"),
+            "{cues}"
+        );
+        for (path, why) in [
+            ("s2/index.m3u8", "the picture track is no rendition"),
+            ("s01/0.vtt", "a track has one name"),
+            ("s0/1.vtt", "one piece"),
+        ] {
+            assert_eq!(answer(&job, path, false).0, 404, "{why}");
+        }
+    }
+
+    /// The bitmap of a picture subtitle track blended in each encoder format, its white at SDR white, or at 203 nits
+    /// in an HDR picture (PQ, HLG); around it the picture is left as it was.
+    #[test]
+    fn subtitle_bitmaps_are_blended_in_the_encoders_colours() {
+        let blend = |fmt: i32, trc: i32| {
+            let mut out = [0 as c_int; 4];
+            // SAFETY: four ints written.
+            unsafe { luch_conv_blend_test(fmt, trc, out.as_mut_ptr()) };
+            out
+        };
+        assert_eq!(blend(0, 1), [235, 128, 128, 16], "yuv420p");
+        assert_eq!(blend(1, 1), [235, 128, 128, 16], "nv12");
+        assert_eq!(blend(2, 1), [940, 512, 512, 64], "p010");
+        assert_eq!(blend(2, 16), [573, 512, 512, 64], "p010 PQ: 203 nits");
+        assert_eq!(blend(2, 18), [721, 512, 512, 64], "p010 HLG: 75%");
+    }
+
+    /// A picture subtitle track shown first is burnt in: the pieces where it shows differ from the same conversion
+    /// without it, those where it does not are the same.
+    #[test]
+    fn a_picture_track_shown_first_is_burnt_in() {
+        let path = media("clip-subs.mkv");
+        let mut tv = plain_tv();
+        tv["media_types"] = json!(["video/mp4", HLS]);
+        let tools = Tools {
+            soft: Some(SOFT_H264),
+            ..Default::default()
+        };
+        let (burnt, probed) = prepare(&path, &tv, 0, None, &tools).unwrap().unwrap();
+        assert_eq!(burnt.plan.way, Way::Video);
+        assert_eq!(burnt.plan.burn, Some(2));
+        assert!(
+            burnt
+                .plan
+                .why
+                .iter()
+                .any(|w| w.contains("application/pgs burnt in")),
+            "{:?}",
+            burnt.plan.why
+        );
+        let plain = Job::start(
+            &path,
+            &probed,
+            Plan {
+                burn: None,
+                ..burnt.plan.clone()
+            },
+            0,
+            &tv,
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(burnt.pieces(), 3);
+        // Each from a run of its own: the last first, then the first.
+        let pieces = |j: &Job| [2, 0].map(|i| mdat(&j.piece(i, WAIT).unwrap()));
+        let (b, p) = (pieces(&burnt), pieces(&plain));
+        assert_eq!(b[0], p[0], "8 s on: no subtitle shows");
+        assert_ne!(b[1], p[1], "1 s to 3 s: the box is in the picture");
     }
 }

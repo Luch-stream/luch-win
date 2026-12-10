@@ -809,9 +809,12 @@ pub fn init_codecs(init: &[u8]) -> Vec<String> {
     luch_proto::convert::init_codecs(init)
 }
 
-/// A converted film's master playlist, every sound track an audio rendition (conv::Job::master), and the name each
-/// is listed under: luch-proto's, for the parity runner's driver (spec/codecs.json's `masters`).
-pub use luch_proto::convert::{alt_name, master_playlist_alts, AudioAlt};
+/// A converted film's master playlist, every sound track an audio rendition and every text subtitle track a subtitle
+/// one (conv::Job::master), and the name each is listed under: luch-proto's, for the parity runner's driver
+/// (spec/codecs.json's `masters`).
+pub use luch_proto::convert::{
+    alt_name, master_playlist_alts, master_playlist_subs, sub_name, AudioAlt, SubAlt,
+};
 
 /// The local file a cast's `media` plays: the first video or sound among `files`, as `message` picks it.
 pub(crate) fn media_file(files: &[PathBuf]) -> Option<PathBuf> {
@@ -845,8 +848,9 @@ pub(crate) fn converted(
     match conv::prepare(file, welcome, 0, failed, tools) {
         Ok(Some((job, probed))) => {
             let j = job.clone();
+            // The master playlist when the film's subtitles go beside it (its renditions), else the media playlist.
             let url = server.share_made(
-                "index.m3u8",
+                job.entry(),
                 conv::HLS_MIME,
                 Arc::new(move |what: &str, head: bool| conv::answer(&j, what, head)),
             );
