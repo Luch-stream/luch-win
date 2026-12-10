@@ -156,7 +156,8 @@ Started, Luch goes into the notification area.
   paired connection; the title says so, **Right Ctrl** takes the control back here and gives it again, and leaving
   the window lets every key and button go. The sound comes as Opus or raw PCM, whichever the sender sends; *Receive
   Sound Uncompressed (PCM)* asks senders that follow the receiver's order for PCM (a lost PCM frame fades out and
-  back in rather than clicks).
+  back in rather than clicks). When the sound comes and no picture, the window says why in plain words (the sender's
+  shared app or window hidden, its screen off, no picture made there, or lost on the way) until the picture comes.
 
 From a console:
 
