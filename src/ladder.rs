@@ -203,7 +203,8 @@ pub fn walk<E>(
             }
             Err(why) => {
                 tried.push(format!("{}: {why}", rung.label()));
-                if refused.add(&rung, &why) {
+                // A GPU that went away refuses every encoder on it: no refusal of this one kept for the process.
+                if !device_lost(&why) && refused.add(&rung, &why) {
                     new.push(Refusal { rung, why });
                 }
             }
@@ -274,11 +275,16 @@ pub enum Failed {
 /// How the show's loop ended in `error`: by its encoder (`own`, the encoder's last failure, when the error is that)
 /// before or after its first picture of the show (`started`), or by anything else (None: the show ends as before).
 /// The conversion before the encoder is no encoder's failure, unless the GPU itself went away: that is a break
-/// whoever saw it first, the capture or the encoder.
+/// whoever saw it first, the capture or the encoder, and whenever, before the first picture too (LUCH-43: the
+/// capture opened again on a device just removed, "DuplicateOutput: … (0x887A0005)"): the next rung goes on a new
+/// device (pipeline::renew_lost), and nothing is kept against the encoder for the process.
 pub fn failed(error: &str, own: Option<&str>, started: bool) -> Option<Failed> {
+    if device_lost(error) {
+        return Some(Failed::MidShow(error.to_string()));
+    }
     let encoders = own == Some(error) && first_picture_refusal(error);
-    match (started, encoders || device_lost(error)) {
-        (false, _) if encoders => Some(Failed::AtStart(error.to_string())),
+    match (started, encoders) {
+        (false, true) => Some(Failed::AtStart(error.to_string())),
         (true, true) => Some(Failed::MidShow(error.to_string())),
         _ => None,
     }
@@ -586,6 +592,21 @@ mod tests {
         assert!(w.new.is_empty());
     }
 
+    /// LUCH-43: an encoder that would not start because the GPU went away is not refused for the process: the next
+    /// show tries it again on the new device.
+    #[test]
+    fn a_lost_gpu_is_no_refusal_kept() {
+        let mut r = Refusals::default();
+        let rungs = plan(&[Codec::Hevc, Codec::Avc], two_gpus, true, &r, false, &[]);
+        let w = walk(rungs, &mut r, |g| match g.name.as_str() {
+            "NVIDIA HEVC" => Err("MFT_MESSAGE_SET_D3D_MANAGER: (0x887A0005)".into()),
+            _ => Ok(g.name.clone()),
+        });
+        assert!(w.started.is_ok());
+        assert!(w.new.is_empty(), "a lost device is said as a refusal");
+        assert!(!r.refused("NVIDIA HEVC", Codec::Hevc));
+    }
+
     #[test]
     fn software_only_when_every_hardware_encoder_failed() {
         let mut r = Refusals::default();
@@ -680,7 +701,19 @@ mod tests {
         assert_eq!(failed("AcquireNextFrame: (0x887A0026)", None, true), None);
         let gone = "D3D11CreateDevice: (0x887A0005)";
         assert_eq!(failed(gone, None, true), Some(Failed::MidShow(gone.into())));
-        assert_eq!(failed(gone, None, false), None);
+        // Before the first picture as well (LUCH-43): the capture reopened on a device just removed.
+        assert_eq!(
+            failed(gone, None, false),
+            Some(Failed::MidShow(gone.into()))
+        );
+        let dup = "DuplicateOutput: The GPU device instance has been suspended. (0x887A0005)";
+        assert_eq!(failed(dup, None, false), Some(Failed::MidShow(dup.into())));
+        // The encoder's own lost device is no refusal kept for the process: a break, its device made again.
+        let enc_lost = "ProcessInput: (0x887A0005)";
+        assert_eq!(
+            failed(enc_lost, Some(enc_lost), false),
+            Some(Failed::MidShow(enc_lost.into()))
+        );
         // A lost device in a conversion mid-show is a break all the same.
         let lost_blt = format!("{CONVERT}: (0x887A0005)");
         let lost_blt = lost_blt.as_str();

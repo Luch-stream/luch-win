@@ -10,6 +10,32 @@
 // for one on each of them (it does not on Linux or macOS).
 #![cfg_attr(windows, allow(clippy::missing_const_for_thread_local))]
 
+// `println!`, `print!`, `eprintln!` and `eprint!` that never panic: std's panic when the pipe they write to is
+// closed ("failed printing to stdout: The pipe is being closed. (os error 232)", LUCH-49, LUCH-4B: `luch-win tvs`
+// piped into a program that ended, a browser that let go of the extension's host). Defined before the modules, so
+// they stand for std's in every one of them; main.rs takes them with `use luch_win::{...}`. What cannot be written is
+// let go: the output had nobody to read it.
+#[macro_export]
+macro_rules! println {
+    () => { $crate::out::write(false, ::std::format_args!("\n")) };
+    ($($arg:tt)*) => { $crate::out::write(false, ::std::format_args!("{}\n", ::std::format_args!($($arg)*))) };
+}
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::out::write(false, ::std::format_args!($($arg)*)) };
+}
+#[macro_export]
+macro_rules! eprintln {
+    () => { $crate::out::write(true, ::std::format_args!("\n")) };
+    ($($arg:tt)*) => { $crate::out::write(true, ::std::format_args!("{}\n", ::std::format_args!($($arg)*))) };
+}
+#[macro_export]
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::out::write(true, ::std::format_args!($($arg)*)) };
+}
+
+pub mod out;
+
 pub mod ask;
 pub mod browser;
 pub mod browser_way;

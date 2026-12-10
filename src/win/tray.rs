@@ -124,6 +124,12 @@ const PER_OFF: usize = 4;
 const OFF_WAKE: usize = 0;
 const OFF_FORGET: usize = 1;
 const ID_FORGET: usize = 9000;
+/// A paired TV's setting for its requests for the screen (PROTOCOL.md 4n): paired TV i's choice k is
+/// ID_ASK + i * PER_ASK + k.
+/// After the show buttons (ID_SHOW + SHOW_TVS * PER_SHOW) and under 65536, as a menu id is 16 bits.
+const ID_ASK: usize = 64_800;
+const PER_ASK: usize = 4;
+const ASK_SHOWN: usize = 150;
 /// One Window in a TV's submenu: TV i's window j is ID_WINDOW + i * PER_TV_WINDOWS + j.
 const ID_WINDOW: usize = 20_000;
 const PER_TV_WINDOWS: usize = 200;
@@ -494,6 +500,8 @@ struct Session {
     group: bool,
     /// A TV without Luch (tvs/), by its device id.
     tv: Option<String>,
+    /// Started because the TV asked for this screen (PROTOCOL.md 4n): its name, said in the menu while it shows.
+    asked: Option<String>,
     signals: Arc<Signals>,
 }
 
@@ -1209,6 +1217,11 @@ fn stop_session() {
 }
 
 fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
+    start_session_as(tv, sound_only, window, None);
+}
+
+/// A session; `asked`: the name of the TV that asked for this screen (PROTOCOL.md 4n).
+fn start_session_as(tv: Tv, sound_only: bool, window: Option<isize>, asked: Option<String>) {
     let Tv {
         name,
         to,
@@ -1226,6 +1239,7 @@ fn start_session(tv: Tv, sound_only: bool, window: Option<isize>) {
             web: None,
             group: false,
             tv: None,
+            asked,
             signals: signals.clone(),
         });
         signals
@@ -1411,6 +1425,7 @@ fn start_group(list: Vec<Tv>) {
             web: None,
             group: true,
             tv: None,
+            asked: None,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -2031,6 +2046,7 @@ fn start_other(d: crate::tvs::Device, sound_only: bool) {
             web: None,
             group: false,
             tv: Some(d.id.clone()),
+            asked: None,
             signals: signals.clone(),
         });
         note("", "", false); // the icon turns amber
@@ -2089,6 +2105,13 @@ fn separator(menu: HMENU) {
 fn show_menu() {
     let w = words();
     let list = tvs();
+    // A TV that asked for this screen shows it (PROTOCOL.md 4n, 5).
+    let asked = shared()
+        .lock()
+        .unwrap()
+        .session
+        .as_ref()
+        .is_some_and(|m| m.asked.is_some());
     let (showing, watch, sound, shown_window) = {
         let s = shared().lock().unwrap();
         (
@@ -2137,6 +2160,14 @@ fn show_menu() {
         let sleeping = asleep();
         let Ok(menu) = CreatePopupMenu() else { return };
         match &showing {
+            // A TV that asked shows this screen (PROTOCOL.md 4n, 5): said so, Stop is right there.
+            Some((name, _, false)) if asked => add(
+                menu,
+                0,
+                &super::screen_ask::words().showing.replace("{tv}", name),
+                false,
+                false,
+            ),
             Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
             None => add(menu, 0, "Luch", false, false),
         }
@@ -2425,6 +2456,24 @@ fn show_menu() {
                 }
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.forget));
             }
+            // What each paired TV is answered when it asks for this screen (PROTOCOL.md 4n).
+            if let (Ok(sub), Ok(dir)) = (CreatePopupMenu(), crate::pair::config_dir()) {
+                for (i, (id, name)) in paired.iter().take(ASK_SHOWN).enumerate() {
+                    let Ok(tv) = CreatePopupMenu() else { continue };
+                    let (now, always) = crate::ask::setting(&dir, id);
+                    for (k, (s, label)) in super::screen_ask::choices(always).iter().enumerate() {
+                        add(tv, ID_ASK + i * PER_ASK + k, label, *s == now, true);
+                    }
+                    let _ =
+                        AppendMenuW(sub, MF_POPUP, tv.0 as usize, &HSTRING::from(name.as_str()));
+                }
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    sub.0 as usize,
+                    &HSTRING::from(super::screen_ask::words().menu),
+                );
+            }
         }
         let kept = super::reports_dir()
             .map(|d| crate::reports::list(&d))
@@ -2493,6 +2542,16 @@ fn show_menu() {
             return;
         }
         let cmd_id = cmd.0 as usize;
+        if (ID_ASK..ID_ASK + ASK_SHOWN * PER_ASK).contains(&cmd_id) {
+            let (i, k) = ((cmd_id - ID_ASK) / PER_ASK, (cmd_id - ID_ASK) % PER_ASK);
+            if let (Some((id, _)), Ok(dir)) = (paired_list().get(i), crate::pair::config_dir()) {
+                let (_, always) = crate::ask::setting(&dir, id);
+                if let Some((s, _)) = super::screen_ask::choices(always).get(k) {
+                    let _ = crate::ask::choose(&dir, id, *s);
+                }
+            }
+            return;
+        }
         if cmd_id >= ID_SHOW {
             let (i, j) = ((cmd_id - ID_SHOW) / PER_SHOW, (cmd_id - ID_SHOW) % PER_SHOW);
             if let (Some(tv), Some(b)) = (list.get(i), show_rows.get(i).and_then(|r| r.1.get(j))) {
@@ -3225,6 +3284,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
             web: Some(b.id.clone()),
             group: false,
             tv: None,
+            asked: None,
             signals: signals.clone(),
         });
         note("", "", false);
@@ -3331,19 +3391,73 @@ static UPDATE_NOTE: AtomicBool = AtomicBool::new(false);
 /// The TV whose report the last notification offered to join (its name and report id): a click opens the form.
 static REPORT_NOTE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-/// A paired TV's report_started (ask.rs, PROTOCOL.md 6d): a notification whose click opens the report form joined to
+/// The ask port's host (ask.rs): a paired TV's request for the screen (PROTOCOL.md 4n) asked in a window and shown
+/// as Show Screen does, and its report_started (6d) as a notification whose click opens the report form joined to
 /// the TV's report.
-struct JoinReports;
+struct AskHost;
 
-impl crate::ask::Host for JoinReports {
+impl crate::ask::Host for AskHost {
     fn report_started(&self, _tv: &str, name: &str, report: &str) {
         crate::crash::private(name);
+        // A build with no report address has nothing to join the TV's report with.
+        if crate::crash::dsn().is_none() {
+            eprintln!("[luch] {name} is reporting a problem; this build sends no reports");
+            return;
+        }
         note(
             "Luch",
             &super::report_form::words().tv.replace("{tv}", name),
             false,
         );
         *REPORT_NOTE.lock().unwrap() = Some((name.to_string(), report.to_string()));
+    }
+
+    fn takes_screen(&self) -> bool {
+        true
+    }
+
+    fn showing(&self, tv: &str) -> bool {
+        let Some(to) = tvs().into_iter().find(|t| t.id == tv).map(|t| t.to) else {
+            return false;
+        };
+        shared().lock().unwrap().session.as_ref().is_some_and(|m| {
+            m.to == to && !m.sound_only && m.web.is_none() && !m.group && m.tv.is_none()
+        })
+    }
+
+    fn ask(
+        &self,
+        _tv: &str,
+        name: &str,
+        always: bool,
+        q: &crate::ask::Question,
+    ) -> luch_proto::screen_ask::Person {
+        super::screen_ask::ask(name, always, q)
+    }
+
+    fn start(&self, tv: &str, name: &str) {
+        let (tv, name) = (tv.to_string(), name.to_string());
+        std::thread::spawn(move || {
+            // Found here already, or in a moment (asked for now).
+            for i in 0..20 {
+                if let Some(t) = tvs().into_iter().find(|t| t.id == tv) {
+                    note(
+                        &t.name,
+                        &super::screen_ask::words().showing.replace("{tv}", &name),
+                        false,
+                    );
+                    start_session_as(t, false, None, Some(name));
+                    return;
+                }
+                if i == 0 {
+                    let (wake, cv) = search_now();
+                    *wake.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            eprintln!("[luch] {name} asked for this screen but is not found here");
+        });
     }
 }
 
@@ -3657,14 +3771,48 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
+/// `app` (%APPDATA%) is not the person's own Roaming folder `roaming` (Windows' known folder, wherever a redirected
+/// profile keeps it): a test's tray beside theirs, which at its start leaves what is the person's for all their copies
+/// alone (the browsers' keys, the Run entry). A trailing backslash or another case is the same folder.
+fn separate_profile(app: &str, roaming: &str) -> bool {
+    let (app, roaming) = (app.trim_end_matches('\\'), roaming.trim_end_matches('\\'));
+    !app.is_empty() && !roaming.is_empty() && !app.eq_ignore_ascii_case(roaming)
+}
+
+/// This user's Roaming folder as Windows knows it; else %USERPROFILE%\AppData\Roaming.
+fn roaming_folder() -> String {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    // SAFETY: the path Windows allocates is read once, then freed with CoTaskMemFree.
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            s
+        })
+    };
+    if let Some(s) = known.ok().filter(|s| !s.is_empty()) {
+        return s;
+    }
+    std::env::var("USERPROFILE")
+        .map(|p| format!(r"{p}\AppData\Roaming"))
+        .unwrap_or_default()
+}
+
+/// This tray runs with a settings folder of its own (separate_profile).
+fn in_separate_profile() -> bool {
+    separate_profile(
+        &std::env::var("APPDATA").unwrap_or_default(),
+        &roaming_folder(),
+    )
+}
+
 /// One tray per settings folder: the person's own, or one given with %APPDATA% (a test's, beside the person's own
 /// tray).
 fn instance_name() -> String {
     let app = std::env::var("APPDATA").unwrap_or_default();
-    let own = std::env::var("USERPROFILE")
-        .map(|p| format!(r"{p}\AppData\Roaming"))
-        .unwrap_or_default();
-    if app.is_empty() || app.eq_ignore_ascii_case(&own) {
+    if !in_separate_profile() {
         return r"Local\Luch.Tray".into();
     }
     use std::hash::{Hash, Hasher};
@@ -3696,18 +3844,25 @@ pub fn run() -> Result<(), String> {
         // The browser extension's host, for every browser here, at each start: a browser installed after Luch, or a
         // new copy of the extension the host allows, needs nothing done by hand (HKCU: no administrator).
         // No browser used here yet is no failure: the next start sees it.
-        std::thread::spawn(|| {
-            let _ = super::browser::install();
-        });
+        // A test's tray with its own %APPDATA% does neither, nor follows the Run entry below: the browsers and
+        // Windows go on starting the person's own copy.
+        let separate = in_separate_profile();
+        if !separate {
+            std::thread::spawn(|| {
+                let _ = super::browser::install();
+            });
+        }
         // Started with Windows from where it was: moved since, the entry follows it.
-        if autostart_for_all() {
-            // Started for everyone already: once is enough. A user's entry for another copy (a portable one) is
-            // theirs and stays.
-            if own_autostart().as_deref() == Some(autostart_entry().as_str()) {
-                set_autostart(false);
+        if !separate {
+            if autostart_for_all() {
+                // Started for everyone already: once is enough. A user's entry for another copy (a portable one) is
+                // theirs and stays.
+                if own_autostart().as_deref() == Some(autostart_entry().as_str()) {
+                    set_autostart(false);
+                }
+            } else if autostart() {
+                set_autostart(true);
             }
-        } else if autostart() {
-            set_autostart(true);
         }
         let instance = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandle: {e}"))?;
         let class = w!("LuchTray");
@@ -3741,8 +3896,8 @@ pub fn run() -> Result<(), String> {
         show_icon(true);
         std::thread::spawn(search_loop);
         std::thread::spawn(update_loop);
-        // The ask port: a paired TV's report offered here (only with a report address).
-        std::thread::spawn(|| match super::start_asks(Arc::new(JoinReports)) {
+        // The ask port: a paired TV's request for this screen asked here, its report offered.
+        std::thread::spawn(|| match super::start_asks(Arc::new(AskHost)) {
             Ok(a) => *ASKS.lock().unwrap() = Some(a),
             Err(e) => eprintln!("[luch] no ask port: {e}"),
         });
@@ -3761,4 +3916,30 @@ pub fn run() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tray_with_its_own_appdata_is_a_separate_profile() {
+        let roaming = r"C:\Users\Anna\AppData\Roaming";
+        assert!(!separate_profile("", roaming));
+        assert!(!separate_profile(roaming, roaming));
+        assert!(!separate_profile(
+            r"c:\users\anna\appdata\roaming\",
+            roaming
+        ));
+        // A redirected profile: its Roaming folder is where Windows says, not under USERPROFILE.
+        let redirected = r"\\server\profiles\anna\AppData\Roaming";
+        assert!(!separate_profile(redirected, redirected));
+        assert!(separate_profile(
+            r"C:\Users\Anna\luch-dev\test\appdata",
+            roaming
+        ));
+        // Neither known: the person's own (the one tray there was before).
+        assert!(!separate_profile("", ""));
+        assert!(!separate_profile(roaming, ""));
+    }
 }

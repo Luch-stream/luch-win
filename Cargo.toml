@@ -41,6 +41,11 @@ tokio = { version = "1", features = ["test-util"] }
 # What the receiver sends is checked against the protocol's JSON Schemas (receiver/tests.rs).
 luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "a7341de0b3540d778350cca1cd00c85f369335a7", features = ["schema"] }
 
+# Printing into a closed pipe (LUCH-49): the test is its own main, since the test harness itself prints.
+[[test]]
+name = "closed_pipe"
+harness = false
+
 [build-dependencies]
 # The receiver's decoder glue (src/win/ffdec.c), compiled against the FFmpeg headers of ffmpeg/build.sh.
 cc = "1"

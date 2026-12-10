@@ -701,7 +701,16 @@ fn a_zips_central_directory_points_at_each_entry() {
         i += 46 + nlen + xlen + clen;
     }
     assert_eq!(i, end);
-    // Python's zipfile reads it, when there is one.
+    // Python's zipfile reads it, when there is one. Windows' python3 without Python is the Store's stand-in, which
+    // only says Python was not found and fails: no Python either.
+    let python = std::process::Command::new("python3")
+        .args(["-I", "-c", ""])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !python {
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
     if let Ok(out) = std::process::Command::new("python3")
         // UTF-8 mode: Windows' Python writes its stdout in the ANSI code page otherwise (cp1252 has no Cyrillic),
         // and -I ignores PYTHONIOENCODING.

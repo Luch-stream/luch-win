@@ -865,7 +865,7 @@ impl Screen {
         let (media_first, mut first) = match r.code() {
             200 => (
                 false,
-                Some(plist::decode(&r.body).map_err(|e| Fail::Other(format!("SETUP: {e}")))?),
+                Some(super::session::session_answer(&r.body, "SETUP")),
             ),
             code if wants_other_order(code) => (true, None),
             code => return Err(refused(code, "the mirroring SETUP", t)),

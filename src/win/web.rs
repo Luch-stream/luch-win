@@ -155,8 +155,7 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
         .map_err(|e| format!("CoInitializeEx: {e}"))?;
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
-    let pic = Picture::new(o)?;
-    let first = pic.open()?;
+    let (pic, first) = Picture::with_capture(o)?;
     let screen = crate::pipeline::Capture::size(&first);
     let welcome = b.welcome();
     let (w, h) = match (&o.size, o.quality) {
@@ -235,7 +234,8 @@ pub fn run_session(b: &Arc<Browser>, o: &Options, signals: Arc<Signals>) -> Resu
     let (mut since, mut bytes, mut frames, mut host_sum) = (Instant::now(), 0u64, 0u32, 0u64);
     // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
     let counts = super::pump_one_codec(
-        &pic,
+        o,
+        pic,
         first,
         &mut enc,
         &settings,

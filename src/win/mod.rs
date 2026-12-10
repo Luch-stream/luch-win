@@ -24,6 +24,7 @@ pub mod present;
 pub mod prompt;
 pub mod receive;
 pub mod report_form;
+pub mod screen_ask;
 pub mod shell;
 pub mod sound;
 pub mod speakers;
@@ -351,15 +352,14 @@ pub fn report_command(r: &crate::cli::Report) -> Result<(), String> {
     }
 }
 
-/// The ask port (ask.rs: a TV's report_started, PROTOCOL.md 6d) and this PC's `_luchsrc._tcp` saying it, while the
-/// tray runs; only in a build with a report address. `host` offers the person to join a TV's report.
+/// The ask port (ask.rs: a TV's request for the screen, PROTOCOL.md 4n, and its report_started, 6d) and this PC's
+/// `_luchsrc._tcp` saying it, while the tray runs. `host` asks the person, starts the show and offers to join a TV's
+/// report.
 pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced, String> {
-    if crate::crash::dsn().is_none() {
-        return Err("no report address in this build".into());
-    }
     let dir = crate::pair::config_dir().map_err(|e| e.to_string())?;
     let ident = crate::pair::Identity::load(&dir).map_err(|e| e.to_string())?;
-    let asks = crate::ask::Asks::new(dir, &ident, host).map_err(|e| e.to_string())?;
+    let screen = host.takes_screen();
+    let asks = crate::ask::Asks::new(dir, &ident, host, host_name()).map_err(|e| e.to_string())?;
     let listener = crate::ask::Asks::bind().map_err(|e| format!("the ask port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     std::thread::spawn(move || asks.serve(listener));
@@ -369,7 +369,7 @@ pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced
         luch_proto::SENDER_TYPE,
         &name,
         9,
-        &crate::ask::txt(&id, &name, port),
+        &crate::ask::txt(&id, &name, port, screen),
     )
 }
 
@@ -490,9 +490,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let _session = sys::SessionGuard::start();
     let _mmcss = sys::Mmcss::capture();
 
-    let pic = Picture::new(o)?;
+    let (pic, first) = Picture::with_capture(o)?;
     let (window, geo, vendor) = (pic.window, pic.geo, pic.vendor);
-    let first = pic.open()?;
     let screen = crate::pipeline::Capture::size(&first);
 
     let id = sender_id();
@@ -796,7 +795,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let next = |failed: &crate::ladder::Failed, broken: &[crate::ladder::Rung]| {
         let renewed = crate::pipeline::renew_lost(failed, &pic, || {
             *first.borrow_mut() = None;
-            Picture::new(o)
+            let (p, c) = Picture::with_capture(o)?;
+            *first.borrow_mut() = Some(c);
+            Ok(p)
         })?;
         let pic = pic.borrow();
         if renewed {
@@ -865,55 +866,50 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     Ok(())
 }
 
-/// A show that keeps its codec (a group's picture, a web page's, another make of TV's): `pump` from the capture
-/// `first` on, down the ladder of that codec's encoders (pipeline::climb): one that refuses or breaks hands over to
-/// the next from a keyframe. Another codec would need a new start that these receivers do not take: the show ends
-/// when none of its codec is left.
+/// A show that keeps its codec (a group's picture, a web page's, another make of TV's) on `pic`, from the capture
+/// `first` on, down the ladder of that codec's encoders (pipeline::climb_one_codec): one that refuses or breaks hands
+/// over to the next from a keyframe, and a GPU that went away makes the picture again on a new device first (LUCH-43).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pump_one_codec(
-    pic: &Picture,
+    o: &Options,
+    pic: Picture,
     first: Source,
     enc: &mut mf::MfEncoder,
     settings: &LowLatency,
     clock: &impl crate::pipeline::Clock,
     fps: u32,
     signals: &Signals,
-    mut send: impl FnMut(&crate::pipeline::Packet, u64, u16),
+    send: impl FnMut(&crate::pipeline::Packet, u64, u16),
 ) -> Result<crate::pipeline::Counts, String> {
-    let first = RefCell::new(Some(first));
     let codec = enc.codec();
-    crate::pipeline::climb(
+    crate::pipeline::climb_one_codec(
+        pic,
+        first,
         enc,
         // One codec, one stream: every rung at the size the show started with, which its receivers were told and
         // take no new start for (the processor's encoder was kept within 1080p where that size was decided).
-        &|_| (settings.width, settings.height),
-        &|| format!("{:?}", pic.vendor),
-        &|| signals.stop.load(std::sync::atomic::Ordering::Relaxed),
-        |enc| {
-            let open = || match first.borrow_mut().take() {
-                Some(c) => Ok(c),
-                None => pic.open(),
-            };
-            pump(open, enc, clock, fps, signals, &mut send)
-        },
-        |_, broken| {
-            let capture = pic.open()?;
-            let at = crate::pipeline::Capture::size(&capture);
-            *first.borrow_mut() = Some(capture);
+        (settings.width, settings.height),
+        &|p: &Picture| format!("{:?}", p.vendor),
+        || Picture::with_capture(o),
+        |p: &Picture| p.open(),
+        |p: &Picture, at, broken| {
             mf::MfEncoder::first_of(
-                &pic.dev,
-                &pic.ctx,
+                &p.dev,
+                &p.ctx,
                 at,
                 &|r| LowLatency {
                     codec: r.codec,
                     ..*settings
                 },
-                pic.vendor,
+                p.vendor,
                 &[codec],
                 broken,
             )
         },
-        |_, _| Err(format!("no other {} encoder is left", codec.label())),
+        clock,
+        fps,
+        signals,
+        send,
     )
 }
 
@@ -1048,6 +1044,20 @@ impl Picture {
             window,
             geo,
         })
+    }
+
+    /// A picture and its first capture, both made again while the GPU goes away under them (a driver reset or update
+    /// in progress: LUCH-43's "DuplicateOutput: … (0x887A0005)" on a device just made; pipeline::remake_while_lost).
+    pub fn with_capture(o: &Options) -> Result<(Self, Source), String> {
+        crate::pipeline::remake_while_lost(
+            crate::pipeline::REMAKE_TRIES,
+            crate::pipeline::REMAKE_PAUSE,
+            || {
+                let p = Picture::new(o)?;
+                let c = p.open()?;
+                Ok((p, c))
+            },
+        )
     }
 
     /// What is shown, for following where it is (win/input.rs).

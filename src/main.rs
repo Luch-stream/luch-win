@@ -6,6 +6,10 @@
 
 use std::path::PathBuf;
 
+// Printing that never panics on a closed pipe (lib.rs, LUCH-49).
+#[allow(unused_imports)]
+use luch_win::{eprint, eprintln, print, println};
+
 use luch_win::cast::{self, Step};
 use luch_win::cli::{self, Command};
 use luch_win::gather;

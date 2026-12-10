@@ -754,6 +754,22 @@ impl Teller {
     }
 }
 
+/// How a play from the command line (`luch-win play`, Explorer's Show on TV) ended, from its `stopped` state and the
+/// failure it told before, if any: a failure when the TV could not play it or went away; played to its end, stopped
+/// here, on the TV's remote or replaced by another play is how a play ends, said and not reported (LUCH-3P).
+pub fn play_ended(stopped: &Value, failure: Option<&str>) -> Result<(), String> {
+    if stopped["reason"] == "gone" {
+        return Err(stopped["detail"]
+            .as_str()
+            .unwrap_or("the TV went away")
+            .to_string());
+    }
+    match failure {
+        Some(f) => Err(f.to_string()),
+        None => Ok(()),
+    }
+}
+
 /// How long one look for the TVs without Luch listens. Chromecasts and Luch answer at once, but a projector's AirPlay
 /// responder is slow: an XGIMI MoGo 4's (nbcast) answered Luch's question after 1.0 s, then after 3.2 s (2026-12-07),
 /// so a 2.5 s look listed it without its AirPlay every other time.

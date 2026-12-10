@@ -1691,3 +1691,78 @@ fn files() -> crate::cast::FileServer {
     let lo = std::net::Ipv4Addr::LOCALHOST;
     crate::cast::FileServer::start(lo, lo).unwrap()
 }
+
+/// LUCH-48: a receiver that answers the session's SETUP with 200 and no property list ("SETUP: not a binary property
+/// list") has said nothing that is needed (its events and timing ports are optional): the sound, the screen and a
+/// link go on without them.
+#[tokio::test]
+async fn a_session_setup_answered_without_a_property_list_goes_on() {
+    let f = Fake::start(fake::Config {
+        empty_setup: true,
+        ..fake::Config::default()
+    })
+    .await;
+    let o = Options {
+        delay: Duration::from_millis(300),
+        volume: None,
+    };
+    let s = match Session::start(&target(f.addr, Proto::AirPlay2), &Auth::None, &o).await {
+        Ok(s) => s,
+        Err(e) => panic!("{e}"),
+    };
+    let p = play(s);
+    p.feed(&tone(4410)).await;
+    until(&f, "audio after an empty SETUP answer", |l| {
+        l.audio.len() >= 12
+    })
+    .await;
+    p.ask(Ask::Stop).await.unwrap();
+
+    use super::screen::{Options as ScreenOptions, Screen};
+    let f = Fake::start(fake::Config {
+        empty_setup: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = ScreenOptions {
+        latency: "normal".into(),
+        audio: true,
+        ..Default::default()
+    };
+    Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let f = Fake::start(fake::Config {
+        empty_setup: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let srv = files();
+    let dir = std::env::temp_dir().join(format!("luch-ap-{}", crate::cast::token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("film.mp4");
+    std::fs::write(&file, b"\x00\x00\x00\x18ftypmp42 and the rest").unwrap();
+    let m = crate::tvs::Media {
+        url: srv.share(&file, "video/mp4"),
+        mime: "video/mp4".into(),
+        ours: true,
+        ..Default::default()
+    };
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let http: super::play::Http = Arc::new(crate::relay::PlainHttp);
+    let (s, _states) = super::play::play(&t, "airplay:aabbcc001122", link, m, &http, None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.ask(crate::tvs::Ask::Stop).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

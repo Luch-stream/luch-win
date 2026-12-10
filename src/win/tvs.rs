@@ -33,8 +33,8 @@ impl WinSource {
         // SAFETY: joins the multithreaded apartment; a second call on this thread is harmless.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         sys::dpi_aware();
-        let pic = Picture::new(o)?;
-        let screen = pic.open()?.size();
+        let (pic, first) = Picture::with_capture(o)?;
+        let screen = first.size();
         Ok(WinSource {
             o: o.clone(),
             screen,
@@ -74,8 +74,7 @@ impl Source for WinSource {
                 let _session = sys::SessionGuard::start();
                 let _mmcss = sys::Mmcss::capture();
                 let set_up = || -> Result<_, String> {
-                    let pic = Picture::new(&o)?;
-                    let first = pic.open()?;
+                    let (pic, first) = Picture::with_capture(&o)?;
                     let mut s = LowLatency::new(e.width, e.height, e.fps, crate::codec::Codec::Avc);
                     s.kbps = e.kbps;
                     s.baseline = e.baseline;
@@ -106,7 +105,8 @@ impl Source for WinSource {
                 let clock = sys::Qpc::new();
                 // An encoder that breaks: the next H.264 one goes on from a keyframe (pump_one_codec).
                 let r = super::pump_one_codec(
-                    &pic,
+                    &o,
+                    pic,
                     first,
                     &mut enc,
                     &s,
@@ -380,6 +380,8 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
         crate::ways::name(d.kind.way(), false)
     );
     let mut last = String::new();
+    // What the TV said went wrong, if it did: the play's end is a failure then.
+    let mut failure: Option<String> = None;
     loop {
         if CTRL_C.swap(false, Ordering::Relaxed) {
             player.stop(&row);
@@ -390,12 +392,18 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
         let line = match v["state"].as_str().unwrap_or("") {
             "stopped" => {
                 eprintln!("stopped ({})", v["reason"].as_str().unwrap_or("?"));
-                return match v["detail"].as_str() {
-                    Some(d) => Err(d.to_string()),
-                    None => Ok(()),
-                };
+                let end = crate::tvs::play_ended(&v, failure.as_deref());
+                // A failure is said once, by main.
+                if let (Ok(()), Some(d)) = (&end, v["detail"].as_str().filter(|d| !d.is_empty())) {
+                    eprintln!("{d}");
+                }
+                return end;
             }
-            "error" => format!("error: {}", v["detail"].as_str().unwrap_or("?")),
+            "error" => {
+                let d = v["detail"].as_str().unwrap_or("?").to_string();
+                failure = Some(d.clone());
+                format!("error: {d}")
+            }
             s => match (v["photo_index"].as_u64(), v["photos"].as_u64()) {
                 (Some(i), Some(n)) => format!("{s}: photo {} of {n}", i + 1),
                 _ => match (v["pos"].as_f64(), v["dur"].as_f64()) {

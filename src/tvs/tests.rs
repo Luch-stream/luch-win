@@ -1504,3 +1504,70 @@ fn cast_speakers_and_groups_are_rows_of_their_own_and_say_their_delay() {
 fn group_of(ds: &[Device]) -> Group {
     group(ds.iter().map(Entry::from)).remove(0)
 }
+
+/// LUCH-3P: a play the TV stopped on its remote, played to its end or stopped here is no failure; one the TV could
+/// not play, or a TV that went away, is.
+#[test]
+fn a_play_ends_in_failure_only_when_it_failed() {
+    let stopped = |reason: &str, detail: &str| json!({"t": "media_state", "state": "stopped", "reason": reason, "detail": detail});
+    let on_remote = stopped(
+        "receiver",
+        "the TV ended the session (on its remote, or another device took it over)",
+    );
+    assert_eq!(play_ended(&on_remote, None), Ok(()));
+    assert_eq!(play_ended(&stopped("ended", ""), None), Ok(()));
+    assert_eq!(play_ended(&stopped("sender", ""), None), Ok(()));
+    assert_eq!(play_ended(&stopped("replaced", ""), None), Ok(()));
+    assert_eq!(
+        play_ended(&on_remote, Some("the TV could not play it")),
+        Err("the TV could not play it".into())
+    );
+    assert_eq!(
+        play_ended(
+            &stopped("gone", "the TV went away: the device did not answer GET"),
+            None
+        ),
+        Err("the TV went away: the device did not answer GET".into())
+    );
+    assert_eq!(
+        play_ended(&json!({"state": "stopped", "reason": "gone"}), None),
+        Err("the TV went away".into())
+    );
+}
+
+/// LUCH-41: a DLNA TV that takes the link and then answers Play with 704 (Format not supported for playback), or
+/// SetAVTransportURI with 714 (Illegal MIME-type), cannot play the file's format: said in words with what to do
+/// instead, and not reported as Luch's failure.
+#[tokio::test]
+async fn a_dlna_tv_that_cannot_play_the_format_says_so() {
+    let fake = FakeRenderer::start(60.0).await;
+    fake.av.lock().unwrap().cannot_decode = true;
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let srv = files();
+    let m = Media::from_message(&build(&srv, &[temp("film.mkv", &[1u8; 1000])])).unwrap();
+    let e = play(&d, m)
+        .await
+        .err()
+        .expect("a TV that cannot decode it refuses");
+    assert!(e.contains(dlna::FORMAT_REFUSED), "{e}");
+    assert!(e.contains("UPnP error 704"), "{e}");
+    assert!(crate::pair::persons_answer(&format!("tv: {e}")), "{e}");
+
+    let fake = FakeRenderer::start(60.0).await;
+    let d = ssdp::describe(&fake.location, None).await.unwrap().unwrap();
+    let m = Media::from_message(&build(&srv, &[temp("film.mp4", &[1u8; 1000])])).unwrap();
+    fake.av.lock().unwrap().refuse.push(m.mime.clone());
+    let e = play(&d, m)
+        .await
+        .err()
+        .expect("a TV refusing the type refuses");
+    assert!(
+        e.contains(dlna::FORMAT_REFUSED) && e.contains("UPnP error 714"),
+        "{e}"
+    );
+    // Any other failure is said as it was.
+    assert_eq!(
+        dlna::format_refused("TV", "video/mp4", "Play: UPnP error 701".into()),
+        "Play: UPnP error 701"
+    );
+}
