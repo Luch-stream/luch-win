@@ -80,6 +80,9 @@ pub struct Config {
     /// Android TV behind its screensaver (XGIMI's "closed the connection at POST").
     pub ends: u32,
     pub ends_at: u32,
+    /// The session's SETUP answered 200 with no body (LUCH-48: "SETUP: not a binary property list"): no events port,
+    /// no timing port, nothing to say.
+    pub empty_setup: bool,
 }
 
 impl Default for Config {
@@ -100,6 +103,7 @@ impl Default for Config {
             fp_mode: 3,
             ends: 0,
             ends_at: 1,
+            empty_setup: false,
         }
     }
 }
@@ -611,6 +615,9 @@ impl Conn {
                     assert_eq!(p.get("timingProtocol").and_then(Plist::as_str), Some("NTP"));
                     ports.0 = p.get("timingPort").and_then(Plist::as_u64).unwrap() as u16;
                     self.log.lock().unwrap().setup_session = Some(p);
+                    if self.cfg.empty_setup {
+                        return (200, Vec::new(), Vec::new(), None);
+                    }
                     let ev = self.events().await;
                     ok(plist::encode(&Plist::dict([
                         ("eventPort", (ev as u64).into()),

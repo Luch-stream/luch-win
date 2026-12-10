@@ -564,7 +564,10 @@ impl Player {
             .rtsp
             .request("SETUP", None, &[], Some(BPLIST), &plist::encode(&body))
             .await?;
-        let p = answer(&r, "SETUP", t)?;
+        if r.code() != 200 {
+            return Err(refused(r.code(), "SETUP", t));
+        }
+        let p = session::session_answer(&r.body, "SETUP");
         if let Some(port) = p
             .get("eventPort")
             .and_then(Plist::as_u64)

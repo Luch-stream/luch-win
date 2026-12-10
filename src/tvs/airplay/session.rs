@@ -384,6 +384,30 @@ fn udp_near(local: IpAddr) -> std::io::Result<UdpSocket> {
 }
 
 /// The device's answer as a property list.
+/// What the session's SETUP (not a stream's) answered: everything in it is optional (eventPort, timingPort,
+/// skipRecord, the screen's info), so a receiver answering 200 with no body or not a binary property list has said
+/// nothing that is needed, and the session goes on (LUCH-48: "SETUP: not a binary property list").
+pub(crate) fn session_answer(body: &[u8], what: &str) -> Plist {
+    plist::decode(body).unwrap_or_else(|e| {
+        if !body.is_empty() {
+            eprintln!(
+                "[luch-win] {what}: {e} ({} bytes, starting {:?}): taken as saying nothing",
+                body.len(),
+                String::from_utf8_lossy(&body[..body.len().min(16)])
+            );
+        }
+        Plist::Dict(Vec::new())
+    })
+}
+
+/// The session's SETUP answer (`session_answer`), or the device's refusal.
+fn session_setup(r: &rtsp::Message, what: &str) -> Result<Plist, Fail> {
+    if r.code() != 200 {
+        return Err(code_fail(r.code(), what));
+    }
+    Ok(session_answer(&r.body, what))
+}
+
 fn answer_plist(r: &rtsp::Message, what: &str) -> Result<Plist, Fail> {
     if r.code() != 200 {
         return Err(code_fail(r.code(), what));
@@ -738,7 +762,7 @@ impl Session {
                 &plist::encode(&body),
             )
             .await?;
-        let p = answer_plist(&r, "SETUP")?;
+        let p = session_setup(&r, "SETUP")?;
         if let Some(port) = p
             .get("eventPort")
             .and_then(Plist::as_u64)
@@ -831,7 +855,7 @@ impl Session {
                 &plist::encode(&Plist::Dict(root)),
             )
             .await?;
-        let p = answer_plist(&r, "SETUP")?;
+        let p = session_setup(&r, "SETUP")?;
         let port = |k: &str| {
             p.get(k)
                 .and_then(Plist::as_u64)
