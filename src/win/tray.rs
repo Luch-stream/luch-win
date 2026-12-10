@@ -3771,17 +3771,40 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
 }
 
-/// `app` (%APPDATA%) is not the person's own one under `user` (%USERPROFILE%): a test's tray beside theirs, which
-/// leaves what is the person's for all their copies alone (the browsers' keys, the Run entry).
-fn separate_profile(app: &str, user: &str) -> bool {
-    !app.is_empty() && !app.eq_ignore_ascii_case(&format!(r"{user}\AppData\Roaming"))
+/// `app` (%APPDATA%) is not the person's own Roaming folder `roaming` (Windows' known folder, wherever a redirected
+/// profile keeps it): a test's tray beside theirs, which at its start leaves what is the person's for all their copies
+/// alone (the browsers' keys, the Run entry). A trailing backslash or another case is the same folder.
+fn separate_profile(app: &str, roaming: &str) -> bool {
+    let (app, roaming) = (app.trim_end_matches('\\'), roaming.trim_end_matches('\\'));
+    !app.is_empty() && !roaming.is_empty() && !app.eq_ignore_ascii_case(roaming)
+}
+
+/// This user's Roaming folder as Windows knows it; else %USERPROFILE%\AppData\Roaming.
+fn roaming_folder() -> String {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    // SAFETY: the path Windows allocates is read once, then freed with CoTaskMemFree.
+    let known = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None).map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            s
+        })
+    };
+    if let Some(s) = known.ok().filter(|s| !s.is_empty()) {
+        return s;
+    }
+    std::env::var("USERPROFILE")
+        .map(|p| format!(r"{p}\AppData\Roaming"))
+        .unwrap_or_default()
 }
 
 /// This tray runs with a settings folder of its own (separate_profile).
 fn in_separate_profile() -> bool {
     separate_profile(
         &std::env::var("APPDATA").unwrap_or_default(),
-        &std::env::var("USERPROFILE").unwrap_or_default(),
+        &roaming_folder(),
     )
 }
 
@@ -3901,15 +3924,22 @@ mod tests {
 
     #[test]
     fn a_tray_with_its_own_appdata_is_a_separate_profile() {
-        let user = r"C:\Users\Anna";
-        assert!(!separate_profile("", user));
-        assert!(!separate_profile(r"C:\Users\Anna\AppData\Roaming", user));
-        assert!(!separate_profile(r"c:\users\anna\appdata\roaming", user));
+        let roaming = r"C:\Users\Anna\AppData\Roaming";
+        assert!(!separate_profile("", roaming));
+        assert!(!separate_profile(roaming, roaming));
+        assert!(!separate_profile(
+            r"c:\users\anna\appdata\roaming\",
+            roaming
+        ));
+        // A redirected profile: its Roaming folder is where Windows says, not under USERPROFILE.
+        let redirected = r"\\server\profiles\anna\AppData\Roaming";
+        assert!(!separate_profile(redirected, redirected));
         assert!(separate_profile(
             r"C:\Users\Anna\luch-dev\test\appdata",
-            user
+            roaming
         ));
         // Neither known: the person's own (the one tray there was before).
         assert!(!separate_profile("", ""));
+        assert!(!separate_profile(roaming, ""));
     }
 }
