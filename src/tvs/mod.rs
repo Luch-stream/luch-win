@@ -240,7 +240,7 @@ pub fn local_of(d: &Device) -> Option<IpAddr> {
 pub fn local_near(addr: IpAddr) -> Option<IpAddr> {
     match addr {
         IpAddr::V4(a) if a.is_loopback() => Some(addr),
-        IpAddr::V4(a) => crate::control::local_for(a, None).map(IpAddr::V4),
+        IpAddr::V4(a) => crate::control::local_for(a.into(), None).filter(IpAddr::is_ipv4),
         IpAddr::V6(a) if a.is_loopback() => Some(addr),
         IpAddr::V6(_) => None,
     }

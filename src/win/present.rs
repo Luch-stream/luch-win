@@ -2,7 +2,7 @@
 //! this PC, and the presenter view in the browser here, which turns the slides and sends the pointer, the ink and a
 //! black screen (4h). Until the TV ends it (Back), or `stop`.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::present::{self, Show};
 /// Shows `files` on `target` with the presenter view open here.
 pub fn run(
     target: &Target,
-    from: Option<Ipv4Addr>,
+    from: Option<IpAddr>,
     files: &[PathBuf],
     ui: &mut dyn PairUi,
     stop: Arc<AtomicBool>,
@@ -65,7 +65,7 @@ pub fn run(
         .as_array()
         .is_some_and(|m| m.iter().any(|x| x == "ink"));
     let me = ch.local_ip().map_err(|e| e.to_string())?;
-    let server = FileServer::start(me, *target.to.ip()).map_err(|e| format!("file server: {e}"))?;
+    let server = FileServer::start(me, target.to.ip()).map_err(|e| format!("file server: {e}"))?;
     let only: Vec<PathBuf> = match &pdf_path {
         Some(p) => vec![p.clone()],
         None => photos.clone(),

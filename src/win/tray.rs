@@ -6,7 +6,7 @@
 //! One UI thread owns the window and the menu; the search and each mirroring session run on threads of their own and
 //! post to the window when something is to be said.
 
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -505,7 +505,7 @@ fn words() -> &'static Words {
 
 struct Session {
     name: String,
-    to: SocketAddrV4,
+    to: SocketAddr,
     /// The TV as a speaker only, no picture.
     sound_only: bool,
     /// One window alone instead of the monitor.
@@ -554,7 +554,7 @@ struct Shared {
     /// The TV's touch screen, keyboard and mouse may control this PC (PROTOCOL.md 4i).
     allow_input: bool,
     /// The TV the screen was last shown on: (id, name, address).
-    last: Option<(String, String, SocketAddrV4)>,
+    last: Option<(String, String, SocketAddr)>,
     /// Play on Several TVs has this PC's speakers play in step too (speakers.rs).
     group_here: bool,
     /// Asking GitHub for a newer Luch once a day (on unless the person turned it off).
@@ -1147,7 +1147,7 @@ fn balloon(title: &str, text: &str, warn: bool) {
 #[derive(Clone)]
 struct Tv {
     name: String,
-    to: SocketAddrV4,
+    to: SocketAddr,
     id: String,
     tls_port: u16,
 }
@@ -1354,7 +1354,7 @@ fn mirror_at_start() {
     }
 }
 
-fn pick_at_start(found: &[Tv], last: Option<&(String, String, SocketAddrV4)>) -> Option<Tv> {
+fn pick_at_start(found: &[Tv], last: Option<&(String, String, SocketAddr)>) -> Option<Tv> {
     match last {
         Some((id, _, to)) => found
             .iter()
@@ -1512,10 +1512,7 @@ fn airplay_speakers(luch: &[std::net::IpAddr]) -> Vec<crate::tvs::Device> {
 fn start_group(list: Vec<Tv>) {
     std::thread::spawn(move || {
         let w = words();
-        let luch: Vec<std::net::IpAddr> = list
-            .iter()
-            .map(|t| std::net::IpAddr::V4(*t.to.ip()))
-            .collect();
+        let luch: Vec<std::net::IpAddr> = list.iter().map(|t| t.to.ip()).collect();
         let airplay = airplay_speakers(&luch);
         let mut names: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
         names.extend(airplay.iter().map(|d| format!("{} (AirPlay)", d.name)));
@@ -1587,7 +1584,7 @@ fn start_group(list: Vec<Tv>) {
             (Some(m), _) => m.target.clone(),
             // Speakers alone: no receiver leads (the options' address is unused by a group).
             (None, Some(d)) => crate::control::Target {
-                to: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+                to: SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
                 tls_port: 0,
                 id: d.id.clone(),
                 name: d.name.clone(),
@@ -1860,7 +1857,7 @@ fn refresh_levels(opening: bool) {
         .filter(|t| {
             let key = crate::levels::key(&t.to);
             board.owner(&key, &t.id);
-            let busy = session_to == Some(t.to) || crate::levels::connected((*t.to.ip()).into());
+            let busy = session_to == Some(t.to) || crate::levels::connected(t.to.ip());
             board.claim(&key, t.tls_port > 0, busy)
         })
         .collect();
@@ -2342,10 +2339,7 @@ fn start_other_as(
     std::thread::spawn(move || {
         let signals = moving.as_ref().map_or_else(Arc::default, |m| m.new.clone());
         let is_move = moving.is_some();
-        let to = match d.address {
-            std::net::IpAddr::V4(a) => SocketAddrV4::new(a, d.port),
-            std::net::IpAddr::V6(_) => SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
-        };
+        let to = SocketAddr::new(d.address, d.port);
         let end = begin(
             Session {
                 name: d.name.clone(),
@@ -2445,7 +2439,7 @@ fn show_menu() {
     } else {
         Vec::new()
     };
-    let addresses: Vec<std::net::IpAddr> = list.iter().map(|t| (*t.to.ip()).into()).collect();
+    let addresses: Vec<std::net::IpAddr> = list.iter().map(|t| t.to.ip()).collect();
     let (luch_ways, other_rows) = crate::tvs::rows(&addresses, &others_now());
     // What each Luch TV shows (PROTOCOL.md 4o): its line after the levels, and its controls for a paired one.
     let own_id = super::sender_id();
@@ -2699,10 +2693,7 @@ fn show_menu() {
         add(menu, ID_SEARCH, w.search, false, true);
         add(menu, ID_ADD, w.add_tv, false, true);
         // Two TVs, or a TV and an AirPlay speaker, or two of those.
-        let luch: Vec<std::net::IpAddr> = list
-            .iter()
-            .map(|t| std::net::IpAddr::V4(*t.to.ip()))
-            .collect();
+        let luch: Vec<std::net::IpAddr> = list.iter().map(|t| t.to.ip()).collect();
         let several = list.len() + airplay_speakers(&luch).len() >= 2;
         add(menu, ID_GROUP, w.several, false, several);
         let group = crate::icons::Row {
@@ -3060,7 +3051,7 @@ fn own_kind(key: &str, mine: Option<&Mine>) -> Option<(&'static str, Option<isiz
 /// This PC's own session, as a move takes it: a TV's (by Luch at `to`, or by another way, `tv`), its sound
 /// alone or one window. A group's or a browser's is no one TV's show and does not move.
 struct Mine {
-    to: SocketAddrV4,
+    to: SocketAddr,
     tv: Option<String>,
     sound_only: bool,
     window: Option<isize>,
@@ -3572,7 +3563,7 @@ fn run_command(
     cmd: usize,
     list: &[Tv],
     sleeping: &[(String, serde_json::Value)],
-    showing: Option<(SocketAddrV4, bool)>,
+    showing: Option<(SocketAddr, bool)>,
     windows: &[(isize, String)],
 ) {
     let w = words();
@@ -4003,7 +3994,7 @@ fn set_web(on: bool) {
     let mut server = web_server().lock().unwrap();
     match (on, server.is_some()) {
         (true, false) => match super::web::serve(
-            std::net::Ipv4Addr::UNSPECIFIED,
+            std::net::Ipv4Addr::UNSPECIFIED.into(),
             luch_proto::WEB_PORT,
             Arc::new(TrayWeb),
         ) {
@@ -4032,7 +4023,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
         let name = b.label();
         shared().lock().unwrap().session = Some(Session {
             name: name.clone(),
-            to: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+            to: SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
             sound_only: false,
             window: None,
             web: Some(b.id.clone()),
@@ -4045,7 +4036,7 @@ fn start_web_session(b: Arc<crate::web::Browser>) {
         let o = session_options(
             &Tv {
                 name: name.clone(),
-                to: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+                to: SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
                 id: b.id.clone(),
                 tls_port: 0,
             },

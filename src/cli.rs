@@ -1,8 +1,6 @@
 //! Command line of `luch-win`. Discovery (mDNS) comes later; for now the receiver's address is given.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
-
-use luch_proto::CONTROL_PORT;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::shell;
 
@@ -108,8 +106,8 @@ fn report(args: &[String]) -> Result<Report, String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cast {
-    pub to: SocketAddrV4,
-    pub from: Option<Ipv4Addr>,
+    pub to: SocketAddr,
+    pub from: Option<IpAddr>,
     pub files: Vec<String>,
     /// Started from Explorer's menu or Send To: no console, refusals in a message box, one selection gathered.
     pub shell: bool,
@@ -217,13 +215,17 @@ pub struct Web {
     /// 47801 when not given (luchd's and the Mac's).
     pub port: u16,
     /// Where to listen: every interface when not given; 127.0.0.1 keeps it to this PC.
-    pub bind: Ipv4Addr,
+    pub bind: IpAddr,
     /// What each session takes (its `to` is unused).
     pub options: Options,
 }
 
 fn web(args: impl IntoIterator<Item = String>) -> Result<Web, String> {
-    let (mut port, mut bind, mut rest) = (luch_proto::WEB_PORT, Ipv4Addr::UNSPECIFIED, Vec::new());
+    let (mut port, mut bind, mut rest) = (
+        luch_proto::WEB_PORT,
+        IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        Vec::new(),
+    );
     let mut it = args.into_iter();
     while let Some(k) = it.next() {
         match k.as_str() {
@@ -239,7 +241,7 @@ fn web(args: impl IntoIterator<Item = String>) -> Result<Web, String> {
                 let v = it.next().ok_or("--bind needs a value")?;
                 bind = v
                     .parse()
-                    .map_err(|_| format!("--bind: not an IPv4 address: {v}"))?;
+                    .map_err(|_| format!("--bind: not an IP address: {v}"))?;
             }
             "--to" => return Err("web takes no --to: the browsers come here".into()),
             _ => rest.push(k),
@@ -366,7 +368,7 @@ pub enum Command {
     },
     /// A command to the TV: `volume up|down|mute|unmute|0..100`, or `sleep`.
     Tv {
-        to: SocketAddrV4,
+        to: SocketAddr,
         msg: serde_json::Value,
         answer: &'static str,
     },
@@ -441,9 +443,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
                 let mut v = || it.next().ok_or(format!("{a} needs a value"));
                 match a.as_str() {
                     "--to" => to = Some(shell::address(&v()?)?),
-                    "--from" => {
-                        from = Some(v()?.parse().map_err(|_| "--from: not an IPv4 address")?)
-                    }
+                    "--from" => from = Some(local_ip(&v()?)?),
                     "--shell" => from_shell = true,
                     o if o.starts_with("--") => return Err(format!("unknown option {o}\n{USAGE}")),
                     _ => files.push(a),
@@ -601,7 +601,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
 /// `group`: the members (address and role), the timing, and the mirror options for the picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    pub members: Vec<(SocketAddrV4, crate::sync::Role)>,
+    pub members: Vec<(SocketAddr, crate::sync::Role)>,
     /// AirPlay speakers (`--airplay`, a name or an id as `tvs` lists them): the sound, in step.
     pub airplay: Vec<String>,
     pub mode: crate::sync::Mode,
@@ -719,9 +719,9 @@ pub enum BrowserOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// The receiver's control port.
-    pub to: SocketAddrV4,
-    /// The address of the LAN interface to send from (PROTOCOL.md section 2).
-    pub from: Option<Ipv4Addr>,
+    pub to: SocketAddr,
+    /// The address of the LAN interface to send from (PROTOCOL.md section 2), either family.
+    pub from: Option<IpAddr>,
     /// Which monitor, in DXGI order over all adapters.
     pub output: u32,
     /// "avc", "hevc", "av1", or "" to let the receiver's hardware and bench decide (codec.rs).
@@ -752,10 +752,17 @@ pub struct Options {
     pub latency: bool,
 }
 
+/// `--from`: an address of this PC of either family (a zone, as in `fe80::1%12`, is left to the receiver's scope).
+fn local_ip(v: &str) -> Result<IpAddr, String> {
+    crate::addr::parse_zoned(v)
+        .map(|(a, _)| a)
+        .ok_or_else(|| format!("--from: not an IP address: {v}"))
+}
+
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut to = None;
     let mut o = Options {
-        to: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+        to: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         from: None,
         output: 0,
         codec: String::new(),
@@ -779,16 +786,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         match k.as_str() {
             "--to" => {
                 let v = v()?;
-                to = Some(match v.parse::<SocketAddrV4>() {
+                to = Some(match v.parse::<SocketAddr>() {
                     Ok(a) => a,
-                    Err(_) => SocketAddrV4::new(
-                        v.parse()
-                            .map_err(|_| format!("--to: not an IPv4 address: {v}"))?,
-                        CONTROL_PORT,
-                    ),
+                    Err(_) => shell::address(&v).map_err(|e| format!("--to: {e}"))?,
                 });
             }
-            "--from" => o.from = Some(v()?.parse().map_err(|_| "--from: not an IPv4 address")?),
+            "--from" => o.from = Some(local_ip(&v()?)?),
             "--output" => o.output = v()?.parse().map_err(|_| "--output: not a number")?,
             "--codec" => {
                 o.codec = v()?;
@@ -896,7 +899,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(o.to.port(), 5000);
-        assert_eq!(o.from, Some(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(o.from, Some(Ipv4Addr::new(192, 168, 1, 10).into()));
         assert_eq!((o.output, o.codec.as_str()), (1, "hevc"));
         assert_eq!(o.size.as_deref(), Some("auto"));
         assert!(o.watch_device);
@@ -1220,7 +1223,7 @@ mod tests {
         let Command::Web(w) = command(args("web")).unwrap() else {
             panic!()
         };
-        assert_eq!((w.port, w.bind), (47801, Ipv4Addr::UNSPECIFIED));
+        assert_eq!((w.port, w.bind), (47801, Ipv4Addr::UNSPECIFIED.into()));
         assert!(w.options.sound);
         let Command::Web(w) = command(args(
             "web --port 47811 --bind 127.0.0.1 --no-sound --quality 720p",
@@ -1228,7 +1231,7 @@ mod tests {
         .unwrap() else {
             panic!()
         };
-        assert_eq!((w.port, w.bind), (47811, Ipv4Addr::LOCALHOST));
+        assert_eq!((w.port, w.bind), (47811, Ipv4Addr::LOCALHOST.into()));
         assert!(!w.options.sound);
         assert_eq!(w.options.quality, Some(crate::quality::Preset::Low));
         assert!(command(args("web --to 192.168.1.2")).is_err());

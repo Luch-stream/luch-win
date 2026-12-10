@@ -1,0 +1,328 @@
+{
+ "about": "Addresses of both families (PROTOCOL.md 1e, 2). `links`: what a sender reads from a receiver's QR code or a person's text: the host (an IPv4 address, or an IPv6 one written as RFC 5952 says: lower case, the longest run of zeros as ::, no zone), the port (47800 when none) and the token, or null when it is refused. A zone in a link names the receiver's own interface and is dropped. `hosts`: what a receiver writes as `host=` for one of its addresses (brackets around IPv6, never a zone). `pick`: which of a receiver's addresses a sender connects to, of all that mDNS resolved (`found`, each with the interface it came on, in the order they came): IPv4 on a LAN interface outside 169.254/16 first; else a global or unique-local IPv6 one; else IPv6 link-local, written with the zone of its interface; IPv4 link-local last. Never an interface that is not a LAN (sweep.json `not_a_lan`), except Apple's peer-to-peer Wi-Fi (`awdl`, `llw`) for an IPv6 link-local address alone, and that only when no LAN interface gives an address of the same rank. Ties: the order found. An address that comes with a zone keeps it only when no interface is named (`iface` empty); an IPv4-mapped IPv6 address is the IPv4 one; a port is digits alone. null: nothing usable.",
+ "links": [
+  {
+   "id": "ipv4",
+   "text": "luch://connect?host=192.168.1.20&port=47800&id=3f0c2a8e&t=0badf00d",
+   "want": {
+    "host": "192.168.1.20",
+    "port": 47800,
+    "token": "0badf00d"
+   }
+  },
+  {
+   "id": "ipv6-global-in-brackets",
+   "text": "luch://connect?host=[2001:db8::20]&port=47800&t=0badf00d",
+   "want": {
+    "host": "2001:db8::20",
+    "port": 47800,
+    "token": "0badf00d"
+   }
+  },
+  {
+   "id": "ipv6-link-local",
+   "text": "luch://connect?host=[fe80::1c2b:3cff:fe4d:5e6f]&port=47802",
+   "want": {
+    "host": "fe80::1c2b:3cff:fe4d:5e6f",
+    "port": 47802,
+    "token": null
+   }
+  },
+  {
+   "id": "ipv6-zone-is-dropped",
+   "text": "luch://connect?host=[fe80::1%25wlan0]&port=47800",
+   "want": {
+    "host": "fe80::1",
+    "port": 47800,
+    "token": null
+   }
+  },
+  {
+   "id": "ipv6-without-brackets",
+   "text": "luch://connect?host=fe80::1&port=47800",
+   "want": {
+    "host": "fe80::1",
+    "port": 47800,
+    "token": null
+   }
+  },
+  {
+   "id": "ipv6-written-long",
+   "text": "luch://connect?host=[2001:DB8:0:0:0:0:0:20]&port=47800",
+   "want": {
+    "host": "2001:db8::20",
+    "port": 47800,
+    "token": null
+   }
+  },
+  {
+   "id": "typed-ipv6-with-port",
+   "text": " [2001:db8::20]:47801 ",
+   "want": {
+    "host": "2001:db8::20",
+    "port": 47801,
+    "token": null
+   }
+  },
+  {
+   "id": "typed-ipv6-alone",
+   "text": "2001:db8::20",
+   "want": {
+    "host": "2001:db8::20",
+    "port": 47800,
+    "token": null
+   }
+  },
+  {
+   "id": "typed-ipv4-with-port",
+   "text": "192.168.1.21:5000",
+   "want": {
+    "host": "192.168.1.21",
+    "port": 5000,
+    "token": null
+   }
+  },
+  {
+   "id": "a-name-is-refused",
+   "text": "luch://connect?host=tv.local&port=47800",
+   "want": null
+  },
+  {
+   "id": "unspecified-is-refused",
+   "text": "luch://connect?host=[::]&port=47800",
+   "want": null
+  },
+  {
+   "id": "unclosed-bracket-is-refused",
+   "text": "[2001:db8::20:47801",
+   "want": null
+  },
+  {
+   "id": "ipv4-mapped-is-ipv4",
+   "text": "luch://connect?host=[::ffff:192.168.1.20]&port=47800",
+   "want": {
+    "host": "192.168.1.20",
+    "port": 47800,
+    "token": null
+   }
+  },
+  {
+   "id": "a-signed-port-is-refused",
+   "text": "luch://connect?host=192.168.1.20&port=+5",
+   "want": null
+  }
+ ],
+ "hosts": [
+  {
+   "id": "ipv4",
+   "address": "192.168.1.20",
+   "want": "192.168.1.20"
+  },
+  {
+   "id": "ipv6-global",
+   "address": "2001:db8::20",
+   "want": "[2001:db8::20]"
+  },
+  {
+   "id": "ipv6-link-local-without-its-zone",
+   "address": "fe80::1c2b:3cff:fe4d:5e6f%en0",
+   "want": "[fe80::1c2b:3cff:fe4d:5e6f]"
+  }
+ ],
+ "pick": [
+  {
+   "id": "dual-stack-takes-ipv4",
+   "found": [
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    },
+    {
+     "addr": "2001:db8::20",
+     "iface": "en0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    }
+   ],
+   "want": "192.168.1.20"
+  },
+  {
+   "id": "ipv6-only-network-takes-the-global",
+   "found": [
+    {
+     "addr": "fe80::1",
+     "iface": "wlan0"
+    },
+    {
+     "addr": "2001:db8::20",
+     "iface": "wlan0"
+    }
+   ],
+   "want": "2001:db8::20"
+  },
+  {
+   "id": "unique-local-before-link-local",
+   "found": [
+    {
+     "addr": "fe80::1",
+     "iface": "eth0"
+    },
+    {
+     "addr": "fd12:3456:789a::20",
+     "iface": "eth0"
+    }
+   ],
+   "want": "fd12:3456:789a::20"
+  },
+  {
+   "id": "link-local-alone-gets-its-zone",
+   "found": [
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    }
+   ],
+   "want": "fe80::1%en0"
+  },
+  {
+   "id": "ipv6-link-local-before-ipv4-link-local",
+   "found": [
+    {
+     "addr": "169.254.3.4",
+     "iface": "en0"
+    },
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    }
+   ],
+   "want": "fe80::1%en0"
+  },
+  {
+   "id": "ipv4-link-local-last",
+   "found": [
+    {
+     "addr": "169.254.3.4",
+     "iface": "en0"
+    }
+   ],
+   "want": "169.254.3.4"
+  },
+  {
+   "id": "peer-to-peer-wifi-without-a-router",
+   "found": [
+    {
+     "addr": "fe80::a8bb:ccff:fedd:eeff",
+     "iface": "awdl0"
+    }
+   ],
+   "want": "fe80::a8bb:ccff:fedd:eeff%awdl0"
+  },
+  {
+   "id": "the-lan-before-peer-to-peer",
+   "found": [
+    {
+     "addr": "fe80::a8bb:ccff:fedd:eeff",
+     "iface": "awdl0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    }
+   ],
+   "want": "192.168.1.20"
+  },
+  {
+   "id": "the-lans-link-local-before-peer-to-peer",
+   "found": [
+    {
+     "addr": "fe80::a8bb:ccff:fedd:eeff",
+     "iface": "awdl0"
+    },
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    }
+   ],
+   "want": "fe80::1%en0"
+  },
+  {
+   "id": "peer-to-peer-only-link-local",
+   "found": [
+    {
+     "addr": "2001:db8::77",
+     "iface": "awdl0"
+    }
+   ],
+   "want": null
+  },
+  {
+   "id": "never-through-a-vpn",
+   "found": [
+    {
+     "addr": "10.8.0.5",
+     "iface": "utun3"
+    },
+    {
+     "addr": "fd00:8::5",
+     "iface": "utun3"
+    },
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    }
+   ],
+   "want": "fe80::1%en0"
+  },
+  {
+   "id": "a-vpn-alone-is-nothing",
+   "found": [
+    {
+     "addr": "10.8.0.5",
+     "iface": "utun3"
+    },
+    {
+     "addr": "fe80::5",
+     "iface": "wg0"
+    }
+   ],
+   "want": null
+  },
+  {
+   "id": "first-found-of-a-rank",
+   "found": [
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    },
+    {
+     "addr": "10.42.0.20",
+     "iface": "en1"
+    }
+   ],
+   "want": "192.168.1.20"
+  },
+  {
+   "id": "a-zone-already-there-is-kept-when-the-interface-is-not-named",
+   "found": [
+    {
+     "addr": "fe80::1%en0",
+     "iface": ""
+    }
+   ],
+   "want": "fe80::1%en0"
+  },
+  {
+   "id": "a-zone-already-there-is-replaced-by-the-interface-named",
+   "found": [
+    {
+     "addr": "fe80::1%en5",
+     "iface": "en0"
+    }
+   ],
+   "want": "fe80::1%en0"
+  }
+ ]
+}

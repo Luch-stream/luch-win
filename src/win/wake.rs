@@ -59,16 +59,12 @@ pub fn remember(found: &[Found]) {
         .unwrap_or(0);
     let mut changed = false;
     for f in found {
-        let mac = mac_of(*f.to.ip());
-        changed |= wake::merge(
-            &mut all,
-            &f.id,
-            &f.name,
-            &f.model,
-            *f.to.ip(),
-            mac.as_deref(),
-            now,
-        );
+        // Wake-on-LAN and the neighbour's MAC are IPv4's: a receiver found over IPv6 only is not kept for it.
+        let std::net::IpAddr::V4(ip) = f.to.ip() else {
+            continue;
+        };
+        let mac = mac_of(ip);
+        changed |= wake::merge(&mut all, &f.id, &f.name, &f.model, ip, mac.as_deref(), now);
     }
     if changed {
         let _ = wake::save(&file, &all);

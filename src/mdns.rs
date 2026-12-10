@@ -1,19 +1,24 @@
 //! Finding Luch receivers on the LAN: one mDNS question for `_luch._tcp.local` to the multicast group, and the
-//! answers read for a moment (RFC 6762). Each answer names the receiver (its TXT `name` and `id`) and its port
-//! (SRV); its address is where the answer came from. Plain sockets, so it is tested off Windows too.
+//! answers read for a moment (RFC 6762), over IPv4 (224.0.0.251) and IPv6 (ff02::fb on each LAN interface). Each
+//! answer names the receiver (its TXT `name` and `id`) and its port (SRV); its addresses are its host's A and AAAA
+//! records and where the answer came from, and the one connected to is addr::pick's (PROTOCOL.md 2: IPv4 first, then
+//! a global IPv6, then link-local IPv6 with the interface it was heard on). Plain sockets, so it is tested off Windows
+//! too.
 //!
 //! The same question finds the TVs without Luch (tvs/mdns.rs): any DNS-SD service types can be asked at once, and
 //! every service in an answer is read the same way (`services`).
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
 
 use luch_proto::CONTROL_PORT;
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const GROUP6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 const PORT: u16 = 5353;
 const A: u16 = 1;
+const AAAA: u16 = 28;
 const PTR: u16 = 12;
 const TXT: u16 = 16;
 const SRV: u16 = 33;
@@ -24,7 +29,8 @@ pub struct Found {
     pub id: String,
     pub name: String,
     pub model: String,
-    pub to: SocketAddrV4,
+    /// Its control address: IPv4, or IPv6 (a link-local one with its interface as the scope id).
+    pub to: SocketAddr,
     /// The TLS port (TXT `tls`, protocol v1): 0 on an older receiver.
     pub tls_port: u16,
 }
@@ -40,8 +46,12 @@ pub struct Service {
     pub port: u16,
     /// Its TXT, keys in lower case.
     pub txt: HashMap<String, String>,
-    /// Its SRV target's A record when the answer has one, else where the answer came from.
+    /// Its SRV target's A record when the answer has one, else where the answer came from (over IPv4; the
+    /// unspecified address for an answer heard over IPv6 without an A record).
     pub address: Ipv4Addr,
+    /// Every address it has, in the order found, each with the interface it is reached on (Windows' interface number,
+    /// "" when not known): its target's A and AAAA records, then where the answer came from (addr::pick's `found`).
+    pub addresses: Vec<(IpAddr, String)>,
 }
 
 /// The question: PTR records of `_luch._tcp.local`, asked for a multicast answer.
@@ -89,10 +99,11 @@ fn u16_at(msg: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*msg.get(at)?, *msg.get(at + 1)?]))
 }
 
-/// Every service of `types` one mDNS answer from `from` describes, with its TXT and SRV (and the A record of its
-/// target, when the answer carries it). A service may come with only its TXT and SRV (a repeated announcement): it
-/// counts too.
-pub fn services(msg: &[u8], from: Ipv4Addr, types: &[&str]) -> Vec<Service> {
+/// Every service of `types` one mDNS answer from `from` describes, with its TXT and SRV (and the A and AAAA records of
+/// its target, when the answer carries them). A service may come with only its TXT and SRV (a repeated
+/// announcement): it counts too. An answer heard over IPv6 comes from a link-local address with the interface's
+/// scope: that interface is also where its target's link-local addresses are.
+pub fn services(msg: &[u8], from: SocketAddr, types: &[&str]) -> Vec<Service> {
     let Some(flags) = u16_at(msg, 2) else {
         return Vec::new();
     };
@@ -134,6 +145,7 @@ pub fn services(msg: &[u8], from: Ipv4Addr, types: &[&str]) -> Vec<Service> {
     let mut txts: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut srvs: HashMap<String, (u16, String)> = HashMap::new();
     let mut hosts: HashMap<String, Ipv4Addr> = HashMap::new();
+    let mut all: HashMap<String, Vec<IpAddr>> = HashMap::new();
     let note = |order: &mut Vec<String>, n: &str| {
         if !order.iter().any(|o| o == n) {
             order.push(n.to_string());
@@ -187,70 +199,161 @@ pub fn services(msg: &[u8], from: Ipv4Addr, types: &[&str]) -> Vec<Service> {
             }
             A if len == 4 => {
                 let b = &msg[data..data + 4];
-                hosts.insert(
-                    owner.to_ascii_lowercase(),
-                    Ipv4Addr::new(b[0], b[1], b[2], b[3]),
-                );
+                let a = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                hosts.entry(owner.to_ascii_lowercase()).or_insert(a);
+                all.entry(owner.to_ascii_lowercase())
+                    .or_default()
+                    .push(a.into());
+            }
+            AAAA if len == 16 => {
+                let b: [u8; 16] = msg[data..data + 16].try_into().unwrap_or_default();
+                all.entry(owner.to_ascii_lowercase())
+                    .or_default()
+                    .push(Ipv6Addr::from(b).into());
             }
             _ => {}
         }
         at = data + len;
     }
+    // The interface an answer over IPv6 came on: its link-local addresses are reached there.
+    let iface = match from {
+        SocketAddr::V6(f) if f.scope_id() != 0 => f.scope_id().to_string(),
+        _ => String::new(),
+    };
+    let from_ip = crate::addr::canonical(from.ip());
     order
         .into_iter()
         .filter_map(|full| {
             let (instance, kind) = of(&full)?;
             let (port, target) = srvs.get(&full).cloned().unwrap_or_default();
+            let mut addresses: Vec<(IpAddr, String)> = all
+                .get(&target)
+                .into_iter()
+                .flatten()
+                .map(|a| {
+                    (
+                        *a,
+                        if a.is_ipv6() {
+                            iface.clone()
+                        } else {
+                            String::new()
+                        },
+                    )
+                })
+                .collect();
+            if !addresses.iter().any(|(a, _)| *a == from_ip) {
+                addresses.push((
+                    from_ip,
+                    if from_ip.is_ipv6() {
+                        iface.clone()
+                    } else {
+                        String::new()
+                    },
+                ));
+            }
+            let from_v4 = match from_ip {
+                IpAddr::V4(a) => a,
+                IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+            };
             Some(Service {
                 instance,
                 kind,
                 port,
                 txt: txts.get(&full).cloned().unwrap_or_default(),
-                address: hosts.get(&target).copied().unwrap_or(from),
+                address: hosts.get(&target).copied().unwrap_or(from_v4),
+                addresses,
             })
         })
         .collect()
 }
 
-/// The receivers one mDNS answer from `from` describes: every `_luch._tcp` service in it with its TXT and SRV.
-pub fn parse(msg: &[u8], from: Ipv4Addr) -> Vec<Found> {
+/// The receivers one mDNS answer from `from` describes: every `_luch._tcp` service in it with its TXT and SRV, at
+/// the address addr::pick takes of its addresses.
+pub fn parse(msg: &[u8], from: SocketAddr) -> Vec<Found> {
+    heard(msg, from).into_iter().map(|(f, _)| f).collect()
+}
+
+/// `parse`, each receiver with all its addresses (to pick again with those of another answer).
+fn heard(msg: &[u8], from: SocketAddr) -> Vec<(Found, Vec<(IpAddr, String)>)> {
     services(msg, from, &[LUCH])
         .into_iter()
         .filter_map(|s| {
             if s.txt.get("v").is_some_and(|v| v != "0") {
                 return None; // another protocol version
             }
-            Some(Found {
-                id: s
-                    .txt
-                    .get("id")
-                    .cloned()
-                    .unwrap_or_else(|| s.instance.clone()),
-                name: s.txt.get("name").cloned().unwrap_or(s.instance),
-                model: s.txt.get("model").cloned().unwrap_or_default(),
-                // Where the answer came from: a receiver's own address, as before.
-                to: SocketAddrV4::new(from, if s.port == 0 { CONTROL_PORT } else { s.port }),
-                tls_port: s.txt.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
-            })
+            let port = if s.port == 0 { CONTROL_PORT } else { s.port };
+            let to = reach(&s.addresses, port)?;
+            Some((
+                Found {
+                    id: s
+                        .txt
+                        .get("id")
+                        .cloned()
+                        .unwrap_or_else(|| s.instance.clone()),
+                    name: s.txt.get("name").cloned().unwrap_or(s.instance),
+                    model: s.txt.get("model").cloned().unwrap_or_default(),
+                    to,
+                    tls_port: s.txt.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
+                },
+                s.addresses,
+            ))
         })
         .collect()
+}
+
+/// The address to connect to of a receiver's `addresses` (addr::pick), on `port`.
+pub fn reach(addresses: &[(IpAddr, String)], port: u16) -> Option<SocketAddr> {
+    let texts: Vec<(String, &str)> = addresses
+        .iter()
+        .map(|(a, i)| (a.to_string(), i.as_str()))
+        .collect();
+    let found: Vec<(&str, &str)> = texts.iter().map(|(a, i)| (a.as_str(), *i)).collect();
+    crate::addr::socket_addr(&crate::addr::pick(&found)?, port)
 }
 
 /// Asks the LAN from each of `locals` (the LAN interfaces' addresses; none: the system's choice) and collects the
 /// answers for `wait`, one per id. A PC with a VPN, a virtual machine's network or a capture driver has several
 /// interfaces, and the system's choice for multicast is often not the Wi-Fi the TV is on.
 pub fn browse(locals: &[Ipv4Addr], wait: Duration) -> std::io::Result<Vec<Found>> {
-    let mut found: Vec<Found> = Vec::new();
-    listen(locals, &[LUCH], wait, |msg, from| {
-        for f in parse(msg, from) {
-            match found.iter_mut().find(|x| x.id == f.id) {
-                Some(x) => *x = f,
-                None => found.push(f),
-            }
-        }
+    browse_both(locals, &[], wait)
+}
+
+/// `browse` over IPv6 too, on the LAN interfaces numbered `v6` (ff02::fb joined on each): a receiver's addresses of
+/// every answer are put together, and the one connected to is picked of them all (PROTOCOL.md 2).
+pub fn browse_both(locals: &[Ipv4Addr], v6: &[u32], wait: Duration) -> std::io::Result<Vec<Found>> {
+    let mut found: Vec<(Found, Vec<(IpAddr, String)>)> = Vec::new();
+    listen(locals, v6, &[LUCH], wait, |msg, from| {
+        merge(&mut found, heard(msg, from));
     })?;
+    let found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
+    let mut found = found;
     found.sort_by_key(|f| f.name.to_lowercase());
     Ok(without_own(found, own_id().as_deref()))
+}
+
+/// What one answer said of each receiver, put with what earlier ones said: the newest name and port, the addresses
+/// of all, the address picked again of them.
+fn merge(
+    found: &mut Vec<(Found, Vec<(IpAddr, String)>)>,
+    new: Vec<(Found, Vec<(IpAddr, String)>)>,
+) {
+    for (f, addrs) in new {
+        match found.iter_mut().find(|(x, _)| x.id == f.id) {
+            Some((x, known)) => {
+                for a in addrs {
+                    if !known.contains(&a) {
+                        known.push(a);
+                    }
+                }
+                let port = f.to.port();
+                *x = Found {
+                    to: reach(known, port).unwrap_or(f.to),
+                    ..f
+                };
+            }
+            None => found.push((f, addrs)),
+        }
+    }
 }
 
 /// This PC's own receiver ("Receive on this PC", win/receive.rs) is not one to show on: it would show the screen
@@ -278,7 +381,7 @@ pub fn browse_services(
     wait: Duration,
 ) -> std::io::Result<Vec<Service>> {
     let mut found: Vec<Service> = Vec::new();
-    listen(locals, types, wait, |msg, from| {
+    listen(locals, &[], types, wait, |msg, from| {
         for s in services(msg, from, types) {
             match found
                 .iter_mut()
@@ -293,6 +396,7 @@ pub fn browse_services(
                         x.txt = s.txt;
                     }
                     x.address = s.address;
+                    x.addresses = s.addresses;
                 }
                 None => found.push(s),
             }
@@ -301,13 +405,14 @@ pub fn browse_services(
     Ok(found)
 }
 
-/// Sends the question for `types` from each of `locals`, again halfway, and hands every answer to `heard` for
-/// `wait`.
+/// Sends the question for `types` from each of `locals` (IPv4) and on each interface of `v6` (IPv6), again
+/// halfway, and hands every answer to `heard` for `wait`.
 fn listen(
     locals: &[Ipv4Addr],
+    v6: &[u32],
     types: &[&str],
     wait: Duration,
-    mut heard: impl FnMut(&[u8], Ipv4Addr),
+    mut heard: impl FnMut(&[u8], SocketAddr),
 ) -> std::io::Result<()> {
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -324,7 +429,12 @@ fn listen(
         let _ = s.join_multicast_v4(&GROUP, &i.unwrap_or(Ipv4Addr::UNSPECIFIED));
     }
     s.set_multicast_loop_v4(false)?;
-    let ask = |s: &Socket| {
+    // IPv6: one socket joined on each LAN interface; none where IPv6 is off or no LAN has it.
+    let s6 = (!v6.is_empty()).then(|| listen6(v6)).and_then(|r| {
+        r.map_err(|e| eprintln!("[luch-win] mDNS over IPv6: {e}"))
+            .ok()
+    });
+    let ask = |s: &Socket, s6: Option<&Socket>| {
         for i in &ifaces {
             if let Some(ip) = i {
                 if s.set_multicast_if_v4(ip).is_err() {
@@ -333,39 +443,79 @@ fn listen(
             }
             let _ = s.send_to(&question(types), &SocketAddrV4::new(GROUP, PORT).into());
         }
+        for &i in s6.map(|_| v6).unwrap_or_default() {
+            if let Some(s6) = s6 {
+                if s6.set_multicast_if_v6(i).is_ok() {
+                    let _ = s6.send_to(
+                        &question(types),
+                        &SocketAddrV6::new(GROUP6, PORT, 0, i).into(),
+                    );
+                }
+            }
+        }
     };
-    ask(&s);
+    ask(&s, s6.as_ref());
     let until = Instant::now() + wait;
     let mut buf = [0u8; 9000];
     let mut asked_again = false;
-    let s: UdpSocket = s.into();
+    let socks: Vec<UdpSocket> = std::iter::once(s.into())
+        .chain(s6.map(Into::into))
+        .collect();
+    // Each socket is read in turn for a moment when there are two.
+    let slice = if socks.len() > 1 {
+        Duration::from_millis(25)
+    } else {
+        wait
+    };
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         // A second question halfway: one lost datagram on Wi-Fi should not hide a TV.
         if !asked_again && left < wait / 2 {
             asked_again = true;
-            if let Ok(c) = s.try_clone() {
-                ask(&Socket::from(c));
-            }
+            let again: Vec<Socket> = socks
+                .iter()
+                .filter_map(|u| u.try_clone().ok())
+                .map(Socket::from)
+                .collect();
+            ask(&again[0], again.get(1));
         }
-        s.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-        let (n, from) = match s.recv_from(&mut buf) {
-            Ok(r) => r,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break
-            }
-            Err(e) => return Err(e),
-        };
-        let std::net::SocketAddr::V4(from) = from else {
-            continue;
-        };
-        heard(&buf[..n], *from.ip());
+        for sock in &socks {
+            sock.set_read_timeout(Some(left.min(slice).max(Duration::from_millis(1))))?;
+            let (n, from) = match sock.recv_from(&mut buf) {
+                Ok(r) => r,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
+            heard(&buf[..n], from);
+        }
     }
     Ok(())
+}
+
+/// The IPv6 socket of `listen`: port 5353 shared, ff02::fb joined on each interface of `v6`.
+fn listen6(v6: &[u32]) -> std::io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_only_v6(true)?;
+    s.set_reuse_address(true)?;
+    #[cfg(unix)]
+    let _ = s.set_reuse_port(true);
+    s.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, PORT, 0, 0).into())?;
+    let joined = v6
+        .iter()
+        .filter(|&&i| s.join_multicast_v6(&GROUP6, i).is_ok())
+        .count();
+    if joined == 0 {
+        return Err(std::io::Error::other("no interface took ff02::fb"));
+    }
+    s.set_multicast_loop_v6(false)?;
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -376,7 +526,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             model: String::new(),
-            to: "192.168.5.88:47800".parse().unwrap(),
+            to: "192.168.1.88:47800".parse().unwrap(),
             tls_port: 0,
         };
         let heard = vec![at("own-id", "Station"), at("tv-id", "MoGo")];
@@ -436,6 +586,71 @@ mod tests {
         m
     }
 
+    fn lo() -> SocketAddr {
+        "127.0.0.1:5353".parse().unwrap()
+    }
+
+    /// `answer()` with the host's address records after it.
+    fn answer_with(records: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut m = answer();
+        let n = u16::from_be_bytes([m[10], m[11]]) + records.len() as u16;
+        m[10..12].copy_from_slice(&n.to_be_bytes());
+        let mut host = Vec::new();
+        label_name(&mut host, "Android.local");
+        for (kind, data) in records {
+            record(&mut m, &host, *kind, data);
+        }
+        m
+    }
+
+    fn v6(s: &str) -> [u8; 16] {
+        s.parse::<Ipv6Addr>().unwrap().octets()
+    }
+
+    /// An answer over IPv4 with A and AAAA records: the IPv4 address is taken (PROTOCOL.md 2).
+    #[test]
+    fn a_dual_stack_receiver_is_reached_over_ipv4() {
+        let m = answer_with(&[(AAAA, &v6("2001:db8::20")), (A, &[192, 168, 1, 20])]);
+        let f = parse(&m, "192.168.1.20:5353".parse().unwrap());
+        assert_eq!(f[0].to, "192.168.1.20:41395".parse().unwrap());
+    }
+
+    /// On an IPv6-only network: the global address of the AAAA records, else the link-local one, scoped to the
+    /// interface the answer came on.
+    #[test]
+    fn an_ipv6_only_receiver_is_reached_at_its_global_else_link_local_address() {
+        let from: SocketAddr = SocketAddrV6::new("fe80::1c2b".parse().unwrap(), 5353, 0, 12).into();
+        let m = answer_with(&[(AAAA, &v6("fe80::1c2b")), (AAAA, &v6("2001:db8::20"))]);
+        assert_eq!(
+            parse(&m, from)[0].to,
+            "[2001:db8::20]:41395".parse().unwrap()
+        );
+        let only = answer_with(&[(AAAA, &v6("fe80::1c2b"))]);
+        let to = parse(&only, from)[0].to;
+        assert_eq!(to.to_string(), "[fe80::1c2b%12]:41395");
+        // No address records at all: where the answer came from.
+        assert_eq!(
+            parse(&answer(), from)[0].to.to_string(),
+            "[fe80::1c2b%12]:41395"
+        );
+    }
+
+    /// The same receiver heard over IPv6 and then over IPv4: its IPv4 address, whichever answer came first.
+    #[test]
+    fn answers_of_both_families_are_put_together() {
+        let from6: SocketAddr =
+            SocketAddrV6::new("fe80::1c2b".parse().unwrap(), 5353, 0, 12).into();
+        let mut found = Vec::new();
+        merge(&mut found, heard(&answer(), from6));
+        merge(
+            &mut found,
+            heard(&answer(), "192.168.1.20:5353".parse().unwrap()),
+        );
+        merge(&mut found, heard(&answer(), from6));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.to, "192.168.1.20:41395".parse().unwrap());
+    }
+
     #[test]
     fn the_question_asks_for_luch_receivers() {
         let q = query();
@@ -445,7 +660,7 @@ mod tests {
 
     #[test]
     fn an_answer_gives_the_receiver_its_name_and_port() {
-        let found = parse(&answer(), Ipv4Addr::new(192, 168, 1, 20));
+        let found = parse(&answer(), "192.168.1.20:5353".parse().unwrap());
         assert_eq!(
             found,
             vec![Found {
@@ -460,10 +675,10 @@ mod tests {
 
     #[test]
     fn questions_and_broken_answers_give_nothing() {
-        assert!(parse(&query(), Ipv4Addr::LOCALHOST).is_empty());
+        assert!(parse(&query(), lo()).is_empty());
         let a = answer();
         for cut in [3, 12, 30, a.len() - 5] {
-            let _ = parse(&a[..cut], Ipv4Addr::LOCALHOST); // no panic
+            let _ = parse(&a[..cut], lo()); // no panic
         }
     }
 
@@ -514,7 +729,7 @@ mod tests {
         }
         record(&mut m, &host, A, &[192, 168, 1, 41]);
 
-        let heard = services(&m, Ipv4Addr::new(192, 168, 1, 99), &types);
+        let heard = services(&m, "192.168.1.99:5353".parse().unwrap(), &types);
         assert_eq!(heard.len(), 2, "{heard:?}");
         assert_eq!(
             (
@@ -531,7 +746,7 @@ mod tests {
             .iter()
             .all(|s| s.address == Ipv4Addr::new(192, 168, 1, 41)));
         // Not a type asked: left out; a Luch receiver's answer is no TV's.
-        assert!(services(&m, Ipv4Addr::LOCALHOST, &["_raop._tcp"]).is_empty());
-        assert!(services(&answer(), Ipv4Addr::LOCALHOST, &types).is_empty());
+        assert!(services(&m, lo(), &["_raop._tcp"]).is_empty());
+        assert!(services(&answer(), lo(), &types).is_empty());
     }
 }

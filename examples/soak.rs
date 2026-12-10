@@ -6,7 +6,7 @@
 //!
 //! Pairs once (the code is passed inside the process); APPDATA/HOME should point at a scratch folder.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ fn main() -> Result<(), String> {
         host.clone(),
     )
     .map_err(|e| e.to_string())?;
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, r.port());
+    let to = SocketAddr::from((Ipv4Addr::LOCALHOST, r.port()));
     eprintln!("[soak] pid {} receiver on {to}", std::process::id());
     // Access units sized as a 60 fps stream of `kbps`, a key frame every 2 s at 8 times the size.
     let per = (kbps * 1000 / 8 / 60) as usize;
@@ -162,12 +162,12 @@ fn main() -> Result<(), String> {
         let ready = ch
             .start(Some(&video), Some(&audio), false, &mut || {})
             .map_err(|e| format!("start: {e}"))?;
-        let local = Some(Ipv4Addr::LOCALHOST);
-        let vs = open_udp(local, SocketAddrV4::new(*to.ip(), ready.video_port))
+        let local = Some(Ipv4Addr::LOCALHOST.into());
+        let vs = open_udp(local, SocketAddr::new(to.ip(), ready.video_port))
             .map_err(|e| e.to_string())?;
         let mut vtx = Tx::new(vs, luch_proto::wire::KIND_VIDEO).sealed(ready.key.as_deref());
         let mut atx = if ready.audio_port != 0 {
-            let s = open_udp(local, SocketAddrV4::new(*to.ip(), ready.audio_port))
+            let s = open_udp(local, SocketAddr::new(to.ip(), ready.audio_port))
                 .map_err(|e| e.to_string())?;
             Some(
                 Tx::new(s, luch_proto::wire::KIND_AUDIO)

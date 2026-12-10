@@ -117,7 +117,7 @@ pub fn ask_person(name: &str, address: &str, code: &str) -> Option<bool> {
 
 /// The web receiver on `port` of `bind`, its certificate and allowed browsers in %APPDATA%\Luch.
 pub fn serve(
-    bind: std::net::Ipv4Addr,
+    bind: std::net::IpAddr,
     port: u16,
     host: Arc<dyn web::Host>,
 ) -> Result<web::Server, String> {
@@ -135,14 +135,16 @@ pub fn serve(
     .map_err(|e| format!("port {port}: {e}"))
 }
 
-/// The address a browser on the LAN opens: the first LAN address of this PC (not a VPN's).
+/// The address a browser on the LAN opens (PROTOCOL.md 1e): this PC's IPv4 LAN address (not a VPN's); on an IPv6-only
+/// network a stable global or unique-local IPv6 address, else its link-local one, in brackets without a zone.
 pub fn address(port: u16) -> Option<String> {
     let ip = sys::lan_addresses()
         .into_iter()
-        .map(|(ip, _)| ip)
+        .map(|(ip, _)| std::net::IpAddr::V4(ip))
         .next()
-        .or_else(web::lan_ip)?;
-    Some(web::url(std::net::IpAddr::V4(ip), port))
+        .or_else(|| web::lan_ip().map(Into::into))
+        .or_else(|| crate::addr::own_host(&sys::own_addresses()))?;
+    Some(web::url(ip, port))
 }
 
 /// Shows this PC's screen (or the window of `o.window`) in the browser `b` until `signals.stop`: H.264 (WebCodecs
@@ -320,7 +322,7 @@ pub fn command(c: &crate::cli::Web) -> Result<(), String> {
     let url = if c.bind.is_unspecified() {
         address(server.port)
     } else {
-        Some(web::url(std::net::IpAddr::V4(c.bind), server.port))
+        Some(web::url(c.bind, server.port))
     };
     eprintln!(
         "[luch-win] the web receiver: open {} in a browser (its certificate is this PC's own: the browser asks once)",

@@ -659,6 +659,7 @@ mod discovery_tests {
                 port,
                 txt: txt.clone(),
                 address: "192.0.2.82".parse().unwrap(),
+                addresses: vec![("192.0.2.82".parse().unwrap(), String::new())],
             }
         };
         let (sa, sr) = (

@@ -909,7 +909,7 @@ impl OldTv for KeptOld<'_> {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{SocketAddrV4, TcpListener};
+    use std::net::{SocketAddr, TcpListener};
 
     fn tv(id: &str, name: &str, ways: &[&str], modes: Option<&[&str]>) -> Tv {
         Tv {
@@ -1367,17 +1367,14 @@ mod tests {
     }
 
     /// A Luch receiver on loopback that takes a `media`, says `states` and records every line it was sent.
-    fn luch_tv(states: Vec<Value>) -> (SocketAddrV4, mpsc::Receiver<Value>) {
+    fn luch_tv(states: Vec<Value>) -> (SocketAddr, mpsc::Receiver<Value>) {
         luch_tv_after(states, Duration::ZERO)
     }
 
     /// `luch_tv`, its welcome `after` the hello (a TV slow to answer, or its person pairing).
-    fn luch_tv_after(states: Vec<Value>, after: Duration) -> (SocketAddrV4, mpsc::Receiver<Value>) {
+    fn luch_tv_after(states: Vec<Value>, after: Duration) -> (SocketAddr, mpsc::Receiver<Value>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
@@ -1486,7 +1483,7 @@ mod tests {
         sent(&rx, "stop");
     }
 
-    fn bedroom(addr: SocketAddrV4) -> crate::control::Target {
+    fn bedroom(addr: SocketAddr) -> crate::control::Target {
         crate::control::Target {
             to: addr,
             tls_port: 0,

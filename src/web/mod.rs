@@ -54,19 +54,21 @@ pub trait Host: Send + Sync + 'static {
 pub struct Config {
     /// Where the certificate and the allowed browsers are kept (%APPDATA%\Luch).
     pub dir: PathBuf,
-    pub bind: Ipv4Addr,
+    /// `0.0.0.0` or `::`: every address of both families (addr::listen_any).
+    pub bind: IpAddr,
     pub port: u16,
     /// This PC as a sender: its id and name in the welcome.
     pub id: String,
     pub name: String,
 }
 
-/// The page's address on `ip`.
+/// The page's address on `ip`: an IPv6 one in brackets, without a zone (addr::url_host).
 pub fn url(ip: IpAddr, port: u16) -> String {
+    let host = crate::addr::url_host(ip);
     if port == 443 {
-        format!("https://{ip}/")
+        format!("https://{host}/")
     } else {
-        format!("https://{ip}:{port}/")
+        format!("https://{host}:{port}/")
     }
 }
 
@@ -403,7 +405,11 @@ impl Drop for Server {
 /// Listens on `cfg.bind:cfg.port` (0: a free port) until the server is dropped.
 pub fn serve(cfg: Config, host: Arc<dyn Host>) -> io::Result<Server> {
     let identity = tls::Identity::load(&cfg.dir, lan_ip().map(IpAddr::V4))?;
-    let listener = TcpListener::bind((cfg.bind, cfg.port))?;
+    let listener = if cfg.bind.is_unspecified() {
+        crate::addr::listen_any(cfg.port)?
+    } else {
+        TcpListener::bind((cfg.bind, cfg.port))?
+    };
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let state = Arc::new(State {
@@ -419,6 +425,7 @@ pub fn serve(cfg: Config, host: Arc<dyn Host>) -> io::Result<Server> {
         while !st.stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((c, peer)) => {
+                    let peer = crate::addr::canonical_sock(peer);
                     let st = st.clone();
                     std::thread::spawn(move || {
                         if let Err(e) = connection(c, peer, &st) {
@@ -487,7 +494,11 @@ fn connection(c: TcpStream, peer: SocketAddr, st: &State) -> io::Result<()> {
             "HTTP/1.1 302 Found\r\nLocation: https://{host}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
     }
-    let config = st.identity.lock().unwrap().for_ip(local.ip())?;
+    let config = st
+        .identity
+        .lock()
+        .unwrap()
+        .for_ip(crate::addr::canonical(local.ip()))?;
     let conn = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
     let mut tls = rustls::StreamOwned::new(conn, c);
     while tls.conn.is_handshaking() {
@@ -554,7 +565,12 @@ fn set_cookie(s: &mut (impl Read + Write), head: &str, dir: &std::path::Path) ->
 /// with the browser let in (and given its token), Err with what its page says otherwise.
 fn approve(io: &mut Duplex, st: &State, name: &str, address: &str) -> Result<(), String> {
     let now = auth::now();
-    let verdict = st.limits.lock().unwrap().check(address, now);
+    // Limits and bans count a global IPv6 browser by its /64 (PROTOCOL.md 2): it changes addresses within it.
+    let key = address
+        .parse()
+        .map(crate::addr::peer_key)
+        .unwrap_or_else(|_| address.to_string());
+    let verdict = st.limits.lock().unwrap().check(&key, now);
     match verdict {
         auth::Verdict::Banned(s) => {
             return Err(format!(
@@ -575,7 +591,7 @@ fn approve(io: &mut Duplex, st: &State, name: &str, address: &str) -> Result<(),
         let mut l = st.limits.lock().unwrap();
         l.done();
         if answer == Some(false) {
-            l.strike(address, now);
+            l.strike(&key, now);
         }
     }
     match answer {

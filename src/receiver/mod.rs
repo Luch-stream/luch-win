@@ -310,12 +310,12 @@ impl Receiver {
         let _ = std::fs::remove_file(cfg.dir.join(no_picture::LAST_SESSION));
         let plain = listen(cfg.port)?;
         let secure = match &tls {
-            Some(_) => Some(listen(cfg.tls_port)?),
-            None => None,
+            Some(_) => listen(cfg.tls_port)?,
+            None => Vec::new(),
         };
         let srv = Arc::new(Server {
-            port: plain.local_addr()?.port(),
-            tls_port: match &secure {
+            port: plain[0].local_addr()?.port(),
+            tls_port: match secure.first() {
                 Some(l) => l.local_addr()?.port(),
                 None => 0,
             },
@@ -329,8 +329,11 @@ impl Receiver {
             next: AtomicU64::new(1),
         });
         let mut threads = Vec::new();
-        for (l, secure) in [(Some(plain), false), (secure, true)] {
-            let Some(l) = l else { continue };
+        let all = plain
+            .into_iter()
+            .map(|l| (l, false))
+            .chain(secure.into_iter().map(|l| (l, true)));
+        for (l, secure) in all {
             let srv = srv.clone();
             threads.push(std::thread::spawn(move || accept(srv, l, secure)));
         }
@@ -384,18 +387,27 @@ impl Receiver {
     }
 }
 
-/// On every address; in this crate's tests on loopback alone, which no firewall asks about.
-fn listen(port: u16) -> io::Result<TcpListener> {
-    let on = if cfg!(test) {
-        [127, 0, 0, 1]
+/// On every address of both families (PROTOCOL.md 2: one dual-stack socket, IPV6_V6ONLY off, addr::listen_any; IPv4
+/// alone where this PC has no IPv6), any free port when `port` is taken; in this crate's tests on loopback alone,
+/// which no firewall asks about: 127.0.0.1 and ::1 on the same port, two sockets.
+fn listen(port: u16) -> io::Result<Vec<TcpListener>> {
+    let ls = if cfg!(test) {
+        let v4 = TcpListener::bind(("127.0.0.1", port))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
+        let p = v4.local_addr()?.port();
+        let mut ls = vec![v4];
+        if let Ok(v6) = TcpListener::bind(("::1", p)) {
+            ls.push(v6);
+        }
+        ls
     } else {
-        [0, 0, 0, 0]
+        vec![crate::addr::listen_any(port).or_else(|_| crate::addr::listen_any(0))?]
     };
-    let any = |p| TcpListener::bind(SocketAddr::from((on, p)));
-    let l = any(port).or_else(|_| any(0))?;
     // Polled, so `stop` ends the loop without a connection to wake it.
-    l.set_nonblocking(true)?;
-    Ok(l)
+    for l in &ls {
+        l.set_nonblocking(true)?;
+    }
+    Ok(ls)
 }
 
 fn accept(srv: Arc<Server>, l: TcpListener, secure: bool) {
@@ -429,8 +441,10 @@ fn bad(what: impl Into<String>) -> io::Error {
 struct Conn {
     id: u64,
     stream: Stream,
+    /// IPv4-mapped read as IPv4 (a dual-stack socket says an IPv4 sender so).
     peer: IpAddr,
-    local: IpAddr,
+    /// The address the sender came to, its scope kept (a link-local IPv6 one): the session's media sockets go there.
+    local: SocketAddr,
     /// The sender's certificate (TLS only).
     fp: Option<Fingerprint>,
     sender_id: String,
@@ -445,8 +459,8 @@ struct Conn {
 
 fn serve(srv: &Arc<Server>, sock: TcpStream, secure: bool) -> io::Result<()> {
     sock.set_nodelay(true)?;
-    let peer = sock.peer_addr()?.ip();
-    let local = sock.local_addr()?.ip();
+    let peer = crate::addr::canonical(sock.peer_addr()?.ip());
+    let local = crate::addr::canonical_sock(sock.local_addr()?);
     let (stream, fp) = if secure {
         let (config, _) = srv.tls.as_ref().ok_or_else(|| bad("no TLS"))?;
         // A client that never finishes the handshake does not keep a thread.
@@ -715,7 +729,8 @@ fn display_message(current: String, output: Option<String>) -> Value {
 /// A plain connection is asked about on this PC (on a thread of its own, so pings go on); until Allow, everything
 /// but FREE is refused. Deny or no answer ends the connection.
 fn ask_allow(srv: &Arc<Server>, c: &Conn) {
-    let key = c.peer.to_string();
+    // A global IPv6 sender by its /64: it changes addresses within it (PROTOCOL.md 2).
+    let key = crate::addr::peer_key(c.peer);
     let verdict = srv.gate.lock().unwrap().check(&[&key], Instant::now());
     let stream = c.stream.clone();
     let refuse = move |why: &str| {
@@ -820,7 +835,7 @@ impl Lines for PairLines<'_> {
 /// A TLS sender not paired yet: the code on this PC, the code check, the sender pinned. False: refused (and told
 /// why); the caller closes the connection.
 fn admit(srv: &Arc<Server>, c: &Conn, rd: &mut Reader, fp: &Fingerprint) -> io::Result<bool> {
-    let (addr, key) = (c.peer.to_string(), pair::hex(fp));
+    let (addr, key) = (crate::addr::peer_key(c.peer), pair::hex(fp));
     let keys = [addr.as_str(), key.as_str()];
     let refuse = |reason: &str, retry: Option<Duration>| {
         let mut m = json!({"t": "pair_refused", "reason": reason});
@@ -886,16 +901,15 @@ fn admit(srv: &Arc<Server>, c: &Conn, rd: &mut Reader, fp: &Fingerprint) -> io::
     }
 }
 
-fn udp(local: IpAddr, port: u16) -> io::Result<UdpSocket> {
+/// A media socket on the address the sender came to (`local`, a link-local IPv6 one with its scope), on `port`.
+fn udp(local: SocketAddr, port: u16) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(
-        Domain::for_address(SocketAddr::new(local, 0)),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
+    let mut at = local;
+    at.set_port(port);
+    let s = Socket::new(Domain::for_address(at), Type::DGRAM, Some(Protocol::UDP))?;
     // A 4K IDR is a few hundred datagrams at once.
     let _ = s.set_recv_buffer_size(4 << 20);
-    s.bind(&SocketAddr::new(local, port).into())?;
+    s.bind(&at.into())?;
     Ok(s.into())
 }
 

@@ -4,7 +4,7 @@
 //! renderer through RenderingControl. luch-linux's `luch_proto::levels` is the same model; luch-parity's
 //! `spec/levels.json` holds both, and the Mac's, to the same text.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -200,16 +200,14 @@ pub fn query_as(addr: SocketAddr, timeout: Duration, me: (&str, &str)) -> Option
 /// `timeout` (not each of them); None when it does not come in time.
 pub fn welcome_of(addr: SocketAddr, timeout: Duration, me: (&str, &str)) -> Option<Value> {
     use std::io::{Read, Write};
-    let SocketAddr::V4(to) = addr else {
-        return None;
-    };
-    let to: SocketAddrV4 = to;
     let end = std::time::Instant::now() + timeout;
     let left = || {
         end.checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
     };
-    let s = std::net::TcpStream::connect_timeout(&to.into(), timeout).ok()?;
+    // From the LAN address on its network, in either family (PROTOCOL.md 2).
+    let local = crate::control::local_for_sock(addr, None);
+    let s = crate::addr::connect(addr, local, timeout).ok()?;
     s.set_write_timeout(Some(left()?)).ok()?;
     let mut hello = luch_proto::control::hello(me.0, me.1, &[]);
     hello["probe"] = serde_json::json!(true);
@@ -253,11 +251,7 @@ pub fn welcome_of(addr: SocketAddr, timeout: Duration, me: (&str, &str)) -> Opti
 /// (only over TLS).
 pub fn ask_luch(
     plain: SocketAddr,
-    tls: Option<(
-        SocketAddrV4,
-        &crate::pair::Identity,
-        crate::pair::Fingerprint,
-    )>,
+    tls: Option<(SocketAddr, &crate::pair::Identity, crate::pair::Fingerprint)>,
     timeout: Duration,
     me: (&str, &str),
 ) -> Option<(Value, bool)> {
@@ -287,7 +281,7 @@ pub fn ask_luch(
 /// The short query of the Luch receiver at `to` whose TLS port is `tls_port` (0: none) and id `id`: over TLS with its
 /// pin when this PC is paired with it (`ask_luch`), else on its plain port. The welcome, and whether its show counts.
 pub fn ask_tv(
-    to: SocketAddrV4,
+    to: SocketAddr,
     tls_port: u16,
     id: &str,
     timeout: Duration,
@@ -303,10 +297,14 @@ pub fn ask_tv(
         _ => None,
     };
     let tls = match (&ident, pin) {
-        (Some(i), Some(p)) => Some((SocketAddrV4::new(*to.ip(), tls_port), i, p)),
+        (Some(i), Some(p)) => {
+            let mut at = to;
+            at.set_port(tls_port);
+            Some((at, i, p))
+        }
         _ => None,
     };
-    ask_luch(to.into(), tls, timeout, me)
+    ask_luch(to, tls, timeout, me)
 }
 
 /// `query` of every one of `addrs` at once (a menu asks all its TVs together), each within `timeout`: the answers in
@@ -510,7 +508,7 @@ pub fn board() -> &'static Board {
 }
 
 /// The board's key for a Luch receiver at `to` (its control port's address).
-pub fn key(to: &SocketAddrV4) -> String {
+pub fn key(to: &SocketAddr) -> String {
     to.to_string()
 }
 
@@ -546,6 +544,7 @@ fn open() -> &'static std::sync::Mutex<std::collections::HashMap<std::net::IpAdd
 
 /// Whether this program holds a connection to the TV at `ip`.
 pub fn connected(ip: std::net::IpAddr) -> bool {
+    let ip = crate::addr::canonical(ip);
     open().lock().unwrap().get(&ip).is_some_and(|n| *n > 0)
 }
 
@@ -555,6 +554,7 @@ pub struct Busy(std::net::IpAddr);
 
 impl Busy {
     pub fn new(ip: std::net::IpAddr) -> Busy {
+        let ip = crate::addr::canonical(ip);
         *open().lock().unwrap().entry(ip).or_default() += 1;
         Busy(ip)
     }

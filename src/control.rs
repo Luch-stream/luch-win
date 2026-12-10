@@ -2,7 +2,7 @@
 //! LAN interface, hello and welcome, start and ready, then a thread that turns the receiver's lines into `Signals`.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -215,7 +215,7 @@ fn timed_out() -> io::Error {
 /// A connection taken at `to` but no welcome within ANSWER (a receiver answers within 2 s, PROTOCOL.md 3): what
 /// took it is not Luch, or not on the LAN (a VPN or a proxy that takes every connection, a device that has the TV's
 /// old address now).
-fn no_welcome(e: io::Error, to: SocketAddrV4) -> io::Error {
+fn no_welcome(e: io::Error, to: SocketAddr) -> io::Error {
     if e.kind() != io::ErrorKind::TimedOut {
         return e;
     }
@@ -243,14 +243,14 @@ pub struct Channel {
 
 impl Channel {
     /// A channel to the TV at `to` with its first answer `welcome`: its levels and its show on the board.
-    fn new(rd: Reader, wr: Stream, welcome: Value, to: SocketAddrV4) -> Channel {
+    fn new(rd: Reader, wr: Stream, welcome: Value, to: SocketAddr) -> Channel {
         let key = crate::levels::key(&to);
         crate::levels::board().welcome(&key, &welcome);
         Channel {
             rd,
             wr,
             welcome,
-            busy: crate::levels::Busy::new((*to.ip()).into()),
+            busy: crate::levels::Busy::new(to.ip()),
             key,
             heard: std::time::Instant::now(),
         }
@@ -318,7 +318,7 @@ impl PairUi for ConsoleUi {
 /// A receiver to reach: its plain control address, and its TLS port and id when discovery said them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    pub to: SocketAddrV4,
+    pub to: SocketAddr,
     pub tls_port: u16,
     pub id: String,
     pub name: String,
@@ -409,38 +409,45 @@ fn typed_code(ui: &mut dyn PairUi, tv: &str, wr: &Stream, rd: &mut Reader) -> io
 /// The local address to connect from when the caller names none (PROTOCOL.md 2): set once by the platform, which
 /// knows its interfaces (Windows: the LAN address on the receiver's subnet). Without it the system picks, by its
 /// routes: a VPN or a proxy in TUN mode may then take the connection instead of the LAN.
-static LOCAL_FOR: std::sync::OnceLock<fn(Ipv4Addr) -> Option<Ipv4Addr>> =
-    std::sync::OnceLock::new();
+static LOCAL_FOR: std::sync::OnceLock<fn(IpAddr) -> Option<IpAddr>> = std::sync::OnceLock::new();
 
 /// Sets how the local address to a receiver is found when a caller names none (once; later calls do nothing).
-pub fn set_local_for(f: fn(Ipv4Addr) -> Option<Ipv4Addr>) {
+pub fn set_local_for(f: fn(IpAddr) -> Option<IpAddr>) {
     let _ = LOCAL_FOR.set(f);
 }
 
-/// `local`, or the address `set_local_for` picks for `to`.
-pub fn local_for(to: Ipv4Addr, local: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+/// `local`, or the address `set_local_for` picks for `to` (either family; an IPv6 link-local one through the
+/// interface of its scope).
+pub fn local_for(to: IpAddr, local: Option<IpAddr>) -> Option<IpAddr> {
     local.or_else(|| LOCAL_FOR.get().and_then(|f| f(to)))
 }
 
-fn tcp(to: SocketAddrV4, local: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+/// `local_for` for a socket address: a link-local IPv6 one is asked with its scope (the interface it is on).
+pub fn local_for_sock(to: SocketAddr, local: Option<IpAddr>) -> Option<IpAddr> {
+    local
+        .or_else(|| LOCAL_FOR_SCOPED.get().and_then(|f| f(to)))
+        .or_else(|| local_for(to.ip(), None))
+}
+
+/// The same as `LOCAL_FOR` with the scope of a link-local IPv6 address (set by the platform too).
+static LOCAL_FOR_SCOPED: std::sync::OnceLock<fn(SocketAddr) -> Option<IpAddr>> =
+    std::sync::OnceLock::new();
+
+/// Sets `local_for_sock`'s way (once).
+pub fn set_local_for_scoped(f: fn(SocketAddr) -> Option<IpAddr>) {
+    let _ = LOCAL_FOR_SCOPED.set(f);
+}
+
+fn tcp(to: SocketAddr, local: Option<IpAddr>) -> io::Result<TcpStream> {
     tcp_within(to, local, ANSWER)
 }
 
-/// `tcp`, the connection given `within`.
-fn tcp_within(
-    to: SocketAddrV4,
-    local: Option<Ipv4Addr>,
-    within: Duration,
-) -> io::Result<TcpStream> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    if let Some(ip) = local_for(*to.ip(), local) {
-        s.bind(&SocketAddrV4::new(ip, 0).into())?;
-    }
-    s.connect_timeout(&to.into(), within.max(Duration::from_millis(1)))
-        .map_err(not_answering)?;
-    s.set_tcp_nodelay(true)?;
-    Ok(s.into())
+/// `tcp`, the connection given `within`: from the LAN address on the receiver's network (PROTOCOL.md 2), in either
+/// family, an IPv6 one bound to its interface (addr::connect).
+fn tcp_within(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::Result<TcpStream> {
+    let s = crate::addr::connect(to, local_for_sock(to, local), within).map_err(not_answering)?;
+    s.set_nodelay(true)?;
+    Ok(s)
 }
 
 /// A connection the TV did not take, worded as the TV not answering (pair::NOT_ANSWERING), the system's text kept:
@@ -479,8 +486,8 @@ impl Channel {
     /// says hello, wanting `want` ("mirror", or "media" and "photo" for a cast). Plain TCP: the TV asks its person to
     /// Allow this connection (guest use, or an older receiver).
     pub fn open(
-        to: SocketAddrV4,
-        local: Option<Ipv4Addr>,
+        to: SocketAddr,
+        local: Option<IpAddr>,
         id: &str,
         name: &str,
         want: &[&str],
@@ -500,20 +507,15 @@ impl Channel {
     }
 
     /// The receiver as a probe hello sees it on its plain port: its id, name and TLS port (0 on an older one).
-    pub fn ask(
-        to: SocketAddrV4,
-        local: Option<Ipv4Addr>,
-        id: &str,
-        name: &str,
-    ) -> io::Result<Target> {
+    pub fn ask(to: SocketAddr, local: Option<IpAddr>, id: &str, name: &str) -> io::Result<Target> {
         Channel::probe(to, local, id, name, None).map(|(t, _)| t)
     }
 
     /// `ask`, with the welcome itself, and the QR code's token in the hello (PROTOCOL.md 1e: a probe does not use it
     /// up; the welcome says whether it is this TV's).
     pub fn probe(
-        to: SocketAddrV4,
-        local: Option<Ipv4Addr>,
+        to: SocketAddr,
+        local: Option<IpAddr>,
         id: &str,
         name: &str,
         token: Option<&str>,
@@ -550,7 +552,7 @@ impl Channel {
     /// `unpaired` says what to do with a receiver that offers TLS and is not paired yet.
     pub fn connect(
         target: &Target,
-        local: Option<Ipv4Addr>,
+        local: Option<IpAddr>,
         id: &str,
         name: &str,
         want: &[&str],
@@ -579,7 +581,9 @@ impl Channel {
         }
         let me = pair::Identity::load(&dir)?;
         let (config, pin) = me.config(expected)?;
-        let tls_to = SocketAddrV4::new(*t.to.ip(), t.tls_port);
+        // The same address, its scope kept (a link-local IPv6 one).
+        let mut tls_to = t.to;
+        tls_to.set_port(t.tls_port);
         let sock = tcp(tls_to, local)?;
         sock.set_read_timeout(Some(ANSWER))?;
         let server = rustls::pki_types::ServerName::try_from("luch-receiver")
@@ -718,11 +722,15 @@ impl Channel {
     }
 
     /// This computer's address as the receiver sees it: where it fetches cast files from.
-    pub fn local_ip(&self) -> io::Result<Ipv4Addr> {
-        match self.wr.local_addr()? {
-            std::net::SocketAddr::V4(a) => Ok(*a.ip()),
-            a => Err(bad(format!("not IPv4: {a}"))),
-        }
+    /// IPv4-mapped read as IPv4; an IPv6 one in a URL goes in brackets (addr::url_host).
+    pub fn local_ip(&self) -> io::Result<IpAddr> {
+        Ok(crate::addr::canonical(self.wr.local_addr()?.ip()))
+    }
+
+    /// The control connection's own socket address (its scope kept): what the media socket is bound to (PROTOCOL.md
+    /// 4: the receiver takes media only from the control connection's address).
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.wr.local_addr().map(crate::addr::canonical_sock)
     }
 
     /// Sends `start` and waits for `ready`, answering pings on the way. Returns the video and audio ports.
@@ -848,7 +856,7 @@ impl Channel {
 /// TLS), the message sent, the first answer of a type in `answers` (or an `error`) returned, then bye.
 pub fn command(
     target: &Target,
-    local: Option<Ipv4Addr>,
+    local: Option<IpAddr>,
     id: &str,
     name: &str,
     msg: &Value,
@@ -905,8 +913,8 @@ pub fn with_show<'a>(want: &[&'a str]) -> Vec<&'a str> {
 /// `hello` on the plain port at `to`, and its first answer, all within `within`: what `open_pinned` does, without TLS,
 /// for luch-parity's fake receiver (which has none). A TimedOut error when the time ran out.
 pub fn open_plain(
-    to: SocketAddrV4,
-    local: Option<Ipv4Addr>,
+    to: SocketAddr,
+    local: Option<IpAddr>,
     hello: &Value,
     within: Duration,
 ) -> io::Result<(Stream, Reader, Value)> {
@@ -930,8 +938,8 @@ pub fn open_plain(
 /// (PROTOCOL.md 4e, 4o) and a show's control. Nothing is paired here: another certificate fails the handshake with
 /// `pair::PIN_MISMATCH`, and a TV that asks to pair answers `pair`. A TimedOut error when the time ran out.
 pub fn open_pinned(
-    tls_to: SocketAddrV4,
-    local: Option<Ipv4Addr>,
+    tls_to: SocketAddr,
+    local: Option<IpAddr>,
     me: &pair::Identity,
     pin: pair::Fingerprint,
     hello: &Value,
@@ -1022,10 +1030,7 @@ mod tests {
     #[test]
     fn a_refused_connection_is_the_tv_not_answering() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         drop(l);
         let e = match Channel::open(to, None, "id", "PC", &["mirror"]) {
             Err(e) => e,
@@ -1074,12 +1079,9 @@ mod tests {
     }
 
     /// A receiver that speaks just enough of the protocol: `on_start` is what it says to `start`.
-    fn receiver(on_start: Vec<Value>) -> (SocketAddrV4, std::thread::JoinHandle<Vec<Value>>) {
+    fn receiver(on_start: Vec<Value>) -> (SocketAddr, std::thread::JoinHandle<Vec<Value>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1126,7 +1128,7 @@ mod tests {
         ]);
         let mut ch = Channel::open(
             addr,
-            Some(Ipv4Addr::LOCALHOST),
+            Some(std::net::Ipv4Addr::LOCALHOST.into()),
             "id-1",
             "Linux Laptop",
             &["mirror"],
@@ -1233,10 +1235,7 @@ mod tests {
     #[test]
     fn start_waits_for_allow_on_the_tv() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1311,10 +1310,7 @@ mod tests {
     #[test]
     fn the_retry_without_sound_gets_ready() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1427,12 +1423,9 @@ mod tests {
     }
 
     /// A TV that answers one command: volume with its new level, sleep with sleeping or an error.
-    fn command_tv(answer: Value) -> (SocketAddrV4, std::thread::JoinHandle<Vec<Value>>) {
+    fn command_tv(answer: Value) -> (SocketAddr, std::thread::JoinHandle<Vec<Value>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1462,7 +1455,7 @@ mod tests {
         (addr, h)
     }
 
-    fn plain(to: SocketAddrV4) -> Target {
+    fn plain(to: SocketAddr) -> Target {
         Target {
             to,
             tls_port: 0,

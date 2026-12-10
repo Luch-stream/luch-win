@@ -352,7 +352,7 @@ fn found_in(wait: std::time::Duration) -> (Vec<crate::tvs::Device>, Vec<std::net
     let luch = std::thread::spawn(|| {
         sys::find_receivers(false)
             .into_iter()
-            .map(|(f, _)| std::net::IpAddr::V4(*f.to.ip()))
+            .map(|(f, _)| f.to.ip())
             .collect::<Vec<_>>()
     });
     let devices = crate::tvs::find(&lans, wait);

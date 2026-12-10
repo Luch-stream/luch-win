@@ -1627,10 +1627,7 @@ mod tests {
     ) -> (Result<(), String>, Vec<Value>, Vec<usize>) {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());

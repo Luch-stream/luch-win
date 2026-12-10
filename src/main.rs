@@ -19,8 +19,15 @@ fn main() {
     // Send Crash Reports Automatically turns it off).
     luch_win::crash::install("luch-win", env!("CARGO_PKG_VERSION"));
     // Every connection to a TV from the LAN it is on, whatever a VPN does with the default route (PROTOCOL.md 2).
+    // IPv6 too: a link-local receiver's scope, the interface a socket is bound to, the LANs a zoneless link-local
+    // address is tried on.
     #[cfg(windows)]
-    luch_win::control::set_local_for(luch_win::win::sys::local_for);
+    {
+        luch_win::control::set_local_for(luch_win::win::sys::local_for);
+        luch_win::control::set_local_for_scoped(luch_win::win::sys::local_for_scoped);
+        luch_win::addr::set_interface_of(luch_win::win::sys::interface_of);
+        luch_win::addr::set_lan_scopes(luch_win::win::sys::lan_scopes);
+    }
     // A browser starting the extension's host gives it pipes: no console for it.
     #[cfg(windows)]
     if std::env::args().len() > 1

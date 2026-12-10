@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,8 +69,8 @@ enum Item {
 struct Shared {
     items: Mutex<HashMap<String, Item>>,
     fetch: Arc<dyn Fetch>,
-    client: Ipv4Addr,
-    addr: SocketAddrV4,
+    client: IpAddr,
+    addr: SocketAddr,
     stop: AtomicBool,
 }
 
@@ -98,14 +98,17 @@ impl Drop for Relay {
 }
 
 impl Relay {
-    /// Serves `client` (the TV) on a free port of `bind` (this PC's address the TV knows).
-    pub fn start(bind: Ipv4Addr, client: Ipv4Addr, fetch: Arc<dyn Fetch>) -> io::Result<Relay> {
-        let l = TcpListener::bind(SocketAddrV4::new(bind, 0))?;
+    /// Serves `client` (the TV) on a free port of `bind` (this PC's address the TV knows), either family; a global
+    /// IPv6 client from any address of its /64 (PROTOCOL.md 2).
+    pub fn start(
+        bind: impl Into<IpAddr>,
+        client: impl Into<IpAddr>,
+        fetch: Arc<dyn Fetch>,
+    ) -> io::Result<Relay> {
+        let client = crate::addr::canonical(client.into());
+        let l: TcpListener = crate::addr::listen_on(bind.into())?;
         l.set_nonblocking(true)?;
-        let addr = match l.local_addr()? {
-            std::net::SocketAddr::V4(a) => a,
-            a => return Err(io::Error::other(format!("not IPv4: {a}"))),
-        };
+        let addr = l.local_addr()?;
         let shared = Arc::new(Shared {
             items: Mutex::new(HashMap::new()),
             fetch,
@@ -163,8 +166,12 @@ fn share(s: &Shared, item: Item, name: &str) -> String {
         t
     });
     match item {
-        Item::Folder { .. } => format!("http://{}/{token}/", s.addr),
-        Item::Link { .. } => format!("http://{}/{token}/{}", s.addr, encode(name)),
+        Item::Folder { .. } => format!("{}/{token}/", crate::addr::http_base(s.addr)),
+        Item::Link { .. } => format!(
+            "{}/{token}/{}",
+            crate::addr::http_base(s.addr),
+            encode(name)
+        ),
     }
 }
 
@@ -282,7 +289,7 @@ fn connection(c: TcpStream, peer: IpAddr, s: &Shared) -> io::Result<()> {
     }
     let mut parts = first.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    if peer != IpAddr::V4(s.client) {
+    if !crate::addr::same_peer(peer, s.client) {
         return respond(&mut wr, 403, &[], b"");
     }
     let rest = path.trim_start_matches('/');

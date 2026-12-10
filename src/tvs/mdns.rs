@@ -122,7 +122,12 @@ pub fn devices(
 /// Every TV of ours on the LANs of `locals` within `wait` (Luch receivers left to crate::mdns).
 pub fn browse(locals: &[Ipv4Addr], wait: Duration) -> std::io::Result<Vec<Device>> {
     let heard = crate::mdns::browse_services(locals, &TYPES[1..], wait)?;
-    Ok(devices(&heard, |ip| crate::control::local_for(ip, None)))
+    Ok(devices(&heard, |ip| {
+        match crate::control::local_for(ip.into(), None) {
+            Some(std::net::IpAddr::V4(a)) => Some(a),
+            _ => None,
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -181,6 +186,7 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
             address: at.parse().unwrap(),
+            addresses: vec![(at.parse().unwrap(), String::new())],
         }
     }
 

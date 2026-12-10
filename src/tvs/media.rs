@@ -295,7 +295,9 @@ impl Player {
         if let (Serves::Relay(_, asked, fetch, conv), Some(w)) = (&mut serves, welcome_of(d)) {
             if msg["t"] == "media" {
                 let began = std::time::Instant::now();
-                if let Some((c, lc)) = crate::cast::link_converted(asked, &msg, fetch, me, tv, &w) {
+                if let Some((c, lc)) =
+                    crate::cast::link_converted(asked, &msg, fetch, me.into(), tv.into(), &w)
+                {
                     (msg, converted, *conv) = (c, true, Some(lc));
                     if !extra["start"].is_null() {
                         crate::cast::started_later(&mut msg, began.elapsed());

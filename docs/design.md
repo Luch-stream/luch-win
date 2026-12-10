@@ -3,7 +3,8 @@
 ## Using it
 
 Start `luch-win.exe` (a double click): Luch goes into the notification area. Its menu lists the TVs on this network,
-found with mDNS over every network interface, or by asking every address of the LAN when mDNS finds nobody. A click
+found with mDNS over every network interface (IPv4 and IPv6: A and AAAA records, the address taken by PROTOCOL.md 2's
+rule, src/addr.rs), or by asking every address of the LAN when mDNS finds nobody (IPv4). A click
 on a TV shows this PC's screen there, with the pointer; the same click, or Stop Showing, ends it. The menu also turns
 on the TV's heat badge, starting with Windows, and "Show on TV" in Explorer's menu for the TVs found. The first start
 asks the firewall to let Luch hear the TVs' answers (Private networks is enough). The first time a TV is picked it
@@ -408,7 +409,8 @@ behind `cfg(windows)`, so a Linux `cargo test` runs its platform-independent hal
 |---|---|---|
 | `pipeline` | `Capture`/`Encoder`/`Clock` traits and `pump`. `pump` covers IDR on start and on request, repeat on a still screen, reopen after `ACCESS_LOST`, and the end on a new screen size. | yes, with fake capture and encoder |
 | `pace` | Sunshine-style frame grid; repeat at half rate | yes |
-| `tx` | Luch datagrams with 16-shard bursts, bound to the LAN interface address | yes, loopback UDP through `Assembler` |
+| `addr` | addresses of both families (PROTOCOL.md 1e, 2): a link's host read and written (`[v6]`, no zone), which of a receiver's addresses is taken, /64 limits, dual-stack listeners (IPV6_V6ONLY off), sockets bound to the interface (IPV6_UNICAST_IF) | yes, spec/addresses.json's rows and loopback `::1` |
+| `tx` | Luch datagrams with 16-shard bursts, bound to the control connection's own address (either family) | yes, loopback UDP through `Assembler`, `127.0.0.1` and `::1` |
 | `control` | blocking control channel: hello/welcome, start/ready, keyframe/stop/ping thread | yes, against a scripted receiver |
 | `settings` | per-vendor low-latency settings, VBV of one frame | yes |
 | `win::dda` | adapter/output pairing, device, `DuplicateOutput1`, acquire/copy, error mapping | `cargo check`/`clippy` for `x86_64-pc-windows-gnu`, links with mingw |

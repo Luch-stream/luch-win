@@ -326,10 +326,7 @@ mod tests {
     fn fetched_kept_and_taken() {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());

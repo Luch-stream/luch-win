@@ -1,17 +1,20 @@
 //! What a person has of a TV to add it by: the link of the QR code its Luch shows (PROTOCOL.md 1e,
-//! `luch://connect?host=<IPv4>&port=<port>&id=<8 hex>&t=<token>`), or its address typed (`IP` or `IP:PORT`), as the
-//! Mac app's Card.parseLink reads them. Unknown parameters are ignored.
+//! `luch://connect?host=<address>&port=<port>&id=<8 hex>&t=<token>`, an IPv6 host in brackets), or its address typed
+//! (`IP`, `IP:PORT`, `[IPv6]:PORT`), as the Mac app's Card.parseLink reads them (addr::read_link, spec/addresses.json
+//! `links`). Unknown parameters are ignored.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddr;
 
 use luch_proto::CONTROL_PORT;
 use serde_json::Value;
 
-pub const PREFIX: &str = "luch://connect?";
+pub const PREFIX: &str = crate::addr::LINK_PREFIX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    pub to: SocketAddrV4,
+    /// A link-local IPv6 host comes without a zone (it would name the receiver's interface): the sender's own LAN
+    /// interface is its scope (win::sys::scoped).
+    pub to: SocketAddr,
     /// The first 8 hex digits of the receiver's id (lowercase), checked against its welcome; "" when not given.
     pub id: String,
     /// The one-time token of the QR code (8 lowercase hex digits): proof that this is the TV whose screen was seen.
@@ -20,40 +23,14 @@ pub struct Link {
     pub qr: bool,
 }
 
-/// The first 8 hex digits of `s`, dashes left out, lowercase; None with fewer.
-fn hex8(s: &str) -> Option<String> {
-    let d: String = s.chars().filter(|c| *c != '-').take(8).collect();
-    (d.len() == 8 && d.chars().all(|c| c.is_ascii_hexdigit())).then(|| d.to_lowercase())
-}
-
-/// A receiver's link or address; None for anything else (a host name, port 0, 0.0.0.0).
+/// A receiver's link or address; None for anything else (a host name, port 0, 0.0.0.0, `::`).
 pub fn parse(s: &str) -> Option<Link> {
-    let s = s.trim();
-    let (mut host, mut port, mut id, mut token) = (None, CONTROL_PORT, String::new(), None);
-    let qr = s.starts_with(PREFIX);
-    if let Some(query) = s.strip_prefix(PREFIX) {
-        for kv in query.split('&').filter(|kv| !kv.is_empty()) {
-            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            match k {
-                "host" => host = v.parse::<Ipv4Addr>().ok(),
-                "port" => port = v.parse().ok()?,
-                "id" => id = v.to_lowercase(),
-                "t" => token = hex8(v).map(|_| v.to_lowercase()),
-                _ => {}
-            }
-        }
-    } else if let Some((h, p)) = s.rsplit_once(':') {
-        host = h.parse().ok();
-        port = p.parse().ok()?;
-    } else {
-        host = s.parse().ok();
-    }
-    let host = host.filter(|h| !h.is_unspecified())?;
-    (port != 0).then_some(Link {
-        to: SocketAddrV4::new(host, port),
-        id,
-        token,
-        qr,
+    let l = crate::addr::read_link(s, CONTROL_PORT)?;
+    Some(Link {
+        to: SocketAddr::new(l.host, l.port),
+        id: l.id,
+        token: l.token,
+        qr: l.qr,
     })
 }
 
@@ -103,13 +80,14 @@ mod tests {
     use serde_json::json;
 
     /// A receiver answering one probe hello; returns what the hello said.
-    fn tv(welcome: Value) -> (SocketAddrV4, std::thread::JoinHandle<Value>) {
+    fn tv(welcome: Value) -> (SocketAddr, std::thread::JoinHandle<Value>) {
+        tv_on("127.0.0.1", welcome)
+    }
+
+    fn tv_on(at: &str, welcome: Value) -> (SocketAddr, std::thread::JoinHandle<Value>) {
         use std::io::{BufRead, BufReader, Write};
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let l = std::net::TcpListener::bind((at, 0)).unwrap();
+        let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             let mut line = String::new();
@@ -131,7 +109,7 @@ mod tests {
         );
         let link = format!(
             "luch://connect?host={}&port={}&id=0b6f1c2a&t=0badf00d",
-            addr.ip(),
+            crate::addr::url_host(addr.ip()),
             addr.port()
         );
         let (t, remark) = reach(&link, ("pc", "PC")).unwrap();
@@ -140,6 +118,38 @@ mod tests {
         assert_eq!(hello["token"], "0badf00d");
         assert_eq!(hello["probe"], true);
         assert!(reach("tv.local", ("pc", "PC")).is_err());
+    }
+
+    #[test]
+    fn an_ipv6_link_reaches_its_receiver() {
+        let (addr, rx) = tv_on(
+            "::1",
+            json!({"t": "welcome", "v": 0, "id": "0b6f1c2a-1", "name": "Den", "tls_port": 47804}),
+        );
+        let link = format!("luch://connect?host=[::1]&port={}&t=0badf00d", addr.port());
+        let (t, _) = reach(&link, ("pc", "PC")).unwrap();
+        assert_eq!((t.name.as_str(), t.to), ("Den", addr));
+        assert_eq!(rx.join().unwrap()["token"], "0badf00d");
+    }
+
+    #[test]
+    fn ipv6_links_and_addresses() {
+        let l = parse("luch://connect?host=[2001:db8::20]&port=47801&t=0badf00d").unwrap();
+        assert_eq!(l.to, "[2001:db8::20]:47801".parse().unwrap());
+        let zoned = parse("luch://connect?host=[fe80::1%25wlan0]").unwrap();
+        assert_eq!(
+            zoned.to,
+            "[fe80::1]:47800".parse().unwrap(),
+            "the receiver's zone is dropped"
+        );
+        assert_eq!(parse("[2001:db8::20]:5000").unwrap().to.port(), 5000);
+        assert_eq!(parse("2001:db8::20").unwrap().to.port(), CONTROL_PORT);
+        assert_eq!(
+            parse("luch://connect?host=[::ffff:192.168.1.20]")
+                .unwrap()
+                .to,
+            "192.168.1.20:47800".parse().unwrap()
+        );
     }
 
     #[test]
@@ -180,6 +190,9 @@ mod tests {
             "10.0.0.5:",
             "10.0.0.5:70000",
             "https://example.com",
+            "::",
+            "[2001:db8::20:47801",
+            "luch://connect?host=192.168.1.20&port=+5",
         ] {
             assert_eq!(parse(s), None, "{s}");
         }

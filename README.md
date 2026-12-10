@@ -56,8 +56,9 @@ From the [releases](https://github.com/Luch-stream/luch-win/releases) (or the la
 
 Started, Luch goes into the notification area.
 
-- **Its menu lists the TVs on this network**, found with mDNS over every network interface, or by asking every
-  address of the LAN when mDNS finds nobody. The portable copy's first start asks the firewall to let Luch hear the
+- **Its menu lists the TVs on this network**, found with mDNS over every network interface, IPv4 and IPv6, or by
+  asking every address of the LAN when mDNS finds nobody. A TV is reached at its IPv4 address when it has one, else
+  (an IPv6-only network) at its global IPv6 address, else its link-local one; Luch listens on both families too. The portable copy's first start asks the firewall to let Luch hear the
   TVs' answers (*Private networks* is enough); the installed one has its rule already.
 - **A click on a TV shows the screen there**, with the pointer and this PC's sound (*Send This PC's Sound*); the
   same click, or *Stop Showing*, ends it. *Sound Format* sends the sound as Opus or as raw PCM (uncompressed: about
@@ -164,6 +165,7 @@ From a console:
 ```
 luch-win list [--scan]                 the TVs on this network
 luch-win add LINK|IP[:PORT]            add a TV by its QR code's link (luch://connect?...) or its address
+                                       (IPv4, or IPv6 as 2001:db8::20 or [2001:db8::20]:47800)
 luch-win mirror --to IP [--guest] [--no-sound] [--input]   show the screen (--guest: no pairing, Allow each
         time; --input: the TV may control this PC)
         [--sound-format auto|opus|pcm] the sound compressed or not (auto: the TV's own order)

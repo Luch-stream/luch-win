@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -222,8 +222,8 @@ pub struct Asks {
     config: Arc<rustls::ServerConfig>,
     host: Arc<dyn Host>,
     started: Mutex<Started>,
-    /// Open connections by address.
-    open: Mutex<HashMap<IpAddr, usize>>,
+    /// Open connections by address (addr::peer_key: a global IPv6 TV by its /64).
+    open: Mutex<HashMap<String, usize>>,
     hello: Duration,
     /// This PC's name, in the words a TV shows with a refusal.
     me: String,
@@ -243,7 +243,7 @@ impl Drop for Asking<'_> {
 }
 
 /// One connection counted while it lasts.
-struct Open<'a>(&'a Mutex<HashMap<IpAddr, usize>>, IpAddr);
+struct Open<'a>(&'a Mutex<HashMap<String, usize>>, String);
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
@@ -300,10 +300,9 @@ impl Asks {
         }))
     }
 
-    /// [`PORT`] on every IPv4 interface, else any free one.
+    /// [`PORT`] on every interface, IPv4 and IPv6 (PROTOCOL.md 4n: one dual-stack socket), else any free one.
     pub fn bind() -> io::Result<TcpListener> {
-        TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT))
-            .or_else(|_| TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)))
+        crate::addr::listen_any(PORT).or_else(|_| crate::addr::listen_any(0))
     }
 
     /// Takes TVs' connections on `listener` for as long as the program runs, each on a thread of its own.
@@ -314,13 +313,16 @@ impl Asks {
                 continue;
             };
             let Ok(from) = s.peer_addr() else { continue };
+            let from = crate::addr::canonical_sock(from);
+            // A global IPv6 TV counts by its /64 (PROTOCOL.md 2, 4n): it changes addresses within it.
+            let key = crate::addr::peer_key(from.ip());
             {
                 let mut m = self.open.lock().unwrap_or_else(|e| e.into_inner());
                 let all: usize = m.values().sum();
-                let here = m.entry(from.ip()).or_default();
+                let here = m.entry(key.clone()).or_default();
                 if all >= CONNS || *here >= CONNS_PER_ADDRESS {
                     if *here == 0 {
-                        m.remove(&from.ip());
+                        m.remove(&key);
                     }
                     continue; // dropped: closed at once
                 }
@@ -328,7 +330,7 @@ impl Asks {
             }
             let me = self.clone();
             std::thread::spawn(move || {
-                let _open = Open(&me.open, from.ip());
+                let _open = Open(&me.open, key);
                 let _ = me.one(s, from);
             });
         }

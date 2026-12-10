@@ -88,8 +88,8 @@ fn get(url: &str, range: Option<&str>) -> (u16, String, Vec<u8>) {
 
 fn relay() -> Relay {
     Relay::start(
-        Ipv4Addr::LOCALHOST,
-        Ipv4Addr::LOCALHOST,
+        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv4Addr::LOCALHOST,
         Arc::new(PlainHttp),
     )
     .unwrap()
@@ -156,8 +156,8 @@ fn ranges_redirects_and_whose_links_they_are() {
     );
     // Another TV's: refused here.
     let other = Relay::start(
-        Ipv4Addr::LOCALHOST,
-        Ipv4Addr::new(192, 168, 1, 9),
+        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv4Addr::new(192, 168, 1, 9),
         Arc::new(PlainHttp),
     )
     .unwrap();

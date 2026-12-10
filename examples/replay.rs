@@ -5,7 +5,7 @@
 //!     cargo run --example replay -- IP[:PORT] FILE avc|hevc|av1 [SECONDS] [WxH]
 
 use std::io::BufRead;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use luch_win::codec::Codec;
@@ -31,11 +31,7 @@ fn main() -> Result<(), String> {
     if a.len() < 3 {
         return Err("replay IP[:PORT] FILE avc|hevc|av1 [SECONDS] [WxH]".into());
     }
-    let to: SocketAddrV4 = if a[0].contains(':') {
-        a[0].parse().map_err(|e| format!("{e}"))?
-    } else {
-        SocketAddrV4::new(a[0].parse().map_err(|e| format!("{e}"))?, 47800)
-    };
+    let to: SocketAddr = luch_win::shell::address(&a[0])?;
     let data = std::fs::read(&a[1]).map_err(|e| format!("{}: {e}", a[1]))?;
     let idx = std::fs::File::open(format!("{}.idx", a[1])).map_err(|e| e.to_string())?;
     let mut aus: Vec<(&[u8], bool)> = Vec::new();
@@ -84,8 +80,8 @@ fn main() -> Result<(), String> {
         })
         .map_err(|e| format!("start: {e}"))?;
     let sock = open_udp(
-        ch.local_ip().ok().or(Some(Ipv4Addr::UNSPECIFIED)),
-        SocketAddrV4::new(*to.ip(), ready.video_port),
+        ch.local_ip().ok(),
+        SocketAddr::new(to.ip(), ready.video_port),
     )
     .map_err(|e| format!("udp: {e}"))?;
     let mut tx = Tx::new(sock, luch_proto::wire::KIND_VIDEO).sealed(ready.key.as_deref());

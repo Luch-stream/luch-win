@@ -214,16 +214,161 @@ pub fn lan_addresses() -> Vec<(std::net::Ipv4Addr, bool)> {
 
 /// Whether `ip` is this PC's address on a Wi-Fi adapter: AirPlay plays further ahead over Wi-Fi (tvs::wireless).
 pub fn is_wifi(ip: std::net::IpAddr) -> bool {
-    lans()
-        .into_iter()
-        .any(|l| l.if_type == crate::find::WIFI && std::net::IpAddr::V4(l.addr) == ip)
+    lans().into_iter().any(|l| {
+        l.if_type == crate::find::WIFI && std::net::IpAddr::V4(l.addr) == crate::addr::canonical(ip)
+    })
 }
 
 /// The LAN address to reach `to` from: the one on `to`'s network (PROTOCOL.md 2), so that neither a VPN's default
 /// route nor a proxy's TUN adapter takes the connection. Windows sends from the interface of the bound address.
-pub fn local_for(to: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
-    let lans: Vec<_> = lans().into_iter().map(|l| (l.addr, l.prefix)).collect();
-    crate::find::local_for(&lans, to)
+/// IPv6: a stable address on `to`'s prefix (find::local_for_v6); a link-local `to` needs its scope (`local_for_scoped`).
+pub fn local_for(to: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    match to {
+        std::net::IpAddr::V4(to) => {
+            let lans: Vec<_> = lans().into_iter().map(|l| (l.addr, l.prefix)).collect();
+            crate::find::local_for(&lans, to).map(Into::into)
+        }
+        std::net::IpAddr::V6(v6) => match crate::addr::canonical(to) {
+            std::net::IpAddr::V4(_) => local_for(crate::addr::canonical(to)),
+            _ => crate::find::local_for_v6(&lans6(), v6, 0).map(Into::into),
+        },
+    }
+}
+
+/// `local_for` with the scope of a link-local IPv6 address: the link-local address of that interface.
+pub fn local_for_scoped(to: std::net::SocketAddr) -> Option<std::net::IpAddr> {
+    match to {
+        std::net::SocketAddr::V6(v) if crate::addr::canonical(to.ip()).is_ipv6() => {
+            crate::find::local_for_v6(&lans6(), *v.ip(), v.scope_id()).map(Into::into)
+        }
+        _ => local_for(to.ip()),
+    }
+}
+
+/// The interface number of this PC's address `ip` (0: none of its LANs'): what an IPv6 socket is bound to
+/// (IPV6_UNICAST_IF) and a link-local address's scope.
+pub fn interface_of(ip: std::net::IpAddr) -> u32 {
+    match crate::addr::canonical(ip) {
+        std::net::IpAddr::V4(a) => adapters()
+            .into_iter()
+            .find(|(l, _)| l.addr == a)
+            .map_or(0, |(_, i)| i),
+        std::net::IpAddr::V6(a) => lans6()
+            .into_iter()
+            .find(|l| l.addr == a)
+            .map_or(0, |l| l.index),
+    }
+}
+
+/// The interfaces of this PC's LANs that have IPv6, by number: where mDNS asks over IPv6, and where a link-local
+/// address without a zone is tried (PROTOCOL.md 1e, 2).
+pub fn lan_scopes() -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for l in lans6().into_iter().filter(crate::find::lan6) {
+        if crate::addr::is_link_local_v6(&l.addr) && !out.contains(&l.index) {
+            out.push(l.index);
+        }
+    }
+    out
+}
+
+/// This PC's LAN addresses of both families, each with whether it is a temporary IPv6 one: what addr::own_host
+/// picks the address this PC is reached at from (the web receiver's link and QR code).
+pub fn own_addresses() -> Vec<(std::net::IpAddr, bool)> {
+    let mut out: Vec<(std::net::IpAddr, bool)> = lans()
+        .into_iter()
+        .filter(crate::find::sweepable)
+        .map(|l| (l.addr.into(), false))
+        .collect();
+    out.extend(
+        lans6()
+            .into_iter()
+            .filter(crate::find::lan6)
+            .map(|l| (l.addr.into(), l.temporary)),
+    );
+    out
+}
+
+/// Every IPv6 address of the adapters that are up, but loopback and tunnels (a VPN), as find::Lan6.
+pub fn lans6() -> Vec<crate::find::Lan6> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        IP_ADAPTER_ADDRESS_DNS_ELIGIBLE,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN6};
+    const LOOPBACK: u32 = 24;
+    const TUNNEL: u32 = 131;
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    // SAFETY: `sa` is null or a sockaddr the adapter list holds; its family says which it is.
+    let v6 = |sa: *const SOCKADDR| unsafe {
+        (!sa.is_null() && (*sa).sa_family == AF_INET6).then(|| {
+            let sin = &*(sa as *const SOCKADDR_IN6);
+            std::net::Ipv6Addr::from(sin.sin6_addr.u.Byte)
+        })
+    };
+    let mut size = 32 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    // SAFETY: as in `adapters`: a u64-aligned buffer of `size` bytes, walked while it lives.
+    unsafe {
+        for _ in 0..3 {
+            buf = vec![0u64; size as usize / 8 + 1];
+            let r = GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+            if r == 0 {
+                break;
+            }
+            if r != 111 {
+                return Vec::new(); // not ERROR_BUFFER_OVERFLOW
+            }
+        }
+        let mut out = Vec::new();
+        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !a.is_null() {
+            let ad = &*a;
+            if ad.OperStatus == IfOperStatusUp
+                && ad.IfType != LOOPBACK
+                && ad.IfType != TUNNEL
+                && ad.Ipv6IfIndex != 0
+            {
+                let gateway = !ad.FirstGatewayAddress.is_null();
+                let name = ad.FriendlyName.to_string().unwrap_or_default();
+                let mut u = ad.FirstUnicastAddress;
+                while !u.is_null() {
+                    if let Some(ip) = v6((*u).Address.lpSockaddr) {
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            // A temporary address (RFC 4941) is never registered in DNS: Windows leaves it not
+                            // DNS-eligible.
+                            let dns = (*u).Anonymous.Anonymous.Flags
+                                & IP_ADAPTER_ADDRESS_DNS_ELIGIBLE
+                                != 0;
+                            out.push(crate::find::Lan6 {
+                                name: name.clone(),
+                                addr: ip,
+                                prefix: (*u).OnLinkPrefixLength,
+                                index: ad.Ipv6IfIndex,
+                                if_type: ad.IfType,
+                                gateway,
+                                temporary: !dns && !crate::addr::is_link_local_v6(&ip),
+                            });
+                        }
+                    }
+                    u = (*u).Next;
+                }
+            }
+            a = ad.Next;
+        }
+        out
+    }
 }
 
 /// Every IPv4 address of the adapters that are up, but loopback, tunnels and link-local ones, as find::Lan (with
@@ -360,8 +505,10 @@ pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)>
     let mut out: Vec<(crate::mdns::Found, crate::find::Via)> = Vec::new();
     if !scan {
         let all: Vec<std::net::Ipv4Addr> = lans.iter().map(|l| l.addr).collect();
+        // Over IPv6 too, on each LAN interface that has it (PROTOCOL.md 1a, 2).
         let heard =
-            crate::mdns::browse(&all, std::time::Duration::from_millis(2500)).unwrap_or_default();
+            crate::mdns::browse_both(&all, &lan_scopes(), std::time::Duration::from_millis(2500))
+                .unwrap_or_default();
         out.extend(heard.into_iter().map(|f| (f, crate::find::Via::Mdns)));
     }
     for f in swept.join().unwrap_or_default() {

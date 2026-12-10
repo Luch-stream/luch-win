@@ -8,23 +8,33 @@
 //! There is no discovery on Windows yet, so the receivers are the ones given by address, kept in
 //! %APPDATA%\Luch\receivers (a line per receiver: name, a tab, address:port).
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddr;
 
 use luch_proto::CONTROL_PORT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receiver {
     pub name: String,
-    pub to: SocketAddrV4,
+    pub to: SocketAddr,
 }
 
-/// `IP` or `IP:PORT`, the control port by default.
-pub fn address(s: &str) -> Result<SocketAddrV4, String> {
-    s.parse::<SocketAddrV4>().or_else(|_| {
-        s.parse::<Ipv4Addr>()
-            .map(|ip| SocketAddrV4::new(ip, CONTROL_PORT))
-            .map_err(|_| format!("not an IPv4 address: {s}"))
-    })
+/// `IP` or `IP:PORT` of either family (`192.168.1.20:47800`, `2001:db8::20`, `[2001:db8::20]:47800`), a link-local
+/// IPv6 address with its interface's number as its zone (`fe80::1%12`, `[fe80::1%12]:47800`), the control port by
+/// default; a link a QR code says too (addr::read_link).
+pub fn address(s: &str) -> Result<SocketAddr, String> {
+    let s = s.trim();
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(crate::addr::canonical_sock(a));
+    }
+    if let Some(a) = crate::addr::parse_zoned(s)
+        .filter(|(ip, _)| !ip.is_unspecified())
+        .and_then(|_| crate::addr::socket_addr(s, CONTROL_PORT))
+    {
+        return Ok(a);
+    }
+    crate::addr::read_link(s, CONTROL_PORT)
+        .map(|l| SocketAddr::new(l.host, l.port))
+        .ok_or_else(|| format!("not an IP address: {s}"))
 }
 
 pub fn parse_list(text: &str) -> Vec<Receiver> {
@@ -72,7 +82,7 @@ pub struct Key {
 }
 
 /// What a menu item runs: Explorer starts it once per selected file (`gather` joins them).
-pub fn command(exe: &str, to: SocketAddrV4) -> String {
+pub fn command(exe: &str, to: SocketAddr) -> String {
     format!("\"{exe}\" cast --shell --to {to} \"%1\"")
 }
 

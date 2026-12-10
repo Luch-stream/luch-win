@@ -2,7 +2,7 @@
 //! with its own Desktop Duplication and encoder, to Luch receivers of this crate run here over loopback, with no
 //! window and no question on the screen. Ignored: it needs the logged-in desktop (`cargo test -- --ignored`).
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -107,9 +107,9 @@ fn session(
     handover: bool,
 ) -> (Arc<Signals>, Arc<End>, std::thread::JoinHandle<()>) {
     let o = crate::cli::Options {
-        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, r.port()),
+        to: SocketAddr::from((Ipv4Addr::LOCALHOST, r.port())),
         // loopback alone, here and on the receivers: no firewall question on the screen
-        from: Some(Ipv4Addr::LOCALHOST),
+        from: Some(Ipv4Addr::LOCALHOST.into()),
         output: 0,
         codec: String::new(),
         size: None,
@@ -328,8 +328,8 @@ fn a_monitor_moved_to_a_dlna_tv_that_probes_first_lands() {
         let (new, end, d) = (new.clone(), end.clone(), d.clone());
         std::thread::spawn(move || {
             let o = crate::cli::Options {
-                to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-                from: Some(Ipv4Addr::LOCALHOST),
+                to: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                from: Some(Ipv4Addr::LOCALHOST.into()),
                 output: 0,
                 codec: String::new(),
                 size: None,

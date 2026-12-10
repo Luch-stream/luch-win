@@ -13,7 +13,6 @@
 //! With `here`, this PC's own speakers are a member too (speakers.rs): the apps' sound is played here at the same
 //! pts + D, calibrated with the others; the picture on this PC's own screen stays ahead, it is the source.
 
-use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -293,7 +292,9 @@ pub fn run(
                 continue;
             }
         };
-        let ip = *m.target.to.ip();
+        let ip = m.target.to;
+        // From the control connection's own address (PROTOCOL.md 4), in its family.
+        let local = ch.local_ip().ok().or(o.from);
         // D > 0 only to a receiver that plays at pts + D: an older one plays at once (PROTOCOL.md 4k).
         let delay = |d: &Arc<AtomicU16>| {
             if capable {
@@ -303,7 +304,12 @@ pub fn run(
             }
         };
         let open = |port: u16| -> Result<std::net::UdpSocket, String> {
-            open_udp(o.from, SocketAddrV4::new(ip, port)).map_err(|e| format!("udp: {e}"))
+            open_udp(local, {
+                let mut to = ip;
+                to.set_port(port);
+                to
+            })
+            .map_err(|e| format!("udp: {e}"))
         };
         let member_id = if m.target.id.is_empty() {
             ch.welcome["id"].as_str().unwrap_or(&tv).to_string()

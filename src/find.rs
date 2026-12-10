@@ -3,7 +3,7 @@
 //! hello (PROTOCOL.md 1b), which a receiver answers without asking its person anything and without keeping it.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ const WELCOME: Duration = Duration::from_millis(1500);
 const AT_ONCE: usize = 64;
 
 /// A receiver from a probe's welcome: only a welcome of this protocol with an id counts.
-pub fn from_welcome(w: &Value, to: SocketAddrV4) -> Option<Found> {
+pub fn from_welcome(w: &Value, to: SocketAddr) -> Option<Found> {
     if w["t"] != "welcome" || w["v"].as_u64() != Some(PROTOCOL_VERSION as u64) {
         return None;
     }
@@ -40,13 +40,13 @@ pub fn from_welcome(w: &Value, to: SocketAddrV4) -> Option<Found> {
 }
 
 /// Who is at `to`: a probe hello, its welcome, a bye.
-pub fn probe(to: SocketAddrV4, me: (&str, &str)) -> Option<Found> {
+pub fn probe(to: SocketAddr, me: (&str, &str)) -> Option<Found> {
     probe_from(to, None, me)
 }
 
 /// `probe` from the local address `from` (PROTOCOL.md 1b, 2): bound before connecting, so the connection leaves by
-/// that adapter, whatever a VPN's default route says.
-pub fn probe_from(to: SocketAddrV4, from: Option<Ipv4Addr>, me: (&str, &str)) -> Option<Found> {
+/// that adapter, whatever a VPN's default route says. Either family.
+pub fn probe_from(to: SocketAddr, from: Option<IpAddr>, me: (&str, &str)) -> Option<Found> {
     let s = connect_from(to, from)?;
     s.set_read_timeout(Some(WELCOME)).ok()?;
     s.set_write_timeout(Some(WELCOME)).ok()?;
@@ -65,15 +65,8 @@ pub fn probe_from(to: SocketAddrV4, from: Option<Ipv4Addr>, me: (&str, &str)) ->
     from_welcome(&serde_json::from_str(&line).ok()?, to)
 }
 
-fn connect_from(to: SocketAddrV4, from: Option<Ipv4Addr>) -> Option<TcpStream> {
-    let Some(from) = from else {
-        return TcpStream::connect_timeout(&to.into(), CONNECT).ok();
-    };
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-    let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).ok()?;
-    s.bind(&SockAddr::from(SocketAddrV4::new(from, 0))).ok()?;
-    s.connect_timeout(&SockAddr::from(to), CONNECT).ok()?;
-    Some(s.into())
+fn connect_from(to: SocketAddr, from: Option<IpAddr>) -> Option<TcpStream> {
+    crate::addr::connect(to, from, CONNECT).ok()
 }
 
 /// An IPv4 address of an adapter, with what decides whether its network is swept (PROTOCOL.md 1b).
@@ -192,8 +185,8 @@ pub fn sweep(targets: Vec<(Ipv4Addr, Ipv4Addr)>, me: (&str, &str)) -> Vec<Found>
                 let Some((ip, from)) = queue.lock().unwrap().pop_front() else {
                     return;
                 };
-                let to = SocketAddrV4::new(ip, CONTROL_PORT);
-                if let Some(f) = probe_from(to, Some(from), (&me.0, &me.1)) {
+                let to = SocketAddr::from((ip, CONTROL_PORT));
+                if let Some(f) = probe_from(to, Some(from.into()), (&me.0, &me.1)) {
                     found.lock().unwrap().push(f);
                 }
             })
@@ -222,6 +215,56 @@ pub fn local_for(lans: &[(Ipv4Addr, u8)], to: Ipv4Addr) -> Option<Ipv4Addr> {
         .filter(|(ip, p)| *p > 0 && u32::from(*ip) & mask(*p) == u32::from(to) & mask(*p))
         .max_by_key(|(_, p)| *p)
         .map(|(ip, _)| *ip)
+}
+
+/// An IPv6 address of an adapter that is up (PROTOCOL.md 2), with what decides whether the adapter is a LAN and
+/// which of its addresses a connection goes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lan6 {
+    pub name: String,
+    pub addr: std::net::Ipv6Addr,
+    /// The on-link prefix length (64 on a LAN).
+    pub prefix: u8,
+    /// The interface's number: a link-local address's scope id.
+    pub index: u32,
+    /// IF_TYPE, as `Lan`'s.
+    pub if_type: u32,
+    /// The adapter has a default gateway (of either family).
+    pub gateway: bool,
+    /// A temporary address (RFC 4941): it rotates, so it is never what this computer tells others to reach it at.
+    pub temporary: bool,
+}
+
+/// Whether an adapter with IPv6 is a LAN a receiver may be on: of no type that is a VPN, a tunnel or a cellular
+/// link, and with a gateway or Wi-Fi (an IPv6-only network has no IPv4 address to judge it by).
+pub fn lan6(l: &Lan6) -> bool {
+    !NEVER_SWEPT.contains(&l.if_type) && (l.gateway || l.if_type == WIFI)
+}
+
+/// Of this computer's LAN IPv6 addresses, the one to reach `to` from (PROTOCOL.md 2): for a link-local `to`, the
+/// link-local address of the interface of its scope; else a stable (not temporary) address whose on-link prefix
+/// holds `to`, the longest prefix, a temporary one only when there is no other. None: the system picks.
+pub fn local_for_v6(
+    lans: &[Lan6],
+    to: std::net::Ipv6Addr,
+    scope: u32,
+) -> Option<std::net::Ipv6Addr> {
+    use crate::addr::is_link_local_v6;
+    if is_link_local_v6(&to) {
+        return lans
+            .iter()
+            .find(|l| scope != 0 && l.index == scope && is_link_local_v6(&l.addr))
+            .map(|l| l.addr);
+    }
+    let within = |l: &Lan6| {
+        let p = l.prefix.min(128) as u32;
+        let m = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+        p > 0 && u128::from(l.addr) & m == u128::from(to) & m
+    };
+    lans.iter()
+        .filter(|l| !is_link_local_v6(&l.addr) && within(l))
+        .max_by_key(|l| (!l.temporary, l.prefix))
+        .map(|l| l.addr)
 }
 
 #[cfg(test)]
@@ -409,7 +452,7 @@ mod tests {
 
     #[test]
     fn only_a_welcome_of_this_protocol_with_an_id_is_a_receiver() {
-        let to: SocketAddrV4 = "192.168.1.5:47800".parse().unwrap();
+        let to: SocketAddr = "192.168.1.5:47800".parse().unwrap();
         let w =
             json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": "abc", "name": "Living room TV"});
         assert_eq!(from_welcome(&w, to).unwrap().name, "Living room TV");
@@ -421,10 +464,7 @@ mod tests {
     #[test]
     fn a_probe_says_it_is_one_and_reads_the_welcome() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut line = String::new();
@@ -447,10 +487,7 @@ mod tests {
     #[test]
     fn a_probe_goes_from_the_address_it_is_given() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, peer) = l.accept().unwrap();
             let mut line = String::new();
@@ -459,7 +496,7 @@ mod tests {
             (&s).write_all(control::line(&w).as_bytes()).unwrap();
             peer.ip()
         });
-        let f = probe_from(to, Some(Ipv4Addr::LOCALHOST), ("pc-1", "Windows PC")).unwrap();
+        let f = probe_from(to, Some(Ipv4Addr::LOCALHOST.into()), ("pc-1", "Windows PC")).unwrap();
         assert_eq!(f.name, "Car");
         assert_eq!(
             tv.join().unwrap(),
@@ -468,7 +505,7 @@ mod tests {
         assert!(
             probe_from(
                 to,
-                Some(Ipv4Addr::new(192, 0, 2, 1)),
+                Some(Ipv4Addr::new(192, 0, 2, 1).into()),
                 ("pc-1", "Windows PC")
             )
             .is_none(),
@@ -476,14 +513,78 @@ mod tests {
         );
     }
 
+    /// A receiver on IPv6 is probed from the IPv6 address given (PROTOCOL.md 2).
+    #[test]
+    fn a_probe_reaches_an_ipv6_receiver_from_its_address() {
+        let l = TcpListener::bind("[::1]:0").unwrap();
+        let to = l.local_addr().unwrap();
+        let tv = std::thread::spawn(move || {
+            let (s, peer) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let w = json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": "tv-6", "name": "Six"});
+            (&s).write_all(control::line(&w).as_bytes()).unwrap();
+            peer.ip()
+        });
+        let f = probe_from(to, Some("::1".parse().unwrap()), ("pc-1", "Windows PC")).unwrap();
+        assert_eq!((f.name.as_str(), f.to), ("Six", to));
+        assert_eq!(tv.join().unwrap(), "::1".parse::<IpAddr>().unwrap());
+    }
+
+    fn lan6(addr: &str, prefix: u8, index: u32, temporary: bool) -> Lan6 {
+        Lan6 {
+            name: "Wi-Fi".into(),
+            addr: addr.parse().unwrap(),
+            prefix,
+            index,
+            if_type: WIFI,
+            gateway: true,
+            temporary,
+        }
+    }
+
+    #[test]
+    fn an_ipv6_connection_goes_from_a_stable_address_on_the_receivers_prefix() {
+        let ip = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap();
+        let lans = [
+            lan6("fe80::10", 64, 12, false),
+            lan6("2001:db8:0:1::10", 64, 12, false),
+            lan6("2001:db8:0:1:aaaa::1", 64, 12, true),
+            lan6("fe80::99", 64, 30, false),
+            lan6("fd12:3456:789a:1::10", 64, 30, false),
+        ];
+        assert_eq!(
+            local_for_v6(&lans, ip("2001:db8:0:1::20"), 0),
+            Some(ip("2001:db8:0:1::10"))
+        );
+        assert_eq!(
+            local_for_v6(&lans, ip("fd12:3456:789a:1::20"), 0),
+            Some(ip("fd12:3456:789a:1::10"))
+        );
+        assert_eq!(
+            local_for_v6(&lans, ip("fe80::1"), 30),
+            Some(ip("fe80::99")),
+            "the scope's interface"
+        );
+        assert_eq!(local_for_v6(&lans, ip("fe80::1"), 0), None);
+        assert_eq!(
+            local_for_v6(&lans, ip("2001:db8:5::1"), 0),
+            None,
+            "routed: the system picks"
+        );
+        assert!(super::lan6(&lans[0]));
+        let vpn = Lan6 {
+            if_type: 53,
+            ..lans[1].clone()
+        };
+        assert!(!super::lan6(&vpn));
+    }
+
     #[test]
     fn nobody_there_is_nothing() {
         // A port nothing listens on: refused at once.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         drop(l);
         assert!(probe(to, ("pc-1", "Windows PC")).is_none());
     }

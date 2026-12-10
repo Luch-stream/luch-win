@@ -3,7 +3,7 @@
 //! without Opus, or the person's choice: sound_format.rs), each frame stamped on the same QPC clock and from the
 //! same start as the picture, sealed with the session's key like it. The local speakers keep playing.
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,8 +29,8 @@ pub type Sinks<D = UdpSocket> = Arc<Mutex<Vec<(String, Tx<D>)>>>;
 pub fn send(
     codec: &'static str,
     red: bool,
-    local: Option<Ipv4Addr>,
-    to: SocketAddrV4,
+    local: Option<IpAddr>,
+    to: SocketAddr,
     key: Option<Vec<u8>>,
     base_us: u64,
     stop: Arc<AtomicBool>,

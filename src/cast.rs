@@ -7,7 +7,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -220,7 +220,7 @@ pub type Made = Arc<dyn Fn(&str, bool) -> (u16, &'static str, Arc<Vec<u8>>) + Se
 /// TVs without Luch are answered as they ask (luchd's `cast::Server`): DLNA's content features and transfer mode, CORS
 /// for a Chromecast's page.
 pub struct FileServer {
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     files: Files,
     stop: Arc<AtomicBool>,
 }
@@ -235,13 +235,13 @@ impl Drop for FileServer {
 }
 
 impl FileServer {
-    /// Any free port: the link carries it, and an older cast's server may still hold another.
-    pub fn start(bind: Ipv4Addr, client: Ipv4Addr) -> io::Result<FileServer> {
-        let l = TcpListener::bind(SocketAddrV4::new(bind, 0))?;
-        let addr = match l.local_addr()? {
-            std::net::SocketAddr::V4(a) => a,
-            a => return Err(io::Error::other(format!("not IPv4: {a}"))),
-        };
+    /// Any free port: the link carries it, and an older cast's server may still hold another. Either family: `bind`
+    /// is this PC's address the TV knows (the control connection's own), `client` the TV's; a fetch from another
+    /// address of a global IPv6 client's /64 is taken too (it may fetch from a temporary address, PROTOCOL.md 2).
+    pub fn start(bind: impl Into<IpAddr>, client: impl Into<IpAddr>) -> io::Result<FileServer> {
+        let client = crate::addr::canonical(client.into());
+        let l = crate::addr::listen_on(bind.into())?;
+        let addr = l.local_addr()?;
         let files: Files = Arc::default();
         let served = files.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -259,7 +259,7 @@ impl FileServer {
                         continue;
                     }
                 };
-                if peer.ip() != IpAddr::V4(client) || s.set_nonblocking(false).is_err() {
+                if !crate::addr::same_peer(peer.ip(), client) || s.set_nonblocking(false).is_err() {
                     continue;
                 }
                 let files = served.clone();
@@ -274,7 +274,11 @@ impl FileServer {
     /// The link the receiver fetches `path` by.
     pub fn share(&self, path: &Path, mime: &str) -> String {
         let t = token();
-        let url = format!("http://{}/{t}/{}", self.addr, percent(&name(path)));
+        let url = format!(
+            "{}/{t}/{}",
+            crate::addr::http_base(self.addr),
+            percent(&name(path))
+        );
         self.files.lock().unwrap().insert(
             t,
             Entry {
@@ -292,7 +296,7 @@ impl FileServer {
     /// shared that way before ends (the receiver plays one conversion at a time).
     pub fn share_made(&self, name: &str, mime: &str, made: Made) -> String {
         let t = token();
-        let url = format!("http://{}/{t}/{name}", self.addr);
+        let url = format!("{}/{t}/{name}", crate::addr::http_base(self.addr));
         let mut files = self.files.lock().unwrap();
         files.retain(|_, e| e.made.is_none());
         files.insert(
@@ -324,7 +328,7 @@ impl FileServer {
 
     /// The token of one of our links.
     fn token_of(&self, url: &str) -> Option<String> {
-        let rest = url.strip_prefix(&format!("http://{}/", self.addr))?;
+        let rest = url.strip_prefix(&format!("{}/", crate::addr::http_base(self.addr)))?;
         Some(rest.split('/').next()?.to_string())
     }
 
@@ -911,8 +915,8 @@ pub(crate) fn link_converted(
     orig: &Value,
     relayed: &Value,
     fetch: &Arc<dyn crate::relay::Fetch>,
-    me: Ipv4Addr,
-    tv: Ipv4Addr,
+    me: IpAddr,
+    tv: IpAddr,
     welcome: &Value,
 ) -> Option<(Value, LinkConv)> {
     let (url, headers) = relayed_file(orig)?;
@@ -933,8 +937,8 @@ pub(crate) fn link_converted(
     _orig: &Value,
     _relayed: &Value,
     _fetch: &Arc<dyn crate::relay::Fetch>,
-    _me: Ipv4Addr,
-    _tv: Ipv4Addr,
+    _me: IpAddr,
+    _tv: IpAddr,
     _welcome: &Value,
 ) -> Option<(Value, LinkConv)> {
     None
@@ -997,8 +1001,8 @@ fn converting(
 /// of a video, another show taking the screen, or the receiver gone (30 s of silence, PROTOCOL.md 3). Over TLS as
 /// mirroring is: a receiver not paired yet shows a code, asked for through `ui`.
 pub fn run(
-    to: SocketAddrV4,
-    from: Option<Ipv4Addr>,
+    to: SocketAddr,
+    from: Option<IpAddr>,
     files: &[PathBuf],
     id: &str,
     host: &str,
@@ -1029,7 +1033,7 @@ pub fn run(
 /// `run` to a receiver whose id may be known: known and without TLS, it is reached at once on the plain port.
 pub fn run_to(
     target: &crate::control::Target,
-    from: Option<Ipv4Addr>,
+    from: Option<IpAddr>,
     files: &[PathBuf],
     id: &str,
     host: &str,
@@ -1063,7 +1067,7 @@ pub enum Heard<'a> {
 #[allow(clippy::too_many_arguments)]
 pub fn run_media(
     target: &crate::control::Target,
-    from: Option<Ipv4Addr>,
+    from: Option<IpAddr>,
     files: &[PathBuf],
     extra: &dyn Fn() -> Value,
     id: &str,
@@ -1096,7 +1100,7 @@ pub fn run_media(
         }
     })?;
     let me = ch.local_ip().map_err(|e| e.to_string())?;
-    let server = FileServer::start(me, *to.ip()).map_err(|e| format!("file server: {e}"))?;
+    let server = FileServer::start(me, to.ip()).map_err(|e| format!("file server: {e}"))?;
     let mut base = message(files, |p, m| server.share(p, m))?;
     let extra = extra();
     if let (Some(m), Some(x)) = (base.as_object_mut(), extra.as_object()) {
@@ -1215,6 +1219,11 @@ pub fn run_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+
+    fn lo() -> IpAddr {
+        IpAddr::from([127, 0, 0, 1])
+    }
 
     /// A cast's link that is relayed and may go converted: a file, not a playlist or manifest, with the page's
     /// headers (luchd's media_link).
@@ -1240,7 +1249,7 @@ mod tests {
     use luch_proto::control;
 
     /// A receiver known from discovery without TLS: one plain connection, as the fake receivers here take.
-    fn known(to: SocketAddrV4) -> crate::control::Target {
+    fn known(to: SocketAddr) -> crate::control::Target {
         crate::control::Target {
             to,
             tls_port: 0,
@@ -1351,12 +1360,38 @@ mod tests {
         p
     }
 
+    /// Over IPv6 the link names the address in brackets, without a zone (PROTOCOL.md 2), and the TV fetches it.
+    #[test]
+    fn an_ipv6_link_is_in_brackets_and_served() {
+        let f = temp("photo.jpg", b"jpeg");
+        let lo6: IpAddr = "::1".parse().unwrap();
+        let srv = FileServer::start(lo6, lo6).unwrap();
+        let url = srv.share(&f, "image/jpeg");
+        assert!(url.starts_with("http://[::1]:"), "{url}");
+        assert!(get(&url, "").0.starts_with("HTTP/1.1 200"));
+        // A client by its /64: another IPv6 client, or the IPv4 one, is not served.
+        let other = FileServer::start(lo6, "2001:db8::20".parse::<IpAddr>().unwrap()).unwrap();
+        let url = other.share(&f, "image/jpeg");
+        let host = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        let mut s = TcpStream::connect(host).unwrap();
+        let _ = write!(s, "GET / HTTP/1.0\r\n\r\n");
+        let mut all = Vec::new();
+        let _ = s.read_to_end(&mut all);
+        assert!(all.is_empty(), "not the client: closed unanswered");
+    }
+
     /// A session's server ends with it: the tray runs session after session in one process, and each left a thread
     /// waiting on its port, the port open to the TV and the session's links still served.
     #[test]
     fn a_dropped_server_lets_its_port_go() {
         let f = temp("cover.jpg", b"jpeg");
-        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let srv = FileServer::start(lo(), lo()).unwrap();
         let url = srv.share(&f, "image/jpeg");
         assert!(get(&url, "").0.starts_with("HTTP/1.1 200"));
         let addr = srv.addr;
@@ -1374,7 +1409,7 @@ mod tests {
     #[test]
     fn the_server_gives_a_file_and_its_parts_to_the_receiver() {
         let f = temp("clip one.mp4", b"0123456789");
-        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let srv = FileServer::start(lo(), lo()).unwrap();
         let url = srv.share(&f, "video/mp4");
         assert!(url.ends_with("/clip%20one.mp4"), "{url}");
         let (head, body) = get(&url, "");
@@ -1396,7 +1431,7 @@ mod tests {
     /// CORS for a Chromecast's page (and its preflight), WebVTT made of SubRip, a header added for one link.
     #[test]
     fn a_made_playlist_is_served_under_the_name_told() {
-        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let srv = FileServer::start(lo(), lo()).unwrap();
         let url = srv.share_made(
             "index.m3u8",
             "application/vnd.apple.mpegurl",
@@ -1429,7 +1464,7 @@ mod tests {
 
     #[test]
     fn tvs_get_dlna_features_cors_and_webvtt() {
-        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST).unwrap();
+        let srv = FileServer::start(lo(), lo()).unwrap();
         let url = srv.share(&temp("a.mp4", b"0123456789"), "video/mp4");
         srv.add_header(&url, "CaptionInfo.sec", "http://127.0.0.1/s.srt");
         let (head, body) = get(
@@ -1491,7 +1526,7 @@ mod tests {
     fn nobody_else_gets_the_files() {
         let f = temp("a.jpg", b"x");
         // The receiver is somewhere else: a connection from here is closed unanswered.
-        let srv = FileServer::start(Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 0, 9)).unwrap();
+        let srv = FileServer::start(lo(), IpAddr::from([10, 0, 0, 9])).unwrap();
         let url = srv.share(&f, "image/jpeg");
         let host = url
             .strip_prefix("http://")
@@ -1510,12 +1545,9 @@ mod tests {
     /// it was sent and the person presses Back.
     type Heard = std::thread::JoinHandle<(Vec<Value>, Vec<u8>)>;
 
-    fn receiver(refusals: usize) -> (SocketAddrV4, Heard) {
+    fn receiver(refusals: usize) -> (SocketAddr, Heard) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1558,10 +1590,7 @@ mod tests {
     fn a_cast_keeps_its_tvs_row_current() {
         let f = temp("IMG_3.jpg", b"jpeg bytes");
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1609,10 +1638,7 @@ mod tests {
     fn a_cast_stopped_from_another_device_says_who() {
         let f = temp("IMG_2.jpg", b"jpeg bytes");
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1693,12 +1719,9 @@ mod tests {
 
     /// A TV whose screen does not come up (PROTOCOL.md 4, "When the screen does not come up"): it says so after
     /// `after`, fetches the photo meanwhile, then `late` is what comes once the person did or did not open Luch.
-    fn not_shown_receiver(after: Duration, late: Value) -> (SocketAddrV4, Heard) {
+    fn not_shown_receiver(after: Duration, late: Value) -> (SocketAddr, Heard) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1857,10 +1880,7 @@ mod tests {
         let f = dir.join("clip-hevc.mkv");
         std::fs::write(&f, include_bytes!("../tests/media/clip-hevc.mkv")).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -1940,7 +1960,7 @@ mod tests {
         )
         .unwrap();
         let me = ch.local_ip().unwrap();
-        let server = FileServer::start(me, *addr.ip()).unwrap();
+        let server = FileServer::start(me, addr.ip()).unwrap();
         let msg = message(&[f], |p, m| server.share(p, m)).unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s = stop.clone();
@@ -1961,10 +1981,7 @@ mod tests {
     #[test]
     fn a_refusal_is_said() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());

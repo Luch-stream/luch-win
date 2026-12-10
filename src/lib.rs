@@ -36,6 +36,7 @@ macro_rules! eprint {
 
 pub mod out;
 
+pub mod addr;
 pub mod ask;
 pub mod browser;
 pub mod browser_way;

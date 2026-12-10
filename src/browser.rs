@@ -547,7 +547,7 @@ struct Session {
     /// The TV's welcome: what a later cast's link is converted to.
     welcome: Value,
     /// This PC's address as the TV sees it: a later cast on this connection passes its links on from there.
-    me: Option<std::net::Ipv4Addr>,
+    me: Option<std::net::IpAddr>,
     /// The TV answered media_nav `unknown` (a receiver from before episodes): it gets no more of it.
     no_nav: bool,
     /// The number of the TV's media_go waiting for the page to switch the episode; 0 when none waits.
@@ -703,7 +703,7 @@ impl<W: Write + Send + 'static> Host<W> {
             .into_iter()
             .filter(|t| {
                 let busy = self.sessions.lock().unwrap().contains_key(&t.id)
-                    || crate::levels::connected((*t.to.ip()).into());
+                    || crate::levels::connected(t.to.ip());
                 board.claim(&crate::levels::key(&t.to), t.tls_port > 0, busy)
             })
             .collect();
@@ -821,8 +821,7 @@ impl<W: Write + Send + 'static> Host<W> {
                             })
                         })
                         .collect();
-                    let luch: Vec<std::net::IpAddr> =
-                        list.iter().map(|t| (*t.to.ip()).into()).collect();
+                    let luch: Vec<std::net::IpAddr> = list.iter().map(|t| t.to.ip()).collect();
                     // The TVs without Luch, found while the probes run; their levels as known now (asked after the
                     // answer, below).
                     let others = s.spawn(move || self.other_rows(&luch));
@@ -1095,7 +1094,7 @@ impl<W: Write + Send + 'static> Host<W> {
         }
         let (msg, relay, conv) = if let Some(fetch) = relay {
             let me = ch.local_ip().map_err(|e| e.to_string())?;
-            let r = crate::relay::Relay::start(me, *target.to.ip(), fetch.clone())
+            let r = crate::relay::Relay::start(me, target.to.ip(), fetch.clone())
                 .map_err(|e| format!("passing the link on: {e}"))?;
             let relayed = crate::relay::relayed(&msg, &r);
             // A link the TV cannot play as it is goes converted (PROTOCOL.md 4b), read as the relay fetches it.
@@ -1104,7 +1103,7 @@ impl<W: Write + Send + 'static> Host<W> {
                 &relayed,
                 &fetch,
                 me,
-                *target.to.ip(),
+                target.to.ip(),
                 &ch.welcome,
             ) {
                 Some((m, c)) => (m, Some(r), Some(c)),
@@ -1336,7 +1335,7 @@ impl<W: Write + Send + 'static> Host<W> {
         };
         // The links passed on first: a cast that fails here awaits no answer.
         let (msg, relay, conv) = match relay {
-            Some(fetch) => match crate::relay::Relay::start(me?, *target.to.ip(), fetch.clone()) {
+            Some(fetch) => match crate::relay::Relay::start(me?, target.to.ip(), fetch.clone()) {
                 Ok(r) => {
                     let relayed = crate::relay::relayed(msg, &r);
                     match crate::cast::link_converted(
@@ -1344,7 +1343,7 @@ impl<W: Write + Send + 'static> Host<W> {
                         &relayed,
                         &fetch,
                         me?,
-                        *target.to.ip(),
+                        target.to.ip(),
                         &welcome,
                     ) {
                         Some((m, c)) => (m, Some(r), Some(c)),
@@ -1562,10 +1561,7 @@ mod tests {
     ) -> (Target, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let mut got = Vec::new();
             let mut state = "playing";
@@ -1643,10 +1639,7 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.2:0")
             .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             for level in [35, 40] {
                 let (s, _) = l.accept().unwrap();
@@ -1689,7 +1682,7 @@ mod tests {
         );
         // Without an address of its own (macOS has only 127.0.0.1), whether the TV is asked again depends on the other
         // tests' connections to that address at this moment (levels::connected): the rest is for Linux and Windows.
-        if to.ip().octets() == [127, 0, 0, 1] {
+        if to.ip() == std::net::IpAddr::from([127, 0, 0, 1]) {
             eprintln!("each_row_carries_the_tvs_levels: no 127.0.0.2 here, the second asking is not checked");
             return;
         }
@@ -1798,7 +1791,7 @@ mod tests {
             (hello, cmd)
         });
         let t = Target {
-            to: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9),
+            to: std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
             tls_port: tls_at.port(),
             id: "tv-cmd".into(),
             name: "Den".into(),
@@ -1834,11 +1827,8 @@ mod tests {
     fn a_levels_event_carries_the_show() {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
-        let _session = crate::levels::Busy::new((*to.ip()).into());
+        let to = l.local_addr().unwrap();
+        let _session = crate::levels::Busy::new(to.ip());
         crate::levels::board().welcome(
             &crate::levels::key(&to),
             &json!({"t": "welcome", "show": {"kind": "media", "from": {"id": "x", "name": "Phone"},
@@ -2044,10 +2034,7 @@ mod tests {
     ) -> (Target, std::thread::JoinHandle<Vec<Value>>) {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -2370,10 +2357,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let to = l.local_addr().unwrap();
         let (got_tx, got) = std::sync::mpsc::channel();
         let (say, said) = std::sync::mpsc::channel::<Value>();
         let conns = Arc::new(AtomicUsize::new(0));
@@ -2739,7 +2723,7 @@ mod tests {
         tv.next("media", SOON).unwrap();
         // An address of this PC's that nothing can listen on.
         host.sessions.lock().unwrap().get_mut("tv").unwrap().me =
-            Some(std::net::Ipv4Addr::new(203, 0, 113, 1));
+            Some(std::net::Ipv4Addr::new(203, 0, 113, 1).into());
         let r = host.handle(
             &json!({"op": "cast", "receiver": "tv", "items": ["https://cdn.example/e6.mp4"],
             "options": {"via": "sender", "nav": {"episode": 6}}}),

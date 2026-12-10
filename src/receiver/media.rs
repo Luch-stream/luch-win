@@ -101,7 +101,8 @@ fn recv_from<'a>(
     buf: &'a mut [u8],
 ) -> io::Result<Option<(&'a [u8], SocketAddr)>> {
     match sock.recv_from(buf) {
-        Ok((n, from)) if from.ip() == peer => Ok(Some((&buf[..n], from))),
+        // The control connection's address, IPv4-mapped read as IPv4 (PROTOCOL.md 4: the same family and scope).
+        Ok((n, from)) if crate::addr::same_host(from.ip(), peer) => Ok(Some((&buf[..n], from))),
         Ok(_) => Ok(None),
         Err(e)
             if matches!(
@@ -246,7 +247,9 @@ pub fn audio_backlog(sock: &UdpSocket, m: &Media, out: &mut dyn AudioOut) {
     let _ = sock.set_read_timeout(Some(Duration::from_millis(2)));
     loop {
         match sock.recv_from(&mut buf) {
-            Ok((n, from)) if from.ip() == m.peer => waited.push(buf[..n].to_vec()),
+            Ok((n, from)) if crate::addr::same_host(from.ip(), m.peer) => {
+                waited.push(buf[..n].to_vec())
+            }
             Ok(_) => {}
             // Windows reports an ICMP "port unreachable" for an earlier send on the next receive.
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
@@ -403,7 +406,7 @@ pub fn summary(c: &Counts, took: Duration) -> String {
 mod tests {
     use super::*;
     use crate::tx::{open_udp, Tx};
-    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
     /// A control connection whose far end collects what the receiver says.
     fn ctl() -> (Stream, TcpStream) {
@@ -413,11 +416,8 @@ mod tests {
         (Stream::Plain(Arc::new(a)), b)
     }
 
-    fn port(s: &UdpSocket) -> SocketAddrV4 {
-        match s.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        }
+    fn port(s: &UdpSocket) -> SocketAddr {
+        s.local_addr().unwrap()
     }
 
     /// The access units shown, and whether each was an IDR.
@@ -470,8 +470,11 @@ mod tests {
         };
         let to = port(&rx);
         let sender = std::thread::spawn(move || {
-            let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
-                .sealed(Some(&key));
+            let mut tx = Tx::new(
+                open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap(),
+                KIND_VIDEO,
+            )
+            .sealed(Some(&key));
             let big: Vec<u8> = (0..5000).map(|i| i as u8).collect();
             for _ in 0..50 {
                 tx.send_frame(&[9; 100], 0, 1, 2); // before any IDR: dropped
@@ -546,7 +549,7 @@ mod tests {
             input: None,
         };
         let to = port(&rx);
-        let tx = open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap();
+        let tx = open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap();
         let send = |seq: u32, flags: u8, data: &[u8]| {
             for (h, d) in luch_proto::wire::shards(KIND_AUDIO, flags, seq, seq * 5000, 0, data) {
                 let mut p = h.to_vec();
@@ -598,7 +601,7 @@ mod tests {
             counts: Arc::default(),
             input: None,
         };
-        let sock = open_udp(Some(Ipv4Addr::LOCALHOST), port(&rx)).unwrap();
+        let sock = open_udp(Some(Ipv4Addr::LOCALHOST.into()), port(&rx)).unwrap();
         let mut tx = Tx::new(sock, KIND_AUDIO).redundant(true, 5);
         tx.send_frame(&luch_proto::wire::opus_head(), F_CONFIG, 0, 0);
         for k in 1..=20u32 {
@@ -655,7 +658,7 @@ mod tests {
             counts: Arc::default(),
             input: None,
         };
-        let sock = open_udp(Some(Ipv4Addr::LOCALHOST), port(&rx)).unwrap();
+        let sock = open_udp(Some(Ipv4Addr::LOCALHOST.into()), port(&rx)).unwrap();
         // The OpusHead is datagram 0; frames 3 and 4 are lost.
         let mut tx = Tx::new(Lossy(sock, vec![3, 4], Default::default()), KIND_AUDIO)
             .sealed(Some(&key))

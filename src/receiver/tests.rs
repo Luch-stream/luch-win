@@ -5,7 +5,10 @@ use super::*;
 use crate::control::{Channel, PairUi, Target, Unpaired};
 use crate::tx::{open_udp, Tx};
 use luch_proto::wire::{F_IDR, KIND_VIDEO};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddr;
+
+/// This PC's loopback, as the receiver's tests reach it.
+const LO: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
 /// The access units shown, and whether each was an IDR.
 type Frames = Arc<Mutex<Vec<(Vec<u8>, bool)>>>;
@@ -153,9 +156,8 @@ fn video() -> luch_proto::control::Video {
 }
 
 /// Sends an IDR and a P-frame a few times, as a sender would while the receiver asks for its keyframe.
-fn send_frames(to: SocketAddrV4, key: Option<Vec<u8>>, rounds: usize) {
-    let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
-        .sealed(key.as_deref());
+fn send_frames(to: SocketAddr, key: Option<Vec<u8>>, rounds: usize) {
+    let mut tx = Tx::new(open_udp(Some(LO), to).unwrap(), KIND_VIDEO).sealed(key.as_deref());
     let idr: Vec<u8> = (0..4000).map(|i| i as u8).collect();
     for _ in 0..rounds {
         tx.send_frame(&idr, F_IDR, 0, 1);
@@ -174,6 +176,41 @@ fn wait_for(mut what: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// Sends frames from `local` (the control connection's own address, PROTOCOL.md 4) to `to`.
+fn send_frames_from(local: std::net::IpAddr, to: SocketAddr, rounds: usize) {
+    let mut tx = Tx::new(open_udp(Some(local), to).unwrap(), KIND_VIDEO);
+    let idr: Vec<u8> = (0..4000).map(|i| i as u8).collect();
+    for _ in 0..rounds {
+        tx.send_frame(&idr, F_IDR, 0, 1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The receiver listens on IPv4 and IPv6 on the same port (PROTOCOL.md 2): a sender over IPv6 gets its media
+/// sockets on the address it came to and takes its media from the control connection's IPv6 address.
+#[test]
+fn a_sender_over_ipv6_shows_its_screen_and_its_media_comes_from_its_address() {
+    let host = Arc::new(Fake::default());
+    *host.answer.lock().unwrap() = Some(Answer::Allow);
+    let (rx, dir) = receiver("v6", host.clone());
+    let lo6: std::net::IpAddr = "::1".parse().unwrap();
+    // Both families on the same port.
+    let probe = Channel::ask(SocketAddr::new(LO, rx.port()), Some(LO), "pc-4", "Four").unwrap();
+    assert_eq!(probe.tls_port, rx.tls_port());
+    let to = SocketAddr::new(lo6, rx.port());
+    let mut ch = Channel::open(to, Some(lo6), "pc-6", "Six", &["mirror"]).unwrap();
+    assert_eq!(ch.local_ip().unwrap(), lo6);
+    let ready = ch.start(Some(&video()), None, false, &mut || {}).unwrap();
+    let media = SocketAddr::new(lo6, ready.video_port);
+    send_frames_from(lo6, media, 10);
+    assert!(wait_for(|| !host.frames.lock().unwrap().is_empty()));
+    assert!(host.frames.lock().unwrap()[0].1, "the IDR, over IPv6");
+    ch.send(&json!({"t": "stop"})).unwrap();
+    drop(ch);
+    rx.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// An older sender on the plain port: the welcome at once with the TLS port; `start` is refused until the person
 /// allows it, then answered with ports and no key; the picture comes from the first IDR.
 #[test]
@@ -181,15 +218,8 @@ fn a_plain_sender_is_allowed_then_shows_its_screen() {
     let host = Arc::new(Fake::default());
     *host.answer.lock().unwrap() = Some(Answer::Allow);
     let (rx, dir) = receiver("plain", host.clone());
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
-    let mut ch = Channel::open(
-        to,
-        Some(Ipv4Addr::LOCALHOST),
-        "pc-1",
-        "Linux Laptop",
-        &["mirror"],
-    )
-    .unwrap();
+    let to = SocketAddr::new(LO, rx.port());
+    let mut ch = Channel::open(to, Some(LO), "pc-1", "Linux Laptop", &["mirror"]).unwrap();
     assert_eq!(ch.welcome["v"], 0);
     assert_eq!(ch.welcome["tls_port"], rx.tls_port());
     assert_eq!(ch.welcome["decoders"], json!(["video/avc"]));
@@ -201,11 +231,7 @@ fn a_plain_sender_is_allowed_then_shows_its_screen() {
     assert_eq!(waited, 1, "not allowed at first");
     assert_eq!(host.asked.lock().unwrap().as_slice(), ["Linux Laptop"]);
     assert!(ready.key.is_none(), "nothing sealed on the plain port");
-    send_frames(
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port),
-        None,
-        10,
-    );
+    send_frames(SocketAddr::new(LO, ready.video_port), None, 10);
     assert!(wait_for(|| host.frames.lock().unwrap().len() >= 2));
     let f = host.frames.lock().unwrap();
     assert!(f[0].1 && f[0].0.len() == 4000);
@@ -259,21 +285,10 @@ fn a_picture_closed_here_leaves_this_pc_not_busy() {
     let host = Arc::new(Fake::default());
     *host.answer.lock().unwrap() = Some(Answer::Allow);
     let (rx, dir) = receiver("closed", host.clone());
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
-    let mut ch = Channel::open(
-        to,
-        Some(Ipv4Addr::LOCALHOST),
-        "pc-1",
-        "Linux Laptop",
-        &["mirror"],
-    )
-    .unwrap();
+    let to = SocketAddr::new(LO, rx.port());
+    let mut ch = Channel::open(to, Some(LO), "pc-1", "Linux Laptop", &["mirror"]).unwrap();
     let ready = ch.start(Some(&video()), None, false, &mut || {}).unwrap();
-    send_frames(
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port),
-        None,
-        3,
-    );
+    send_frames(SocketAddr::new(LO, ready.video_port), None, 3);
     assert!(wait_for(|| !host.frames.lock().unwrap().is_empty()));
     assert!(rx.busy());
     let busy = rx.busy_check();
@@ -298,7 +313,7 @@ fn a_plain_sender_denied_is_told_and_closed() {
     let host = Arc::new(Fake::default());
     *host.answer.lock().unwrap() = Some(Answer::Deny);
     let (rx, dir) = receiver("deny", host.clone());
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
+    let to = SocketAddr::new(LO, rx.port());
     let mut ch = Channel::open(to, None, "pc-2", "Stranger", &["mirror"]).unwrap();
     let e = ch
         .start(Some(&video()), None, false, &mut || {})
@@ -351,7 +366,7 @@ fn a_sender_pairs_over_tls_and_its_media_is_sealed() {
     let sender_dir = temp("tls-sender");
     std::env::set_var("APPDATA", &sender_dir);
     let target = Target {
-        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        to: SocketAddr::new(LO, rx.port()),
         tls_port: rx.tls_port(),
         id: "00000000-0000-4000-8000-000000000001".into(),
         name: "Windows PC".into(),
@@ -385,7 +400,7 @@ fn a_sender_pairs_over_tls_and_its_media_is_sealed() {
     let key = ready.key.clone().expect("a media key over TLS");
     assert_eq!(key.len(), 16);
     // A frame sealed with another key is lost; the session's own is shown.
-    let vto = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port);
+    let vto = SocketAddr::new(LO, ready.video_port);
     send_frames(vto, Some(vec![1; 16]), 10);
     assert!(host.frames.lock().unwrap().is_empty());
     // A new Tx counts from 0 again: its first 20 frames are as old as those, the rest are new.
@@ -422,7 +437,7 @@ fn an_errand_asks_nothing_of_a_tv_not_paired() {
     let sender_dir = temp("errand-sender");
     std::env::set_var("APPDATA", &sender_dir);
     let target = Target {
-        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        to: SocketAddr::new(LO, rx.port()),
         tls_port: rx.tls_port(),
         id: "00000000-0000-4000-8000-000000000003".into(),
         name: "Windows PC".into(),
@@ -486,7 +501,7 @@ fn a_sender_that_lost_its_pin_pairs_again() {
     let sender_dir = temp("again-sender");
     std::env::set_var("APPDATA", &sender_dir);
     let target = Target {
-        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        to: SocketAddr::new(LO, rx.port()),
         tls_port: rx.tls_port(),
         id: "00000000-0000-4000-8000-000000000004".into(),
         name: "Windows PC".into(),
@@ -545,7 +560,7 @@ fn this_pcs_keys_reach_the_sender_sealed_once_granted() {
     let sender_dir = temp("input-sender");
     std::env::set_var("APPDATA", &sender_dir);
     let target = Target {
-        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        to: SocketAddr::new(LO, rx.port()),
         tls_port: rx.tls_port(),
         id: "00000000-0000-4000-8000-000000000005".into(),
         name: "Windows PC".into(),
@@ -568,8 +583,8 @@ fn this_pcs_keys_reach_the_sender_sealed_once_granted() {
         .start(Some(&video()), None, false, &mut || panic!("asked"))
         .unwrap();
     let key = ready.key.clone().unwrap();
-    let vto = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port);
-    let sock = open_udp(Some(Ipv4Addr::LOCALHOST), vto).unwrap();
+    let vto = SocketAddr::new(LO, ready.video_port);
+    let sock = open_udp(Some(LO), vto).unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();
     let mut tx = Tx::new(sock.try_clone().unwrap(), KIND_VIDEO).sealed(Some(&key));
@@ -643,7 +658,7 @@ fn a_wrong_code_pairs_nothing() {
     let sender_dir = temp("wrong-sender");
     std::env::set_var("APPDATA", &sender_dir);
     let target = Target {
-        to: SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port()),
+        to: SocketAddr::new(LO, rx.port()),
         tls_port: rx.tls_port(),
         id: "00000000-0000-4000-8000-000000000002".into(),
         name: "Windows PC".into(),
@@ -738,29 +753,15 @@ fn a_sound_format_not_played_here_is_refused_by_name() {
     let host = Arc::new(Fake::default());
     *host.answer.lock().unwrap() = Some(Answer::Allow);
     let (rx, dir) = receiver("aac", host.clone());
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
-    let mut ch = Channel::open(
-        to,
-        Some(Ipv4Addr::LOCALHOST),
-        "pc-1",
-        "Linux Laptop",
-        &["mirror"],
-    )
-    .unwrap();
+    let to = SocketAddr::new(LO, rx.port());
+    let mut ch = Channel::open(to, Some(LO), "pc-1", "Linux Laptop", &["mirror"]).unwrap();
     let aac = json!({"codec": "audio/aac", "rate": 48000, "channels": 2, "frame_ms": 5});
     let ready = ch
         .start(Some(&video()), Some(&aac), false, &mut || {})
         .unwrap();
     assert!(ready.video_port > 0 && ready.audio_port == 0, "{ready:?}");
     drop(ch);
-    let mut ch = Channel::open(
-        to,
-        Some(Ipv4Addr::LOCALHOST),
-        "pc-1",
-        "Linux Laptop",
-        &["mirror"],
-    )
-    .unwrap();
+    let mut ch = Channel::open(to, Some(LO), "pc-1", "Linux Laptop", &["mirror"]).unwrap();
     let e = ch
         .start(None, Some(&aac), false, &mut || {})
         .expect_err("refused");
@@ -883,15 +884,8 @@ fn sound_and_no_picture_is_said_and_goes_when_the_picture_comes() {
     r0.stop();
     let _ = std::fs::remove_dir_all(dir0);
     let (rx, dir) = receiver("nopic", host.clone());
-    let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, rx.port());
-    let mut ch = Channel::open(
-        to,
-        Some(Ipv4Addr::LOCALHOST),
-        "pc-1",
-        "Linux Laptop",
-        &["mirror"],
-    )
-    .unwrap();
+    let to = SocketAddr::new(LO, rx.port());
+    let mut ch = Channel::open(to, Some(LO), "pc-1", "Linux Laptop", &["mirror"]).unwrap();
     let ready = ch.start(Some(&video()), None, false, &mut || {}).unwrap();
     ch.send(&json!({"t": "sender_stats", "fps": 0, "encoder": "test"}))
         .unwrap();
@@ -922,11 +916,7 @@ fn sound_and_no_picture_is_said_and_goes_when_the_picture_comes() {
         ),
         "{last}"
     );
-    send_frames(
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, ready.video_port),
-        None,
-        10,
-    );
+    send_frames(SocketAddr::new(LO, ready.video_port), None, 10);
     assert!(
         wait_for(|| said(&host).last() == Some(&None)),
         "{:?}",

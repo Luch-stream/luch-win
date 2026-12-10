@@ -43,7 +43,7 @@ pub mod web;
 pub mod wgc;
 
 use std::cell::RefCell;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use luch_proto::{control, session, wire};
@@ -166,7 +166,7 @@ pub fn run_sound(o: &Options) -> Result<(), String> {
 
 /// `volume`, `sleep`: one command to the TV from a console, paired as for mirroring.
 pub fn tv_command(
-    to: SocketAddrV4,
+    to: SocketAddr,
     msg: &serde_json::Value,
     answer: &str,
 ) -> Result<serde_json::Value, String> {
@@ -683,7 +683,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         .map_err(|e| e.to_string())?;
     // The tray's buttons for this show go on this connection while it lasts.
     let _own = crate::show::Own::new(own_key, ctl.clone(), id.clone());
-    let playing = now_playing(&ctl, local, *o.to.ip());
+    let playing = now_playing(&ctl, local, o.to.ip());
 
     let clock = sys::Qpc::new();
     // One start for the picture's and the sound's times (PROTOCOL.md 4: one clock for video and audio).
@@ -719,7 +719,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         };
         // The streams of this start, made with its first rung; a rung that goes on in the same stream sends on them.
         let mut live = live.get(|| {
-            let sock = open_udp(o.from, SocketAddrV4::new(*o.to.ip(), ready.video_port))
+            // From the control connection's own address (PROTOCOL.md 4), in its family.
+            let sock = open_udp(local.or(o.from), with_port(o.to, ready.video_port))
                 .map_err(|e| format!("udp: {e}"))?;
             let qos = sys::Qos::new();
             if let Some(q) = &qos {
@@ -759,8 +760,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                     match sound::send(
                         codec,
                         sound_red,
-                        o.from,
-                        SocketAddrV4::new(*o.to.ip(), port),
+                        local.or(o.from),
+                        with_port(o.to, port),
                         ready.key.clone(),
                         base,
                         sound_stop.clone(),
@@ -1394,15 +1395,15 @@ pub fn run_sound_only(
         })
         .map_err(|e| e.to_string())?;
     let _own = crate::show::Own::new(own_key, ctl.clone(), id.clone());
-    let playing = now_playing(&ctl, local, *o.to.ip());
+    let playing = now_playing(&ctl, local, o.to.ip());
     let clock = sys::Qpc::new();
     let base = crate::pipeline::Clock::now_us(&clock);
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let t = sound::send(
         codec,
         red,
-        o.from,
-        SocketAddrV4::new(*o.to.ip(), ready.audio_port),
+        local.or(o.from),
+        with_port(o.to, ready.audio_port),
         ready.key.clone(),
         base,
         stop.clone(),
@@ -1461,12 +1462,18 @@ fn latency_lab(
     })
 }
 
+/// The receiver's address `to` (its scope kept) at another of its ports.
+fn with_port(mut to: SocketAddr, port: u16) -> SocketAddr {
+    to.set_port(port);
+    to
+}
+
 /// Tells the TV what plays here while the session runs; the returned flag ends it. The cover goes out from a file
 /// server of its own, reachable from the TV only.
 fn now_playing(
     ctl: &crate::control::Stream,
-    local: Option<std::net::Ipv4Addr>,
-    tv: std::net::Ipv4Addr,
+    local: Option<std::net::IpAddr>,
+    tv: std::net::IpAddr,
 ) -> Arc<std::sync::atomic::AtomicBool> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server = local.and_then(|ip| crate::cast::FileServer::start(ip, tv).ok());

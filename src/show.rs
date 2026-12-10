@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,8 +37,8 @@ pub fn command(b: &Button) -> Value {
 /// name. `key`: the TV's key on the levels' board, where what it says it shows goes (its welcome over TLS, each
 /// `show_state`): the menu shows the command's effect at once. Err: why it was not done, in words.
 pub fn control(
-    to: SocketAddrV4,
-    local: Option<Ipv4Addr>,
+    to: SocketAddr,
+    local: Option<IpAddr>,
     tls: Option<(&pair::Identity, pair::Fingerprint)>,
     who: (&str, &str),
     cmd: &Value,
@@ -167,7 +167,7 @@ pub fn row(key: &str, own_id: &str, paired: bool) -> (String, Vec<Button>) {
 /// certificate are kept (pair::config_dir). Err: why it was not done, in words.
 pub fn press(
     dir: &std::path::Path,
-    to: SocketAddrV4,
+    to: SocketAddr,
     tls_port: u16,
     tv_id: &str,
     who: (&str, &str),
@@ -179,7 +179,7 @@ pub fn press(
 /// `press` with the `media_cmd` itself (`cmd`), as the browser extension's host sends one of its page's.
 pub fn press_cmd(
     dir: &std::path::Path,
-    to: SocketAddrV4,
+    to: SocketAddr,
     tls_port: u16,
     tv_id: &str,
     who: (&str, &str),
@@ -199,14 +199,9 @@ pub fn press_cmd(
         return Err("the TV was paired but now offers no encryption: refused".into());
     }
     let me = pair::Identity::load(dir).map_err(|e| format!("this PC's certificate: {e}"))?;
-    control(
-        SocketAddrV4::new(*to.ip(), tls_port),
-        None,
-        Some((&me, pin)),
-        who,
-        &cmd,
-        Some(&key),
-    )
+    let mut tls_to = to;
+    tls_to.set_port(tls_port);
+    control(tls_to, None, Some((&me, pin)), who, &cmd, Some(&key))
 }
 
 /// A button's label in the tray's language: luch-proto's English, or Russian.
@@ -312,7 +307,7 @@ pub(crate) mod tests {
             + Send
             + 'static,
     ) -> (
-        SocketAddrV4,
+        SocketAddr,
         pair::Fingerprint,
         std::thread::JoinHandle<Option<T>>,
     ) {
@@ -320,10 +315,7 @@ pub(crate) mod tests {
         let id = pair::Identity::load_receiver(&dir).unwrap();
         let config = id.server_config().unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let at = l.local_addr().unwrap();
         let h = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let conn = rustls::ServerConnection::new(config).unwrap();
@@ -427,10 +419,7 @@ pub(crate) mod tests {
     #[test]
     fn the_command_goes_the_same_on_a_plain_port() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = match l.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        let at = l.local_addr().unwrap();
         let tv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let mut rd = BufReader::new(s.try_clone().unwrap());
@@ -621,7 +610,7 @@ pub(crate) mod tests {
             (hello, cmd)
         });
         // Its plain port: nothing listens there, nor is anything sent to it.
-        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let to = SocketAddr::from(([127, 0, 0, 1], 9));
         let stranger = press(
             &dir,
             to,

@@ -39,7 +39,7 @@ fn server(answer: Option<bool>) -> (Server, Arc<Mock>, PathBuf) {
     let s = serve(
         Config {
             dir: dir.clone(),
-            bind: Ipv4Addr::LOCALHOST,
+            bind: Ipv4Addr::LOCALHOST.into(),
             port: 0,
             id: "pc-id".into(),
             name: "Test PC".into(),
