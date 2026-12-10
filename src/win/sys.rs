@@ -230,7 +230,7 @@ pub fn local_for(to: std::net::IpAddr) -> Option<std::net::IpAddr> {
         }
         std::net::IpAddr::V6(v6) => match crate::addr::canonical(to) {
             std::net::IpAddr::V4(_) => local_for(crate::addr::canonical(to)),
-            _ => crate::find::local_for_v6(&lans6(), v6, 0).map(Into::into),
+            _ => crate::find::local_for_v6(&lan6s(), v6, 0).map(Into::into),
         },
     }
 }
@@ -239,7 +239,7 @@ pub fn local_for(to: std::net::IpAddr) -> Option<std::net::IpAddr> {
 pub fn local_for_scoped(to: std::net::SocketAddr) -> Option<std::net::IpAddr> {
     match to {
         std::net::SocketAddr::V6(v) if crate::addr::canonical(to.ip()).is_ipv6() => {
-            crate::find::local_for_v6(&lans6(), *v.ip(), v.scope_id()).map(Into::into)
+            crate::find::local_for_v6(&lan6s(), *v.ip(), v.scope_id()).map(Into::into)
         }
         _ => local_for(to.ip()),
     }
@@ -253,10 +253,27 @@ pub fn interface_of(ip: std::net::IpAddr) -> u32 {
             .into_iter()
             .find(|(l, _)| l.addr == a)
             .map_or(0, |(_, i)| i),
-        std::net::IpAddr::V6(a) => lans6()
+        std::net::IpAddr::V6(a) => lan6s()
             .into_iter()
             .find(|l| l.addr == a)
             .map_or(0, |l| l.index),
+    }
+}
+
+/// `lans6`, the LANs' alone (find::lan6): no VPN or virtual adapter gives the address a connection goes from.
+fn lan6s() -> Vec<crate::find::Lan6> {
+    lans6().into_iter().filter(crate::find::lan6).collect()
+}
+
+/// Whether a receiver's address (of its mDNS answer) is on one of this PC's LANs: an address of a network this PC
+/// is not on is no way to it (mdns::browse_both).
+fn on_lan(a: &std::net::IpAddr) -> bool {
+    match crate::addr::canonical(*a) {
+        std::net::IpAddr::V4(v4) => {
+            let lans: Vec<_> = lans().into_iter().map(|l| (l.addr, l.prefix)).collect();
+            crate::find::local_for(&lans, v4).is_some()
+        }
+        std::net::IpAddr::V6(v6) => crate::find::on_lan_v6(&lan6s(), v6),
     }
 }
 
@@ -289,7 +306,8 @@ pub fn own_addresses() -> Vec<(std::net::IpAddr, bool)> {
     out
 }
 
-/// Every IPv6 address of the adapters that are up, but loopback and tunnels (a VPN), as find::Lan6.
+/// Every IPv6 address of the adapters that are up, but loopback, tunnels and VPNs' adapters (find::vpn_adapter), as
+/// find::Lan6; an address that is not preferred (tentative, duplicate, deprecated) left out.
 pub fn lans6() -> Vec<crate::find::Lan6> {
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
@@ -297,7 +315,10 @@ pub fn lans6() -> Vec<crate::find::Lan6> {
         IP_ADAPTER_ADDRESS_DNS_ELIGIBLE,
     };
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN6};
+    use windows::Win32::Networking::WinSock::{
+        IpDadStatePreferred, IpPrefixOriginRouterAdvertisement, IpSuffixOriginRandom, AF_INET6,
+        AF_UNSPEC, SOCKADDR, SOCKADDR_IN6,
+    };
     const LOOPBACK: u32 = 24;
     const TUNNEL: u32 = 131;
     let flags = GAA_FLAG_SKIP_ANYCAST
@@ -339,18 +360,28 @@ pub fn lans6() -> Vec<crate::find::Lan6> {
                 && ad.IfType != LOOPBACK
                 && ad.IfType != TUNNEL
                 && ad.Ipv6IfIndex != 0
+                && !crate::find::vpn_adapter(
+                    &ad.FriendlyName.to_string().unwrap_or_default(),
+                    &ad.Description.to_string().unwrap_or_default(),
+                )
             {
                 let gateway = !ad.FirstGatewayAddress.is_null();
                 let name = ad.FriendlyName.to_string().unwrap_or_default();
                 let mut u = ad.FirstUnicastAddress;
                 while !u.is_null() {
-                    if let Some(ip) = v6((*u).Address.lpSockaddr) {
-                        if !ip.is_loopback() && !ip.is_unspecified() {
-                            // A temporary address (RFC 4941) is never registered in DNS: Windows leaves it not
-                            // DNS-eligible.
-                            let dns = (*u).Anonymous.Anonymous.Flags
-                                & IP_ADAPTER_ADDRESS_DNS_ELIGIBLE
-                                != 0;
+                    let uu = &*u;
+                    if let Some(ip) = v6(uu.Address.lpSockaddr) {
+                        if !ip.is_loopback()
+                            && !ip.is_unspecified()
+                            && uu.DadState == IpDadStatePreferred
+                        {
+                            // A temporary address (RFC 4941): a random suffix on a router-advertised prefix, and
+                            // never registered in DNS (Windows' stable address has a random suffix too, but is
+                            // DNS-eligible).
+                            let dns =
+                                uu.Anonymous.Anonymous.Flags & IP_ADAPTER_ADDRESS_DNS_ELIGIBLE != 0;
+                            let random = uu.SuffixOrigin == IpSuffixOriginRandom
+                                && uu.PrefixOrigin == IpPrefixOriginRouterAdvertisement;
                             out.push(crate::find::Lan6 {
                                 name: name.clone(),
                                 addr: ip,
@@ -358,7 +389,7 @@ pub fn lans6() -> Vec<crate::find::Lan6> {
                                 index: ad.Ipv6IfIndex,
                                 if_type: ad.IfType,
                                 gateway,
-                                temporary: !dns && !crate::addr::is_link_local_v6(&ip),
+                                temporary: random && !dns && !crate::addr::is_link_local_v6(&ip),
                             });
                         }
                     }
@@ -417,7 +448,14 @@ fn adapters() -> Vec<(crate::find::Lan, u32)> {
         let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !a.is_null() {
             let ad = &*a;
-            if ad.OperStatus == IfOperStatusUp && ad.IfType != LOOPBACK && ad.IfType != TUNNEL {
+            if ad.OperStatus == IfOperStatusUp
+                && ad.IfType != LOOPBACK
+                && ad.IfType != TUNNEL
+                && !crate::find::vpn_adapter(
+                    &ad.FriendlyName.to_string().unwrap_or_default(),
+                    &ad.Description.to_string().unwrap_or_default(),
+                )
+            {
                 let mut gateway = None;
                 let mut g = ad.FirstGatewayAddress;
                 while !g.is_null() && gateway.is_none() {
@@ -506,9 +544,13 @@ pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)>
     if !scan {
         let all: Vec<std::net::Ipv4Addr> = lans.iter().map(|l| l.addr).collect();
         // Over IPv6 too, on each LAN interface that has it (PROTOCOL.md 1a, 2).
-        let heard =
-            crate::mdns::browse_both(&all, &lan_scopes(), std::time::Duration::from_millis(2500))
-                .unwrap_or_default();
+        let heard = crate::mdns::browse_both(
+            &all,
+            &lan_scopes(),
+            &on_lan,
+            std::time::Duration::from_millis(2500),
+        )
+        .unwrap_or_default();
         out.extend(heard.into_iter().map(|f| (f, crate::find::Via::Mdns)));
     }
     for f in swept.join().unwrap_or_default() {

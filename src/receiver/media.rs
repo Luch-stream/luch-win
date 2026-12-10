@@ -416,6 +416,31 @@ mod tests {
         (Stream::Plain(Arc::new(a)), b)
     }
 
+    /// Media over IPv6 come only from the control connection's address: another address is dropped, even of the same
+    /// /64 (PROTOCOL.md 4), and an IPv4-mapped control address is the IPv4 one.
+    #[test]
+    fn ipv6_media_from_another_address_is_refused() {
+        let rx = UdpSocket::bind("[::1]:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let tx = UdpSocket::bind("[::1]:0").unwrap();
+        let mut buf = [0u8; 64];
+        for (control, taken) in [("::1", true), ("::2", false), ("2001:db8::1", false)] {
+            tx.send_to(b"frame", rx.local_addr().unwrap()).unwrap();
+            let got = recv(&rx, control.parse().unwrap(), &mut buf).unwrap();
+            assert_eq!(got.is_some(), taken, "control at {control}");
+        }
+        let rx4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx4.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(b"frame", rx4.local_addr().unwrap())
+            .unwrap();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(recv(&rx4, mapped, &mut buf).unwrap().is_some());
+    }
+
     fn port(s: &UdpSocket) -> SocketAddr {
         s.local_addr().unwrap()
     }
@@ -470,11 +495,8 @@ mod tests {
         };
         let to = port(&rx);
         let sender = std::thread::spawn(move || {
-            let mut tx = Tx::new(
-                open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap(),
-                KIND_VIDEO,
-            )
-            .sealed(Some(&key));
+            let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+                .sealed(Some(&key));
             let big: Vec<u8> = (0..5000).map(|i| i as u8).collect();
             for _ in 0..50 {
                 tx.send_frame(&[9; 100], 0, 1, 2); // before any IDR: dropped
@@ -549,7 +571,7 @@ mod tests {
             input: None,
         };
         let to = port(&rx);
-        let tx = open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap();
+        let tx = open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap();
         let send = |seq: u32, flags: u8, data: &[u8]| {
             for (h, d) in luch_proto::wire::shards(KIND_AUDIO, flags, seq, seq * 5000, 0, data) {
                 let mut p = h.to_vec();
@@ -601,7 +623,7 @@ mod tests {
             counts: Arc::default(),
             input: None,
         };
-        let sock = open_udp(Some(Ipv4Addr::LOCALHOST.into()), port(&rx)).unwrap();
+        let sock = open_udp(Some(Ipv4Addr::LOCALHOST), port(&rx)).unwrap();
         let mut tx = Tx::new(sock, KIND_AUDIO).redundant(true, 5);
         tx.send_frame(&luch_proto::wire::opus_head(), F_CONFIG, 0, 0);
         for k in 1..=20u32 {
@@ -658,7 +680,7 @@ mod tests {
             counts: Arc::default(),
             input: None,
         };
-        let sock = open_udp(Some(Ipv4Addr::LOCALHOST.into()), port(&rx)).unwrap();
+        let sock = open_udp(Some(Ipv4Addr::LOCALHOST), port(&rx)).unwrap();
         // The OpusHead is datagram 0; frames 3 and 4 are lost.
         let mut tx = Tx::new(Lossy(sock, vec![3, 4], Default::default()), KIND_AUDIO)
             .sealed(Some(&key))

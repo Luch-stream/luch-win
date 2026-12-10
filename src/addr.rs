@@ -82,22 +82,16 @@ pub fn canonical_sock(a: SocketAddr) -> SocketAddr {
 }
 
 /// An address of either family with its zone: `192.168.1.20`, `2001:db8::20`, `fe80::1%en0`, the same in brackets.
-/// None for a name, an IPv4 address with a zone, an empty zone or anything else. An IPv4-mapped one is the IPv4 one
-/// (its zone dropped).
+/// Read as runner/addresses.py reads it: the zone is everything after the first `%` (empty when nothing follows it);
+/// an IPv4 address's zone and an IPv4-mapped one's are dropped (it is the IPv4 address). None for a name, an unclosed
+/// bracket or anything else.
 pub fn parse_zoned(text: &str) -> Option<(IpAddr, String)> {
     let mut t = text;
     if t.starts_with('[') || t.ends_with(']') {
         t = t.strip_prefix('[')?.strip_suffix(']')?;
     }
-    let (a, zone) = match t.split_once('%') {
-        Some((a, z)) if !z.is_empty() && !z.contains('%') => (a, z),
-        Some(_) => return None,
-        None => (t, ""),
-    };
+    let (a, zone) = t.split_once('%').unwrap_or((t, ""));
     if !a.contains(':') {
-        if !zone.is_empty() {
-            return None;
-        }
         return a.parse().ok().map(|a| (IpAddr::V4(a), String::new()));
     }
     let ip = IpAddr::V6(a.parse().ok()?);
@@ -152,6 +146,16 @@ pub fn own_host(addrs: &[(IpAddr, bool)]) -> Option<IpAddr> {
         })
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, a)| a)
+}
+
+/// `a` without its zone: what is kept of a receiver's address (a zone is this PC's interface number, which may
+/// change across restarts; a link-local address is reached through every LAN again) and what one TV's levels are
+/// keyed by, whether mDNS or a QR link found it.
+pub fn without_zone(a: SocketAddr) -> SocketAddr {
+    match canonical_sock(a) {
+        SocketAddr::V6(v) => SocketAddr::V6(SocketAddrV6::new(*v.ip(), v.port(), 0, 0)),
+        a => a,
+    }
 }
 
 /// `host:port` for a log or a person: `[2001:db8::20]:47800`, a zone kept (`[fe80::1%12]:47800`). SocketAddr's own
@@ -332,7 +336,19 @@ fn name_to_index(name: &str) -> u32 {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn name_to_index(name: &str) -> u32 {
+    extern "C" {
+        fn if_nametoindex(name: *const std::ffi::c_char) -> std::ffi::c_uint;
+    }
+    let Ok(c) = std::ffi::CString::new(name) else {
+        return 0;
+    };
+    // SAFETY: a NUL-terminated string that lives through the call.
+    unsafe { if_nametoindex(c.as_ptr()) }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn name_to_index(_name: &str) -> u32 {
     0
 }
@@ -377,7 +393,10 @@ pub fn listen_any(port: u16) -> io::Result<TcpListener> {
     match dual_stack(port) {
         Ok(l) => Ok(l),
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => Err(e),
-        Err(_) => TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)),
+        Err(e) => {
+            eprintln!("[luch-win] no IPv6 listener on port {port} ({e}): IPv4 only");
+            TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        }
     }
 }
 
@@ -410,10 +429,10 @@ pub fn listen_at(at: SocketAddr) -> io::Result<TcpListener> {
 /// The scope a local address is bound with: its own, else, for a link-local IPv6 one, the peer's (the same link),
 /// else its interface's as the platform knows it.
 fn bind_addr(local: SocketAddr, peer: Option<&SocketAddr>) -> SocketAddr {
+    let local = canonical_sock(local);
     match (local, peer) {
-        (SocketAddr::V6(mut l), Some(SocketAddr::V6(p)))
-            if l.scope_id() == 0 && is_link_local_v6(l.ip()) && p.scope_id() != 0 =>
-        {
+        (SocketAddr::V6(l), _) if l.scope_id() != 0 || !is_link_local_v6(l.ip()) => local,
+        (SocketAddr::V6(mut l), Some(SocketAddr::V6(p))) if p.scope_id() != 0 => {
             l.set_scope_id(p.scope_id());
             SocketAddr::V6(l)
         }
@@ -433,10 +452,43 @@ pub fn local_sock(ip: IpAddr, port: u16) -> SocketAddr {
     }
 }
 
-/// A listener on a free port of this computer's address `ip` (a file server's, a relay's: the address the TV knows
-/// this computer by), either family.
-pub fn listen_on(ip: IpAddr) -> io::Result<TcpListener> {
-    TcpListener::bind(local_sock(ip, 0))
+/// An address of this computer a socket is bound to, at a free port: an address (a link-local IPv6 one with its
+/// interface as the scope, `local_sock`), or a socket address as a connection has it (`Channel::local_addr`: its
+/// scope kept, its port not).
+pub trait Local: Copy {
+    fn at(self) -> SocketAddr;
+}
+
+impl Local for IpAddr {
+    fn at(self) -> SocketAddr {
+        local_sock(self, 0)
+    }
+}
+
+impl Local for std::net::Ipv4Addr {
+    fn at(self) -> SocketAddr {
+        SocketAddr::from((self, 0))
+    }
+}
+
+impl Local for Ipv6Addr {
+    fn at(self) -> SocketAddr {
+        local_sock(IpAddr::V6(self), 0)
+    }
+}
+
+impl Local for SocketAddr {
+    fn at(self) -> SocketAddr {
+        let mut a = bind_addr(self, None);
+        a.set_port(0);
+        a
+    }
+}
+
+/// A listener on a free port of this computer's address `at` (a file server's, a relay's: the address the TV knows
+/// this computer by, the control connection's own), either family, a link-local IPv6 one with its scope.
+pub fn listen_on(at: impl Local) -> io::Result<TcpListener> {
+    TcpListener::bind(at.at())
 }
 
 /// `http://host:port` of a listener's address, IPv6 in brackets without a zone (PROTOCOL.md 2: a link names no zone).
@@ -485,12 +537,22 @@ pub fn set_interface_of(f: fn(IpAddr) -> u32) {
     let _ = INTERFACE_OF.set(f);
 }
 
-/// The interface to bind an IPv6 socket to: the peer's scope (a link-local address), else the local address's.
+/// The interface to bind an IPv6 socket to: the peer's scope (a link-local address), else the local address's, else
+/// the interface the peer was found on (mDNS: `remember_interface`), else this computer's only LAN with IPv6. A
+/// global address off every on-link prefix (a routed one, or Windows' /128 of DHCPv6) is so kept off a VPN's IPv6
+/// default route. 0: the system's choice.
 fn interface_for(peer: &SocketAddr, local: Option<IpAddr>) -> u32 {
     match peer {
         SocketAddr::V6(p) if p.scope_id() != 0 => p.scope_id(),
-        SocketAddr::V6(_) => local
+        SocketAddr::V6(p) if p.ip().is_loopback() => 0,
+        SocketAddr::V6(p) => local
             .and_then(|l| INTERFACE_OF.get().map(|f| f(l)))
+            .filter(|&i| i != 0)
+            .or_else(|| interface_heard(p.ip()))
+            .or_else(|| {
+                let lans = LAN_SCOPES.get().map(|f| f()).unwrap_or_default();
+                (lans.len() == 1).then(|| lans[0])
+            })
             .unwrap_or(0),
         SocketAddr::V4(_) => 0,
     }
@@ -503,6 +565,64 @@ static LAN_SCOPES: std::sync::OnceLock<fn() -> Vec<u32>> = std::sync::OnceLock::
 /// Sets how the LANs' interfaces are listed (once).
 pub fn set_lan_scopes(f: fn() -> Vec<u32>) {
     let _ = LAN_SCOPES.set(f);
+}
+
+/// The interface each IPv6 address was last reached or found on: a link-local one without a zone is connected there
+/// again (not walked over every LAN again), a global one bound to it.
+static HEARD: std::sync::Mutex<Vec<(Ipv6Addr, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Remembers the interface (by number) IPv6 address `a` was found or reached on.
+pub fn remember_interface(a: Ipv6Addr, index: u32) {
+    if index == 0 {
+        return;
+    }
+    let mut h = HEARD.lock().unwrap();
+    h.retain(|(x, _)| *x != a);
+    // A few dozen TVs at most: the oldest go first.
+    if h.len() >= 64 {
+        h.remove(0);
+    }
+    h.push((a, index));
+}
+
+fn forget_interface(a: &Ipv6Addr) {
+    HEARD.lock().unwrap().retain(|(x, _)| x != a);
+}
+
+fn interface_heard(a: &Ipv6Addr) -> Option<u32> {
+    HEARD
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(x, _)| x == a)
+        .map(|(_, i)| *i)
+}
+
+/// A link-local IPv6 address without a zone with the scope it was last reached on (`connect`); any other as it is.
+pub fn with_scope(to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V6(mut v) if v.scope_id() == 0 && is_link_local_v6(v.ip()) => {
+            if let Some(i) = interface_heard(v.ip()) {
+                v.set_scope_id(i);
+            }
+            SocketAddr::V6(v)
+        }
+        _ => to,
+    }
+}
+
+/// `to` as connection `s` reached it: a link-local IPv6 address without a zone gets the scope it was reached on (what
+/// the media, TLS and every later connection to it use).
+pub fn reached(to: SocketAddr, s: &TcpStream) -> SocketAddr {
+    match (to, s.peer_addr()) {
+        (SocketAddr::V6(mut v), Ok(SocketAddr::V6(p)))
+            if v.scope_id() == 0 && is_link_local_v6(v.ip()) && p.scope_id() != 0 =>
+        {
+            v.set_scope_id(p.scope_id());
+            SocketAddr::V6(v)
+        }
+        _ => to,
+    }
 }
 
 /// The ways to `to`: itself, or a link-local IPv6 address without a zone with each LAN interface's scope.
@@ -524,14 +644,34 @@ pub fn scoped(to: SocketAddr) -> Vec<SocketAddr> {
 
 /// A TCP connection to `to` from `local` when it is given (PROTOCOL.md 2: bound before connecting, so it leaves by
 /// that interface), an IPv6 one bound to its interface too; within `within`. A link-local IPv6 address without a
-/// zone is tried on each LAN interface in turn, the time shared between them.
+/// zone goes by the interface it was last reached on; one never reached (or no longer there) is tried on each LAN
+/// interface in turn, the time shared between them, and the one that answers is remembered (`with_scope`,
+/// `reached`). The address reached, its scope included: `reached(to, &stream)`.
 pub fn connect(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::Result<TcpStream> {
-    let ways = scoped(canonical_sock(to));
+    let to = canonical_sock(to);
+    let zoneless = match to {
+        SocketAddr::V6(v) if v.scope_id() == 0 && is_link_local_v6(v.ip()) => Some(*v.ip()),
+        _ => None,
+    };
+    if let Some(ip) = zoneless {
+        let known = with_scope(to);
+        if known != to {
+            // Not walked again: a TV that is off would cost every LAN's share of the time. Gone from that
+            // interface: the next connection walks them all.
+            return connect_one(known, local, within).inspect_err(|_| forget_interface(&ip));
+        }
+    }
+    let ways = scoped(to);
     let each = within / ways.len().max(1) as u32;
     let mut last = None;
-    for to in ways {
-        match connect_one(to, local, each) {
-            Ok(s) => return Ok(s),
+    for way in ways {
+        match connect_one(way, local, each) {
+            Ok(s) => {
+                if let (Some(ip), SocketAddr::V6(w)) = (zoneless, way) {
+                    remember_interface(ip, w.scope_id());
+                }
+                return Ok(s);
+            }
             Err(e) => last = Some(e),
         }
     }
@@ -563,7 +703,11 @@ pub fn udp_from(local: SocketAddr, peer: Option<&SocketAddr>) -> io::Result<UdpS
     let local = bind_addr(local, peer);
     let s = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     if let Some(p) = peer.filter(|p| p.is_ipv6()) {
-        let _ = bind_interface_v6(&s, interface_for(p, Some(local.ip())));
+        let index = match local {
+            SocketAddr::V6(l) if l.scope_id() != 0 => l.scope_id(),
+            _ => interface_for(p, Some(local.ip())),
+        };
+        let _ = bind_interface_v6(&s, index);
     }
     s.bind(&local.into())?;
     Ok(s.into())
@@ -690,8 +834,9 @@ mod tests {
         assert!(!dual_stack_socket().unwrap().only_v6().unwrap());
     }
 
-    /// One socket on `::` takes both families (on Linux, CI's and Docker's: a wildcard address asks no firewall there).
-    #[cfg(target_os = "linux")]
+    /// One socket on `::` takes both families (on Linux, CI's and Docker's, and on Windows, where IPV6_V6ONLY is on
+    /// unless set off: a connection over loopback asks no firewall).
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_dual_stack_listener_takes_ipv4_and_ipv6() {
         let l = listen_any(0).unwrap();
@@ -702,6 +847,108 @@ mod tests {
             let (_, peer) = l.accept().unwrap();
             assert_eq!(canonical(peer.ip()), to.ip(), "{peer}");
         }
+    }
+
+    /// Read as runner/addresses.py reads it: the zone is what follows the first `%`, empty or not; an IPv4 address's
+    /// is dropped.
+    #[test]
+    fn zones_are_read_as_the_reference_reads_them() {
+        let z = |t: &str| parse_zoned(t).map(|(a, z)| (a.to_string(), z));
+        let p = |a: &str, z: &str| Some((a.to_string(), z.to_string()));
+        assert_eq!(z("fe80::1%"), p("fe80::1", ""));
+        assert_eq!(z("[fe80::1%12]"), p("fe80::1", "12"));
+        assert_eq!(z("fe80::1%a%b"), p("fe80::1", "a%b"));
+        assert_eq!(z("192.168.1.20%eth0"), p("192.168.1.20", ""));
+        assert_eq!(z("::ffff:192.168.1.20%3"), p("192.168.1.20", ""));
+        assert_eq!(z("[fe80::1"), None);
+        assert_eq!(z("tv.local"), None);
+        assert_eq!(host("fe80::1%"), Some("fe80::1".parse().unwrap()));
+    }
+
+    /// A zone named by its interface's name is that interface's number off Windows too.
+    #[cfg(unix)]
+    #[test]
+    fn a_zone_name_is_its_interface_number() {
+        assert!(zone_index("lo0") != 0 || zone_index("lo") != 0);
+        assert_eq!(zone_index("no-such-interface"), 0);
+        assert_eq!(zone_index("12"), 12);
+    }
+
+    /// A socket address keeps its scope when bound to (a link-local local address of a control connection), at a
+    /// free port; what is kept of a receiver's address has no zone.
+    #[test]
+    fn a_local_address_keeps_its_scope() {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(at("[fe80::1%7]:47800").at(), at("[fe80::1%7]:0"));
+        assert_eq!(at("[::ffff:192.168.1.20]:5").at(), at("192.168.1.20:0"));
+        assert_eq!(
+            bind_addr(at("[fe80::1%7]:0"), Some(&at("[fe80::2%9]:1"))),
+            at("[fe80::1%7]:0"),
+            "its own scope first"
+        );
+        assert_eq!(
+            bind_addr(at("[fe80::1]:0"), Some(&at("[fe80::2%9]:1"))),
+            at("[fe80::1%9]:0"),
+            "else the peer's"
+        );
+        assert_eq!(without_zone(at("[fe80::1%7]:47800")), at("[fe80::1]:47800"));
+        assert_eq!(
+            crate::levels::key(&at("[fe80::1%7]:47800")),
+            crate::levels::key(&at("[fe80::1]:47800")),
+            "one TV, found by mDNS or by its QR link"
+        );
+    }
+
+    /// The interface a zoneless link-local address answered on is kept: it is connected there again, and its media
+    /// go there.
+    #[test]
+    fn a_zoneless_link_local_address_keeps_the_scope_it_answered_on() {
+        let a: Ipv6Addr = "fe80::1c2b:3cff:fe4d:5e6f".parse().unwrap();
+        let zoneless = SocketAddr::V6(SocketAddrV6::new(a, 47800, 0, 0));
+        assert_eq!(with_scope(zoneless), zoneless, "never reached: walked");
+        remember_interface(a, 12);
+        assert_eq!(
+            with_scope(zoneless).to_string(),
+            "[fe80::1c2b:3cff:fe4d:5e6f%12]:47800"
+        );
+        let scoped = SocketAddr::V6(SocketAddrV6::new(a, 47800, 0, 5));
+        assert_eq!(with_scope(scoped), scoped, "a zone given is kept");
+        forget_interface(&a);
+        assert_eq!(with_scope(zoneless), zoneless);
+    }
+
+    /// macOS has fe80::1 on lo0: a zoneless link-local address is walked over the LANs (a wrong one first), and the
+    /// one it answered on is remembered and read off the connection.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_zoneless_link_local_connection_remembers_its_scope() {
+        let lo0 = zone_index("lo0");
+        let Ok(l) = TcpListener::bind(SocketAddr::V6(SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            0,
+            0,
+            lo0,
+        ))) else {
+            eprintln!("no fe80::1 on lo0: skipped");
+            return;
+        };
+        fn scopes() -> Vec<u32> {
+            vec![0xfff0, zone_index("lo0")]
+        }
+        set_lan_scopes(scopes);
+        let port = l.local_addr().unwrap().port();
+        let to: SocketAddr = format!("[fe80::1]:{port}").parse().unwrap();
+        let c = connect(to, None, Duration::from_secs(4)).unwrap();
+        let _ = l.accept().unwrap();
+        assert_eq!(
+            reached(to, &c).to_string(),
+            format!("[fe80::1%{lo0}]:{port}")
+        );
+        assert_eq!(with_scope(to), reached(to, &c));
+        // Again: straight to lo0.
+        let _c2 = connect(to, None, Duration::from_secs(4)).unwrap();
+        let _ = l.accept().unwrap();
+        forget_interface(&"fe80::1".parse().unwrap());
     }
 
     #[test]

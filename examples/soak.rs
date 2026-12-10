@@ -162,7 +162,7 @@ fn main() -> Result<(), String> {
         let ready = ch
             .start(Some(&video), Some(&audio), false, &mut || {})
             .map_err(|e| format!("start: {e}"))?;
-        let local = Some(Ipv4Addr::LOCALHOST.into());
+        let local = Some(Ipv4Addr::LOCALHOST);
         let vs = open_udp(local, SocketAddr::new(to.ip(), ready.video_port))
             .map_err(|e| e.to_string())?;
         let mut vtx = Tx::new(vs, luch_proto::wire::KIND_VIDEO).sealed(ready.key.as_deref());

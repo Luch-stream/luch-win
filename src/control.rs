@@ -239,6 +239,8 @@ pub struct Channel {
     key: String,
     /// When the TV last said anything, its pings too.
     heard: std::time::Instant,
+    /// The TV's control address as reached: a link-local IPv6 one with the scope it answered on.
+    peer: SocketAddr,
 }
 
 impl Channel {
@@ -253,6 +255,7 @@ impl Channel {
             busy: crate::levels::Busy::new(to.ip()),
             key,
             heard: std::time::Instant::now(),
+            peer: to,
         }
     }
 }
@@ -493,6 +496,7 @@ impl Channel {
         want: &[&str],
     ) -> io::Result<Channel> {
         let s = tcp(to, local)?;
+        let to = crate::addr::reached(to, &s);
         let wr = Stream::Plain(Arc::new(s));
         let mut rd = Reader::new(wr.clone());
         wr.write_line(&control::hello(id, name, &with_show(want)))?;
@@ -521,6 +525,7 @@ impl Channel {
         token: Option<&str>,
     ) -> io::Result<(Target, Value)> {
         let s = tcp(to, local)?;
+        let to = crate::addr::reached(to, &s);
         let wr = Stream::Plain(Arc::new(s));
         let mut rd = Reader::new(wr.clone());
         let mut hello = control::hello(id, name, &[]);
@@ -585,6 +590,11 @@ impl Channel {
         let mut tls_to = t.to;
         tls_to.set_port(t.tls_port);
         let sock = tcp(tls_to, local)?;
+        // A link-local address without a zone: the scope it answered on, for the media and the rest.
+        tls_to = crate::addr::reached(tls_to, &sock);
+        let port = t.to.port();
+        t.to = tls_to;
+        t.to.set_port(port);
         sock.set_read_timeout(Some(ANSWER))?;
         let server = rustls::pki_types::ServerName::try_from("luch-receiver")
             .map_err(io::Error::other)?
@@ -731,6 +741,12 @@ impl Channel {
     /// 4: the receiver takes media only from the control connection's address).
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.wr.local_addr().map(crate::addr::canonical_sock)
+    }
+
+    /// The TV's control address as this channel reached it: a link-local IPv6 address without a zone (a QR link's)
+    /// with the scope it answered on, what the media and every port of the TV are reached at.
+    pub fn peer(&self) -> SocketAddr {
+        self.peer
     }
 
     /// Sends `start` and waits for `ready`, answering pings on the way. Returns the video and audio ports.

@@ -49,8 +49,9 @@ pub struct Service {
     /// Its SRV target's A record when the answer has one, else where the answer came from (over IPv4; the
     /// unspecified address for an answer heard over IPv6 without an A record).
     pub address: Ipv4Addr,
-    /// Every address it has, in the order found, each with the interface it is reached on (Windows' interface number,
-    /// "" when not known): its target's A and AAAA records, then where the answer came from (addr::pick's `found`).
+    /// Every address it has, each with the interface it was heard on (Windows' interface number for an answer over
+    /// IPv6, "" over IPv4): where the answer came from first (the address that surely reaches it: addr::pick takes the
+    /// first of a rank), then its target's A and AAAA records (addr::pick's `found`).
     pub addresses: Vec<(IpAddr, String)>,
 }
 
@@ -221,35 +222,23 @@ pub fn services(msg: &[u8], from: SocketAddr, types: &[&str]) -> Vec<Service> {
         _ => String::new(),
     };
     let from_ip = crate::addr::canonical(from.ip());
+    let heard_on = |a: &IpAddr| {
+        if a.is_ipv6() {
+            iface.clone()
+        } else {
+            String::new()
+        }
+    };
     order
         .into_iter()
         .filter_map(|full| {
             let (instance, kind) = of(&full)?;
             let (port, target) = srvs.get(&full).cloned().unwrap_or_default();
-            let mut addresses: Vec<(IpAddr, String)> = all
-                .get(&target)
-                .into_iter()
-                .flatten()
-                .map(|a| {
-                    (
-                        *a,
-                        if a.is_ipv6() {
-                            iface.clone()
-                        } else {
-                            String::new()
-                        },
-                    )
-                })
-                .collect();
-            if !addresses.iter().any(|(a, _)| *a == from_ip) {
-                addresses.push((
-                    from_ip,
-                    if from_ip.is_ipv6() {
-                        iface.clone()
-                    } else {
-                        String::new()
-                    },
-                ));
+            let mut addresses: Vec<(IpAddr, String)> = vec![(from_ip, heard_on(&from_ip))];
+            for a in all.get(&target).into_iter().flatten() {
+                if *a != from_ip {
+                    addresses.push((*a, heard_on(a)));
+                }
             }
             let from_v4 = match from_ip {
                 IpAddr::V4(a) => a,
@@ -270,16 +259,40 @@ pub fn services(msg: &[u8], from: SocketAddr, types: &[&str]) -> Vec<Service> {
 /// The receivers one mDNS answer from `from` describes: every `_luch._tcp` service in it with its TXT and SRV, at
 /// the address addr::pick takes of its addresses.
 pub fn parse(msg: &[u8], from: SocketAddr) -> Vec<Found> {
-    heard(msg, from).into_iter().map(|(f, _)| f).collect()
+    heard(msg, from, &|_| true)
+        .into_iter()
+        .map(|(f, _)| f)
+        .collect()
 }
 
-/// `parse`, each receiver with all its addresses (to pick again with those of another answer).
-fn heard(msg: &[u8], from: SocketAddr) -> Vec<(Found, Vec<(IpAddr, String)>)> {
+/// `parse`, each receiver with all its addresses (to pick again with those of another answer), but those
+/// `on_lan` says are on none of this PC's LANs: an address of the receiver's other network (a second adapter, a
+/// VPN of its own) or of the family this PC has no LAN in is no way to it. Where the answer came from is always one,
+/// and so is a link-local IPv6 address heard over IPv6 (its interface is known).
+fn heard(
+    msg: &[u8],
+    from: SocketAddr,
+    on_lan: &dyn Fn(&IpAddr) -> bool,
+) -> Vec<(Found, Vec<(IpAddr, String)>)> {
+    let from_ip = crate::addr::canonical(from.ip());
     services(msg, from, &[LUCH])
         .into_iter()
-        .filter_map(|s| {
+        .filter_map(|mut s| {
             if s.txt.get("v").is_some_and(|v| v != "0") {
                 return None; // another protocol version
+            }
+            s.addresses.retain(|(a, i)| {
+                *a == from_ip
+                    || (crate::addr::is_link_local(a) && a.is_ipv6() && !i.is_empty())
+                    || on_lan(a)
+            });
+            // A global IPv6 address is reached through the interface it was heard on (addr::connect).
+            for (a, i) in &s.addresses {
+                if let (IpAddr::V6(v6), Ok(i)) = (a, i.parse()) {
+                    if !crate::addr::is_link_local_v6(v6) {
+                        crate::addr::remember_interface(*v6, i);
+                    }
+                }
             }
             let port = if s.port == 0 { CONTROL_PORT } else { s.port };
             let to = reach(&s.addresses, port)?;
@@ -315,15 +328,21 @@ pub fn reach(addresses: &[(IpAddr, String)], port: u16) -> Option<SocketAddr> {
 /// answers for `wait`, one per id. A PC with a VPN, a virtual machine's network or a capture driver has several
 /// interfaces, and the system's choice for multicast is often not the Wi-Fi the TV is on.
 pub fn browse(locals: &[Ipv4Addr], wait: Duration) -> std::io::Result<Vec<Found>> {
-    browse_both(locals, &[], wait)
+    browse_both(locals, &[], &|_| true, wait)
 }
 
 /// `browse` over IPv6 too, on the LAN interfaces numbered `v6` (ff02::fb joined on each): a receiver's addresses of
-/// every answer are put together, and the one connected to is picked of them all (PROTOCOL.md 2).
-pub fn browse_both(locals: &[Ipv4Addr], v6: &[u32], wait: Duration) -> std::io::Result<Vec<Found>> {
+/// every answer are put together, those `on_lan` says are on one of this PC's LANs, and the one connected to is
+/// picked of them all (PROTOCOL.md 2).
+pub fn browse_both(
+    locals: &[Ipv4Addr],
+    v6: &[u32],
+    on_lan: &dyn Fn(&IpAddr) -> bool,
+    wait: Duration,
+) -> std::io::Result<Vec<Found>> {
     let mut found: Vec<(Found, Vec<(IpAddr, String)>)> = Vec::new();
     listen(locals, v6, &[LUCH], wait, |msg, from| {
-        merge(&mut found, heard(msg, from));
+        merge(&mut found, heard(msg, from, on_lan));
     })?;
     let found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
     let mut found = found;
@@ -375,6 +394,8 @@ fn own_id() -> Option<String> {
 }
 
 /// `browse` for any service types: every service heard within `wait`, the newest answer of each instance kept.
+/// IPv4 only: the TVs without Luch (tvs/) are reached at `Service::address`, and their own protocols (Cast, AirPlay,
+/// DLNA) are not taken over IPv6 here.
 pub fn browse_services(
     locals: &[Ipv4Addr],
     types: &[&str],
@@ -434,17 +455,19 @@ fn listen(
         r.map_err(|e| eprintln!("[luch-win] mDNS over IPv6: {e}"))
             .ok()
     });
-    let ask = |s: &Socket, s6: Option<&Socket>| {
-        for i in &ifaces {
-            if let Some(ip) = i {
-                if s.set_multicast_if_v4(ip).is_err() {
-                    continue;
+    let ask = |s: Option<&Socket>, s6: Option<&Socket>| {
+        if let Some(s) = s {
+            for i in &ifaces {
+                if let Some(ip) = i {
+                    if s.set_multicast_if_v4(ip).is_err() {
+                        continue;
+                    }
                 }
+                let _ = s.send_to(&question(types), &SocketAddrV4::new(GROUP, PORT).into());
             }
-            let _ = s.send_to(&question(types), &SocketAddrV4::new(GROUP, PORT).into());
         }
-        for &i in s6.map(|_| v6).unwrap_or_default() {
-            if let Some(s6) = s6 {
+        if let Some(s6) = s6 {
+            for &i in v6 {
                 if s6.set_multicast_if_v6(i).is_ok() {
                     let _ = s6.send_to(
                         &question(types),
@@ -454,45 +477,51 @@ fn listen(
             }
         }
     };
-    ask(&s, s6.as_ref());
+    ask(Some(&s), s6.as_ref());
     let until = Instant::now() + wait;
     let mut buf = [0u8; 9000];
     let mut asked_again = false;
-    let socks: Vec<UdpSocket> = std::iter::once(s.into())
-        .chain(s6.map(Into::into))
-        .collect();
-    // Each socket is read in turn for a moment when there are two.
-    let slice = if socks.len() > 1 {
-        Duration::from_millis(25)
-    } else {
-        wait
-    };
+    let v4: UdpSocket = s.into();
+    // The IPv6 socket is dropped when it fails: IPv4's answers go on.
+    let mut v6s: Option<UdpSocket> = s6.map(Into::into);
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         // A second question halfway: one lost datagram on Wi-Fi should not hide a TV.
         if !asked_again && left < wait / 2 {
             asked_again = true;
-            let again: Vec<Socket> = socks
-                .iter()
-                .filter_map(|u| u.try_clone().ok())
-                .map(Socket::from)
-                .collect();
-            ask(&again[0], again.get(1));
+            let again = |u: &UdpSocket| u.try_clone().ok().map(Socket::from);
+            ask(again(&v4).as_ref(), v6s.as_ref().and_then(again).as_ref());
         }
-        for sock in &socks {
-            sock.set_read_timeout(Some(left.min(slice).max(Duration::from_millis(1))))?;
-            let (n, from) = match sock.recv_from(&mut buf) {
-                Ok(r) => r,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue
+        // Each socket is read in turn for a moment when there are two.
+        let slice = if v6s.is_some() {
+            Duration::from_millis(25)
+        } else {
+            left
+        };
+        let timeout = left.min(slice).max(Duration::from_millis(1));
+        let quiet = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        };
+        v4.set_read_timeout(Some(timeout))?;
+        match v4.recv_from(&mut buf) {
+            Ok((n, from)) => heard(&buf[..n], from),
+            Err(e) if quiet(&e) => {}
+            Err(e) => return Err(e),
+        }
+        if let Some(u) = &v6s {
+            let got = u
+                .set_read_timeout(Some(timeout))
+                .and_then(|_| u.recv_from(&mut buf));
+            match got {
+                Ok((n, from)) => heard(&buf[..n], from),
+                Err(e) if quiet(&e) => {}
+                Err(e) => {
+                    eprintln!("[luch-win] mDNS over IPv6 stopped: {e}");
+                    v6s = None;
                 }
-                Err(e) => return Err(e),
-            };
-            heard(&buf[..n], from);
+            }
         }
     }
     Ok(())
@@ -641,14 +670,50 @@ mod tests {
         let from6: SocketAddr =
             SocketAddrV6::new("fe80::1c2b".parse().unwrap(), 5353, 0, 12).into();
         let mut found = Vec::new();
-        merge(&mut found, heard(&answer(), from6));
+        let any = |_: &IpAddr| true;
+        merge(&mut found, heard(&answer(), from6, &any));
         merge(
             &mut found,
-            heard(&answer(), "192.168.1.20:5353".parse().unwrap()),
+            heard(&answer(), "192.168.1.20:5353".parse().unwrap(), &any),
         );
-        merge(&mut found, heard(&answer(), from6));
+        merge(&mut found, heard(&answer(), from6, &any));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.to, "192.168.1.20:41395".parse().unwrap());
+    }
+
+    /// A receiver with two networks lists both A records: the one the answer came from is taken (it surely reaches
+    /// it), not the first listed.
+    #[test]
+    fn the_address_the_answer_came_from_goes_first_of_its_rank() {
+        let m = answer_with(&[(A, &[10, 0, 0, 5]), (A, &[192, 168, 1, 20])]);
+        let f = parse(&m, "192.168.1.20:5353".parse().unwrap());
+        assert_eq!(f[0].to, "192.168.1.20:41395".parse().unwrap());
+    }
+
+    /// Addresses on none of this PC's LANs are left out: an IPv6-only PC hearing a dual-stack receiver takes its
+    /// global IPv6 address on the PC's prefix, not its IPv4 one, and its link-local one (with the interface heard on)
+    /// when nothing else is on a LAN here.
+    #[test]
+    fn addresses_off_this_pcs_lans_are_left_out() {
+        let from6: SocketAddr =
+            SocketAddrV6::new("fe80::1c2b".parse().unwrap(), 5353, 0, 12).into();
+        let m = answer_with(&[
+            (A, &[192, 168, 1, 20]),
+            (AAAA, &v6("2001:db8:0:9::20")),
+            (AAAA, &v6("2001:db8::20")),
+        ]);
+        let ipv6_only = |a: &IpAddr| match a {
+            IpAddr::V6(v) => v.segments()[..4] == [0x2001, 0xdb8, 0, 0],
+            IpAddr::V4(_) => false,
+        };
+        let f = heard(&m, from6, &ipv6_only);
+        assert_eq!(f[0].0.to, "[2001:db8::20]:41395".parse().unwrap());
+        assert!(f[0].1.iter().all(|(a, _)| a.is_ipv6()), "{:?}", f[0].1);
+        let none = heard(&m, from6, &|_| false);
+        assert_eq!(none[0].0.to.to_string(), "[fe80::1c2b%12]:41395");
+        // Over IPv4 the answer's own address stays whatever the LANs say.
+        let f4 = heard(&m, "192.168.1.20:5353".parse().unwrap(), &|_| false);
+        assert_eq!(f4[0].0.to, "192.168.1.20:41395".parse().unwrap());
     }
 
     #[test]

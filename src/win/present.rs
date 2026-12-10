@@ -64,7 +64,7 @@ pub fn run(
     let ink = ch.welcome["modes"]
         .as_array()
         .is_some_and(|m| m.iter().any(|x| x == "ink"));
-    let me = ch.local_ip().map_err(|e| e.to_string())?;
+    let me = ch.local_addr().map_err(|e| e.to_string())?;
     let server = FileServer::start(me, target.to.ip()).map_err(|e| format!("file server: {e}"))?;
     let only: Vec<PathBuf> = match &pdf_path {
         Some(p) => vec![p.clone()],

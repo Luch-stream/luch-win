@@ -296,7 +296,7 @@ impl Player {
             if msg["t"] == "media" {
                 let began = std::time::Instant::now();
                 if let Some((c, lc)) =
-                    crate::cast::link_converted(asked, &msg, fetch, me.into(), tv.into(), &w)
+                    crate::cast::link_converted(asked, &msg, fetch, (me, 0).into(), tv.into(), &w)
                 {
                     (msg, converted, *conv) = (c, true, Some(lc));
                     if !extra["start"].is_null() {

@@ -101,12 +101,12 @@ impl Relay {
     /// Serves `client` (the TV) on a free port of `bind` (this PC's address the TV knows), either family; a global
     /// IPv6 client from any address of its /64 (PROTOCOL.md 2).
     pub fn start(
-        bind: impl Into<IpAddr>,
+        bind: impl crate::addr::Local,
         client: impl Into<IpAddr>,
         fetch: Arc<dyn Fetch>,
     ) -> io::Result<Relay> {
         let client = crate::addr::canonical(client.into());
-        let l: TcpListener = crate::addr::listen_on(bind.into())?;
+        let l: TcpListener = crate::addr::listen_on(bind)?;
         l.set_nonblocking(true)?;
         let addr = l.local_addr()?;
         let shared = Arc::new(Shared {
@@ -289,7 +289,7 @@ fn connection(c: TcpStream, peer: IpAddr, s: &Shared) -> io::Result<()> {
     }
     let mut parts = first.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
-    if !crate::addr::same_peer(peer, s.client) {
+    if !crate::cast::may_fetch(peer, s.client) {
         return respond(&mut wr, 403, &[], b"");
     }
     let rest = path.trim_start_matches('/');

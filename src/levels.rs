@@ -509,7 +509,7 @@ pub fn board() -> &'static Board {
 
 /// The board's key for a Luch receiver at `to` (its control port's address).
 pub fn key(to: &SocketAddr) -> String {
-    to.to_string()
+    crate::addr::without_zone(*to).to_string()
 }
 
 /// Whether the short query asks a TV now (PROTOCOL.md 4e, "Whom it asks"): it speaks the probe (`tls`: its last

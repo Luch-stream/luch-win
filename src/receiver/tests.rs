@@ -200,6 +200,7 @@ fn a_sender_over_ipv6_shows_its_screen_and_its_media_comes_from_its_address() {
     let to = SocketAddr::new(lo6, rx.port());
     let mut ch = Channel::open(to, Some(lo6), "pc-6", "Six", &["mirror"]).unwrap();
     assert_eq!(ch.local_ip().unwrap(), lo6);
+    assert_eq!(ch.peer(), to, "the TV as reached");
     let ready = ch.start(Some(&video()), None, false, &mut || {}).unwrap();
     let media = SocketAddr::new(lo6, ready.video_port);
     send_frames_from(lo6, media, 10);

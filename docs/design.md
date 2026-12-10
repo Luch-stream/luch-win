@@ -409,7 +409,7 @@ behind `cfg(windows)`, so a Linux `cargo test` runs its platform-independent hal
 |---|---|---|
 | `pipeline` | `Capture`/`Encoder`/`Clock` traits and `pump`. `pump` covers IDR on start and on request, repeat on a still screen, reopen after `ACCESS_LOST`, and the end on a new screen size. | yes, with fake capture and encoder |
 | `pace` | Sunshine-style frame grid; repeat at half rate | yes |
-| `addr` | addresses of both families (PROTOCOL.md 1e, 2): a link's host read and written (`[v6]`, no zone), which of a receiver's addresses is taken, /64 limits, dual-stack listeners (IPV6_V6ONLY off), sockets bound to the interface (IPV6_UNICAST_IF) | yes, spec/addresses.json's rows and loopback `::1` |
+| `addr` | addresses of both families (PROTOCOL.md 1e, 2): a link's host read and written (`[v6]`, no zone), which of a receiver's addresses is taken (where its mDNS answer came from first, only addresses on this PC's LANs), /64 limits, dual-stack listeners (IPV6_V6ONLY off), sockets bound to the interface (IPV6_UNICAST_IF; a global receiver by the interface it was found on), the interface a zoneless link-local receiver answered on kept | yes, spec/addresses.json's rows and loopback `::1` |
 | `tx` | Luch datagrams with 16-shard bursts, bound to the control connection's own address (either family) | yes, loopback UDP through `Assembler`, `127.0.0.1` and `::1` |
 | `control` | blocking control channel: hello/welcome, start/ready, keyframe/stop/ping thread | yes, against a scripted receiver |
 | `settings` | per-vendor low-latency settings, VBV of one frame | yes |

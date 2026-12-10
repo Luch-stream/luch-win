@@ -235,6 +235,27 @@ pub struct Lan6 {
     pub temporary: bool,
 }
 
+/// Words in an adapter's name or driver description that make it a VPN's, whatever type it says it is: TAP-Windows
+/// (OpenVPN's and many others') says Ethernet (6), Wintun says virtual (53), ZeroTier's and some others' Ethernet too.
+pub const VPN_DRIVERS: [&str; 9] = [
+    "tap-windows",
+    "tap-",
+    "wintun",
+    "wireguard",
+    "openvpn",
+    "zerotier",
+    "tailscale",
+    "nordlynx",
+    "vpn",
+];
+
+/// Whether an adapter (its friendly name and its driver's description) is a VPN's: never a LAN, never where a
+/// connection to a receiver goes from.
+pub fn vpn_adapter(name: &str, description: &str) -> bool {
+    let (n, d) = (name.to_lowercase(), description.to_lowercase());
+    VPN_DRIVERS.iter().any(|w| n.contains(w) || d.contains(w))
+}
+
 /// Whether an adapter with IPv6 is a LAN a receiver may be on: of no type that is a VPN, a tunnel or a cellular
 /// link, and with a gateway or Wi-Fi (an IPv6-only network has no IPv4 address to judge it by).
 pub fn lan6(l: &Lan6) -> bool {
@@ -267,9 +288,64 @@ pub fn local_for_v6(
         .map(|l| l.addr)
 }
 
+/// Whether `to` is on one of `lans`' networks: inside an on-link prefix, or in the /64 of an address (Windows says a
+/// DHCPv6 address's prefix is /128, though its network is a /64).
+pub fn on_lan_v6(lans: &[Lan6], to: std::net::Ipv6Addr) -> bool {
+    use crate::addr::is_link_local_v6;
+    is_link_local_v6(&to)
+        || local_for_v6(lans, to, 0).is_some()
+        || lans
+            .iter()
+            .any(|l| !is_link_local_v6(&l.addr) && u128::from(l.addr) >> 64 == u128::from(to) >> 64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vpns_adapter_is_never_a_lan_whatever_type_it_says() {
+        assert!(vpn_adapter("Ethernet 3", "TAP-Windows Adapter V9"));
+        assert!(vpn_adapter(
+            "Local Area Connection",
+            "Wintun Userspace Tunnel"
+        ));
+        assert!(vpn_adapter("WireGuard Tunnel", ""));
+        assert!(vpn_adapter(
+            "ZeroTier One [8056c2e21c000001]",
+            "ZeroTier Virtual Port"
+        ));
+        assert!(!vpn_adapter("Wi-Fi", "Intel(R) Wi-Fi 6E AX211 160MHz"));
+        assert!(!vpn_adapter(
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller"
+        ));
+    }
+
+    /// A receiver's address is on a LAN here when an on-link prefix holds it, or the /64 of an address does
+    /// (Windows' /128 of a DHCPv6 address).
+    #[test]
+    fn an_ipv6_address_is_on_a_lan_by_its_prefix_or_64() {
+        let l = |a: &str, prefix: u8| Lan6 {
+            name: "Wi-Fi".into(),
+            addr: a.parse().unwrap(),
+            prefix,
+            index: 12,
+            if_type: WIFI,
+            gateway: true,
+            temporary: false,
+        };
+        let ip = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap();
+        let ra = [l("2001:db8::5", 64)];
+        assert!(on_lan_v6(&ra, ip("2001:db8::20")));
+        assert!(!on_lan_v6(&ra, ip("2001:db8:0:9::20")));
+        let dhcp6 = [l("2001:db8::5", 128)];
+        assert!(on_lan_v6(&dhcp6, ip("2001:db8::20")));
+        assert!(
+            on_lan_v6(&[], ip("fe80::1")),
+            "link-local: on the link it was heard on"
+        );
+    }
 
     #[test]
     fn a_connection_goes_from_the_lan_the_receiver_is_on() {

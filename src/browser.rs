@@ -547,7 +547,7 @@ struct Session {
     /// The TV's welcome: what a later cast's link is converted to.
     welcome: Value,
     /// This PC's address as the TV sees it: a later cast on this connection passes its links on from there.
-    me: Option<std::net::IpAddr>,
+    me: Option<std::net::SocketAddr>,
     /// The TV answered media_nav `unknown` (a receiver from before episodes): it gets no more of it.
     no_nav: bool,
     /// The number of the TV's media_go waiting for the page to switch the episode; 0 when none waits.
@@ -1093,7 +1093,7 @@ impl<W: Write + Send + 'static> Host<W> {
             return r.map(|_| json!("app"));
         }
         let (msg, relay, conv) = if let Some(fetch) = relay {
-            let me = ch.local_ip().map_err(|e| e.to_string())?;
+            let me = ch.local_addr().map_err(|e| e.to_string())?;
             let r = crate::relay::Relay::start(me, target.to.ip(), fetch.clone())
                 .map_err(|e| format!("passing the link on: {e}"))?;
             let relayed = crate::relay::relayed(&msg, &r);
@@ -1131,7 +1131,7 @@ impl<W: Write + Send + 'static> Host<W> {
                 _relay: relay,
                 _conv: conv,
                 welcome: ch.welcome.clone(),
-                me: ch.local_ip().ok(),
+                me: ch.local_addr().ok(),
                 no_nav: false,
                 going: 0,
                 nav: msg["nav"].clone(),
@@ -2723,7 +2723,7 @@ mod tests {
         tv.next("media", SOON).unwrap();
         // An address of this PC's that nothing can listen on.
         host.sessions.lock().unwrap().get_mut("tv").unwrap().me =
-            Some(std::net::Ipv4Addr::new(203, 0, 113, 1).into());
+            Some((std::net::Ipv4Addr::new(203, 0, 113, 1), 0).into());
         let r = host.handle(
             &json!({"op": "cast", "receiver": "tv", "items": ["https://cdn.example/e6.mp4"],
             "options": {"via": "sender", "nav": {"episode": 6}}}),

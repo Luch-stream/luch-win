@@ -238,9 +238,12 @@ impl FileServer {
     /// Any free port: the link carries it, and an older cast's server may still hold another. Either family: `bind`
     /// is this PC's address the TV knows (the control connection's own), `client` the TV's; a fetch from another
     /// address of a global IPv6 client's /64 is taken too (it may fetch from a temporary address, PROTOCOL.md 2).
-    pub fn start(bind: impl Into<IpAddr>, client: impl Into<IpAddr>) -> io::Result<FileServer> {
+    pub fn start(
+        bind: impl crate::addr::Local,
+        client: impl Into<IpAddr>,
+    ) -> io::Result<FileServer> {
         let client = crate::addr::canonical(client.into());
-        let l = crate::addr::listen_on(bind.into())?;
+        let l = crate::addr::listen_on(bind)?;
         let addr = l.local_addr()?;
         let files: Files = Arc::default();
         let served = files.clone();
@@ -259,7 +262,7 @@ impl FileServer {
                         continue;
                     }
                 };
-                if !crate::addr::same_peer(peer.ip(), client) || s.set_nonblocking(false).is_err() {
+                if !may_fetch(peer.ip(), client) || s.set_nonblocking(false).is_err() {
                     continue;
                 }
                 let files = served.clone();
@@ -915,7 +918,7 @@ pub(crate) fn link_converted(
     orig: &Value,
     relayed: &Value,
     fetch: &Arc<dyn crate::relay::Fetch>,
-    me: IpAddr,
+    me: std::net::SocketAddr,
     tv: IpAddr,
     welcome: &Value,
 ) -> Option<(Value, LinkConv)> {
@@ -937,7 +940,7 @@ pub(crate) fn link_converted(
     _orig: &Value,
     _relayed: &Value,
     _fetch: &Arc<dyn crate::relay::Fetch>,
-    _me: IpAddr,
+    _me: std::net::SocketAddr,
     _tv: IpAddr,
     _welcome: &Value,
 ) -> Option<(Value, LinkConv)> {
@@ -947,6 +950,13 @@ pub(crate) fn link_converted(
 /// A moved show's `start` (where the old TV was when it was asked) moved on by `took`, the time its conversion took
 /// to open: the old TV played on meanwhile. Not when it was paused, nor when it starts from the beginning. Only for a
 /// moved show: the callers apply it when `extra` (a move's) gave the start.
+/// Whether a connection from `peer` may fetch what is shared with the TV at `client`: the same address (IPv4, an
+/// IPv4-mapped one read as IPv4, link-local IPv6), or a global IPv6 one of the same /64 (the TV fetching from a
+/// temporary address of its own, PROTOCOL.md 4a). The relay takes the same (relay.rs).
+pub(crate) fn may_fetch(peer: IpAddr, client: IpAddr) -> bool {
+    crate::addr::same_peer(peer, client)
+}
+
 pub fn started_later(msg: &mut Value, took: Duration) {
     if msg["paused"] == true {
         return;
@@ -1099,7 +1109,7 @@ pub fn run_media(
             format!("{to}: {e}")
         }
     })?;
-    let me = ch.local_ip().map_err(|e| e.to_string())?;
+    let me = ch.local_addr().map_err(|e| e.to_string())?;
     let server = FileServer::start(me, to.ip()).map_err(|e| format!("file server: {e}"))?;
     let mut base = message(files, |p, m| server.share(p, m))?;
     let extra = extra();
@@ -1384,6 +1394,22 @@ mod tests {
         let mut all = Vec::new();
         let _ = s.read_to_end(&mut all);
         assert!(all.is_empty(), "not the client: closed unanswered");
+        // Who may fetch: the TV's /64, not another one's.
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(
+            may_fetch(ip("2001:db8::99"), ip("2001:db8::20")),
+            "the same /64"
+        );
+        assert!(
+            !may_fetch(ip("2001:db8:0:1::20"), ip("2001:db8::20")),
+            "another /64"
+        );
+        assert!(
+            !may_fetch(ip("fe80::2"), ip("fe80::1")),
+            "link-local: the address"
+        );
+        assert!(may_fetch(ip("::ffff:192.168.1.20"), ip("192.168.1.20")));
+        assert!(!may_fetch(ip("192.168.1.21"), ip("192.168.1.20")));
     }
 
     /// A session's server ends with it: the tray runs session after session in one process, and each left a thread

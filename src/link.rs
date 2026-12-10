@@ -12,8 +12,8 @@ pub const PREFIX: &str = crate::addr::LINK_PREFIX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// A link-local IPv6 host comes without a zone (it would name the receiver's interface): the sender's own LAN
-    /// interface is its scope (win::sys::scoped).
+    /// A link-local IPv6 host comes without a zone (it would name the receiver's interface): it is tried through each
+    /// of this PC's LAN interfaces (addr::connect, addr::scoped), and the one it answers on is kept (addr::reached).
     pub to: SocketAddr,
     /// The first 8 hex digits of the receiver's id (lowercase), checked against its welcome; "" when not given.
     pub id: String,

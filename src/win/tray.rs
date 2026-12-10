@@ -881,7 +881,7 @@ fn save_settings() {
             "update_told": s.update_told,
             "ran": s.ran,
             "last_tv": s.last.as_ref().map(|(id, name, to)| {
-                serde_json::json!({"id": id, "name": name, "to": to.to_string()})
+                serde_json::json!({"id": id, "name": name, "to": crate::addr::without_zone(*to).to_string()})
             }),
         })
     };

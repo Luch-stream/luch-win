@@ -632,7 +632,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     );
     // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
-    let local = ch.local_ip().ok();
+    // The control connection's own address (its scope kept) and the TV's as reached (a zoneless link-local one with
+    // the scope it answered on): the media go between them (PROTOCOL.md 4).
+    let local = ch.local_addr().ok();
+    let peer = ch.peer();
     let (answers_tx, answers) = std::sync::mpsc::channel::<serde_json::Value>();
     let answer = {
         let (w, sig, granted) = (ch.writer(), signals.clone(), granted.clone());
@@ -720,7 +723,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         // The streams of this start, made with its first rung; a rung that goes on in the same stream sends on them.
         let mut live = live.get(|| {
             // From the control connection's own address (PROTOCOL.md 4), in its family.
-            let sock = open_udp(local.or(o.from), with_port(o.to, ready.video_port))
+            let sock = open_udp(from_local(local, o.from), with_port(peer, ready.video_port))
                 .map_err(|e| format!("udp: {e}"))?;
             let qos = sys::Qos::new();
             if let Some(q) = &qos {
@@ -760,8 +763,8 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                     match sound::send(
                         codec,
                         sound_red,
-                        local.or(o.from),
-                        with_port(o.to, port),
+                        from_local(local, o.from),
+                        with_port(peer, port),
                         ready.key.clone(),
                         base,
                         sound_stop.clone(),
@@ -1384,7 +1387,10 @@ pub fn run_sound_only(
         return Err(format!("{tv} gave no port for the sound"));
     }
     // The TV's remote for the player here, and what plays told to the TV (PROTOCOL.md 4d), the cover served from here.
-    let local = ch.local_ip().ok();
+    // The control connection's own address (its scope kept) and the TV's as reached (a zoneless link-local one with
+    // the scope it answered on): the media go between them (PROTOCOL.md 4).
+    let local = ch.local_addr().ok();
+    let peer = ch.peer();
     let ctl = ch
         .follow(signals.clone(), move |v| {
             if v["t"] == "media_key" {
@@ -1402,8 +1408,8 @@ pub fn run_sound_only(
     let t = sound::send(
         codec,
         red,
-        local.or(o.from),
-        with_port(o.to, ready.audio_port),
+        from_local(local, o.from),
+        with_port(peer, ready.audio_port),
         ready.key.clone(),
         base,
         stop.clone(),
@@ -1468,15 +1474,20 @@ fn with_port(mut to: SocketAddr, port: u16) -> SocketAddr {
     to
 }
 
+/// The address a media socket goes from: the control connection's own (its scope kept), else the one asked for.
+fn from_local(local: Option<SocketAddr>, from: Option<std::net::IpAddr>) -> Option<SocketAddr> {
+    local.or(from.map(crate::addr::Local::at))
+}
+
 /// Tells the TV what plays here while the session runs; the returned flag ends it. The cover goes out from a file
 /// server of its own, reachable from the TV only.
 fn now_playing(
     ctl: &crate::control::Stream,
-    local: Option<std::net::IpAddr>,
+    local: Option<std::net::SocketAddr>,
     tv: std::net::IpAddr,
 ) -> Arc<std::sync::atomic::AtomicBool> {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = local.and_then(|ip| crate::cast::FileServer::start(ip, tv).ok());
+    let server = local.and_then(|at| crate::cast::FileServer::start(at, tv).ok());
     let ctl = ctl.clone();
     media::watch(
         stop.clone(),

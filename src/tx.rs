@@ -2,7 +2,7 @@
 //! in bursts of 16 with a short gap so a large IDR does not overflow the Wi-Fi queue.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use luch_proto::wire::{self, HEADER, SHARD};
@@ -32,17 +32,29 @@ const BURST_GAP: Duration = Duration::from_micros(250);
 /// option is ignored there unless a group policy allows it. Either family: `local` should be the control
 /// connection's own address (PROTOCOL.md 4: the receiver takes media only from it; left to the system, an IPv6
 /// socket would go from a temporary address that rotates), a link-local IPv6 one with `to`'s scope.
-pub fn open_udp(local: Option<IpAddr>, to: SocketAddr) -> io::Result<UdpSocket> {
-    let to = crate::addr::canonical_sock(to);
-    let local = crate::control::local_for_sock(to, local)
-        .map(crate::addr::canonical)
+pub fn open_udp(local: Option<impl crate::addr::Local>, to: SocketAddr) -> io::Result<UdpSocket> {
+    use crate::addr::Local;
+    let to = crate::addr::with_scope(crate::addr::canonical_sock(to));
+    let local: SocketAddr = local
+        .map(|l| l.at())
+        .or_else(|| crate::control::local_for_sock(to, None).map(|ip| ip.at()))
         .filter(|l| l.is_ipv4() == to.is_ipv4())
         .unwrap_or(if to.is_ipv4() {
-            Ipv4Addr::UNSPECIFIED.into()
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         } else {
-            Ipv6Addr::UNSPECIFIED.into()
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         });
-    let s = socket2::Socket::from(crate::addr::udp_from(SocketAddr::new(local, 0), Some(&to))?);
+    // A link-local receiver without a zone is on the link of a link-local local address.
+    let to = match (to, local) {
+        (SocketAddr::V6(mut t), SocketAddr::V6(l))
+            if t.scope_id() == 0 && crate::addr::is_link_local_v6(t.ip()) =>
+        {
+            t.set_scope_id(l.scope_id());
+            SocketAddr::V6(t)
+        }
+        _ => to,
+    };
+    let s = socket2::Socket::from(crate::addr::udp_from(local, Some(&to))?);
     s.set_send_buffer_size(1 << 20)?;
     s.connect(&to.into())?;
     Ok(s.into())
@@ -276,10 +288,7 @@ mod tests {
     fn a_frame_over_udp_reassembles_on_the_receiver() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = rx.local_addr().unwrap();
-        let mut tx = Tx::new(
-            open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap(),
-            KIND_VIDEO,
-        );
+        let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO);
         // Bigger than one burst, so the pause between bursts is on the way too.
         let frame: Vec<u8> = (0..SHARD * 20 + 7).map(|i| (i * 7) as u8).collect();
         tx.send_frame(&frame, F_IDR, 99, 42);
@@ -301,14 +310,18 @@ mod tests {
     #[test]
     fn media_over_ipv6_goes_from_the_control_connections_address() {
         let rx = UdpSocket::bind("[::1]:0").unwrap();
-        let s = open_udp(Some("::1".parse().unwrap()), rx.local_addr().unwrap()).unwrap();
+        let s = open_udp(
+            Some("::1".parse::<std::net::Ipv6Addr>().unwrap()),
+            rx.local_addr().unwrap(),
+        )
+        .unwrap();
         s.send(b"x").unwrap();
         let mut buf = [0u8; 8];
         let (_, from) = rx.recv_from(&mut buf).unwrap();
-        assert_eq!(from.ip(), "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(from.ip(), "::1".parse::<std::net::IpAddr>().unwrap());
         assert_eq!(from, s.local_addr().unwrap());
         // An IPv4 local address is no way to an IPv6 receiver: the system's choice then, in its family.
-        assert!(open_udp(Some(Ipv4Addr::LOCALHOST.into()), rx.local_addr().unwrap()).is_ok());
+        assert!(open_udp(Some(Ipv4Addr::LOCALHOST), rx.local_addr().unwrap()).is_ok());
     }
 
     /// A sealed frame opens on the receiver with the session's key, as its MediaCrypt does (and luchd's test).
@@ -317,11 +330,8 @@ mod tests {
         let key = [7u8; 16];
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = rx.local_addr().unwrap();
-        let mut tx = Tx::new(
-            open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap(),
-            KIND_VIDEO,
-        )
-        .sealed(Some(&key));
+        let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+            .sealed(Some(&key));
         let frame: Vec<u8> = (0..SHARD * 2 + 11).map(|i| (i * 3) as u8).collect();
         tx.send_frame(&frame, F_IDR, 5, 1);
         let mut a = Assembler::new();
@@ -376,12 +386,9 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = rx.local_addr().unwrap();
         let d = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(1505));
-        let mut tx = Tx::new(
-            open_udp(Some(Ipv4Addr::LOCALHOST.into()), to).unwrap(),
-            KIND_VIDEO,
-        )
-        .sealed(Some(&key))
-        .in_group(d.clone());
+        let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+            .sealed(Some(&key))
+            .in_group(d.clone());
         let frame = vec![5u8; SHARD + 3];
         tx.send_frame(&frame, F_IDR, 5, 1);
         d.store(2000, std::sync::atomic::Ordering::Relaxed);

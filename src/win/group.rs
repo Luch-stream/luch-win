@@ -292,9 +292,10 @@ pub fn run(
                 continue;
             }
         };
-        let ip = m.target.to;
-        // From the control connection's own address (PROTOCOL.md 4), in its family.
-        let local = ch.local_ip().ok().or(o.from);
+        // To the TV as reached (a zoneless link-local address with its scope), from the control connection's own
+        // address (PROTOCOL.md 4), in its family.
+        let ip = ch.peer();
+        let local = super::from_local(ch.local_addr().ok(), o.from);
         // D > 0 only to a receiver that plays at pts + D: an older one plays at once (PROTOCOL.md 4k).
         let delay = |d: &Arc<AtomicU16>| {
             if capable {
