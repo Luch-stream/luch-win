@@ -258,7 +258,27 @@ pub async fn play(
     m: Media,
 ) -> Result<(Session, mpsc::UnboundedReceiver<Value>), String> {
     let meta = didl(&m);
-    play_with(d, m, meta).await
+    let mime = m.mime.clone();
+    play_with(d, m, meta)
+        .await
+        .map_err(|e| format_refused(&d.name, &mime, e))
+}
+
+/// What a TV that cannot play a file's format is said to do: the TV's limit, not a failure of the program (pair.rs
+/// `persons_answer`; LUCH-41: "Play: UPnP error 704 (Format not supported for playback)").
+pub const FORMAT_REFUSED: &str = "cannot play this file's format";
+
+/// `e`, a failure of SetAVTransportURI or Play, in words when the TV said it cannot play the format (AVTransport:1
+/// 704, Format not supported for playback; 714, Illegal MIME-type), with what the person can do instead.
+pub fn format_refused(tv: &str, mime: &str, e: String) -> String {
+    if !["UPnP error 704", "UPnP error 714"]
+        .iter()
+        .any(|c| e.contains(c))
+    {
+        return e;
+    }
+    let what = if mime.is_empty() { "?" } else { mime };
+    format!("{tv} {FORMAT_REFUSED} ({what}; {e}): mirror the screen and play the file here instead")
 }
 
 /// The DIDL-Lite of this PC's sound as a live stream (live_sound.rs): a music item whose protocolInfo names the

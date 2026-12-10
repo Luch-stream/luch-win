@@ -561,7 +561,7 @@ pub const NOT_ANSWERING: &str = "the TV does not answer: it is off, or Luch is n
 /// not answer, a Windows session whose screen another user has. Those are told to the person and are not errors of
 /// the program: never sent as error reports.
 pub fn persons_answer(message: &str) -> bool {
-    const ANSWERS: [&str; 33] = [
+    const ANSWERS: [&str; 36] = [
         " refused the connection",
         " was refused too often from here",
         " is already asking about another device",
@@ -569,6 +569,9 @@ pub fn persons_answer(message: &str) -> bool {
         "nobody answered on ",
         "the request was closed on ",
         "no code was typed",
+        // An AirPlay TV's code or password window closed without one (LUCH-4A).
+        crate::tvs::show::NO_CODE_ENTERED,
+        crate::tvs::show::NO_PASSWORD_ENTERED,
         "digits, as shown on the TV",
         NOBODY_ALLOWED,
         REFUSED_ON_TV,
@@ -587,6 +590,8 @@ pub fn persons_answer(message: &str) -> bool {
         crate::tvs::dlna::LIVE_REFUSED,
         crate::tvs::dlna::LIVE_UNFETCHED,
         crate::tvs::dlna::LIVE_FAILED,
+        // A file in a format the DLNA TV does not play (LUCH-41).
+        crate::tvs::dlna::FORMAT_REFUSED,
         crate::tvs::dlna::NO_SOUND_ALONE,
         crate::tvs::dlna::NOT_ON_LAN,
         "no window ",
@@ -683,6 +688,9 @@ pub(crate) mod tests {
              (os error 10061)"
                 .into(),
             "control channel: Connection refused (os error 111)".into(),
+            // LUCH-4A: the window asking for an AirPlay TV's code (or password) closed without one.
+            "tv: no code was entered for Living Room".into(),
+            "tv: no password was entered for Living Room".into(),
         ] {
             assert!(persons_answer(&said), "{said}");
         }

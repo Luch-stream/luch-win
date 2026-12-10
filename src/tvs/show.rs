@@ -835,6 +835,11 @@ async fn ask(ui: &Arc<dyn Ui>, c: Code) -> Option<String> {
 
 // ---------- AirPlay ----------
 
+/// The person closed the window that asks for the code an AirPlay TV shows, or its password, without one: their
+/// answer, not a failure (pair.rs `persons_answer`; LUCH-4A).
+pub const NO_CODE_ENTERED: &str = "no code was entered for";
+pub const NO_PASSWORD_ENTERED: &str = "no password was entered for";
+
 /// An AirPlay refusal as words for the person.
 fn refusal(name: &str, f: Fail) -> String {
     match f {
@@ -878,13 +883,13 @@ where
             Fail::Code(p) => {
                 let code = ask(ui, Code::Digits(4))
                     .await
-                    .ok_or_else(|| format!("no code was entered for {}", t.name))?;
+                    .ok_or_else(|| format!("{NO_CODE_ENTERED} {}", t.name))?;
                 p.finish(&code).await
             }
             Fail::Password => {
                 let pw = ask(ui, Code::Password)
                     .await
-                    .ok_or_else(|| format!("no password was entered for {}", t.name))?;
+                    .ok_or_else(|| format!("{NO_PASSWORD_ENTERED} {}", t.name))?;
                 match t.proto {
                     ap::Proto::AirPlay2 | ap::Proto::FairPlay => {
                         ap::pair_with_password(t, &pw).await

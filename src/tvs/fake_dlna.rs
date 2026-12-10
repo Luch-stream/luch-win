@@ -102,6 +102,8 @@ pub struct Av {
     pub cm_down: bool,
     /// How long Play takes to answer (a slow renderer).
     pub play_takes: Duration,
+    /// Play answers 704 (Format not supported for playback): the TV took the link, fetched it, and cannot decode it.
+    pub cannot_decode: bool,
 }
 
 impl Av {
@@ -156,6 +158,7 @@ impl FakeRenderer {
             sink: TV_SINK.iter().map(|s| s.to_string()).collect(),
             cm_down: false,
             play_takes: Duration::ZERO,
+            cannot_decode: false,
         }));
         let (desc, a) = (DESCRIPTION.replace("{UDN}", &udn), av.clone());
         tokio::spawn(async move {
@@ -479,6 +482,9 @@ async fn act(
             }
             if args["Speed"] != "1" {
                 return Err((717, "Play speed not supported"));
+            }
+            if a.cannot_decode {
+                return Err((704, "Format not supported for playback"));
             }
             match a.state {
                 "PAUSED_PLAYBACK" => {
