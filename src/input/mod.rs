@@ -75,34 +75,48 @@ pub fn take(
 /// show for each, instead of the TV's keys and mouse silently doing nothing (as luchd's and the Mac's `Cannot`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Cannot {
-    /// The window in front runs as administrator (a higher integrity level) and Luch does not: UIPI drops the input.
-    /// The program's name, as its file is called.
-    Elevated(String),
+    /// The window in front or under the pointer runs as administrator (a higher integrity level), or is otherwise
+    /// closed to Luch, and Luch does not: UIPI drops the input. The program's name, as its file is called, if known.
+    Elevated(Option<String>),
     /// The secure desktop is up (a UAC prompt, the lock screen, Ctrl+Alt+Del): only SYSTEM reaches it.
     SecureDesktop,
 }
 
 impl Cannot {
     /// What stops the input now: `input_desktop` whether this process could open the desktop that takes input (it
-    /// cannot open the secure desktop), and the program in front when it runs as administrator and Luch does not.
-    pub fn of(input_desktop: bool, elevated_in_front: Option<&str>) -> Option<Cannot> {
+    /// cannot open the secure desktop), and the program aimed at when it runs above Luch (`Some(None)`: unnamed).
+    pub fn of(input_desktop: bool, elevated: Option<Option<&str>>) -> Option<Cannot> {
         if !input_desktop {
             return Some(Cannot::SecureDesktop);
         }
-        elevated_in_front.map(|app| Cannot::Elevated(app.to_string()))
+        elevated.map(|app| Cannot::Elevated(app.map(str::to_string)))
     }
 
     /// The notification: its title and text, in Russian where Windows is.
     pub fn words(&self, tv: &str, ru: bool) -> (String, String) {
         match (self, ru) {
-            (Cannot::Elevated(app), false) => (
+            (Cannot::Elevated(None), false) => (
+                format!("{tv} cannot control a program here"),
+                "A program run as administrator is in front or under the pointer, and Windows lets only a program \
+                 that runs as administrator too control it. Use this PC's own keyboard and mouse there, or start \
+                 Luch as administrator."
+                    .to_string(),
+            ),
+            (Cannot::Elevated(None), true) => (
+                format!("{tv} не может управлять программой"),
+                "Впереди или под указателем программа, запущенная от имени администратора, а Windows даёт управлять \
+                 ею только программе, которая тоже запущена от имени администратора. Воспользуйтесь там клавиатурой \
+                 и мышью этого ПК или запустите Луч от имени администратора."
+                    .to_string(),
+            ),
+            (Cannot::Elevated(Some(app)), false) => (
                 format!("{tv} cannot control {app}"),
                 format!(
                     "{app} runs as administrator, and Windows lets only a program that runs as administrator too \
                      control it. Use this PC's own keyboard and mouse there, or start Luch as administrator."
                 ),
             ),
-            (Cannot::Elevated(app), true) => (
+            (Cannot::Elevated(Some(app)), true) => (
                 format!("{tv} не может управлять {app}"),
                 format!(
                     "{app} запущена от имени администратора, а Windows даёт управлять ею только программе, которая \
@@ -135,14 +149,11 @@ pub struct Told {
 impl Told {
     /// Whether `now` (what stops the input at this moment, if anything) is news to tell.
     pub fn news(&mut self, now: Option<&Cannot>) -> bool {
-        match now {
-            None => {
-                // The secure desktop went: its next coming is news again.
-                self.said.remove(&Cannot::SecureDesktop);
-                false
-            }
-            Some(c) => self.said.insert(c.clone()),
+        if now != Some(&Cannot::SecureDesktop) {
+            // The secure desktop went (to the desktop, or to an administrator's window): its next coming is news.
+            self.said.remove(&Cannot::SecureDesktop);
         }
+        now.is_some_and(|c| self.said.insert(c.clone()))
     }
 }
 
@@ -767,10 +778,10 @@ mod tests {
     fn what_windows_refuses_is_told_once() {
         assert_eq!(Cannot::of(true, None), None);
         assert_eq!(
-            Cannot::of(false, Some("regedit.exe")),
+            Cannot::of(false, Some(Some("regedit.exe"))),
             Some(Cannot::SecureDesktop)
         );
-        let admin = Cannot::of(true, Some("regedit.exe")).unwrap();
+        let admin = Cannot::of(true, Some(Some("regedit.exe"))).unwrap();
         assert_eq!(
             admin.words("Living room TV", false),
             (
@@ -788,6 +799,16 @@ mod tests {
             .words("ТВ", true)
             .1
             .contains("защищённый рабочий стол"));
+        // A program Luch may not even look at: unnamed, in the person's language.
+        let closed = Cannot::of(true, Some(None)).unwrap();
+        assert_eq!(
+            closed.words("TV", false).0,
+            "TV cannot control a program here"
+        );
+        assert_eq!(
+            closed.words("ТВ", true).0,
+            "ТВ не может управлять программой"
+        );
         let mut told = Told::default();
         assert!(told.news(Some(&admin)));
         assert!(!told.news(Some(&admin)), "once a show");
@@ -795,7 +816,12 @@ mod tests {
         assert!(!told.news(Some(&Cannot::SecureDesktop)));
         assert!(!told.news(None));
         assert!(told.news(Some(&Cannot::SecureDesktop)), "it came back");
+        // The administrator's program the UAC prompt opened, then the lock screen: told again.
         assert!(!told.news(Some(&admin)));
+        assert!(
+            told.news(Some(&Cannot::SecureDesktop)),
+            "after an administrator's window"
+        );
     }
 
     #[test]

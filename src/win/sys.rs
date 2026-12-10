@@ -388,6 +388,25 @@ pub fn follow_input_desktop() -> bool {
     }
 }
 
+/// Whether this process can open the desktop that takes input now: not while the secure desktop of a UAC prompt or
+/// the lock screen is up (only SYSTEM opens that). Only looks: the thread's desktop stays as it is.
+pub fn input_desktop_opens() -> bool {
+    // SAFETY: the handle is closed at once; nothing else is done with it.
+    unsafe {
+        match OpenInputDesktop(
+            DF_ALLOWOTHERACCOUNTHOOK,
+            false,
+            DESKTOP_ACCESS_FLAGS(0x0001),
+        ) {
+            Ok(d) => {
+                let _ = CloseDesktop(d);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 /// A sleep to a deadline with the high-resolution waitable timer (Windows 10 1809+, Sunshine misc.cpp:1827-1833),
 /// or a plain one before that.
 pub struct Timer(HANDLE);

@@ -384,7 +384,7 @@ impl Link {
                             ) {
                                 let outs: Vec<Out> =
                                     events.iter().flat_map(|e| inj.apply(e)).collect();
-                                if !said && !outs.is_empty() {
+                                if !said && granted && buf[0] == wire::KIND_INPUT {
                                     said = true;
                                     eprintln!("[luch-win] the TV's input arrives");
                                 }
@@ -394,9 +394,10 @@ impl Link {
                                     && looked.elapsed() >= Duration::from_millis(500)
                                 {
                                     looked = Instant::now();
+                                    let above = elevated_aimed();
                                     let now = input::Cannot::of(
-                                        super::sys::follow_input_desktop(),
-                                        elevated_in_front().as_deref(),
+                                        super::sys::input_desktop_opens(),
+                                        above.as_ref().map(Option::as_deref),
                                     );
                                     if told.news(now.as_ref()) {
                                         if let Some(c) = now {
@@ -478,19 +479,26 @@ impl Link {
     }
 }
 
-/// The program in front, by its file's name, when it runs as administrator and Luch does not: User Interface
-/// Privilege Isolation then drops what SendInput sends it, without an error. None when it does not, or it is unknown.
-fn elevated_in_front() -> Option<String> {
+/// The program the input is aimed at (the window in front, which takes the keys, or the one under the pointer, which
+/// takes the mouse) when it runs above Luch: as administrator while Luch does not, or closed to Luch altogether (Luch
+/// may not even query its process: another account's administrator, SYSTEM). User Interface Privilege Isolation then drops
+/// what SendInput sends it, without an error. `Some(name)` by its file's name, `Some(None)` unnamed; None when
+/// neither is above Luch, or Luch runs as administrator itself.
+fn elevated_aimed() -> Option<Option<String>> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT,
+    };
+    /// Whether the process's token is elevated; None when it cannot be read.
     fn elevated(p: HANDLE) -> Option<bool> {
         let mut t = HANDLE::default();
         // SAFETY: a process handle we hold; the token is closed below.
@@ -512,45 +520,61 @@ fn elevated_in_front() -> Option<String> {
         r.ok()?;
         Some(e.TokenIsElevated != 0)
     }
+    /// The process of a window when it is above Luch: Some(its name, if Luch may read it).
+    fn above(pid: u32) -> Option<Option<String>> {
+        // SAFETY: the handle is closed below. Not even this much access: closed to Luch, so above it.
+        let Ok(p) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+            return Some(None);
+        };
+        let up = elevated(p);
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` UTF-16 units.
+        let named = unsafe {
+            QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        };
+        // SAFETY: our process handle, not used after this.
+        let _ = unsafe { CloseHandle(p) };
+        // Its token unread (a protected process: an anti-cheat game) says nothing: only an elevated one is above.
+        if up != Some(true) {
+            return None;
+        }
+        let path = if named.is_ok() {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        };
+        let name = path.rsplit('\\').next().unwrap_or("").to_string();
+        Some((!name.is_empty()).then_some(name))
+    }
     // SAFETY: the pseudo handle of this process needs no closing.
     if elevated(unsafe { GetCurrentProcess() }) != Some(false) {
         return None; // Luch runs as administrator itself (or it is unknown): nothing is above it
     }
-    // SAFETY: no arguments; then the window's process id into a local.
-    let w = unsafe { GetForegroundWindow() };
-    if w.is_invalid() {
-        return None;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
-    if pid == 0 {
-        return None;
-    }
-    // SAFETY: the handle is closed below.
-    let p = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let up = elevated(p);
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    // SAFETY: `buf` holds `len` UTF-16 units.
-    let named = unsafe {
-        QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    // SAFETY: no pointers but locals.
+    let windows = unsafe {
+        let mut at = windows::Win32::Foundation::POINT::default();
+        let under = GetCursorPos(&mut at)
+            .ok()
+            .map(|_| GetAncestor(WindowFromPoint(at), GA_ROOT));
+        [Some(GetForegroundWindow()), under]
     };
-    // SAFETY: our process handle, not used after this.
-    let _ = unsafe { CloseHandle(p) };
-    if up != Some(true) {
-        return None;
+    // SAFETY: no arguments.
+    let me = unsafe { GetCurrentProcessId() };
+    let mut seen = Vec::new();
+    for w in windows.into_iter().flatten().filter(|w| !w.is_invalid()) {
+        let mut pid = 0u32;
+        // SAFETY: a window handle and a local for its process id.
+        unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+        if pid == 0 || pid == me || seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
+        if let Some(a) = above(pid) {
+            return Some(a);
+        }
     }
-    let path = if named.is_ok() {
-        String::from_utf16_lossy(&buf[..len as usize])
-    } else {
-        String::new()
-    };
-    let name = path.rsplit('\\').next().unwrap_or("").to_string();
-    Some(if name.is_empty() {
-        "a program".to_string()
-    } else {
-        name
-    })
+    None
 }
 
 /// The receiver's `input_request`: granted when the person allows it, else refused for the session. `sealed` as
