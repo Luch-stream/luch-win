@@ -1541,7 +1541,6 @@ mod tests {
         }
     }
 
-    /// A piece past the end, or a name that is none, is not there; a HEAD makes nothing.
     /// HDR to SDR, a pixel: black stays black, HDR's reference white (203 nits) a little under SDR's white, the
     /// picture's peak at SDR's white, brighter is brighter, and a BT.2020 colour BT.709 has not is clipped into it.
     #[test]
@@ -1561,6 +1560,15 @@ mod tests {
         assert!(dim[0] < white[0] && dim[0] > 30000, "{dim:?}");
         // A dimmer peak (400 nits) leaves the same white brighter.
         assert!(map(PQ, 400.0, [38055; 3])[0] > white[0]);
+        // Shadows keep their steps: 0.05, 0.1 and 0.5 nits each above black and apart.
+        let dark: Vec<u16> = [3022, 4085, 7698]
+            .iter()
+            .map(|c| map(PQ, 1000.0, [*c; 3])[0])
+            .collect();
+        assert!(
+            dark[0] > 0 && dark[0] < dark[1] && dark[1] < dark[2],
+            "{dark:?}"
+        );
         // Pure BT.2020 green: BT.709 green, no red nor blue.
         let green = map(PQ, 1000.0, [0, 38055, 0]);
         assert!(
@@ -1676,6 +1684,7 @@ mod tests {
         }
     }
 
+    /// A piece past the end, or a name that is none, is not there; a HEAD makes nothing.
     #[test]
     fn what_is_not_a_piece_is_not_there() {
         let (job, _) = prepare(

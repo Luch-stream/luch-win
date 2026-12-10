@@ -285,6 +285,8 @@ typedef struct Lane {
     AVBufferRef *hw_frames;
     int64_t next_force;  // the next segment's start in the encoder's time base
     int frame_n;
+    int gpu_said;      // "decoded on the GPU" said
+    int gpu_failed;    // a picture decoded on the GPU could not be read back: decode on the processor from now on
     // sound
     SwrContext *swr;
     AVAudioFifo *fifo;
@@ -376,12 +378,7 @@ static int is_hw(const char *enc) { return strstr(enc, "_vaapi") != NULL; }
 // else its first software one. A hardware decoder that then will not start is left out by FFmpeg and asked again.
 static enum AVPixelFormat pick_vaapi(AVCodecContext *x, const enum AVPixelFormat *fmts) {
     for (const enum AVPixelFormat *f = fmts; *f != AV_PIX_FMT_NONE; f++)
-        if (*f == AV_PIX_FMT_VAAPI) {
-            // Said once per decoder (asked again at each sequence header).
-            if (!x->opaque) fprintf(stderr, "[conv] %s decoded on the GPU (VA-API)\n", x->codec->name);
-            x->opaque = (void *)1;
-            return *f;
-        }
+        if (*f == AV_PIX_FMT_VAAPI) return *f;
     for (const enum AVPixelFormat *f = fmts; *f != AV_PIX_FMT_NONE; f++) {
         const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(*f);
         if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *f;
@@ -496,8 +493,8 @@ static int open_decoder(AVStream *st, AVBufferRef *hw, AVCodecContext **out, cha
     if (hw) {
         x->hw_device_ctx = av_buffer_ref(hw);
         x->get_format = pick_vaapi;
-        // Room for the frames the encoder still holds besides the decoder's own references.
-        x->extra_hw_frames = 8;
+        // Room for the frames still being read back besides the decoder's own references.
+        x->extra_hw_frames = 4;
     }
     int r = avcodec_open2(x, d, NULL);
     if (r < 0) { avcodec_free_context(&x); say(err, en, "decoder", r); return r; }
@@ -785,7 +782,7 @@ static void drain_encoder(LuchConv *c, Lane *l) {
 typedef struct Tonemap {
     int trc;              // the source's transfer: AVCOL_TRC_SMPTE2084 or AVCOL_TRC_ARIB_STD_B67
     float lin[TM_IN];     // code (12 bits) to linear light, in units of 203 nits
-    uint16_t gam[TM_OUT + 1];  // linear 0..1 to 16-bit BT.709 gamma
+    uint16_t gam[TM_OUT + 1];  // sqrt(linear) 0..1 to 16-bit BT.709 gamma
     float peak;           // the picture's peak in units of 203 nits
 } Tonemap;
 
@@ -811,7 +808,11 @@ static void tonemap_init(Tonemap *t, int trc, double peak_nits) {
     }
     t->peak = (float)((peak_nits > 0 ? peak_nits : 1000) / 203.0);
     if (t->peak < 1) t->peak = 1;
-    for (int i = 0; i <= TM_OUT; i++) t->gam[i] = (uint16_t)lrint(65535 * pow((double)i / TM_OUT, 1 / 2.4));
+    // Indexed by the square root of linear light: the gamma's steepness near black gets the table's steps.
+    for (int i = 0; i <= TM_OUT; i++) {
+        double v = (double)i / TM_OUT;
+        t->gam[i] = (uint16_t)lrint(65535 * pow(v * v, 1 / 2.4));
+    }
 }
 
 // One pixel, 16-bit BT.2020 RGB coded in PQ or HLG to 16-bit BT.709 SDR RGB.
@@ -829,7 +830,7 @@ static void tonemap_px(const Tonemap *t, uint16_t *px) {
                   -0.018151f * r - 0.100579f * g + 1.118730f * b};
     for (int i = 0; i < 3; i++) {
         float v = o[i] < 0 ? 0 : o[i] > 1 ? 1 : o[i];
-        px[i] = t->gam[(int)(v * TM_OUT + 0.5f)];
+        px[i] = t->gam[(int)(sqrtf(v) * TM_OUT + 0.5f)];
     }
 }
 
@@ -912,8 +913,14 @@ static void encode_picture(LuchConv *c, AVFrame *f) {
         down = av_frame_alloc();
         if (!down || av_hwframe_transfer_data(down, f, 0) < 0 || av_frame_copy_props(down, f) < 0) {
             av_frame_free(&down);
+            // A driver that decodes but will not give the picture back: the processor decodes from here on.
+            if (!l->gpu_failed) fprintf(stderr, "[conv] %s: the GPU's picture cannot be read back; decoding on the processor\n",
+                                        l->dec->codec->name);
+            l->gpu_failed = 1;
             return;
         }
+        if (!l->gpu_said) fprintf(stderr, "[conv] %s decoded on the GPU (VA-API)\n", l->dec->codec->name);
+        l->gpu_said = 1;
         f = down;
     }
     AVFrame *sf = c->sframe;
@@ -1002,6 +1009,16 @@ static void encode_sound(LuchConv *c, AVFrame *f, int flush) {
 }
 
 static void decode(LuchConv *c, Lane *l, AVPacket *p) {
+    // The GPU failed it: a decoder on the processor instead, taking up at the next keyframe.
+    if (l->gpu_failed == 1 && l->dec->hw_device_ctx) {
+        AVCodecContext *sw = NULL;
+        char e[64];
+        if (open_decoder(l->ist, NULL, &sw, e, sizeof e) >= 0) {
+            avcodec_free_context(&l->dec);
+            l->dec = sw;
+        }
+        l->gpu_failed = 2;
+    }
     if (avcodec_send_packet(l->dec, p) < 0 && p) return;
     while (avcodec_receive_frame(l->dec, c->frame) >= 0) {
         if (l == &c->v) encode_picture(c, c->frame);
@@ -1217,7 +1234,8 @@ int luch_conv_encoder_opens(const char *name, const char *device, int bits) {
     }
     enum AVPixelFormat sw = encoder_opts(e, name, bits);
     AVBufferRef *dev = NULL, *frames = NULL;
-    int ok = 1;
+    // H.264 on the processor is made in 8 bits only (encoder_opts).
+    int ok = bits <= 8 || (strcmp(name, "libx264") && strcmp(name, "libopenh264"));
     if (is_hw(name)) {
         ok = av_hwdevice_ctx_create(&dev, AV_HWDEVICE_TYPE_VAAPI, device && device[0] ? device : NULL, NULL, 0) >= 0 &&
              vaapi_frames(dev, e, sw, &frames) >= 0;
