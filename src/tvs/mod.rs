@@ -525,6 +525,9 @@ pub struct Media {
     pub photo: bool,
     /// Served by luchd (a local file or relayed), so byte ranges work; otherwise the TV fetches a site itself.
     pub ours: bool,
+    /// A playlist this PC converted the file into (PROTOCOL.md 4b): its pieces are fragmented MP4, which a Cast
+    /// receiver is told (it takes TS otherwise).
+    pub fmp4: bool,
 }
 
 impl Media {
@@ -553,6 +556,7 @@ impl Media {
                     .collect(),
                 photo: false,
                 ours: m["via"] == "sender",
+                fmp4: false,
             }),
             Some("photo") => album::from_message(m).map(|a| a.items[a.index].clone()),
             Some("doc") => Err("a document goes to this TV as pictures of its pages".into()),

@@ -742,8 +742,25 @@ pub fn plan_json(
     json!(plan(welcome, &probe, track, &enc, failed))
 }
 
+/// The plan for a file on a Cast, AirPlay or DLNA TV (`tv`: its `way`, `model` and DLNA `sink`, as
+/// tvs::media::welcome_of takes them), as JSON: for the parity runner's driver (spec/convert.json's `tvs`).
+pub fn tv_plan_json(tv: &Value, probe: &Value, hw: &[&str], ten_bit: &[&str]) -> Value {
+    let sink: Vec<String> = tv["sink"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect();
+    let w = luch_proto::convert::tv_welcome(
+        tv["way"].as_str().unwrap_or(""),
+        tv["model"].as_str().unwrap_or(""),
+        &sink,
+    );
+    plan_json(&w, probe, 0, hw, ten_bit, None)
+}
+
 /// The local file a cast's `media` plays: the first video or sound among `files`, as `message` picks it.
-fn media_file(files: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn media_file(files: &[PathBuf]) -> Option<PathBuf> {
     files
         .iter()
         .find(|f| mime(f).starts_with("video/") || mime(f).starts_with("audio/"))
@@ -761,7 +778,7 @@ pub fn cannot_decode(v: Option<&Value>) -> Option<String> {
 /// (win/conv.rs), its playlist shared on `server`; None when it goes as it is or cannot be converted. `failed`: the
 /// codec the TV said it cannot decode.
 #[cfg(windows)]
-fn converted(
+pub(crate) fn converted(
     base: &Value,
     file: &Path,
     welcome: &Value,
@@ -794,7 +811,7 @@ fn converted(
 
 /// Only the Windows build has the converter's FFmpeg: elsewhere (the tests on other systems) a file goes as it is.
 #[cfg(not(windows))]
-fn converted(
+pub(crate) fn converted(
     _base: &Value,
     _file: &Path,
     _welcome: &Value,
