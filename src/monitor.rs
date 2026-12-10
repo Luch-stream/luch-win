@@ -29,9 +29,94 @@ pub fn wake_display(has_picture: bool, woken: bool) -> bool {
     !has_picture && !woken
 }
 
+/// What the sender's capture shows now, for `sender_stats`' `capture` (PROTOCOL.md 4, "When sound comes and no
+/// picture"): the screen, the one shared window off the screen (minimized), or the screen off (its display asleep,
+/// the session locked or another user's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    Screen,
+    AppHidden,
+    ScreenOff,
+}
+
+impl Capture {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Capture::Screen => "screen",
+            Capture::AppHidden => "app_hidden",
+            Capture::ScreenOff => "screen_off",
+        }
+    }
+
+    /// From what Windows says: the shared window minimized, the display off, the input desktop not this session's
+    /// (locked, a UAC prompt, another user at the console). A hidden window first, as on Android.
+    pub fn of(window_hidden: bool, display_off: bool, locked: bool) -> Capture {
+        if window_hidden {
+            Capture::AppHidden
+        } else if display_off || locked {
+            Capture::ScreenOff
+        } else {
+            Capture::Screen
+        }
+    }
+}
+
+/// When the person is told that the shared window went off the screen (the TV gets the sound alone): once it has
+/// been hidden this long, so a moment's switching is not said.
+pub const HIDDEN_SAID_AFTER_MS: u64 = 1000;
+
+/// Whether to tell the person now: hidden since `since` (ms), not told yet in this hiding.
+pub fn tell_hidden(since: Option<u64>, now: u64, told: bool) -> bool {
+    !told && since.is_some_and(|s| now.saturating_sub(s) >= HIDDEN_SAID_AFTER_MS)
+}
+
+/// The words the person reads when the one shared window goes off the screen (Android's cast_app_hidden).
+pub fn hidden_words(tv: &str, ru: bool) -> String {
+    if ru {
+        format!(
+            "На «{tv}» показывается одно окно, а сейчас оно свёрнуто: ТВ получает только звук. Разверните это окно \
+             или в следующий раз выберите весь экран."
+        )
+    } else {
+        format!(
+            "Only one window is shown on \u{201c}{tv}\u{201d}, and it is minimized now: the TV gets its sound alone. \
+             Open that window again, or share the whole screen next time."
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// sender_stats' capture, as the schema names it.
+    #[test]
+    fn the_capture_is_named_as_the_protocol_says() {
+        assert_eq!(Capture::of(false, false, false).wire(), "screen");
+        assert_eq!(Capture::of(true, false, false).wire(), "app_hidden");
+        assert_eq!(
+            Capture::of(true, true, true),
+            Capture::AppHidden,
+            "the window first"
+        );
+        assert_eq!(Capture::of(false, true, false).wire(), "screen_off");
+        assert_eq!(Capture::of(false, false, true).wire(), "screen_off");
+    }
+
+    #[test]
+    fn the_hidden_window_is_told_with_the_tvs_name() {
+        assert!(hidden_words("Living room", false).contains("\u{201c}Living room\u{201d}"));
+        assert!(hidden_words("Гостиная", true).contains("«Гостиная»"));
+    }
+
+    /// A window hidden for a moment is not said; one still hidden a second later is, once.
+    #[test]
+    fn a_hidden_window_is_said_after_a_second_once() {
+        assert!(!tell_hidden(None, 5000, false));
+        assert!(!tell_hidden(Some(5000), 5999, false));
+        assert!(tell_hidden(Some(5000), 6000, false));
+        assert!(!tell_hidden(Some(5000), 9000, true));
+    }
 
     /// LUCH-?: "monitor 0: no such monitor (0x887A0026)" from a session another user's took the screen from.
     #[test]

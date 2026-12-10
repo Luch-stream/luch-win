@@ -696,6 +696,9 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let ready = RefCell::new(ready);
     // The session's numbers, once a second: to the receiver (`sender_stats`, PROTOCOL.md 4) and to the latency lab.
     let stats = Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    // What the capture shows now (sender_stats' capture, PROTOCOL.md 4), looked at by a thread of its own, which also
+    // tells the person when the shared window goes off the screen and sends the stats while no frame goes.
+    let watch = CaptureWatch::start(ctl.clone(), window, tv.clone());
     let lab = latency_lab(
         ctl.clone(),
         signals.clone(),
@@ -797,8 +800,10 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
                         "host_ms": (host_sum as f64 / frames.max(1) as f64).round() / 10.0,
                         "fps": (frames as f64 / secs * 10.0).round() / 10.0,
                         "mbps": (bytes as f64 * 8.0 / secs / 1e5).round() / 10.0,
-                        "encoder": encoder, "res": format!("{w}x{h}")});
+                        "encoder": encoder, "res": format!("{w}x{h}"),
+                        "capture": watch.capture().wire()});
                 let _ = ctl.write_line(&s);
+                watch.sent();
                 *stats.lock().unwrap() = serde_json::json!({"sender": s});
                 (since, bytes, frames, host_sum) = (std::time::Instant::now(), 0, 0, 0);
             }
@@ -870,6 +875,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     );
     // The sound stops, the TV's input ends.
     live.renew();
+    drop(watch);
     signals
         .latency
         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1189,6 +1195,99 @@ impl Picture {
     }
 }
 
+/// What a show's capture shows, looked at four times a second on a thread of its own (sys::capture_now): kept for
+/// `sender_stats`, logged when it changes, told to the person when the one shared window stays minimized for a second
+/// (the TV gets the sound alone), and sent to the TV in a `sender_stats` of its own when no frame has gone for a while
+/// (no frame, no stats from the pump: the receiver then says why it has no picture, PROTOCOL.md 4). Ends when dropped.
+struct CaptureWatch {
+    state: Arc<std::sync::atomic::AtomicU8>,
+    /// When the pump last sent its stats, ms from `began`.
+    sent: Arc<std::sync::atomic::AtomicU64>,
+    began: std::time::Instant,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CaptureWatch {
+    fn start(ctl: crate::control::Stream, window: Option<isize>, tv: String) -> CaptureWatch {
+        use crate::monitor::Capture;
+        use std::sync::atomic::Ordering;
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let began = std::time::Instant::now();
+        let (st, se, d) = (state.clone(), sent.clone(), done.clone());
+        let thread = std::thread::spawn(move || {
+            let ms = || began.elapsed().as_millis() as u64;
+            let mut was = Capture::Screen;
+            let (mut hidden_since, mut told) = (None, false);
+            let mut idle_said = 0u64;
+            while !d.load(Ordering::Relaxed) {
+                let now = sys::capture_now(window);
+                st.store(now as u8, Ordering::Relaxed);
+                if now != was {
+                    eprintln!("[luch-win] sender capture: {}", now.wire());
+                    was = now;
+                }
+                if now == Capture::AppHidden {
+                    hidden_since.get_or_insert(ms());
+                } else {
+                    (hidden_since, told) = (None, false);
+                }
+                if crate::monitor::tell_hidden(hidden_since, ms(), told) {
+                    told = true;
+                    let text = crate::monitor::hidden_words(&tv, tray::ru());
+                    eprintln!("[luch-win] {text}");
+                    tray::note(&tv, &text, true);
+                }
+                // No frame went (and so no stats) for a second and a half: the TV hears why from here.
+                let t = ms();
+                if t.saturating_sub(se.load(Ordering::Relaxed)) >= 1500
+                    && t.saturating_sub(idle_said) >= 1000
+                {
+                    idle_said = t;
+                    let _ = ctl.write_line(&serde_json::json!({"t": "sender_stats", "fps": 0,
+                        "mbps": 0, "capture": now.wire()}));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+        CaptureWatch {
+            state,
+            sent,
+            began,
+            done,
+            thread: Some(thread),
+        }
+    }
+
+    fn capture(&self) -> crate::monitor::Capture {
+        use crate::monitor::Capture;
+        match self.state.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Capture::AppHidden,
+            2 => Capture::ScreenOff,
+            _ => Capture::Screen,
+        }
+    }
+
+    /// The pump sent its stats now.
+    fn sent(&self) {
+        self.sent.store(
+            self.began.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+impl Drop for CaptureWatch {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// What a session shows: a monitor through Desktop Duplication, or one window through Windows.Graphics.Capture.
 pub(crate) enum Source {
     Screen(dda::Dda),
@@ -1212,6 +1311,13 @@ impl crate::pipeline::Capture for Source {
         match self {
             Source::Screen(c) => c.next(timeout),
             Source::Window(c) => c.next(timeout),
+        }
+    }
+
+    fn shown(&self) -> bool {
+        match self {
+            Source::Screen(c) => c.shown(),
+            Source::Window(c) => c.shown(),
         }
     }
 }

@@ -274,6 +274,10 @@ impl Capture for Dda {
         self.size
     }
 
+    fn shown(&self) -> bool {
+        super::sys::capture_now(None) == crate::monitor::Capture::Screen
+    }
+
     fn next(&mut self, timeout: Duration) -> Result<Captured<ID3D11Texture2D>, CaptureError> {
         // SAFETY: COM calls on valid interfaces; the frame is released before the next acquire.
         unsafe {

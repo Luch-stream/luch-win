@@ -534,3 +534,78 @@ impl Drop for Qos {
         let _ = unsafe { QOSCloseHandle(self.0) };
     }
 }
+
+/// The console's display: 0 off, 1 on, 2 dimmed (GUID_CONSOLE_DISPLAY_STATE), as the power manager last said; on
+/// until it says otherwise.
+static DISPLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// The power manager's word on the display (it calls once at once with the state now, then on each change).
+unsafe extern "system" fn display_changed(
+    _context: *const core::ffi::c_void,
+    _type: u32,
+    setting: *const core::ffi::c_void,
+) -> u32 {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    let s = setting as *const POWERBROADCAST_SETTING;
+    // SAFETY: the setting the power manager passes, its data a DWORD for this GUID.
+    unsafe {
+        if !s.is_null() && (*s).DataLength >= 4 {
+            let v = std::ptr::read_unaligned((*s).Data.as_ptr() as *const u32);
+            DISPLAY.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    0
+}
+
+/// Whether this PC's display is off (asleep): told by the power manager, which is asked once per process (no window
+/// needed: a callback, DEVICE_NOTIFY_CALLBACK).
+pub fn display_off() -> bool {
+    use windows::Win32::System::Power::{
+        PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        // GUID_CONSOLE_DISPLAY_STATE.
+        static GUID: windows::core::GUID =
+            windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+        // Kept for the process: the registration reads it on each change.
+        let params: &'static mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS =
+            Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+                Callback: Some(display_changed),
+                Context: std::ptr::null_mut(),
+            }));
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the GUID and the parameters live for the process; the handle is an out-pointer to a local.
+        let r = unsafe {
+            PowerSettingRegisterNotification(
+                &GUID,
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE(params as *mut _ as *mut _),
+                &mut handle,
+            )
+        };
+        if r.0 != 0 {
+            eprintln!(
+                "[luch-win] the display's state is not known here (error {})",
+                r.0
+            );
+        }
+    });
+    DISPLAY.load(std::sync::atomic::Ordering::Relaxed) == 0
+}
+
+/// What a show's capture shows now (monitor::Capture): `window`, the one window shared, minimized; the display off;
+/// the input desktop not this session's (locked, another user).
+pub fn capture_now(window: Option<isize>) -> crate::monitor::Capture {
+    let hidden = window.is_some_and(|h| {
+        // SAFETY: a plain query of a window handle.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsIconic(windows::Win32::Foundation::HWND(
+                h as *mut _,
+            ))
+        }
+        .as_bool()
+    });
+    crate::monitor::Capture::of(hidden, display_off(), !input_desktop_opens())
+}
