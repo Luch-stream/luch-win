@@ -876,7 +876,8 @@ pub(crate) fn relayed_file(orig: &Value) -> Option<(String, Vec<(String, String)
     if orig["t"] != "media" {
         return None;
     }
-    let src = orig["src"].get(0)?;
+    // One file: a cast of several qualities goes as it is (luchd and the Mac convert none of them either).
+    let src = orig["src"].as_array().filter(|a| a.len() == 1)?.first()?;
     let url = src["url"]
         .as_str()
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))?;
@@ -1229,6 +1230,9 @@ mod tests {
         assert!(
             relayed_file(&json!({"t": "photo", "src": [{"url": "https://x/a.jpg"}]})).is_none()
         );
+        let two =
+            json!({"t": "media", "src": [{"url": "https://x/a.mkv"}, {"url": "https://x/b.mkv"}]});
+        assert!(relayed_file(&two).is_none(), "several qualities");
     }
     use crate::control::Nobody;
     use luch_proto::control;

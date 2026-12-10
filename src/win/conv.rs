@@ -1051,7 +1051,9 @@ pub mod link {
     }
 
     impl Open {
-        /// The body from `pos` on: a range asked for; an origin that answers with the whole is read up to it.
+        /// The body from `pos` on, a range asked for. An origin that reads no ranges is not converted from (each
+        /// seek back would fetch it all again), nor a link of unknown length (a live stream: its keyframes would be
+        /// read forever). luchd's conv::link.
         fn fetch(&mut self) -> Result<(), String> {
             let (url, headers, fetch) = &self.src;
             let mut h: Vec<(String, String)> = headers
@@ -1066,24 +1068,18 @@ pub mod link {
                 self.body = None;
                 return Ok(());
             }
-            if r.status != 206 && r.status != 200 {
+            if r.status == 200 {
+                return Err("the origin reads no ranges".into());
+            }
+            if r.status != 206 {
                 return Err(format!("HTTP {}", r.status));
             }
-            let total = match r.status {
-                206 => r
-                    .header("content-range")
-                    .and_then(|v| v.rsplit('/').next())
-                    .and_then(|v| v.parse().ok()),
-                _ => r.header("content-length").and_then(|v| v.parse().ok()),
-            };
-            if total.is_some() {
-                self.size = total;
-            }
-            let mut body = r.body;
-            if r.status == 200 && self.pos > 0 {
-                std::io::copy(&mut (&mut body).take(self.pos), &mut std::io::sink())
-                    .map_err(|e| e.to_string())?;
-            }
+            let total = r
+                .header("content-range")
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.parse().ok());
+            self.size = Some(total.ok_or("a link of unknown length")?);
+            let body = r.body;
             self.body = Some(body);
             Ok(())
         }
@@ -1122,23 +1118,27 @@ pub mod link {
             )
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if o.size.is_some_and(|s| o.pos >= s) {
-                return 0;
-            }
-            if o.body.is_none() && o.fetch().is_err() {
-                return -1;
-            }
-            let Some(b) = o.body.as_mut() else { return 0 };
-            match b.read(buf) {
-                Ok(k) => {
-                    o.pos += k as u64;
-                    k as c_int
+            // A body that ends or breaks before the end (an origin that closed it while the converter waited for
+            // the TV) is asked for again from where it was, once.
+            for again in [false, true] {
+                if o.size.is_some_and(|s| o.pos >= s) {
+                    return 0;
                 }
-                Err(_) => {
-                    o.body = None;
-                    -1
+                if o.body.is_none() && o.fetch().is_err() {
+                    return -1;
+                }
+                let Some(b) = o.body.as_mut() else { return 0 };
+                match b.read(buf) {
+                    Ok(k) if k > 0 || buf.is_empty() => {
+                        o.pos += k as u64;
+                        return k as c_int;
+                    }
+                    _ if !again => o.body = None,
+                    Ok(_) => return 0,
+                    Err(_) => return -1,
                 }
             }
+            -1
         }))
         .unwrap_or(-1)
     }
