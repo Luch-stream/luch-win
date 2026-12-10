@@ -35,6 +35,14 @@ use crate::receiver::input::{on_picture, xinput_pad, Change};
 use crate::receiver::{Start, VideoOut};
 
 const WM_GO: u32 = WM_APP + 7;
+/// The words of a missing picture changed (`notice`): shown, moved or taken down on the window's thread.
+const WM_NOTICE: u32 = WM_APP + 8;
+
+/// Why no picture came (receiver::no_picture), over the middle of the picture until it comes; None: nothing. Kept
+/// while no window is up, which shows it when it comes.
+static NOTICE: Mutex<Option<String>> = Mutex::new(None);
+/// The small window the words are in, owned by the picture's (so above it, full screen too); 0 when none.
+static NOTICE_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// The one picture window (one session at a time): what its thread and the video thread share.
 static HWND_NOW: AtomicIsize = AtomicIsize::new(0);
@@ -60,6 +68,173 @@ static CONTROLLING: AtomicBool = AtomicBool::new(false);
 static PIC: AtomicU64 = AtomicU64::new(0);
 /// Mouse buttons held in the window, by the record's bits: the mouse is captured while any is.
 static BUTTONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Why no picture came, in plain words over the picture; None takes them down (any thread).
+pub fn notice(text: Option<String>) {
+    *NOTICE.lock().unwrap() = text;
+    let h = HWND_NOW.load(Ordering::Relaxed);
+    if h != 0 {
+        // SAFETY: posting to our own window; fails harmlessly once it is gone.
+        let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_NOTICE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// The notice's font: a thirtieth of the picture's height.
+fn notice_font(owner_h: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    use windows::Win32::Graphics::Gdi::*;
+    // SAFETY: a font made from constants; the caller deletes it.
+    unsafe {
+        CreateFontW(
+            -(owner_h / 30).max(18),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+/// The notice's window paints its words, white on black, centred.
+extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::*;
+    match msg {
+        WM_PAINT => {
+            let text = NOTICE.lock().unwrap().clone().unwrap_or_default();
+            // SAFETY: painting our own window between BeginPaint and EndPaint; the font is deleted after use.
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                FillRect(dc, &r, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+                let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+                let font = notice_font(client_size(owner).1 as i32);
+                let old = SelectObject(dc, font.into());
+                SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+                SetBkMode(dc, TRANSPARENT);
+                let pad = (r.bottom - r.top) / 8;
+                let mut inner = RECT {
+                    left: r.left + pad * 2,
+                    top: r.top + pad,
+                    right: r.right - pad * 2,
+                    bottom: r.bottom - pad,
+                };
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(
+                    dc,
+                    &mut wide,
+                    &mut inner,
+                    DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        // Clicks go through to the picture.
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        // SAFETY: the default handling.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// The notice as NOTICE says: made, sized to its words and put over the middle of `owner`, or taken down. On the
+/// picture window's thread.
+fn place_notice(owner: HWND) {
+    use windows::Win32::Graphics::Gdi::*;
+    let text = NOTICE.lock().unwrap().clone();
+    let mine = NOTICE_HWND.load(Ordering::Relaxed);
+    // SAFETY: Win32 calls on windows of this thread; the font and the DC are let go of after use.
+    unsafe {
+        let Some(text) = text else {
+            if mine != 0 {
+                NOTICE_HWND.store(0, Ordering::Relaxed);
+                let _ = DestroyWindow(HWND(mine as *mut _));
+            }
+            return;
+        };
+        let mut win = RECT::default();
+        let _ = GetWindowRect(owner, &mut win);
+        let (ow, oh) = (win.right - win.left, win.bottom - win.top);
+        // The words' size at the notice's width: seven tenths of the picture.
+        let width = (ow * 7 / 10).max(320);
+        let font = notice_font(oh);
+        let dc = GetDC(Some(owner));
+        let old = SelectObject(dc, font.into());
+        let pad_x = (oh / 30).max(18) * 2;
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: width - pad_x * 2,
+            bottom: 0,
+        };
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(
+            dc,
+            &mut wide,
+            &mut r,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+        );
+        SelectObject(dc, old);
+        ReleaseDC(Some(owner), dc);
+        let _ = DeleteObject(font.into());
+        // The padding above and below is an eighth of the whole: three quarters of it are words.
+        let height = (r.bottom - r.top) * 4 / 3 + 2;
+        let (x, y) = (win.left + (ow - width) / 2, win.top + (oh - height) / 2);
+        let hwnd = if mine != 0 {
+            HWND(mine as *mut _)
+        } else {
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let class = w!("LuchNotice");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(notice_proc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let Ok(h) = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                class,
+                w!("Luch"),
+                WS_POPUP,
+                x,
+                y,
+                width,
+                height,
+                Some(owner),
+                None,
+                Some(instance.into()),
+                None,
+            ) else {
+                return;
+            };
+            NOTICE_HWND.store(h.0 as isize, Ordering::Relaxed);
+            h
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
 
 /// The title: who shows, what plays, and whether this PC drives it.
 fn retitle() {
@@ -230,6 +405,17 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         WM_SIZE => {
             let (w, h) = client_size(hwnd);
             SIZE.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
+            if NOTICE_HWND.load(Ordering::Relaxed) != 0 {
+                place_notice(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_NOTICE => {
+            place_notice(hwnd);
+            LRESULT(0)
+        }
+        WM_MOVE if NOTICE_HWND.load(Ordering::Relaxed) != 0 => {
+            place_notice(hwnd);
             LRESULT(0)
         }
         // The window's double click is the sender's while it is driven (a double click there).
@@ -355,6 +541,8 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Its owned notice goes with it.
+            NOTICE_HWND.store(0, Ordering::Relaxed);
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -422,6 +610,8 @@ fn open_window(
             let _ = SetForegroundWindow(hwnd);
             let (w, h) = client_size(hwnd);
             SIZE.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
+            // Words said while the window was being made.
+            place_notice(hwnd);
             let _ = tx.send(Ok(hwnd.0 as isize));
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
