@@ -8,7 +8,7 @@ repository = "https://github.com/Luch-stream/luch-win"
 
 [dependencies]
 # The protocol, shared with luchd and luchctl (luch-linux), at the commit this sender was made against.
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "5cf72ec8c1ee4f3b070749811638cd6e2c69caa1" }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "a7341de0b3540d778350cca1cd00c85f369335a7" }
 serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 # Pairing and sealed media (pair.rs, tx.rs): the same crypto as luchd.
@@ -39,7 +39,7 @@ audiopus_sys = { version = "0.2.2", features = ["static"] }
 # The Miracast tests stop the clock to step past a sink's wait (tvs/wfd/tests.rs), as luchd's do.
 tokio = { version = "1", features = ["test-util"] }
 # What the receiver sends is checked against the protocol's JSON Schemas (receiver/tests.rs).
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "5cf72ec8c1ee4f3b070749811638cd6e2c69caa1", features = ["schema"] }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "a7341de0b3540d778350cca1cd00c85f369335a7", features = ["schema"] }
 
 [build-dependencies]
 # The receiver's decoder glue (src/win/ffdec.c), compiled against the FFmpeg headers of ffmpeg/build.sh.

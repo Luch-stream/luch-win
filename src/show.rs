@@ -564,6 +564,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// An app another device opened on the TV (open_app, kind app) is its show: its name, and only Stop the show.
+    #[test]
+    fn an_app_opened_on_the_tv_is_its_show() {
+        let key = "10.7.7.8:47800";
+        session_heard(
+            key,
+            &json!({"t": "show_state", "show": {"kind": "app", "from": {"id": "p", "name": "Pixel 8"},
+                "title": "YouTube", "can": ["stop"]}}),
+        );
+        let (text, buttons) = row(key, "pc", true);
+        assert_eq!(text, "▶ showing YouTube from Pixel 8");
+        assert_eq!(
+            buttons.iter().map(|b| label(b, true)).collect::<Vec<_>>(),
+            ["Остановить показ"]
+        );
+        session_heard(
+            key,
+            &json!({"t": "show_state", "show": {"kind": "app", "from": {"id": "pc"}, "can": ["stop"]}}),
+        );
+        assert_eq!(row(key, "pc", true).0, "▶ showing an app from this device");
+    }
+
     /// The tray's button: to a paired TV over TLS with its pin; to one not paired, nothing at all; this PC's own show
     /// on the session that shows it. The row offers buttons only for a paired TV.
     #[test]
