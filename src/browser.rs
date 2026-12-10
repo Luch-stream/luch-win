@@ -18,7 +18,9 @@
 //!      (a `failed` of any kind is a failure, its reason one line of 300 characters at most; the nav reaches the TV
 //!      by the rule shared with luchd, the Mac and the receiver, PROTOCOL.md 4b: only its fields, texts one line)
 //! Each row of "receivers" carries "levels" too: {"text":"🔊 35% · 🔋 80%","volume","muted","battery","charging"},
-//! the fields only when known, {} when nothing is (PROTOCOL.md 4e; the same as the Mac's and luchctl's hosts).
+//! the fields only when known, {} when nothing is (PROTOCOL.md 4e; the same as the Mac's and luchctl's hosts), and
+//! "show":{"text","buttons":[{"do","by"?,"label"}]} when the TV shows something (4o, as luchd's LevelsChanged); the
+//! same in the "levels" answer and events.
 //! Out, unasked: {"event":"state","receiver":R,"state":{...}} for every media_state, {"state":"stopped"} at the end;
 //!      {"event":"go","receiver":R,"to":"next"|"prev"} when the TV asks for another episode (PROTOCOL.md 4b, Episodes),
 //!      to this browser only (the one whose cast it is); a media_go to anywhere else is logged and ignored.
@@ -73,7 +75,7 @@ fn ask_levels<W: Write + Send + 'static>(
     let board = crate::levels::board();
     let tell = |id: &str, key: &str, changed: bool| {
         if changed && since.elapsed() < LEVELS_FOR {
-            let tv = json!({"id": id, "levels": levels_json(key)});
+            let tv = json!({"id": id, "levels": levels_json(key, &me.0)});
             let _ = write_frame(
                 &mut *out.lock().unwrap(),
                 &json!({"event": "levels", "tvs": [tv]}),
@@ -113,23 +115,28 @@ fn ask_levels<W: Write + Send + 'static>(
     });
 }
 
-/// What the board knows of `key`, for a row: `{"text", "volume", "muted", "battery", "charging"}`, the fields known.
-fn levels_json(key: &str) -> Value {
-    crate::levels::board()
-        .get(key)
-        .unwrap_or_default()
-        .to_json()
+/// What the board knows of `key`, for a row: `{"text", "volume", "muted", "battery", "charging"}`, the fields known,
+/// and `show` (`{"text", "buttons"}`, as luchd's LevelsChanged has it) when something is shown (PROTOCOL.md 4o), so the
+/// popup can show it. `own_id`: this PC's hello id (its own show is "from this device").
+fn levels_json(key: &str, own_id: &str) -> Value {
+    let board = crate::levels::board();
+    let mut v = board.get(key).unwrap_or_default().to_json();
+    let show = board.show(key).to_json(own_id);
+    if show.get("text").is_some() {
+        v["show"] = show;
+    }
+    v
 }
 
 /// A Luch row's levels: its probe's welcome, kept on the board (a session's pushes keep it current there).
-fn luch_levels(t: &Target, w: &Value) -> Value {
+fn luch_levels(t: &Target, w: &Value, own_id: &str) -> Value {
     let key = crate::levels::key(&t.to);
     crate::levels::board().owner(&key, &t.id);
     if w["t"] == "welcome" {
         // The plain port's: what it says of the show is for a stranger (busy); a paired TV's query tells the rest.
         crate::levels::board().update(&key, |l| l.apply_welcome(w));
     }
-    levels_json(&key)
+    levels_json(&key, own_id)
 }
 
 pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Value>> {
@@ -785,14 +792,14 @@ impl<W: Write + Send + 'static> Host<W> {
                                 "connected": self.sessions.lock().unwrap().contains_key(&t.id),
                                 "mirroring": false, "media": media, "kind": "luch",
                                 "media_types": w["media_types"].clone(),
-                                "levels": luch_levels(t, &w)})
+                                "levels": luch_levels(t, &w, &self.me.0)})
                         })
                         .collect();
                     for (id, d) in others.join().unwrap_or_default() {
                         rows.push(json!({"id": id, "name": d.name, "model": d.model,
                             "connected": self.playing_other(&id).is_some(), "mirroring": false,
                             "media": true, "kind": d.kind.as_str(), "media_types": Value::Null,
-                            "levels": levels_json(&id)}));
+                            "levels": levels_json(&id, &self.me.0)}));
                     }
                     rows
                 });
@@ -808,11 +815,13 @@ impl<W: Write + Send + 'static> Host<W> {
                     self.known_others.lock().unwrap().keys().cloned().collect();
                 let now: Vec<Value> = luch
                     .iter()
-                    .map(|t| json!({"id": t.id, "levels": levels_json(&crate::levels::key(&t.to))}))
+                    .map(|t| {
+                        json!({"id": t.id, "levels": levels_json(&crate::levels::key(&t.to), &self.me.0)})
+                    })
                     .chain(
                         others
                             .iter()
-                            .map(|id| json!({"id": id, "levels": levels_json(id)})),
+                            .map(|id| json!({"id": id, "levels": levels_json(id, &self.me.0)})),
                     )
                     .collect();
                 self.ask_after(luch);
@@ -1602,6 +1611,87 @@ mod tests {
             "volume": 40, "muted": false, "battery": 80, "charging": false}}]})
         );
         tv.join().unwrap();
+    }
+
+    /// A TV's levels for the popup carry what it shows (PROTOCOL.md 4o), as luchd's LevelsChanged does: `show` with
+    /// its line and buttons when something is shown, none when nothing is; this PC's own show is "this device".
+    #[test]
+    fn the_levels_carry_the_show() {
+        let board = crate::levels::board();
+        let key = "10.77.0.1:47800";
+        board.welcome(
+            key,
+            &json!({"t": "welcome", "volume": {"level": 35, "muted": false},
+                "show": {"kind": "media", "from": {"id": "x", "name": "Phone"}, "title": "Film",
+                "state": "paused", "can": ["play", "stop"]}}),
+        );
+        assert_eq!(
+            levels_json(key, "pc"),
+            json!({"text": "🔊 35%", "volume": 35, "muted": false,
+                "show": {"text": "⏸ paused Film from Phone",
+                "buttons": [{"do": "play", "label": "Play"}, {"do": "stop", "label": "Stop the show"}]}})
+        );
+        board.heard(
+            key,
+            &json!({"t": "show_state", "show": {"kind": "mirror", "from": {"id": "pc", "name": "PC"}}}),
+        );
+        assert_eq!(
+            levels_json(key, "pc")["show"],
+            json!({"text": "▶ showing screen from this device", "buttons": []})
+        );
+        board.heard(key, &json!({"t": "show_state", "show": {"kind": "none"}}));
+        assert_eq!(
+            levels_json(key, "pc"),
+            json!({"text": "🔊 35%", "volume": 35, "muted": false})
+        );
+    }
+
+    /// The "levels" events: an unpaired TV asked on its plain port that tells its show in full is busy there, with
+    /// no title, sender or buttons (PROTOCOL.md 4o).
+    #[test]
+    fn a_levels_event_carries_the_show_an_unpaired_tv_may_tell() {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        let tv = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let w = json!({"t": "welcome", "v": 0, "id": "tv-sh", "volume": {"level": 30, "muted": false},
+                "show": {"kind": "media", "from": {"id": "x", "name": "Phone"}, "title": "Film",
+                "can": ["pause", "stop"]}});
+            (&s).write_all(luch_proto::control::line(&w).as_bytes())
+                .unwrap();
+        });
+        let t = Target {
+            to,
+            tls_port: 0,
+            id: "tv-sh".into(),
+            name: "Den".into(),
+        };
+        let out = Out::default();
+        ask_levels(
+            Arc::new(Mutex::new(out.clone())),
+            ("pc".into(), "PC".into()),
+            vec![t],
+            Vec::new(),
+        );
+        tv.join().unwrap();
+        let mut r = io::Cursor::new(out.0.lock().unwrap().clone());
+        let mut seen = None;
+        while let Ok(Some(v)) = read_frame(&mut r) {
+            if v["event"] == "levels" {
+                seen = Some(v);
+            }
+        }
+        assert_eq!(
+            seen.expect("a levels event"),
+            json!({"event": "levels", "tvs": [{"id": "tv-sh", "levels": {"text": "🔊 30%", "volume": 30,
+                "muted": false, "show": {"text": "▶ busy", "buttons": []}}}]})
+        );
     }
 
     /// "receivers" answers at once with what is known of a TV without Luch, and its volume, slow to come, follows as
