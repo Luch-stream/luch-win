@@ -2268,19 +2268,19 @@ mod tests {
     #[test]
     fn probe_reads_the_subtitle_tracks() {
         let p = probe(&media("clip-subs.mkv")).unwrap();
-        let s = |codec: &str, lang: &str, title: &str, default: bool| SubTrack {
+        let s = |codec: &str, lang: &str, title: &str, default: bool, forced: bool| SubTrack {
             codec: codec.into(),
             lang: lang.into(),
             title: title.into(),
             default,
-            forced: false,
+            forced,
         };
         assert_eq!(
             p.probe.s,
             [
-                s("application/x-subrip", "eng", "English", false),
-                s("text/x-ssa", "rus", "", false),
-                s("application/pgs", "eng", "Signs", true),
+                s("application/x-subrip", "eng", "English", false, false),
+                s("text/x-ssa", "rus", "", false, false),
+                s("application/pgs", "eng", "Signs", true, true),
             ]
         );
         assert_eq!(p.sub_streams, [2, 3, 4]);
@@ -2365,7 +2365,7 @@ mod tests {
         let mut tv = plain_tv();
         tv["media_types"] = json!(["video/mp4", HLS]);
         let probed = probe(&media("clip-subs.mkv")).unwrap();
-        // The text tracks, not the PGS one (burnt in: a_picture_track_shown_first_is_burnt_in).
+        // The text tracks, not the PGS one (forced, so burnt in: a_picture_track_shown_first_is_burnt_in).
         let mut plan = convert::plan(&tv, &probed.probe, 0, &Encoders::default());
         assert_eq!(
             (plan.subs.as_slice(), plan.burn),
@@ -2438,8 +2438,8 @@ mod tests {
         assert_eq!(blend(2, 18), [721, 512, 512, 64], "p010 HLG: 75%");
     }
 
-    /// A picture subtitle track shown first is burnt in: the pieces where it shows differ from the same conversion
-    /// without it, those where it does not are the same.
+    /// A picture subtitle track shown first and marked forced is burnt in: the pieces where it shows differ from the
+    /// same conversion without it, those where it does not are the same.
     #[test]
     fn a_picture_track_shown_first_is_burnt_in() {
         let path = media("clip-subs.mkv");
