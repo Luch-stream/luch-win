@@ -872,6 +872,8 @@ pub(crate) struct LinkConv {
 
 /// The file a cast's `media` (as asked, before its links were made ours) names: a link this PC is to relay, not a
 /// playlist or manifest; its URL and the page's headers. luchd's media_link.
+// Only the Windows build converts (link_converted); its tests run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn relayed_file(orig: &Value) -> Option<(String, Vec<(String, String)>)> {
     if orig["t"] != "media" {
         return None;
