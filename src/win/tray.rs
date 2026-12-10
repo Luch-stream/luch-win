@@ -1621,9 +1621,8 @@ fn miracast_search_on() -> bool {
 /// Whether something is shown from here or to here: a mirror, a file a TV plays for us, a show this PC receives.
 /// The radio stays on its channel then.
 fn showing_now() -> bool {
-    shared().lock().unwrap().session.is_some()
-        || player_made().is_some_and(|p| !p.playing().is_empty())
-        || super::receive::showing()
+    // `idle`: no mirror, no file a Luch TV plays from here, no show received; and no file another TV plays for us.
+    !idle() || player_made().is_some_and(|p| !p.playing().is_empty())
 }
 
 /// What a way does here, for its line in "Other ways…" and the row's badges.
@@ -1919,8 +1918,6 @@ fn other_command(at: usize, rows: &[Vec<crate::tvs::Device>]) {
     }
 }
 
-/// What plays on the TVs without Luch from here (tvs/media.rs); links that need the page's headers fetched by
-/// WinHTTP. None when it could not be made (said once).
 static PLAYER: OnceLock<Option<crate::tvs::media::Player>> = OnceLock::new();
 
 /// The player if something made it already (never made just to ask it).
@@ -1928,6 +1925,8 @@ fn player_made() -> Option<&'static crate::tvs::media::Player> {
     PLAYER.get().and_then(Option::as_ref)
 }
 
+/// What plays on the TVs without Luch from here (tvs/media.rs); links that need the page's headers fetched by
+/// WinHTTP. None when it could not be made (said once).
 fn player() -> Option<&'static crate::tvs::media::Player> {
     PLAYER
         .get_or_init(|| {
@@ -2810,6 +2809,8 @@ impl Dest {
                     self.devices()
                         .iter()
                         .filter(|d| crate::tvs::Entry::from(*d).can.contains(&kind))
+                        // Over Wi-Fi Direct only Windows' Connect panel shows: no show moves there.
+                        .filter(|d| !matches!(d.control, crate::tvs::Control::WifiDirect { .. }))
                         .map(|d| d.kind.way().to_string()),
                 )
                 .collect(),
@@ -2821,7 +2822,11 @@ impl Dest {
     fn device(&self, way: &str, kind: &str) -> Option<crate::tvs::Device> {
         self.devices()
             .iter()
-            .find(|d| d.kind.way() == way && crate::tvs::Entry::from(*d).can.contains(&kind))
+            .find(|d| {
+                d.kind.way() == way
+                    && crate::tvs::Entry::from(*d).can.contains(&kind)
+                    && !matches!(d.control, crate::tvs::Control::WifiDirect { .. })
+            })
             .cloned()
     }
 }
