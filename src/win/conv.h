@@ -13,7 +13,7 @@ typedef struct {
     int ch;
     int index;       // the stream's index in the file
     char lang[8];    // its language tag as the file gives it (ISO 639-2 or BCP 47); empty when none
-    char title[64];  // its title; empty when none
+    char title[128]; // its title (cut at a whole character); empty when none
 } LuchTrack;
 
 typedef struct {

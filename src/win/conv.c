@@ -29,6 +29,22 @@ static void say(char *err, size_t n, const char *what, int r) {
 
 static void copy_str(char *dst, size_t n, const char *s) { snprintf(dst, n, "%s", s ? s : ""); }
 
+// copy_str for UTF-8 text: one cut short ends at a whole character.
+static void copy_utf8(char *dst, size_t n, const char *s) {
+    copy_str(dst, n, s);
+    size_t len = strlen(dst);
+    if (!s || len == strlen(s)) return;
+    size_t at = len;
+    while (at > 0 && ((unsigned char)dst[at - 1] & 0xC0) == 0x80) at--;  // back over continuation bytes
+    if (at > 0 && ((unsigned char)dst[at - 1] & 0x80)) {
+        unsigned char lead = (unsigned char)dst[at - 1];
+        size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+        if (len - (at - 1) < need) at--;  // the last character is not whole: left out
+        else at = len;
+    }
+    dst[at] = 0;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // What is in a file.
 
@@ -195,7 +211,7 @@ int luch_conv_probe(const char *path, LuchProbe *out, char *err, size_t en) {
         const AVDictionaryEntry *lang = av_dict_get(ic->streams[i]->metadata, "language", NULL, 0);
         if (lang && strcmp(lang->value, "und")) copy_str(t->lang, sizeof t->lang, lang->value);
         const AVDictionaryEntry *title = av_dict_get(ic->streams[i]->metadata, "title", NULL, 0);
-        if (title) copy_str(t->title, sizeof t->title, title->value);
+        if (title) copy_utf8(t->title, sizeof t->title, title->value);
         webm &= p->codec_id == AV_CODEC_ID_OPUS || p->codec_id == AV_CODEC_ID_VORBIS;
     }
     copy_str(out->container, sizeof out->container, container_mime(ic, webm));
@@ -289,6 +305,7 @@ struct LuchConv {
     uint8_t *init;
     size_t init_len;
     double tol;        // how far before a boundary a copied keyframe still starts the next piece
+    int seek_st;       // the stream sought by: the picture's, even when it is not made (-1: the default)
     int failed;        // a write of this piece failed
     double last_end;   // where the run's previous piece ended, seconds (-inf before its first)
 };
@@ -559,7 +576,8 @@ static double lane_time(LuchConv *c, Lane *l, int n, int last) {
 static int sound_covers(LuchConv *c) {
     int ok = 1;
     av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
-    double v0 = lane_time(c, &c->v, 1000, 0);
+    // The sound alone (a rendition) is held to the film's start, its picture not read.
+    double v0 = c->v.in >= 0 ? lane_time(c, &c->v, 1000, 0) : 0;
     av_seek_frame(c->ic, -1, 0, AVSEEK_FLAG_BACKWARD);
     double a0 = lane_time(c, &c->a, 4000, 0);
     if (isnan(a0) || (!isnan(v0) && a0 - v0 > 0.5)) ok = 0;
@@ -588,7 +606,11 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     if (open_input(&c->ic, path, err, en) < 0) goto fail;
     c->origin = c->ic->start_time != AV_NOPTS_VALUE ? c->ic->start_time / (double)AV_TIME_BASE : 0;
     c->tol = cfg->tol > 0 ? cfg->tol : 0.25;
-    int v = cfg->novideo ? -1 : av_find_best_stream(c->ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    int v = av_find_best_stream(c->ic, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    // The sound alone still seeks by the picture's index (a Matroska file's cues list only the picture: sought by
+    // its sound, it would be read through from the last cue).
+    c->seek_st = v >= 0 && !(c->ic->streams[v]->disposition & AV_DISPOSITION_ATTACHED_PIC) ? v : -1;
+    if (cfg->novideo) v = -1;
     if (v >= 0 && !(c->ic->streams[v]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
         c->v.in = v;
         c->v.ist = c->ic->streams[v];
@@ -611,7 +633,7 @@ LuchConv *luch_conv_open(const char *path, const LuchConvCfg *cfg, char *err, si
     }
     // A copied AC-3 or E-AC-3 track has its description written from its first packet: a run whose first piece has
     // none (sound that starts late, or ends early and is sought past) could write no init. Such a track goes as AAC.
-    if (c->a.in >= 0 && !c->cfg.aenc[0] && c->v.in >= 0 &&
+    if (c->a.in >= 0 && !c->cfg.aenc[0] && (c->v.in >= 0 || c->cfg.novideo) &&
         (c->a.ist->codecpar->codec_id == AV_CODEC_ID_AC3 || c->a.ist->codecpar->codec_id == AV_CODEC_ID_EAC3) &&
         !sound_covers(c)) {
         snprintf(c->cfg.aenc, sizeof c->cfg.aenc, "aac");
@@ -685,6 +707,11 @@ int luch_conv_seek(LuchConv *c, double start, char *err, size_t en) {
     // the pictures the decoder needs before it are then read, whichever way the container seeks.
     int64_t ts = (int64_t)((start - SEEK_BACK + c->origin) * AV_TIME_BASE);
     if (ts < 0) ts = 0;
+    if (c->v.in < 0 && c->seek_st >= 0) {
+        int64_t st = av_rescale_q(ts, AV_TIME_BASE_Q, c->ic->streams[c->seek_st]->time_base);
+        r = avformat_seek_file(c->ic, c->seek_st, INT64_MIN, st, st, 0);
+        if (r >= 0) return 0;
+    }
     r = avformat_seek_file(c->ic, -1, INT64_MIN, ts, ts, 0);
     if (r < 0) r = av_seek_frame(c->ic, -1, ts, AVSEEK_FLAG_BACKWARD);
     if (r < 0 && start > 0) { say(err, en, "seek", r); return r; }
