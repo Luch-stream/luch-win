@@ -694,7 +694,7 @@ pub fn run_to(
         target,
         from,
         files,
-        &json!({}),
+        &|| json!({}),
         id,
         host,
         ui,
@@ -711,14 +711,15 @@ pub enum Heard<'a> {
     Line(&'a Value),
 }
 
-/// `run_to`, with `extra` put into the message (a moved show's `start`, `rate`, `paused`), what the TV says told to
-/// `watch`, and `stop` set here ending it: the TV is sent `stop` and the files are no longer served.
+/// `run_to`, with `extra` put into the message (a moved show's `start`, `rate`, `paused`, made once the TV is
+/// connected and paired), what the TV says told to `watch`, and `stop` set here ending it: the TV is sent `stop`
+/// and the files are no longer served.
 #[allow(clippy::too_many_arguments)]
 pub fn run_media(
     target: &crate::control::Target,
     from: Option<Ipv4Addr>,
     files: &[PathBuf],
-    extra: &Value,
+    extra: &dyn Fn() -> Value,
     id: &str,
     host: &str,
     ui: &mut dyn crate::control::PairUi,
@@ -751,6 +752,7 @@ pub fn run_media(
     let me = ch.local_ip().map_err(|e| e.to_string())?;
     let server = FileServer::start(me, *to.ip()).map_err(|e| format!("file server: {e}"))?;
     let mut msg = message(files, |p, m| server.share(p, m))?;
+    let extra = extra();
     if let (Some(m), Some(x)) = (msg.as_object_mut(), extra.as_object()) {
         if m.get("t").and_then(Value::as_str) == Some("media") {
             m.extend(x.iter().map(|(k, v)| (k.clone(), v.clone())));

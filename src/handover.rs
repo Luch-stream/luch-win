@@ -168,9 +168,30 @@ pub struct Own {
     heard: Option<(Value, Instant)>,
 }
 
-/// This PC's own shows by the menu row they play on.
+impl Own {
+    fn new(kind: &'static str, files: &[PathBuf], way: &str, tv: &str, sent: &Value) -> Own {
+        Own {
+            kind,
+            files: files.to_vec(),
+            way: way.into(),
+            tv: tv.into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            sent: sent.clone(),
+            heard: None,
+        }
+    }
+}
+
+/// This PC's own shows by the menu row they play on, and the shows being moved to a row, kept apart until they
+/// play there (a row's show stays its own meanwhile, and a failed move leaves nothing behind).
 #[derive(Default)]
-pub struct Shows(Mutex<HashMap<String, Own>>);
+pub struct Shows(Mutex<Rows>);
+
+#[derive(Default)]
+struct Rows {
+    on: HashMap<String, Own>,
+    coming: HashMap<String, Own>,
+}
 
 /// The shows of this process.
 pub fn shows() -> &'static Shows {
@@ -189,20 +210,38 @@ impl Shows {
         tv: &str,
         sent: &Value,
     ) -> Arc<AtomicBool> {
-        let stop = Arc::new(AtomicBool::new(false));
-        self.0.lock().unwrap().insert(
-            key.into(),
-            Own {
-                kind,
-                files: files.to_vec(),
-                way: way.into(),
-                tv: tv.into(),
-                stop: stop.clone(),
-                sent: sent.clone(),
-                heard: None,
-            },
-        );
+        let o = Own::new(kind, files, way, tv, sent);
+        let stop = o.stop.clone();
+        self.0.lock().unwrap().on.insert(key.into(), o);
         stop
+    }
+
+    /// A show being moved to row `key`: not the row's own (`own`, `has`) until `settled`.
+    pub fn coming(
+        &self,
+        key: &str,
+        kind: &'static str,
+        files: &[PathBuf],
+        way: &str,
+        tv: &str,
+    ) -> Arc<AtomicBool> {
+        let o = Own::new(kind, files, way, tv, &json!({}));
+        let stop = o.stop.clone();
+        self.0.lock().unwrap().coming.insert(key.into(), o);
+        stop
+    }
+
+    /// The show moved to row `key` plays there: it is the row's own now.
+    pub fn settled(&self, key: &str, stop: &Arc<AtomicBool>) {
+        let mut all = self.0.lock().unwrap();
+        if all
+            .coming
+            .get(key)
+            .is_some_and(|o| Arc::ptr_eq(&o.stop, stop))
+        {
+            let o = all.coming.remove(key).unwrap();
+            all.on.insert(key.into(), o);
+        }
     }
 
     /// What the TV of row `key` said of the show `stop` stands for: its `media_state`s are kept, `stop` and `bye`
@@ -218,8 +257,11 @@ impl Shows {
             return;
         }
         let mut all = self.0.lock().unwrap();
-        if let Some(o) = all.get_mut(key).filter(|o| Arc::ptr_eq(&o.stop, stop)) {
-            o.heard = Some((v.clone(), Instant::now()));
+        let Rows { on, coming } = &mut *all;
+        for o in [on.get_mut(key), coming.get_mut(key)].into_iter().flatten() {
+            if Arc::ptr_eq(&o.stop, stop) {
+                o.heard = Some((v.clone(), Instant::now()));
+            }
         }
     }
 
@@ -227,16 +269,20 @@ impl Shows {
         self.0
             .lock()
             .unwrap()
+            .on
             .get(key)
             .filter(|o| Arc::ptr_eq(&o.stop, stop))
             .cloned()
     }
 
-    /// The show `stop` stands for is over; a newer one on the row stays.
+    /// The show `stop` stands for is over (or its move failed); a newer one on the row stays.
     pub fn ended(&self, key: &str, stop: &Arc<AtomicBool>) {
         let mut all = self.0.lock().unwrap();
-        if all.get(key).is_some_and(|o| Arc::ptr_eq(&o.stop, stop)) {
-            all.remove(key);
+        let Rows { on, coming } = &mut *all;
+        for m in [on, coming] {
+            if m.get(key).is_some_and(|o| Arc::ptr_eq(&o.stop, stop)) {
+                m.remove(key);
+            }
         }
     }
 
@@ -248,7 +294,7 @@ impl Shows {
     /// The show on row `key`, its TV's last state and how long ago it was heard. Before the TV's first state, the
     /// state is what was sent, with no time gone by (4p): where it started, its speed, paused or loading.
     pub fn own(&self, key: &str) -> Option<(Own, Value, Duration)> {
-        let o = self.0.lock().unwrap().get(key).cloned()?;
+        let o = self.0.lock().unwrap().on.get(key).cloned()?;
         let (state, elapsed) = match &o.heard {
             Some((v, at)) => (v.clone(), at.elapsed()),
             None => {
@@ -281,12 +327,23 @@ pub enum News {
     Failed(Option<String>),
 }
 
+/// What the new TV is sent on top of its usual message (`extra()`), made when it is sent: once its connection
+/// and pairing are done, so the old show's place is the one of that moment.
+pub type Extra = Box<dyn FnOnce() -> Value + Send>;
+
+/// The plan of a move as of now (`plan()` of the old show's last state, heard that long ago).
+pub type PlanNow = Arc<dyn Fn() -> Plan + Send + Sync>;
+
 /// The TV a show moves to.
 pub trait NewTv {
-    /// Sends it the show with `extra` (`extra()`); what it says goes to `news`. Returns at once or once taken.
-    fn start(&mut self, extra: &Value, news: mpsc::Sender<News>);
+    /// Sends it the show with `extra`; what it says goes to `news`. Returns at once or once taken.
+    fn start(&mut self, extra: Extra, news: mpsc::Sender<News>);
     /// The old show's tracks, asked once its tracks are known.
     fn tracks(&mut self, cmds: &[MediaCmd]);
+    /// It chooses its own tracks (DLNA, AirPlay): none are asked of it.
+    fn keeps_own_tracks(&self) -> bool {
+        false
+    }
     /// It plays: what its message could not carry (Cast's speed).
     fn playing(&mut self) {}
     /// The move failed: it stops.
@@ -313,26 +370,34 @@ fn lists_tracks(v: &Value) -> bool {
         .any(|k| v["tracks"][k].as_array().is_some_and(|a| !a.is_empty()))
 }
 
-/// Moves the show from the TV named `from` to the one named `to` (4p): the new TV is started with `plan`, its
-/// tracks asked once a state of it lists them, and the old one stopped only once the new one plays or holds it
-/// paused. A refusal, or `timeout` from its taking without playing, stops the new one and leaves the old one as
-/// it was.
+/// Moves the show from the TV named `from` to the one named `to` (4p): the new TV is started with `plan` as of
+/// the moment it is sent, its tracks asked once a state of it lists them, and the old one stopped only once the
+/// new one plays or holds it paused. A refusal, or `timeout` from its taking without playing, stops the new one
+/// and leaves the old one as it was. `over` hears how it went at once; the new TV's tracks may be waited for
+/// after that.
 pub fn run(
     from: &str,
     to: &str,
-    plan: &Plan,
+    plan: PlanNow,
     new: &mut dyn NewTv,
     old: &mut dyn OldTv,
     timeout: Duration,
+    over: &mut dyn FnMut(&Moved),
 ) -> Moved {
     let (tx, rx) = mpsc::channel();
     let mut h = Handover::new(from, to);
     let mut words = String::new();
-    let mut tracked = false;
+    // Tracks follow by what they are, which does not change while the show plays on.
+    let first = plan();
+    let mut tracked =
+        new.keeps_own_tracks() || (first.audio.is_none() && first.sub == Sub::Unknown);
     let mut apply = |did: Vec<Did>, new: &mut dyn NewTv, old: &mut dyn OldTv| {
         for d in did {
             match d {
-                Did::StartNew => new.start(&extra(plan), tx.clone()),
+                Did::StartNew => {
+                    let plan = plan.clone();
+                    new.start(Box::new(move || extra(&plan())), tx.clone())
+                }
                 Did::StopOld => old.stop(),
                 Did::StopNew => new.stop(),
                 Did::Say(s) => words = s,
@@ -346,6 +411,11 @@ pub fn run(
         if old.gone() {
             h.old_gone();
         }
+        // Checked before each message too: states that keep coming do not hold the time off.
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            apply(h.timeout(), new, old);
+            continue;
+        }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let did = match rx.recv_timeout(left.unwrap_or(timeout).min(Duration::from_millis(200))) {
             Ok(News::Taken) => {
@@ -355,38 +425,39 @@ pub fn run(
             Ok(News::State(v)) => {
                 if !tracked && lists_tracks(&v) {
                     tracked = true;
-                    new.tracks(&tracks(plan, &v));
+                    new.tracks(&tracks(&first, &v));
                 }
                 let state = v["state"].as_str().unwrap_or("");
                 ok = matches!(state, "playing" | "paused");
                 h.new_state(state, v["detail"].as_str())
             }
             Ok(News::Failed(why)) => h.failed(why.as_deref()),
-            Err(mpsc::RecvTimeoutError::Timeout) if left.is_some_and(|l| l.is_zero()) => {
-                h.timeout()
-            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             // The new TV's side is gone without a word.
             Err(mpsc::RecvTimeoutError::Disconnected) => h.failed(None),
         };
         apply(did, new, old);
     }
+    let moved = Moved { ok, words };
+    over(&moved);
     if ok {
         new.playing();
-        // The first playing state may come before the tracks are known.
+        // The first playing state may come before the tracks are known; the show on the new TV is its own now,
+        // and whatever it says beyond its tracks is said by its own side.
         let until = Instant::now() + TRACKS_WAIT.min(timeout);
         while !tracked {
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(News::State(v)) if lists_tracks(&v) => {
                     tracked = true;
-                    new.tracks(&tracks(plan, &v));
+                    new.tracks(&tracks(&first, &v));
                 }
-                Ok(_) => {}
-                Err(_) => break,
+                Ok(News::State(v)) if v["state"] == "playing" || v["state"] == "paused" => {}
+                Ok(News::State(_) | News::Failed(_)) | Err(_) => break,
+                Ok(News::Taken) => {}
             }
         }
     }
-    Moved { ok, words }
+    moved
 }
 
 // ---- The two kinds of new TV ----
@@ -431,7 +502,7 @@ impl LuchNew {
 }
 
 impl NewTv for LuchNew {
-    fn start(&mut self, extra: &Value, news: mpsc::Sender<News>) {
+    fn start(&mut self, extra: Extra, news: mpsc::Sender<News>) {
         let (target, files, id, host) = (
             self.target.clone(),
             self.files.clone(),
@@ -439,7 +510,7 @@ impl NewTv for LuchNew {
             self.host.clone(),
         );
         let (extra, stop, writer, heard) = (
-            extra.clone(),
+            Mutex::new(Some(extra)),
             self.stop.clone(),
             self.writer.clone(),
             self.heard.clone(),
@@ -455,7 +526,13 @@ impl NewTv for LuchNew {
                 &target,
                 None,
                 &files,
-                &extra,
+                &|| {
+                    extra
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map_or_else(|| json!({}), |f| f())
+                },
                 &id,
                 &host,
                 &mut *ui,
@@ -469,7 +546,10 @@ impl NewTv for LuchNew {
                         heard(v);
                         let _ = tell.send(match v["t"].as_str() {
                             Some("media_state") => News::State(v.clone()),
-                            Some("error") => News::Failed(v["detail"].as_str().map(String::from)),
+                            // An error for something else (a volume, a command) is not the show's.
+                            Some("error") if matches!(v["for"].as_str(), None | Some("media")) => {
+                                News::Failed(v["detail"].as_str().map(String::from))
+                            }
                             Some("stop" | "bye") => News::Failed(None),
                             _ => return,
                         });
@@ -502,29 +582,51 @@ impl NewTv for LuchNew {
 /// A TV without Luch (Cast, DLNA, AirPlay) as the new TV: the files played by it (`tvs::media::Player`) on row
 /// `row`. `tell` gets its states after the move as before it.
 pub struct PlayerNew<'a> {
-    pub player: &'a crate::tvs::media::Player,
-    pub row: String,
-    pub device: crate::tvs::Device,
-    pub files: Vec<PathBuf>,
-    pub rate: f64,
-    pub tell: Arc<dyn Fn(Value) + Send + Sync>,
+    player: &'a crate::tvs::media::Player,
+    row: String,
+    device: crate::tvs::Device,
+    files: Vec<PathBuf>,
+    tell: Arc<dyn Fn(Value) + Send + Sync>,
+    rate: f64,
+    /// Whether it plays there for this move: a failed start leaves the row's own show alone.
+    started: bool,
 }
 
-impl PlayerNew<'_> {
+impl<'a> PlayerNew<'a> {
+    pub fn new(
+        player: &'a crate::tvs::media::Player,
+        row: &str,
+        device: crate::tvs::Device,
+        files: Vec<PathBuf>,
+        tell: Arc<dyn Fn(Value) + Send + Sync>,
+    ) -> PlayerNew<'a> {
+        PlayerNew {
+            player,
+            row: row.into(),
+            device,
+            files,
+            tell,
+            rate: 1.0,
+            started: false,
+        }
+    }
+
     fn cast(&self) -> bool {
         self.device.kind.way() == "cast"
     }
 }
 
 impl NewTv for PlayerNew<'_> {
-    fn start(&mut self, extra: &Value, news: mpsc::Sender<News>) {
+    fn start(&mut self, extra: Extra, news: mpsc::Sender<News>) {
         let (told, tell) = (Mutex::new(news.clone()), self.tell.clone());
+        let extra = extra();
+        self.rate = extra["rate"].as_f64().unwrap_or(1.0);
         let r = self.player.start_at(
             &self.row,
             &self.device,
             crate::tvs::media::What::Files(self.files.clone()),
             None,
-            extra,
+            &extra,
             Arc::new(move |v: Value| {
                 let n = match v["state"].as_str() {
                     Some("stopped") => News::Failed(None),
@@ -534,6 +636,7 @@ impl NewTv for PlayerNew<'_> {
                 tell(v);
             }),
         );
+        self.started = r.is_ok();
         let _ = news.send(match r {
             Ok(_) => News::Taken,
             Err(e) => News::Failed(Some(e)),
@@ -541,10 +644,11 @@ impl NewTv for PlayerNew<'_> {
     }
 
     // Cast takes the old show's tracks by its own ids; DLNA and AirPlay keep their own (4p).
+    fn keeps_own_tracks(&self) -> bool {
+        !self.cast()
+    }
+
     fn tracks(&mut self, cmds: &[MediaCmd]) {
-        if !self.cast() {
-            return;
-        }
         for c in cmds {
             let _ = self.player.cmd(
                 &self.row,
@@ -562,7 +666,9 @@ impl NewTv for PlayerNew<'_> {
     }
 
     fn stop(&mut self) {
-        let _ = self.player.stop(&self.row);
+        if self.started {
+            let _ = self.player.stop(&self.row);
+        }
     }
 }
 
@@ -574,9 +680,12 @@ pub struct KeptOld<'a> {
 }
 
 impl OldTv for KeptOld<'_> {
+    // Only the show this move is of: one started on its row since then stays.
     fn stop(&mut self) {
-        (self.stop)();
-        shows().ended(&self.key, &self.show);
+        if !self.gone() {
+            (self.stop)();
+            shows().ended(&self.key, &self.show);
+        }
     }
 
     fn gone(&self) -> bool {
@@ -717,11 +826,15 @@ mod tests {
     struct FakeNew {
         says: Vec<News>,
         log: Arc<Mutex<Vec<String>>>,
+        own_tracks: bool,
     }
 
     impl NewTv for FakeNew {
-        fn start(&mut self, extra: &Value, news: mpsc::Sender<News>) {
-            self.log.lock().unwrap().push(format!("start_new {extra}"));
+        fn start(&mut self, extra: Extra, news: mpsc::Sender<News>) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("start_new {}", extra()));
             for n in self.says.drain(..) {
                 news.send(n).unwrap();
             }
@@ -738,6 +851,9 @@ mod tests {
         }
         fn playing(&mut self) {
             self.log.lock().unwrap().push("playing".into());
+        }
+        fn keeps_own_tracks(&self) -> bool {
+            self.own_tracks
         }
         fn stop(&mut self) {
             self.log.lock().unwrap().push("stop_new".into());
@@ -758,20 +874,41 @@ mod tests {
         }
     }
 
+    /// `run` with a plan that stays as it is and nothing to hear at its end.
+    fn go(
+        from: &str,
+        to: &str,
+        plan: Plan,
+        new: &mut dyn NewTv,
+        old: &mut dyn OldTv,
+        timeout: Duration,
+    ) -> Moved {
+        run(
+            from,
+            to,
+            Arc::new(move || plan.clone()),
+            new,
+            old,
+            timeout,
+            &mut |_| {},
+        )
+    }
+
     fn moved(says: Vec<News>, plan: &Plan, gone: bool, timeout: Duration) -> (Moved, Vec<String>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut new = FakeNew {
             says,
             log: log.clone(),
+            own_tracks: false,
         };
         let mut old = FakeOld {
             log: log.clone(),
             gone,
         };
-        let m = run(
+        let m = go(
             "Living room TV",
             "Bedroom TV",
-            plan,
+            plan.clone(),
             &mut new,
             &mut old,
             timeout,
@@ -867,7 +1004,7 @@ mod tests {
         // Not taken yet (its person pairs it, or presses Allow): the new TV's side decides, not the 30 s.
         struct Later(Option<mpsc::Receiver<News>>, Arc<Mutex<Vec<String>>>);
         impl NewTv for Later {
-            fn start(&mut self, _: &Value, news: mpsc::Sender<News>) {
+            fn start(&mut self, _: Extra, news: mpsc::Sender<News>) {
                 let rx = self.0.take().unwrap();
                 std::thread::spawn(move || {
                     for n in rx {
@@ -893,10 +1030,10 @@ mod tests {
             log: log.clone(),
             gone: false,
         };
-        let m = run(
+        let m = go(
             "A",
             "B",
-            &Plan::default(),
+            Plan::default(),
             &mut new,
             &mut old,
             Duration::from_millis(300),
@@ -982,6 +1119,11 @@ mod tests {
 
     /// A Luch receiver on loopback that takes a `media`, says `states` and records every line it was sent.
     fn luch_tv(states: Vec<Value>) -> (SocketAddrV4, mpsc::Receiver<Value>) {
+        luch_tv_after(states, Duration::ZERO)
+    }
+
+    /// `luch_tv`, its welcome `after` the hello (a TV slow to answer, or its person pairing).
+    fn luch_tv_after(states: Vec<Value>, after: Duration) -> (SocketAddrV4, mpsc::Receiver<Value>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = match l.local_addr().unwrap() {
             std::net::SocketAddr::V4(a) => a,
@@ -1000,7 +1142,10 @@ mod tests {
                 let v: Value = serde_json::from_str(&line).unwrap();
                 line.clear();
                 match v["t"].as_str() {
-                    Some("hello") => say(json!({"t": "welcome", "v": 0, "modes": ["media"]})),
+                    Some("hello") => {
+                        std::thread::sleep(after);
+                        say(json!({"t": "welcome", "v": 0, "modes": ["media"]}))
+                    }
                     Some("media") => {
                         say(json!({"t": "media_ready"}));
                         for s in &states {
@@ -1058,10 +1203,10 @@ mod tests {
             "luch",
             Duration::from_secs(1),
         );
-        let m = run(
+        let m = go(
             "Living room TV",
             "Bedroom TV",
-            &plan,
+            plan.clone(),
             &mut new,
             &mut old,
             Duration::from_secs(10),
@@ -1092,6 +1237,208 @@ mod tests {
         sent(&rx, "stop");
     }
 
+    fn bedroom(addr: SocketAddrV4) -> crate::control::Target {
+        crate::control::Target {
+            to: addr,
+            tls_port: 0,
+            id: "tv".into(),
+            name: "Bedroom TV".into(),
+        }
+    }
+
+    #[test]
+    fn the_place_is_taken_when_the_start_is_sent_not_before() {
+        let (addr, rx) = luch_tv_after(
+            vec![json!({"t": "media_state", "state": "playing"})],
+            Duration::from_millis(400),
+        );
+        let mut new = LuchNew::new(
+            bedroom(addr),
+            vec![temp("Film.mkv")],
+            "id-1",
+            "PC",
+            Arc::default(),
+        );
+        let mut old = FakeOld {
+            log: Arc::default(),
+            gone: false,
+        };
+        let began = Instant::now();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        let plan: PlanNow = Arc::new(move || {
+            let at = began.elapsed();
+            a.lock().unwrap().push(at);
+            Plan {
+                start: Some(10.0 + at.as_secs_f64()),
+                rate: 1.0,
+                ..Plan::default()
+            }
+        });
+        let m = run(
+            "A",
+            "B",
+            plan,
+            &mut new,
+            &mut old,
+            Duration::from_secs(10),
+            &mut |_| {},
+        );
+        assert!(m.ok, "{}", m.words);
+        let media = sent(&rx, "media");
+        let last = *asked.lock().unwrap().last().unwrap();
+        assert!(
+            last >= Duration::from_millis(400),
+            "made before the TV answered: {last:?}"
+        );
+        assert!(media["start"].as_f64().unwrap() >= 10.4, "{media}");
+        new.stop();
+    }
+
+    #[test]
+    fn an_error_for_something_else_is_not_a_refusal() {
+        let (addr, rx) = luch_tv(vec![
+            json!({"t": "error", "code": "bad", "for": "volume", "detail": "No such level."}),
+            json!({"t": "media_state", "state": "playing"}),
+        ]);
+        let mut new = LuchNew::new(
+            bedroom(addr),
+            vec![temp("Film.mkv")],
+            "id-1",
+            "PC",
+            Arc::default(),
+        );
+        let mut old = FakeOld {
+            log: Arc::default(),
+            gone: false,
+        };
+        let m = go(
+            "A",
+            "B",
+            Plan::default(),
+            &mut new,
+            &mut old,
+            Duration::from_secs(10),
+        );
+        assert_eq!(m.words, "Moved to B");
+        sent(&rx, "media");
+        new.stop();
+    }
+
+    #[test]
+    fn the_time_runs_out_however_many_states_come() {
+        struct Chatty;
+        impl NewTv for Chatty {
+            fn start(&mut self, _: Extra, news: mpsc::Sender<News>) {
+                std::thread::spawn(move || {
+                    let _ = news.send(News::Taken);
+                    for _ in 0..100 {
+                        if news.send(state("loading")).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                });
+            }
+            fn tracks(&mut self, _: &[MediaCmd]) {}
+            fn stop(&mut self) {}
+        }
+        let began = Instant::now();
+        let m = go(
+            "A",
+            "B",
+            Plan::default(),
+            &mut Chatty,
+            &mut FakeOld {
+                log: Arc::default(),
+                gone: false,
+            },
+            Duration::from_millis(300),
+        );
+        assert!(m.words.contains("within 30 s"), "{}", m.words);
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn no_tracks_are_waited_for_when_none_are_asked_and_the_words_come_first() {
+        let fr = Plan {
+            rate: 1.0,
+            audio: Some(Track {
+                lang: Some("fr".into()),
+                label: None,
+            }),
+            ..Plan::default()
+        };
+        for (plan, own_tracks, waits) in [
+            (Plan::default(), false, false),
+            (fr.clone(), true, false),
+            (fr, false, true),
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let mut new = FakeNew {
+                says: vec![state("playing")],
+                log: log.clone(),
+                own_tracks,
+            };
+            let mut old = FakeOld {
+                log: log.clone(),
+                gone: false,
+            };
+            let began = Instant::now();
+            let mut said_at = None;
+            let m = run(
+                "A",
+                "B",
+                Arc::new(move || plan.clone()),
+                &mut new,
+                &mut old,
+                Duration::from_millis(800),
+                &mut |m| said_at = Some((began.elapsed(), m.words.clone())),
+            );
+            let (at, words) = said_at.unwrap();
+            assert_eq!((m.ok, words.as_str()), (true, "Moved to B"));
+            assert!(at < Duration::from_millis(300), "said late: {at:?}");
+            let took = began.elapsed();
+            if waits {
+                assert!(
+                    took >= Duration::from_millis(700),
+                    "no wait for the tracks: {took:?}"
+                );
+            } else {
+                assert!(
+                    took < Duration::from_millis(300),
+                    "waited for nothing: {took:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_show_coming_to_a_row_is_not_its_own_until_it_plays() {
+        let s = Shows::default();
+        let old = s.keep("row", "media", &[], "cast", "Den", &json!({}));
+        let new = s.coming("row", "media", &[PathBuf::from("b.mkv")], "luch", "Den");
+        assert!(s.has("row", &old) && !s.has("row", &new));
+        assert_eq!(s.own("row").unwrap().0.files, Vec::<PathBuf>::new());
+        s.heard(
+            "row",
+            &new,
+            &json!({"t": "media_state", "state": "playing", "pos": 3.0}),
+        );
+        s.settled("row", &new);
+        assert!(s.has("row", &new) && !s.has("row", &old));
+        assert_eq!(s.own("row").unwrap().1["pos"], 3.0);
+        // A failed move leaves nothing behind.
+        let other = s.coming("other", "media", &[], "luch", "Hall");
+        s.ended("other", &other);
+        s.settled("other", &other);
+        assert!(s.own("other").is_none());
+    }
+
     #[test]
     fn a_luch_tv_that_refuses_is_told_nothing_more() {
         let (addr, rx) = luch_tv(vec![json!({"t": "media_state", "state": "error",
@@ -1108,10 +1455,10 @@ mod tests {
             log: log.clone(),
             gone: false,
         };
-        let m = run(
+        let m = go(
             "Living room TV",
             "Bedroom TV",
-            &Plan::default(),
+            Plan::default(),
             &mut new,
             &mut old,
             Duration::from_secs(10),
@@ -1141,14 +1488,13 @@ mod tests {
         )
         .unwrap();
         let player = crate::tvs::media::Player::new().unwrap();
-        let mut new = PlayerNew {
-            player: &player,
-            row: "cast:abc".into(),
-            device: d,
-            files: vec![temp("Film.mp4")],
-            rate: 1.5,
-            tell: Arc::new(|_| {}),
-        };
+        let mut new = PlayerNew::new(
+            &player,
+            "cast:abc",
+            d,
+            vec![temp("Film.mp4")],
+            Arc::new(|_| {}),
+        );
         let log = Arc::new(Mutex::new(Vec::new()));
         let mut old = FakeOld {
             log: log.clone(),
@@ -1159,10 +1505,10 @@ mod tests {
             rate: 1.5,
             ..Plan::default()
         };
-        let m = run(
+        let m = go(
             "Living room TV",
             "Den",
-            &plan,
+            plan.clone(),
             &mut new,
             &mut old,
             Duration::from_secs(15),
@@ -1183,6 +1529,58 @@ mod tests {
             assert!(Instant::now() < until, "the speed was never set");
             std::thread::sleep(Duration::from_millis(50));
         }
+        player.stop("cast:abc");
+    }
+
+    #[test]
+    fn a_failed_start_on_a_tv_without_luch_leaves_its_row_alone() {
+        use crate::tvs::fake_cast::FakeCast;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = rt.block_on(FakeCast::start(600.0));
+        let d = crate::tvs::mdns::device(
+            "127.0.0.1",
+            fake.port,
+            &crate::tvs::txt_map(&[b"id=abc".to_vec(), b"fn=Den".to_vec(), b"ca=4101".to_vec()]),
+        )
+        .unwrap();
+        let player = crate::tvs::media::Player::new().unwrap();
+        player
+            .start(
+                "cast:abc",
+                &d,
+                crate::tvs::media::What::Files(vec![temp("Own.mp4")]),
+                None,
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+        let mut new = PlayerNew::new(
+            &player,
+            "cast:abc",
+            d,
+            vec![PathBuf::from("/no/such.mp4")],
+            Arc::new(|_| {}),
+        );
+        let m = go(
+            "A",
+            "Den",
+            Plan::default(),
+            &mut new,
+            &mut FakeOld {
+                log: Arc::default(),
+                gone: false,
+            },
+            Duration::from_secs(5),
+        );
+        assert!(!m.ok);
+        assert_eq!(
+            player.playing(),
+            ["cast:abc"],
+            "the row's own show was stopped"
+        );
         player.stop("cast:abc");
     }
 }
