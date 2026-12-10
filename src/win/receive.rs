@@ -194,12 +194,16 @@ impl Host for WinHost {
     fn event(&self, e: Event) {
         match &e {
             Event::Showing { .. } => {
+                SHOWING.store(true, std::sync::atomic::Ordering::Relaxed);
                 let mut wlan = self.wlan.lock().unwrap();
                 if wlan.is_none() {
                     *wlan = super::sys::WlanStreaming::start();
                 }
             }
-            Event::Ended(_) => *self.wlan.lock().unwrap() = None,
+            Event::Ended(_) => {
+                SHOWING.store(false, std::sync::atomic::Ordering::Relaxed);
+                *self.wlan.lock().unwrap() = None
+            }
             _ => {}
         }
         let w = words();
@@ -215,6 +219,14 @@ impl Host for WinHost {
         };
         (self.say)(who, what);
     }
+}
+
+/// A sender shows something on this PC now (from its Showing to its Ended).
+static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this PC shows what a sender sends now: no Wi-Fi Direct search meanwhile (tvs/p2p.rs).
+pub fn showing() -> bool {
+    SHOWING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The receiver and its announcement while it runs.

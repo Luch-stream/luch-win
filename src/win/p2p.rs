@@ -34,8 +34,8 @@ enum Ev {
     Asked,
 }
 
-/// What the tray hands over at the start: the setting, whether something is shown, what to do when a peer comes or
-/// goes (the menu is built anew from `seen` when it next opens).
+/// What the tray hands over at the start: the setting and whether something is shown. Peers coming and going need no
+/// hook: the menu is built anew from `seen` when it next opens.
 pub struct Hooks {
     pub enabled: fn() -> bool,
     pub busy: fn() -> bool,

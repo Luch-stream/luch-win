@@ -1605,8 +1605,11 @@ fn others_now() -> Vec<crate::tvs::Device> {
         .filter(|(_, at)| now.duration_since(*at) < KEEP)
         .map(|(d, _)| d.clone())
         .collect();
-    let p2p = crate::tvs::p2p::devices(&super::p2p::seen(), &lan);
-    lan.extend(p2p);
+    // Switched off: what was heard goes with it.
+    if miracast_search_on() {
+        let p2p = crate::tvs::p2p::devices(&super::p2p::seen(), &lan);
+        lan.extend(p2p);
+    }
     lan
 }
 
@@ -1615,9 +1618,12 @@ fn miracast_search_on() -> bool {
     shared().lock().unwrap().miracast_search
 }
 
-/// Whether something is shown from here: the radio stays on its channel then.
+/// Whether something is shown from here or to here: a mirror, a file a TV plays for us, a show this PC receives.
+/// The radio stays on its channel then.
 fn showing_now() -> bool {
     shared().lock().unwrap().session.is_some()
+        || player_made().is_some_and(|p| !p.playing().is_empty())
+        || super::receive::showing()
 }
 
 /// What a way does here, for its line in "Other ways…" and the row's badges.
@@ -1915,8 +1921,14 @@ fn other_command(at: usize, rows: &[Vec<crate::tvs::Device>]) {
 
 /// What plays on the TVs without Luch from here (tvs/media.rs); links that need the page's headers fetched by
 /// WinHTTP. None when it could not be made (said once).
+static PLAYER: OnceLock<Option<crate::tvs::media::Player>> = OnceLock::new();
+
+/// The player if something made it already (never made just to ask it).
+fn player_made() -> Option<&'static crate::tvs::media::Player> {
+    PLAYER.get().and_then(Option::as_ref)
+}
+
 fn player() -> Option<&'static crate::tvs::media::Player> {
-    static PLAYER: OnceLock<Option<crate::tvs::media::Player>> = OnceLock::new();
     PLAYER
         .get_or_init(|| {
             let fetch: Arc<dyn crate::relay::Fetch> = match super::http::WinHttp::new() {

@@ -107,15 +107,19 @@ pub fn devices(seen: &[Sighting], lan: &[Device]) -> Vec<Device> {
         .filter_map(|s| {
             let id = format!("miracast:p2p:{}", s.key());
             let model = "Miracast".to_string();
-            let mice = s
+            let mice_ips: Vec<&IpAddr> = s
                 .ies
                 .mice
-                .as_ref()
+                .iter()
                 .filter(|_| s.listing == Listing::Sink)
-                .and_then(|m| m.ips.iter().find(|ip| ip.is_ipv4()));
-            match mice {
-                // Found over mDNS already: that row is it.
-                Some(ip) if mice_at(ip) => None,
+                .flat_map(|m| m.ips.iter().filter(|ip| ip.is_ipv4()))
+                .collect();
+            // Found over mDNS already, at any address it says (its MICE details or its WFD IE): that row is it.
+            let wfd_ip = s.ies.wfd.as_ref().and_then(|w| w.local_ip).map(IpAddr::V4);
+            if mice_ips.iter().any(|ip| mice_at(ip)) || wfd_ip.as_ref().is_some_and(mice_at) {
+                return None;
+            }
+            match mice_ips.first().copied() {
                 Some(ip) => Some(Device {
                     id,
                     kind: Kind::Miracast,
@@ -273,6 +277,12 @@ impl Bursts {
             n => n,
         };
         self.force = false;
+        // Opened for one search the person asked for, and there is none to make now (a show, the setting off):
+        // it is not kept for later.
+        if matches!(next, Next::Off(_)) && self.transient {
+            self.scout.close();
+            self.transient = false;
+        }
         match next {
             Next::Search(len, _) => match radio.start() {
                 Ok(()) => {
@@ -460,6 +470,46 @@ mod tests {
     }
 
     #[test]
+    fn a_sink_already_a_mice_row_on_the_lan_is_not_listed_again() {
+        let known =
+            super::super::wfd::mice::device("[TV] Samsung", "192.168.1.21", 7250, &HashMap::new())
+                .unwrap();
+        // Its WFD IE says its LAN address, no MICE details in its answer.
+        let mut with_ip = hex(SINK_IE);
+        with_ip.extend(hex("08000501c0a80115"));
+        let samsung = [el(WFA, 0x09, &p2p(SAMSUNG)), el(WFA, 0x0a, &with_ip)];
+        let seen = [sighting("WiFiDirect#b", "[TV] Samsung", &samsung).unwrap()];
+        let rows = devices(&seen, std::slice::from_ref(&known));
+        assert!(rows.is_empty(), "{rows:?}");
+        // MICE details whose second address is the known row's.
+        let mut ext = wfd::MICE_VENDOR.to_vec();
+        for (t, v) in [
+            ("2002", "LIVINGTV"),
+            ("2005", "10.0.0.5"),
+            ("2005", "192.168.1.21"),
+        ] {
+            ext.extend(hex(t));
+            ext.extend((v.len() as u16).to_be_bytes());
+            ext.extend(v.as_bytes());
+        }
+        let mut body = hex("10540008");
+        body.extend(wfd::CATEGORY_DISPLAY.to_be_bytes());
+        body.extend(hex("0050f2040001"));
+        body.extend(hex("1049"));
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(ext);
+        let both = [
+            el(WFA, 0x09, &p2p(SAMSUNG)),
+            el(WFA, 0x0a, &hex(SINK_IE)),
+            el(MS_WSC, 0x04, &body),
+        ];
+        let s = sighting("WiFiDirect#d", "[TV] Samsung", &both).unwrap();
+        assert_eq!(s.ies.mice.as_ref().map(|m| m.ips.len()), Some(2));
+        let rows = devices(&[s], std::slice::from_ref(&known));
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[test]
     fn a_sighting_is_kept_five_minutes() {
         let t0 = Instant::now();
         let mut seen = Seen::default();
@@ -592,6 +642,12 @@ mod tests {
         b.open(t0);
         assert_eq!(b.tick(t0, true, false, &mut r), None);
         assert_eq!(b.cannot.as_deref(), Some("this PC has no Wi-Fi Direct"));
+        let _ = r;
+        // Asked while something is shown (the menu closed): nothing then, nor when the show ends later.
+        let (mut b, mut r) = (Bursts::new(t0), FakeRadio::default());
+        b.asked(t0);
+        assert_eq!(run(&mut b, &mut r, t0, 0, 180, true), vec![]);
+        assert_eq!(run(&mut b, &mut r, t0, 180, 400, false), vec![]);
         assert_eq!(
             b.tick(t0 + Duration::from_secs(60), true, false, &mut r),
             None
