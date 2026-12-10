@@ -392,10 +392,12 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
         let line = match v["state"].as_str().unwrap_or("") {
             "stopped" => {
                 eprintln!("stopped ({})", v["reason"].as_str().unwrap_or("?"));
-                if let Some(d) = v["detail"].as_str().filter(|d| !d.is_empty()) {
+                let end = crate::tvs::play_ended(&v, failure.as_deref());
+                // A failure is said once, by main.
+                if let (Ok(()), Some(d)) = (&end, v["detail"].as_str().filter(|d| !d.is_empty())) {
                     eprintln!("{d}");
                 }
-                return crate::tvs::play_ended(&v, failure.as_deref());
+                return end;
             }
             "error" => {
                 let d = v["detail"].as_str().unwrap_or("?").to_string();

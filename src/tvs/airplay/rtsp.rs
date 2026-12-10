@@ -113,9 +113,9 @@ pub struct Client {
 }
 
 /// How long one answer may take.
+pub const ANSWER_IN: Duration = Duration::from_secs(8);
 /// The start of the error when the device closed the connection (it ended it, rather than went silent).
 pub const CLOSED: &str = "the device closed the connection at";
-pub const ANSWER_IN: Duration = Duration::from_secs(8);
 
 impl Client {
     pub fn new(stream: TcpStream) -> std::io::Result<Client> {

@@ -987,7 +987,12 @@ impl Player {
         {
             Ok(r) => r,
             Err(e) => {
-                let (why, detail) = poll_lost(&e);
+                // Seen playing: a silent one (it tells nothing) once it has been "playing" a while.
+                let played = match self.last.0.as_str() {
+                    "playing" | "paused" => !self.silent || self.pos_now() >= SILENT_PLAYED,
+                    _ => false,
+                };
+                let (why, detail) = poll_lost(&e, played);
                 self.detail = detail;
                 return Some(why);
             }
@@ -1240,16 +1245,24 @@ impl Player {
     }
 }
 
-/// AirPlay 1's `/playback-info` could not be asked: a TV that closed the connection ended the playing itself (on its
-/// remote: an AirPlay 1 receiver has no other way to say so; LUCH-3P), one that went silent or broke it went away.
-fn poll_lost(e: &str) -> (&'static str, String) {
-    if e.starts_with(rtsp::CLOSED) {
-        (
+/// How long a silent AirPlay 1 receiver (it tells nothing of what plays) has been "playing" before its closing the
+/// connection counts as its own stop rather than a refusal.
+const SILENT_PLAYED: f64 = 5.0;
+
+/// AirPlay 1's `/playback-info` could not be asked. A TV that closed the connection once it was seen playing stopped
+/// it itself (on its remote; LUCH-3P); one that closed it before anything played refused it (it could not fetch or
+/// play the link, or it is behind its screensaver), and one that went silent or broke it went away.
+fn poll_lost(e: &str, played: bool) -> (&'static str, String) {
+    match (e.starts_with(rtsp::CLOSED), played) {
+        (true, true) => (
             "receiver",
             "the TV ended the session (on its remote, or another device took it over)".into(),
-        )
-    } else {
-        ("gone", format!("the TV went away: {e}"))
+        ),
+        (true, false) => (
+            "gone",
+            format!("the TV closed the connection before it played anything ({e})"),
+        ),
+        _ => ("gone", format!("the TV went away: {e}")),
     }
 }
 
@@ -1295,14 +1308,19 @@ fn udp_on(local: IpAddr) -> std::io::Result<UdpSocket> {
 
 #[cfg(test)]
 mod tests {
-    /// LUCH-3P: an AirPlay 1 TV that closes the connection at `GET /playback-info` stopped it on its remote; one that
-    /// does not answer went away.
+    /// LUCH-3P: an AirPlay 1 TV that closes the connection at `GET /playback-info` once it played stopped it on its
+    /// remote; before it played, it refused it; one that does not answer went away. Only the stop on the TV is no
+    /// failure.
     #[test]
-    fn a_closed_poll_is_the_tvs_own_stop() {
-        let (why, detail) = super::poll_lost(&format!("{} GET", super::rtsp::CLOSED));
+    fn a_closed_poll_is_the_tvs_own_stop_once_it_played() {
+        let closed = format!("{} GET", super::rtsp::CLOSED);
+        let (why, detail) = super::poll_lost(&closed, true);
         assert_eq!(why, "receiver");
         assert!(detail.contains("ended the session"), "{detail}");
-        let (why, detail) = super::poll_lost("the device did not answer GET");
+        let (why, detail) = super::poll_lost(&closed, false);
+        assert_eq!(why, "gone");
+        assert!(detail.contains("before it played anything"), "{detail}");
+        let (why, detail) = super::poll_lost("the device did not answer GET", true);
         assert_eq!(why, "gone");
         assert!(detail.contains("did not answer GET"), "{detail}");
     }

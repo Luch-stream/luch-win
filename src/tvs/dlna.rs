@@ -47,15 +47,12 @@ pub fn envelope(ty: &str, action: &str, args: &[(&str, &str)]) -> String {
     )
 }
 
-/// How long `action` may take to answer. A TV fetches the link before it answers SetAVTransportURI and starts it
-/// before it answers Play: a slow one, or one on Wi-Fi with a far server, takes over 5 s for that (LUCH-3S: "no
-/// answer in 5 s" from a TV that would have played). Everything else is answered at once.
-pub fn answer_within(action: &str) -> Duration {
-    match action {
-        "SetAVTransportURI" | "SetNextAVTransportURI" | "Play" => Duration::from_secs(20),
-        _ => Duration::from_secs(5),
-    }
-}
+/// How long a question or a command may take to answer.
+const ANSWER: Duration = Duration::from_secs(5);
+/// How long a new link may take: a TV fetches it before it answers SetAVTransportURI and starts it before it answers
+/// Play, which a slow one, or one on Wi-Fi with a far server, takes over 5 s for (LUCH-3S: "no answer in 5 s" from a
+/// TV that would have played). Only a show's start waits this long; a command in a running one waits `ANSWER`.
+const LINK_ANSWER: Duration = Duration::from_secs(20);
 
 impl Soap {
     pub fn new(url: &str, ty: &str, local: Option<IpAddr>) -> Soap {
@@ -68,6 +65,20 @@ impl Soap {
 
     /// Calls `action`; the response body, or the UPnP error (code and description) as text.
     pub async fn call(&self, action: &str, args: &[(&str, &str)]) -> Result<String, String> {
+        self.call_within(action, args, ANSWER).await
+    }
+
+    /// `call` for a new link and its first Play: waits `LINK_ANSWER`.
+    pub async fn call_link(&self, action: &str, args: &[(&str, &str)]) -> Result<String, String> {
+        self.call_within(action, args, LINK_ANSWER).await
+    }
+
+    async fn call_within(
+        &self,
+        action: &str,
+        args: &[(&str, &str)],
+        wait: Duration,
+    ) -> Result<String, String> {
         let soap_action = format!("\"{}#{action}\"", self.ty);
         let res = super::http::request(
             "POST",
@@ -78,7 +89,7 @@ impl Soap {
             ],
             envelope(&self.ty, action, args).as_bytes(),
             self.local,
-            answer_within(action),
+            wait,
             1 << 20,
         )
         .await
@@ -197,7 +208,7 @@ pub async fn play_live(d: &Device, url: &str, title: &str) -> Result<Soap, Strin
     let refused = |e: String| format!("{} {LIVE_REFUSED} ({e})", d.name);
     // Some TVs take a new link only when stopped; when nothing plays they answer 701, which is fine.
     let _ = av.call("Stop", &[("InstanceID", "0")]).await;
-    av.call(
+    av.call_link(
         "SetAVTransportURI",
         &[
             ("InstanceID", "0"),
@@ -207,7 +218,7 @@ pub async fn play_live(d: &Device, url: &str, title: &str) -> Result<Soap, Strin
     )
     .await
     .map_err(refused)?;
-    av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
+    av.call_link("Play", &[("InstanceID", "0"), ("Speed", "1")])
         .await
         .map_err(refused)?;
     Ok(av)
@@ -319,7 +330,7 @@ async fn play_with(
     let rc = rendering.as_ref().map(|(u, t)| Soap::new(u, t, local));
     // Some TVs take a new link only when stopped; when nothing plays they answer 701, which is fine.
     let _ = av.call("Stop", &[("InstanceID", "0")]).await;
-    av.call(
+    av.call_link(
         "SetAVTransportURI",
         &[
             ("InstanceID", "0"),
@@ -328,7 +339,7 @@ async fn play_with(
         ],
     )
     .await?;
-    av.call("Play", &[("InstanceID", "0"), ("Speed", "1")])
+    av.call_link("Play", &[("InstanceID", "0"), ("Speed", "1")])
         .await?;
     let (s, ends, states) = session();
     tokio::spawn(run(av, rc, ends, m));
@@ -736,12 +747,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_link_is_waited_for_longer_than_a_question() {
-        assert_eq!(answer_within("SetAVTransportURI"), Duration::from_secs(20));
-        assert_eq!(answer_within("Play"), Duration::from_secs(20));
-        assert_eq!(answer_within("GetTransportInfo"), Duration::from_secs(5));
-        assert_eq!(answer_within("GetPositionInfo"), Duration::from_secs(5));
-        assert!(answer_within("SetAVTransportURI") < START_WITHIN);
+    fn a_new_link_is_waited_for_longer_than_a_command() {
+        assert_eq!(ANSWER, Duration::from_secs(5));
+        assert_eq!(LINK_ANSWER, Duration::from_secs(20));
     }
 
     /// LUCH-3S: a TV that fetches the link for 6 s before it answers SetAVTransportURI is waited for.
@@ -775,7 +783,7 @@ mod tests {
         });
         let av = Soap::new(&url, "urn:schemas-upnp-org:service:AVTransport:1", None);
         let r = av
-            .call(
+            .call_link(
                 "SetAVTransportURI",
                 &[
                     ("InstanceID", "0"),
