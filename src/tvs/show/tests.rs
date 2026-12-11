@@ -87,6 +87,23 @@ fn start_with(
     (signals, src, run)
 }
 
+/// `start` with a tray of the test's own.
+fn start_any(
+    d: Device,
+    o: Options,
+    ui: Arc<dyn Ui>,
+) -> (
+    Arc<Signals>,
+    Arc<Synthetic>,
+    tokio::task::JoinHandle<Result<String, String>>,
+) {
+    let signals = Arc::new(Signals::default());
+    let src = Arc::new(Synthetic::default());
+    let (s, p) = (signals.clone(), src.clone());
+    let run = tokio::spawn(async move { show(&d, &o, p, ui, s).await });
+    (signals, src, run)
+}
+
 async fn until(what: &str, ok: impl Fn() -> bool) {
     for _ in 0..500 {
         if ok() {
@@ -372,6 +389,108 @@ async fn an_apple_tv_pairs_with_its_code_and_mirrors() {
         "no code the second time"
     );
     stop(&signals, run).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tray's code window, as far as the gate sees it: while it is open, a click again on the TV starts nothing.
+struct HeldUi {
+    id: String,
+    held: Mutex<Option<String>>,
+}
+
+impl Ui for HeldUi {
+    fn step(&self, _s: Step) {}
+
+    fn code(&self, _c: Code) -> Option<String> {
+        *self.held.lock().unwrap() = airplay_held(&self.id, "Living room TV");
+        None
+    }
+}
+
+/// LUCH-6K: while the code window is open for a TV, a click on it again starts nothing (it would end that window
+/// and put a new code on the TV) and says why; given up, it may start again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_airplay_tv_whose_code_waits_gets_no_new_try() {
+    let f = Fake::start(fake::Config {
+        tv: true,
+        lose: None,
+        pairing: fake::Pairing::Code("4821".into()),
+        ..Default::default()
+    })
+    .await;
+    let mut d = airplay_tv(&f, "50UK6550PLD", 1 << 7 | 1 << 9 | 1 << 38 | 1 << 26);
+    d.id = "airplay:test-code-waits".into();
+    let dir = temp_dir("airplay-waits");
+    let ui = Arc::new(HeldUi {
+        id: d.id.clone(),
+        held: Mutex::new(None),
+    });
+    let (_signals, _src, run) = start_any(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(e.starts_with(NO_CODE_ENTERED), "{e}");
+    let held = ui
+        .held
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("held while the window was open");
+    assert!(held.contains("shows a code"), "{held}");
+    assert_eq!(
+        airplay_held(&d.id, "Living room TV"),
+        None,
+        "given up: free again"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// LUCH-5J: a TV that locks pair-setup out after a wrong code says so at once on the next try, with how long to
+/// wait, without asking for a code it would refuse; until then nothing goes to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_out_airplay_tv_is_left_alone_and_says_how_long() {
+    let f = Fake::start(fake::Config {
+        tv: true,
+        lose: None,
+        pairing: fake::Pairing::Code("4821".into()),
+        lock_after_wrong: Some(30),
+        ..Default::default()
+    })
+    .await;
+    let mut d = airplay_tv(&f, "50UK6550PLD", 1 << 7 | 1 << 9 | 1 << 38 | 1 << 26);
+    d.id = "airplay:test-locked".into();
+    let dir = temp_dir("airplay-locked");
+    let ui = Arc::new(TestUi {
+        answer: Some("0000".into()),
+        ..Default::default()
+    });
+    let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(e.contains("wrong"), "{e}");
+    assert_eq!(ui.asked.lock().unwrap().len(), 1);
+
+    let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(
+        e.contains("refuses new tries") && e.contains("try again in 30 s"),
+        "{e}"
+    );
+    assert_eq!(
+        ui.asked.lock().unwrap().len(),
+        1,
+        "no code asked that it would refuse"
+    );
+    let sent = f.log.lock().unwrap().requests.len();
+    for _ in 0..5 {
+        let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+        let e = run.await.unwrap().unwrap_err();
+        assert!(e.contains("try again in"), "{e}");
+    }
+    assert_eq!(
+        f.log.lock().unwrap().requests.len(),
+        sent,
+        "nothing sent meanwhile"
+    );
+    let held = airplay_held(&d.id, "Living room TV").unwrap();
+    assert!(held.contains("try again in"), "{held}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

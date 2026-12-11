@@ -83,6 +83,9 @@ pub struct Config {
     /// The session's SETUP answered 200 with no body (LUCH-48: "SETUP: not a binary property list"): no events port,
     /// no timing port, nothing to say.
     pub empty_setup: bool,
+    /// A TV that locks pair-setup out after a wrong code (HomeKit's backoff): every pair-setup M1 for this many
+    /// seconds after it is answered with error 3 and this retry delay.
+    pub lock_after_wrong: Option<u8>,
 }
 
 impl Default for Config {
@@ -104,6 +107,7 @@ impl Default for Config {
             ends: 0,
             ends_at: 1,
             empty_setup: false,
+            lock_after_wrong: None,
         }
     }
 }
@@ -112,6 +116,12 @@ impl Default for Config {
 pub struct Log {
     pub requests: Vec<String>,
     pub pin_shown: bool,
+    /// Each `/pair-pin-start` (each a new code on the screen), each pair-setup M1, and each wrong code at M3.
+    pub pin_starts: u32,
+    pub setup_m1s: u32,
+    pub wrong_codes: u32,
+    /// Until when it refuses pair-setup (`Config::lock_after_wrong`).
+    pub locked_until: Option<Instant>,
     pub paired: Vec<(Vec<u8>, [u8; 32])>,
     pub setup_session: Option<Plist>,
     pub setup_stream: Option<Plist>,
@@ -395,7 +405,9 @@ impl Conn {
             }
             ("POST", "/pair-pin-start") => match self.cfg.pairing {
                 Pairing::Code(_) => {
-                    self.log.lock().unwrap().pin_shown = true;
+                    let mut l = self.log.lock().unwrap();
+                    l.pin_shown = true;
+                    l.pin_starts += 1;
                     ok(Vec::new())
                 }
                 _ => (403, Vec::new(), Vec::new(), None),
@@ -445,6 +457,21 @@ impl Conn {
                 }
                 let items = super::tlv::read(&m.body).unwrap();
                 let transient = super::tlv::get(&items, super::tlv::FLAGS) == Some(&[0x10][..]);
+                let m1 = super::tlv::get(&items, super::tlv::STATE) == Some(&[1][..]);
+                if m1 {
+                    let mut l = self.log.lock().unwrap();
+                    l.setup_m1s += 1;
+                    if let (Some(secs), Some(until)) = (self.cfg.lock_after_wrong, l.locked_until) {
+                        if Instant::now() < until {
+                            let out = super::tlv::write(&[
+                                (super::tlv::STATE, &[2]),
+                                (super::tlv::ERROR, &[super::tlv::ERR_BACKOFF]),
+                                (super::tlv::RETRY_DELAY, &[secs]),
+                            ]);
+                            return (200, Vec::new(), out, None);
+                        }
+                    }
+                }
                 if transient && self.cfg.pairing != Pairing::Transient {
                     return (470, Vec::new(), Vec::new(), None);
                 }
@@ -452,6 +479,14 @@ impl Conn {
                 let items = super::tlv::read(&out).unwrap();
                 let state = super::tlv::get(&items, super::tlv::STATE).map(|s| s[0]);
                 let failed = super::tlv::get(&items, super::tlv::ERROR).is_some();
+                if failed && state == Some(4) {
+                    let mut l = self.log.lock().unwrap();
+                    l.wrong_codes += 1;
+                    if let Some(secs) = self.cfg.lock_after_wrong {
+                        l.locked_until =
+                            Some(Instant::now() + std::time::Duration::from_secs(secs as u64));
+                    }
+                }
                 if let Some(c) = controller {
                     self.log.lock().unwrap().paired.push(c);
                 }

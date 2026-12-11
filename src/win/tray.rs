@@ -2462,6 +2462,14 @@ fn start_other_as(
         open_connect(&d.name);
         return;
     }
+    // An AirPlay TV whose code waits in the open code window, or that refuses new tries for a while after wrong
+    // codes: a click again starts nothing (it would end that window and put a new code on the TV), and says why.
+    if moving.is_none() {
+        if let Some(why) = crate::tvs::show::airplay_held(&d.id, &d.name) {
+            note(&d.name, &why, false);
+            return;
+        }
+    }
     std::thread::spawn(move || {
         let signals = moving.as_ref().map_or_else(Arc::default, |m| m.new.clone());
         let is_move = moving.is_some();

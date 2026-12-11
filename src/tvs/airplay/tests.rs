@@ -210,7 +210,7 @@ async fn a_device_showing_a_code_pairs_once_and_lets_us_in_after() {
     };
     assert!(f.log.lock().unwrap().pin_shown);
     let wrong = pending.finish("0000").await.unwrap_err();
-    assert!(wrong.contains("wrong"), "{wrong}");
+    assert!(wrong.to_string().contains("wrong"), "{wrong}");
     let Fail::Code(pending) = must_fail(Session::start(&t, &Auth::None, &Options::default()).await)
     else {
         panic!("no code asked for");
@@ -244,6 +244,7 @@ async fn a_password_is_asked_for_and_pairs() {
     assert!(session::pair_with_password(&t, "nope")
         .await
         .unwrap_err()
+        .to_string()
         .contains("wrong"));
     let pairing = session::pair_with_password(&t, "hunter2").await.unwrap();
     let s = Session::start(&t, &Auth::Paired(pairing), &Options::default()).await;

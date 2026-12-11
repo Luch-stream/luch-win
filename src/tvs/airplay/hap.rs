@@ -199,6 +199,24 @@ pub fn device_error(items: &[(u8, Vec<u8>)]) -> Option<String> {
     )
 }
 
+/// How long a device that locked pair-setup out after wrong codes (its `ERROR` 3 or 5) says it refuses new tries:
+/// its `RETRY_DELAY` (seconds), else `LOCKED_FOR`. None when it did not lock out.
+pub fn locked_out(items: &[(u8, Vec<u8>)]) -> Option<std::time::Duration> {
+    let e = tlv::get(items, ERROR)?.first().copied()?;
+    if e != tlv::ERR_BACKOFF && e != tlv::ERR_MAX_TRIES {
+        return None;
+    }
+    let secs = tlv::get(items, tlv::RETRY_DELAY)
+        .filter(|v| !v.is_empty() && v.len() <= 8)
+        .map(|v| v.iter().rev().fold(0u64, |n, b| n << 8 | *b as u64))
+        .filter(|s| *s > 0);
+    Some(secs.map_or(LOCKED_FOR, std::time::Duration::from_secs))
+}
+
+/// How long a device that locked out without saying for how long is left alone: HomeKit's backoff starts at seconds
+/// and doubles with each wrong code; a minute covers the first few, and the TV's own answer after it says more.
+pub const LOCKED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn expect_state(items: &[(u8, Vec<u8>)], state: u8) -> Result<(), String> {
     if let Some(e) = device_error(items) {
         return Err(e);

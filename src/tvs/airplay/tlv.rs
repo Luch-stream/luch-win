@@ -10,6 +10,8 @@ pub const PROOF: u8 = 0x04;
 pub const ENCRYPTED_DATA: u8 = 0x05;
 pub const STATE: u8 = 0x06;
 pub const ERROR: u8 = 0x07;
+/// With `ERR_BACKOFF`: how many seconds the device refuses new tries (an integer, little endian).
+pub const RETRY_DELAY: u8 = 0x08;
 pub const SIGNATURE: u8 = 0x0a;
 pub const FLAGS: u8 = 0x13;
 

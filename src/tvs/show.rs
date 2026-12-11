@@ -916,9 +916,72 @@ pub fn console_code(
 pub const NO_CODE_ENTERED: &str = "no code was entered for";
 pub const NO_PASSWORD_ENTERED: &str = "no password was entered for";
 
+/// AirPlay TVs that locked pair-setup out after wrong codes, until when, and those whose code waits in the code
+/// window now: nothing more goes to either meanwhile (LUCH-5J, LUCH-6K). A new try while a code waits would make the
+/// TV show another one (and may count as a wrong code); one while it is locked out would only lengthen the lockout.
+static AIRPLAY_LOCKED: std::sync::Mutex<
+    Option<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::Mutex::new(None);
+static AIRPLAY_WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn airplay_lock(id: &str, d: std::time::Duration) {
+    AIRPLAY_LOCKED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(id.to_string(), std::time::Instant::now() + d);
+}
+
+/// How long AirPlay TV `id` still refuses new tries, if it does.
+fn airplay_locked_left(id: &str) -> Option<std::time::Duration> {
+    let mut l = AIRPLAY_LOCKED.lock().unwrap();
+    let map = l.get_or_insert_with(Default::default);
+    let until = *map.get(id)?;
+    let now = std::time::Instant::now();
+    if until > now {
+        return Some(until - now);
+    }
+    map.remove(id);
+    None
+}
+
+/// Why a show to AirPlay TV `id` (`name`) must not start now, in words: its code waits in the code window already
+/// (the person types it there), or it refuses new tries for a while. The tray says it instead of starting.
+pub fn airplay_held(id: &str, name: &str) -> Option<String> {
+    if let Some(left) = airplay_locked_left(id) {
+        return Some(format!("{name}: {}", Fail::Locked(left)));
+    }
+    AIRPLAY_WAITING
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|w| w == id)
+        .then(|| format!("{name} shows a code: type it in the window that asks for it"))
+}
+
+/// While a code window is open for `id`.
+struct Waiting(String);
+
+impl Waiting {
+    fn new(id: &str) -> Waiting {
+        AIRPLAY_WAITING.lock().unwrap().push(id.to_string());
+        Waiting(id.to_string())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut w = AIRPLAY_WAITING.lock().unwrap();
+        if let Some(i) = w.iter().position(|x| *x == self.0) {
+            w.remove(i);
+        }
+    }
+}
+
 /// An AirPlay refusal as words for the person.
 fn refusal(name: &str, f: Fail) -> String {
     match f {
+        f @ Fail::Locked(_) => format!("{name}: {f}"),
         Fail::Busy => format!("{name} is busy with another AirPlay sender"),
         Fail::Refused(why) => format!("{name}: {why}"),
         Fail::Unpaired(why) => format!("{name} no longer knows this PC ({why})"),
@@ -943,10 +1006,18 @@ where
 {
     let mut auth = airplay::auth(&o.dir, id);
     for _ in 0..3 {
+        if let Some(left) = airplay_locked_left(id) {
+            let e = Fail::Locked(left);
+            eprintln!("[luch-win] {}: AirPlay: not tried, {e}", t.name);
+            return Err(format!("{}: {e}", t.name));
+        }
         let fail = match open(auth.clone()).await {
             Ok(x) => return Ok(x),
             Err(f) => f,
         };
+        if let Fail::Locked(d) = &fail {
+            airplay_lock(id, *d);
+        }
         let pairing = match fail {
             Fail::Unpaired(why) if matches!(auth, Auth::Paired(_)) => {
                 eprintln!(
@@ -959,9 +1030,18 @@ where
             }
             Fail::Code(p) => {
                 let hint = airplay::code_hint(model, "", airplay::third_party(t.features));
-                let code = ask(ui, Code::AirPlay { hint })
-                    .await
-                    .ok_or_else(|| format!("{NO_CODE_ENTERED} {}", t.name))?;
+                let code = {
+                    let _waiting = Waiting::new(id);
+                    ask(ui, Code::AirPlay { hint }).await
+                };
+                let Some(code) = code else {
+                    eprintln!("[luch-win] {}: AirPlay pairing given up", t.name);
+                    return Err(format!("{NO_CODE_ENTERED} {}", t.name));
+                };
+                eprintln!(
+                    "[luch-win] {}: AirPlay pairing: the code typed goes to the TV",
+                    t.name
+                );
                 p.finish(&code).await
             }
             Fail::Password => {
@@ -982,6 +1062,9 @@ where
             }
             f => return Err(refusal(&t.name, f)),
         };
+        if let Err(Fail::Locked(d)) = &pairing {
+            airplay_lock(id, *d);
+        }
         let pairing = pairing.map_err(|e| format!("{}: {e}", t.name))?;
         airplay::save_pairing(&o.dir, id, &t.name, &pairing).map_err(|e| e.to_string())?;
         auth = Auth::Paired(pairing);

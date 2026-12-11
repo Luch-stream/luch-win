@@ -42,7 +42,7 @@ use tokio::{
 use super::{
     fairplay, hap,
     plist::{self, Plist},
-    rtp, rtsp,
+    rtp, rtsp, tlv,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +127,8 @@ pub enum Fail {
     Password,
     /// A kept pairing it no longer takes.
     Unpaired(String),
+    /// It refuses new tries for this long after wrong codes (HomeKit's backoff): nothing is sent to it meanwhile.
+    Locked(Duration),
     Busy,
     Refused(String),
     Other(String),
@@ -140,10 +142,44 @@ impl std::fmt::Display for Fail {
             Fail::Unpaired(why) => {
                 write!(f, "it no longer knows this computer ({why}): pair again")
             }
+            Fail::Locked(d) => write!(
+                f,
+                "it refuses new tries for a while after wrong codes: try again in {}",
+                wait_words(*d)
+            ),
             Fail::Busy => write!(f, "it is busy playing for another device"),
             Fail::Refused(why) => write!(f, "it refused this computer: {why}"),
             Fail::Other(why) => write!(f, "{why}"),
         }
+    }
+}
+
+/// A wait as a person hears it: "45 s", "2 min".
+pub fn wait_words(d: Duration) -> String {
+    let s = d.as_secs().max(1);
+    if s < 90 {
+        format!("{s} s")
+    } else {
+        format!("{} min", s.div_ceil(60))
+    }
+}
+
+/// A pair-setup answer the device refused: its lockout (`Fail::Locked`), else its words; Ok when it did not refuse.
+fn refused_in(body: &[u8]) -> Result<(), Fail> {
+    let items = tlv::read(body).map_err(Fail::Other)?;
+    if let Some(d) = hap::locked_out(&items) {
+        return Err(Fail::Locked(d));
+    }
+    match hap::device_error(&items) {
+        Some(e) if e.contains("pairing with another device") => Err(Fail::Busy),
+        Some(e) => Err(Fail::Other(e)),
+        None => Ok(()),
+    }
+}
+
+impl std::fmt::Debug for Fail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
     }
 }
 
@@ -219,12 +255,18 @@ async fn post_tlv(
 pub struct PendingCode {
     rtsp_: Option<rtsp::Client>,
     m2: Vec<u8>,
+    /// The device's name, for the log of each step.
+    name: String,
 }
 
 impl PendingCode {
     /// Asks the device to show a code (`/pair-pin-start`) and starts pair-setup.
     pub async fn start(t: &Target) -> Result<PendingCode, Fail> {
         let mut c = connect(t).await?;
+        eprintln!(
+            "[luch-win] {}: AirPlay pairing: asking it to show a code",
+            t.name
+        );
         let r = c
             .request(
                 "POST",
@@ -240,43 +282,78 @@ impl PendingCode {
         let m2 = post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3")
             .await?
             .body;
-        Ok(PendingCode { rtsp_: Some(c), m2 })
+        // A TV locked out after wrong codes says so here, at M2: it shows no code to type then (LUCH-5J).
+        if let Err(e) = refused_in(&m2) {
+            eprintln!(
+                "[luch-win] {}: AirPlay pairing: it refused pair-setup ({e})",
+                t.name
+            );
+            return Err(e);
+        }
+        eprintln!(
+            "[luch-win] {}: AirPlay pairing: it shows a code (pair-setup M1/M2 done), waiting for it to be typed",
+            t.name
+        );
+        Ok(PendingCode {
+            rtsp_: Some(c),
+            m2,
+            name: t.name.clone(),
+        })
     }
 
     /// The code typed: the rest of pair-setup, and the pairing to keep.
-    pub async fn finish(mut self, code: &str) -> Result<hap::Pairing, String> {
-        let mut c = self.rtsp_.take().ok_or("no pairing going on")?;
-        finish_setup(&mut c, &self.m2, code.as_bytes()).await
+    pub async fn finish(mut self, code: &str) -> Result<hap::Pairing, Fail> {
+        let mut c = self
+            .rtsp_
+            .take()
+            .ok_or_else(|| Fail::Other("no pairing going on".into()))?;
+        finish_setup(&mut c, &self.m2, code.as_bytes(), &self.name).await
     }
 }
 
+/// M3-M6 with the code typed; each step logged (never the code: only how many characters it has).
 async fn finish_setup(
     c: &mut rtsp::Client,
     m2: &[u8],
     code: &[u8],
-) -> Result<hap::Pairing, String> {
-    let (setup, m3) = hap::Setup::m3(m2, code)?;
-    let m4 = post_tlv(c, "/pair-setup", &m3, "3")
-        .await
-        .map_err(|e| e.to_string())?
-        .body;
-    setup.m4(&m4)?;
+    name: &str,
+) -> Result<hap::Pairing, Fail> {
+    let say = |what: &str| eprintln!("[luch-win] {name}: AirPlay pairing: {what}");
+    refused_in(m2)?;
+    let (setup, m3) = hap::Setup::m3(m2, code).map_err(Fail::Other)?;
+    say(&format!(
+        "code typed ({} characters), sending M3",
+        code.len()
+    ));
+    let m4 = post_tlv(c, "/pair-setup", &m3, "3").await?.body;
+    if let Err(e) = refused_in(&m4).and_then(|_| setup.m4(&m4).map_err(Fail::Other)) {
+        say(&format!("M4: {e}"));
+        return Err(e);
+    }
+    say("M4: the code is right, sending our identity (M5)");
     let (our_id, seed) = hap::new_identity();
     let m6 = post_tlv(c, "/pair-setup", &setup.m5(&our_id, &seed), "3")
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
         .body;
-    setup.m6(&m6, &our_id, &seed)
+    let p = setup.m6(&m6, &our_id, &seed).map_err(Fail::Other);
+    match &p {
+        Ok(_) => say("M6: paired"),
+        Err(e) => say(&format!("M6: {e}")),
+    }
+    p
 }
 
 /// Pairs with a device's AirPlay password (no code shown): the pairing to keep.
-pub async fn pair_with_password(t: &Target, password: &str) -> Result<hap::Pairing, String> {
-    let mut c = connect(t).await.map_err(|e| e.to_string())?;
+pub async fn pair_with_password(t: &Target, password: &str) -> Result<hap::Pairing, Fail> {
+    let mut c = connect(t).await?;
+    eprintln!(
+        "[luch-win] {}: AirPlay pairing with its password (pair-setup M1)",
+        t.name
+    );
     let m2 = post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3")
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
         .body;
-    finish_setup(&mut c, &m2, password.as_bytes()).await
+    finish_setup(&mut c, &m2, password.as_bytes(), &t.name).await
 }
 
 /// Transient pair-setup: the session's secret. `X-Apple-HKP` 4 as Apple's senders use with Apple devices; a TV of
@@ -290,8 +367,14 @@ async fn transient(c: &mut rtsp::Client, t: &Target) -> Result<Vec<u8>, Fail> {
     let m2 = post_tlv(c, "/pair-setup", &hap::setup_m1(true), hkp)
         .await?
         .body;
+    if let Err(Fail::Locked(d)) = refused_in(&m2) {
+        return Err(Fail::Locked(d));
+    }
     let (setup, m3) = hap::Setup::m3(&m2, hap::TRANSIENT_CODE).map_err(classify)?;
     let m4 = post_tlv(c, "/pair-setup", &m3, hkp).await?.body;
+    if let Err(Fail::Locked(d)) = refused_in(&m4) {
+        return Err(Fail::Locked(d));
+    }
     setup.m4(&m4).map_err(classify)
 }
 
@@ -482,10 +565,12 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
     let mut c = connect(t).await?;
     let r = c.request("GET", Some("/info"), &[], None, &[]).await?;
     let info = plist::decode(&r.body).unwrap_or(Plist::Dict(Vec::new()));
+    // SF_PIN from the caller too: a TV that showed a code before is asked for one again (luchd's `airplay_pin`).
     let flags = info
         .get("statusFlags")
         .and_then(Plist::as_u64)
-        .unwrap_or(t.flags);
+        .unwrap_or(t.flags)
+        | (t.flags & SF_PIN);
     if flags & SF_BUSY != 0 {
         return Err(Fail::Busy);
     }
