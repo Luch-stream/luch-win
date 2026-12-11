@@ -205,7 +205,7 @@ const TEXTS = {
         noPicture: 'No picture of this slide',
     },
     ru: {
-        next: 'Следующий', notes: 'Заметки', noNotes: 'Нет заметок', ended: 'Показ окончен', offline: 'Нет связи с Luch',
+        next: 'Следующий', notes: 'Заметки', noNotes: 'Нет заметок', ended: 'Показ окончен', offline: 'Нет связи с Лучом',
         blank: 'Чёрный экран', laser: 'Указка', undo: 'Отменить', clear: 'Стереть', reset: 'Сбросить',
         last: 'Последний слайд', noPicture: 'Нет картинки этого слайда',
     },
