@@ -78,8 +78,8 @@ too, and their links play there).
 ## AirPlay
 
 - Found as `_airplay._tcp` and `_raop._tcp`, the two made one device.
-- AirPlay 2 with the HomeKit pairing only: transient pairing where the device takes it, else the 4-digit code it
-  shows (asked in the code window) or its AirPlay password, the pairing kept in `%APPDATA%\Luch\airplay.json`. A
+- AirPlay 2 with the HomeKit pairing only: transient pairing where the device takes it, else the code it
+  shows (as many digits as it makes, 4 to 8 taken; hinted at 4 for an Apple TV and other makers' AirPlay TVs) (asked in the code window) or its AirPlay password, the pairing kept in `%APPDATA%\Luch\airplay.json`. A
   pairing the device has forgotten is dropped and asked for again once.
 - A TV or an Apple TV gets the screen in H.264 and the sound (the session encodes it, AAC or ALAC as the device
   takes). The sound is captured at 48 kHz and resampled to 44.1 kHz here (cubic interpolation: what it folds lies
