@@ -434,8 +434,9 @@ pub fn target(
         addr: std::net::SocketAddr::new(d.address, port),
         local: crate::tvs::local_of(d),
         proto,
+        // Only AirPlay 2's pairing asks for a code this way; the old ways keep their own flags.
         flags: a.flags
-            | if shows_codes(&d.id) {
+            | if proto == Proto::AirPlay2 && shows_codes(&d.id) {
                 session::SF_PIN
             } else {
                 0

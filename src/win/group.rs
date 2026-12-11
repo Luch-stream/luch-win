@@ -141,10 +141,18 @@ pub fn run(
         use crate::tvs::airplay::session::Fail;
         match speakers.open(&d.id, &t, &auth, 0.0) {
             Ok(()) => eprintln!("[luch-win] group: {} plays the sound over AirPlay", d.name),
-            Err(Fail::Code(_) | Fail::Password | Fail::Unpaired(_)) => left_out.push(format!(
-                "{}: wants to be paired first: play this PC's sound on it alone once",
-                d.name
-            )),
+            Err(f @ (Fail::Code(_) | Fail::Password | Fail::Unpaired(_))) => left_out.push({
+                // A code shown: its next try goes straight to it (airplay::showed_code).
+                match f {
+                    Fail::Code(_) => crate::tvs::airplay::showed_code(&d.id, true),
+                    Fail::Password => crate::tvs::airplay::showed_code(&d.id, false),
+                    _ => {}
+                }
+                format!(
+                    "{}: wants to be paired first: play this PC's sound on it alone once",
+                    d.name
+                )
+            }),
             Err(e) => left_out.push(format!("{}: {e}", d.name)),
         }
     }

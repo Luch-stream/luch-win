@@ -643,6 +643,12 @@ async fn airplay_play(
     let t = airplay::target(d, info, &us.sender_id, &us.host)
         .ok_or_else(|| format!("{}: no AirPlay way to it from here", d.name))?;
     let said = |f: Fail| {
+        match &f {
+            // It showed a code: its next try goes straight to it (airplay::showed_code).
+            Fail::Code(_) => airplay::showed_code(&d.id, true),
+            Fail::Password => airplay::showed_code(&d.id, false),
+            _ => {}
+        }
         match f {
         Fail::Code(_) | Fail::Password | Fail::Unpaired(_) => format!(
             "{} wants to be paired first: show this PC's screen or sound on it once (it asks for its code), \
