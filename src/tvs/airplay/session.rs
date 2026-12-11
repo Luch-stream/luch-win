@@ -164,12 +164,18 @@ pub fn wait_words(d: Duration) -> String {
     }
 }
 
+/// How long a pair-setup answer says the device refuses new tries after wrong codes (its error 3 or 5, with its retry
+/// delay or `hap::LOCKED_FOR`); None when it did not lock out (luch-parity's pair_codes.json `locked_at_m2`).
+pub fn lockout_in(body: &[u8]) -> Option<Duration> {
+    hap::locked_out(&tlv::read(body).ok()?)
+}
+
 /// A pair-setup answer the device refused: its lockout (`Fail::Locked`), else its words; Ok when it did not refuse.
 fn refused_in(body: &[u8]) -> Result<(), Fail> {
-    let items = tlv::read(body).map_err(Fail::Other)?;
-    if let Some(d) = hap::locked_out(&items) {
+    if let Some(d) = lockout_in(body) {
         return Err(Fail::Locked(d));
     }
+    let items = tlv::read(body).map_err(Fail::Other)?;
     match hap::device_error(&items) {
         Some(e) if e.contains("pairing with another device") => Err(Fail::Busy),
         Some(e) => Err(Fail::Other(e)),
