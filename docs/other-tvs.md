@@ -22,9 +22,9 @@ Rows come in the same order: Luch receivers first, then TVs whose best way is Ca
 then speakers (AirPlay devices, Google Cast speakers and speaker groups, and DLNA renderers of sound alone: every
 row with no screen), under a *Speakers* heading. A way found at a Luch receiver's address is one of that row's
 *Other ways…*. A TV with DLNA alone shows the screen too, several seconds late, and says so wherever it is offered:
-its item is *Screen (DLNA): several seconds late* («Экран (DLNA): задержка несколько секунд»), its row carries the
-*Seconds late* badge, and `luch-win tvs` lists its `mirror` as `mirror(slow)`. A TV that has DLNA and any other way that
-mirrors mirrors over that other way; DLNA stays in its *Other ways…*.
+its item is *Screen (DLNA): several seconds late* («Экран (DLNA): задержка несколько секунд», «Екран (DLNA): затримка
+кілька секунд»), its row carries the *Seconds late* badge, and `luch-win tvs` lists its `mirror` as `mirror(slow)`. A TV
+that has DLNA and any other way that mirrors mirrors over that other way; DLNA stays in its *Other ways…*.
 
 ## Files, photos and links (`src/tvs/media.rs`)
 
@@ -202,7 +202,7 @@ What luchd and the Mac must do the same way, for the parity scenario `dlna_mirro
    way that mirrors, or when picked by hand; `"mirror"` in its `can`; no sound alone over it.
 2. The words: `ways.json`'s DLNA line and the `slow` badge (copied here from this repository: luch-linux
    `assets/transports/ways.json` should take them), and the item "Screen (DLNA): several seconds late" / «Экран
-   (DLNA): задержка несколько секунд».
+   (DLNA): задержка несколько секунд» / «Екран (DLNA): затримка кілька секунд».
 3. The stream as above: the same PIDs and stream types, tables before every keyframe, every connection from a keyframe,
    a keyframe every second and on connect, H.264 without B-frames at CBR, AAC in ADTS, 30 fps. luchd has the muxer
    (`wfd/ts.rs`) and the encoders' `MediaSink`; its `cast::Server` needs a live item like `live_ts::Server` (or one

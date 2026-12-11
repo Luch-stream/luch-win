@@ -2,53 +2,53 @@
   "about": "The ways Luch reaches a TV, best first, with the words every front-end shows for them. One source: luch-linux/assets/transports/; the apps carry copies (README.md). {way} in a text is the way's name.",
   "ways": {
     "luch": {
-      "name": {"en": "Luch", "ru": "Луч"},
-      "line": {"en": "Luch on the TV: the lowest delay (~20–40 ms), everything works", "ru": "Луч на ТВ: самая малая задержка (~20–40 мс), работает всё"},
+      "name": {"en": "Luch", "ru": "Луч", "uk": "Luch"},
+      "line": {"en": "Luch on the TV: the lowest delay (~20–40 ms), everything works", "ru": "Луч на ТВ: самая малая задержка (~20–40 мс), работает всё", "uk": "Luch на ТБ: найменша затримка (~20–40 мс), працює все"},
       "screen_ms": [20, 40],
       "can": ["mirror", "media", "photo", "doc", "apps", "volume", "subs", "rate", "audio"],
       "color": "#E8772E"
     },
     "cast": {
-      "name": {"en": "Google Cast", "ru": "Google Cast"},
-      "line": {"en": "Chromecast, Google TV: screen ~150 ms, videos in full quality", "ru": "Chromecast, Google TV: экран ~150 мс, видео в полном качестве"},
-      "line_no_mirror": {"en": "Chromecast, Google TV: videos and photos in full quality, ~2 s to start", "ru": "Chromecast, Google TV: видео и фото в полном качестве, старт ~2 с"},
+      "name": {"en": "Google Cast", "ru": "Google Cast", "uk": "Google Cast"},
+      "line": {"en": "Chromecast, Google TV: screen ~150 ms, videos in full quality", "ru": "Chromecast, Google TV: экран ~150 мс, видео в полном качестве", "uk": "Chromecast, Google TV: екран ~150 мс, відео в повній якості"},
+      "line_no_mirror": {"en": "Chromecast, Google TV: videos and photos in full quality, ~2 s to start", "ru": "Chromecast, Google TV: видео и фото в полном качестве, старт ~2 с", "uk": "Chromecast, Google TV: відео й фото в повній якості, запуск ~2 с"},
       "screen_ms": [150, 250],
       "can": ["mirror", "media", "photo", "doc", "volume", "subs", "rate", "audio"],
       "color": "#2F6FDB"
     },
     "miracast": {
-      "name": {"en": "Miracast", "ru": "Miracast"},
-      "line": {"en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; Wi-Fi pauses while it shows", "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; Wi-Fi на время показа занят"},
+      "name": {"en": "Miracast", "ru": "Miracast", "uk": "Miracast"},
+      "line": {"en": "Most Samsung, LG, Sony TVs: screen ~100–250 ms, no app needed; Wi-Fi pauses while it shows", "ru": "Большинство ТВ Samsung, LG, Sony: экран ~100–250 мс без приложения; Wi-Fi на время показа занят", "uk": "Більшість ТБ Samsung, LG, Sony: екран ~100–250 мс, застосунок не потрібен; Wi-Fi на час показу зайнятий"},
       "screen_ms": [100, 250],
       "can": ["mirror"],
       "color": "#1F9468"
     },
     "mice": {
-      "name": {"en": "Miracast over the network", "ru": "Miracast по сети"},
-      "line": {"en": "Windows PCs, Surface Hub, Microsoft adapters: screen ~100–250 ms, Wi-Fi stays connected", "ru": "Компьютеры с Windows, Surface Hub, адаптеры Microsoft: экран ~100–250 мс, Wi-Fi не прерывается"},
+      "name": {"en": "Miracast over the network", "ru": "Miracast по сети", "uk": "Miracast через мережу"},
+      "line": {"en": "Windows PCs, Surface Hub, Microsoft adapters: screen ~100–250 ms, Wi-Fi stays connected", "ru": "Компьютеры с Windows, Surface Hub, адаптеры Microsoft: экран ~100–250 мс, Wi-Fi не прерывается", "uk": "Комп’ютери з Windows, Surface Hub, адаптери Microsoft: екран ~100–250 мс, Wi-Fi не переривається"},
       "screen_ms": [100, 250],
       "can": ["mirror"],
       "color": "#178A94"
     },
     "airplay": {
-      "name": {"en": "AirPlay", "ru": "AirPlay"},
-      "line": {"en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos", "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео"},
-      "line_no_mirror": {"en": "HomePod, AirPlay speakers, TVs with AirPlay 1: this computer's sound", "ru": "HomePod, колонки AirPlay, ТВ с AirPlay 1: звук этого компьютера"},
+      "name": {"en": "AirPlay", "ru": "AirPlay", "uk": "AirPlay"},
+      "line": {"en": "Apple TV, many Samsung/LG/Roku TVs: screen ~250 ms, videos", "ru": "Apple TV, многие ТВ Samsung/LG/Roku: экран ~250 мс, видео", "uk": "Apple TV, багато ТБ Samsung/LG/Roku: екран ~250 мс, відео"},
+      "line_no_mirror": {"en": "HomePod, AirPlay speakers, TVs with AirPlay 1: this computer's sound", "ru": "HomePod, колонки AirPlay, ТВ с AirPlay 1: звук этого компьютера", "uk": "HomePod, колонки AirPlay, ТБ з AirPlay 1: звук цього комп’ютера"},
       "screen_ms": [250, 300],
       "can": ["mirror", "media", "photo", "doc", "audio", "volume", "rate"],
       "color": "#5E6472"
     },
     "browser": {
-      "name": {"en": "TV browser", "ru": "Браузер ТВ"},
-      "line": {"en": "The TV's own browser opens Luch's page: screen ~150–400 ms, nothing to install", "ru": "Браузер самого ТВ открывает страницу Луча: экран ~150–400 мс, ничего не ставить"},
+      "name": {"en": "TV browser", "ru": "Браузер ТВ", "uk": "Браузер ТБ"},
+      "line": {"en": "The TV's own browser opens Luch's page: screen ~150–400 ms, nothing to install", "ru": "Браузер самого ТВ открывает страницу Луча: экран ~150–400 мс, ничего не ставить", "uk": "Браузер самого ТБ відкриває сторінку Luch: екран ~150–400 мс, нічого встановлювати не треба"},
       "screen_ms": [150, 400],
       "can": ["mirror", "audio"],
       "color": "#7A55CF"
     },
     "dlna": {
-      "name": {"en": "DLNA", "ru": "DLNA"},
-      "line": {"en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; the screen too, but several seconds late (a last resort)", "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; экран тоже, но с задержкой в несколько секунд (крайний случай)"},
-      "line_no_mirror": {"en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; seconds late", "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; с опозданием в секунды"},
+      "name": {"en": "DLNA", "ru": "DLNA", "uk": "DLNA"},
+      "line": {"en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; the screen too, but several seconds late (a last resort)", "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; экран тоже, но с задержкой в несколько секунд (крайний случай)", "uk": "Майже будь-який смарт-ТБ і багато колонок: відео, фото та звук цього комп’ютера; екран теж, але із затримкою в кілька секунд (на крайній випадок)"},
+      "line_no_mirror": {"en": "Almost any smart TV and many speakers: videos, photos and this computer's sound; seconds late", "ru": "Почти любой умный ТВ и многие колонки: видео, фото и звук этого компьютера; с опозданием в секунды", "uk": "Майже будь-який смарт-ТБ і багато колонок: відео, фото та звук цього комп’ютера; із затримкою в кілька секунд"},
       "screen_ms": [2000, 5000],
       "can": ["mirror", "media", "photo", "doc", "volume", "subs", "audio"],
       "color": "#A0662B"
@@ -56,50 +56,50 @@
   },
   "badges": {
     "fast": {
-      "name": {"en": "Low delay", "ru": "Малая задержка"},
-      "hint": {"en": "Fit for games, a mouse and a pen", "ru": "Годится для игр, мыши и пера"},
+      "name": {"en": "Low delay", "ru": "Малая задержка", "uk": "Мала затримка"},
+      "hint": {"en": "Fit for games, a mouse and a pen", "ru": "Годится для игр, мыши и пера", "uk": "Годиться для ігор, миші та пера"},
       "color": "#E0A100"
     },
     "mirror": {
-      "name": {"en": "Shows the screen", "ru": "Показ экрана"},
-      "hint": {"en": "This computer's screen or a window on the TV", "ru": "Экран или окно этого компьютера на ТВ"},
+      "name": {"en": "Shows the screen", "ru": "Показ экрана", "uk": "Показ екрана"},
+      "hint": {"en": "This computer's screen or a window on the TV", "ru": "Экран или окно этого компьютера на ТВ", "uk": "Екран або вікно цього комп’ютера на ТБ"},
       "color": "#3A7BD5"
     },
     "slow": {
-      "name": {"en": "Seconds late", "ru": "Задержка — секунды"},
-      "hint": {"en": "The screen shows several seconds late: for slides and pictures, not for a mouse or games", "ru": "Экран появляется на несколько секунд позже: для слайдов и картинок, не для мыши и игр"},
+      "name": {"en": "Seconds late", "ru": "Задержка — секунды", "uk": "Затримка — секунди"},
+      "hint": {"en": "The screen shows several seconds late: for slides and pictures, not for a mouse or games", "ru": "Экран появляется на несколько секунд позже: для слайдов и картинок, не для мыши и игр", "uk": "Екран з’являється із запізненням на кілька секунд: для слайдів і картинок, не для миші та ігор"},
       "color": "#B23A3A"
     },
     "media": {
-      "name": {"en": "Plays videos", "ru": "Видео и фото"},
-      "hint": {"en": "The TV plays a file or a link itself, in full quality", "ru": "ТВ сам играет файл или ссылку в полном качестве"},
+      "name": {"en": "Plays videos", "ru": "Видео и фото", "uk": "Відео та фото"},
+      "hint": {"en": "The TV plays a file or a link itself, in full quality", "ru": "ТВ сам играет файл или ссылку в полном качестве", "uk": "ТБ сам відтворює файл або посилання в повній якості"},
       "color": "#2E9E5B"
     },
     "audio": {
-      "name": {"en": "Sound only", "ru": "Только звук"},
-      "hint": {"en": "This computer's sound, the TV as a speaker", "ru": "Звук этого компьютера, ТВ как колонка"},
+      "name": {"en": "Sound only", "ru": "Только звук", "uk": "Тільки звук"},
+      "hint": {"en": "This computer's sound, the TV as a speaker", "ru": "Звук этого компьютера, ТВ как колонка", "uk": "Звук цього комп’ютера, ТБ як колонка"},
       "color": "#B1457E"
     },
     "speaker": {
-      "name": {"en": "Speaker", "ru": "Колонка"},
-      "hint": {"en": "No screen: sound only", "ru": "Без экрана: только звук"},
+      "name": {"en": "Speaker", "ru": "Колонка", "uk": "Колонка"},
+      "hint": {"en": "No screen: sound only", "ru": "Без экрана: только звук", "uk": "Без екрана: тільки звук"},
       "color": "#8A5AB5"
     }
   },
   "words": {
-    "auto": {"en": "automatic", "ru": "автоматически"},
-    "auto_hint": {"en": "Luch picks the best way by itself", "ru": "Луч сам выбирает лучший способ"},
-    "other_ways": {"en": "Other ways…", "ru": "Другие способы…"},
-    "ways": {"en": "How to reach it", "ru": "Как подключаться"},
-    "via": {"en": "via {way}", "ru": "через {way}"}
+    "auto": {"en": "automatic", "ru": "автоматически", "uk": "автоматично"},
+    "auto_hint": {"en": "Luch picks the best way by itself", "ru": "Луч сам выбирает лучший способ", "uk": "Luch сам вибирає найкращий спосіб"},
+    "other_ways": {"en": "Other ways…", "ru": "Другие способы…", "uk": "Інші способи…"},
+    "ways": {"en": "How to reach it", "ru": "Как подключаться", "uk": "Як підключатися"},
+    "via": {"en": "via {way}", "ru": "через {way}", "uk": "через {way}"}
   },
   "greyed": {
-    "mirror": {"en": "{way} cannot show this screen", "ru": "Через {way} экран не показать"},
-    "media": {"en": "{way} plays no files", "ru": "Через {way} файлы не играют"},
-    "doc": {"en": "Documents and presentations need Luch on the TV", "ru": "Документам и презентациям нужен Луч на ТВ"},
-    "apps": {"en": "The TV's apps need Luch on the TV", "ru": "Приложениям ТВ нужен Луч на ТВ"},
-    "audio": {"en": "{way} takes no sound alone", "ru": "Через {way} отдельно звук не передать"},
-    "sleep": {"en": "Only Luch can turn the TV off", "ru": "Выключить ТВ может только Луч"},
-    "rate": {"en": "{way} plays at one speed", "ru": "Через {way} скорость не меняется"}
+    "mirror": {"en": "{way} cannot show this screen", "ru": "Через {way} экран не показать", "uk": "{way} не може показати цей екран"},
+    "media": {"en": "{way} plays no files", "ru": "Через {way} файлы не играют", "uk": "{way} не відтворює файли"},
+    "doc": {"en": "Documents and presentations need Luch on the TV", "ru": "Документам и презентациям нужен Луч на ТВ", "uk": "Для документів і презентацій потрібен Luch на ТБ"},
+    "apps": {"en": "The TV's apps need Luch on the TV", "ru": "Приложениям ТВ нужен Луч на ТВ", "uk": "Для застосунків ТБ потрібен Luch на ТБ"},
+    "audio": {"en": "{way} takes no sound alone", "ru": "Через {way} отдельно звук не передать", "uk": "{way} не передає звук окремо"},
+    "sleep": {"en": "Only Luch can turn the TV off", "ru": "Выключить ТВ может только Луч", "uk": "Вимкнути ТБ може лише Luch"},
+    "rate": {"en": "{way} plays at one speed", "ru": "Через {way} скорость не меняется", "uk": "{way} не змінює швидкість відтворення"}
   }
 }

@@ -12,6 +12,7 @@ pub mod wire;
 
 use serde_json::{json, Value};
 
+use crate::lang::Lang;
 use map::WinKey;
 use state::{Event, Pen, PX_PER_NOTCH};
 
@@ -93,17 +94,17 @@ impl Cannot {
         elevated.map(|app| Cannot::Elevated(app.map(str::to_string)))
     }
 
-    /// The notification: its title and text, in Russian where Windows is.
-    pub fn words(&self, tv: &str, ru: bool) -> (String, String) {
-        match (self, ru) {
-            (Cannot::Elevated(None), false) => (
+    /// The notification: its title and text, in `lang`.
+    pub fn words(&self, tv: &str, lang: Lang) -> (String, String) {
+        match (self, lang) {
+            (Cannot::Elevated(None), Lang::En) => (
                 format!("{tv} cannot control a program here"),
                 "A program with higher rights than Luch (run as administrator, for example) is in front or under \
                  the pointer, and Windows does not let Luch control it. Use this PC's own keyboard and mouse there; \
                  for a program run as administrator, starting Luch as administrator helps too."
                     .to_string(),
             ),
-            (Cannot::Elevated(None), true) => (
+            (Cannot::Elevated(None), Lang::Ru) => (
                 format!("{tv} не может управлять программой"),
                 "Впереди или под указателем программа с более высокими правами, чем у Луча (например, запущенная от \
                  имени администратора), и Windows не даёт Лучу ею управлять. Воспользуйтесь там клавиатурой и мышью \
@@ -111,14 +112,21 @@ impl Cannot {
                  администратора."
                     .to_string(),
             ),
-            (Cannot::Elevated(Some(app)), false) => (
+            (Cannot::Elevated(None), Lang::Uk) => (
+                format!("{tv} не може керувати програмою"),
+                "На передньому плані або під вказівником — програма з вищими правами, ніж у Luch, і Windows не дає \
+                 нею керувати. Скористайтеся клавіатурою та мишею комп’ютера; якщо її запущено від імені \
+                 адміністратора, запустіть так само й Luch."
+                    .to_string(),
+            ),
+            (Cannot::Elevated(Some(app)), Lang::En) => (
                 format!("{tv} cannot control {app}"),
                 format!(
                     "{app} runs as administrator, and Windows lets only a program that runs as administrator too \
                      control it. Use this PC's own keyboard and mouse there, or start Luch as administrator."
                 ),
             ),
-            (Cannot::Elevated(Some(app)), true) => (
+            (Cannot::Elevated(Some(app)), Lang::Ru) => (
                 format!("{tv} не может управлять {app}"),
                 format!(
                     "{app} запущена от имени администратора, а Windows даёт управлять ею только программе, которая \
@@ -126,16 +134,30 @@ impl Cannot {
                      запустите Луч от имени администратора."
                 ),
             ),
-            (Cannot::SecureDesktop, false) => (
+            (Cannot::Elevated(Some(app)), Lang::Uk) => (
+                format!("{tv} не може керувати {app}"),
+                format!(
+                    "{app} запущено від імені адміністратора, тож Windows не дає нею керувати. Скористайтеся \
+                     клавіатурою та мишею комп’ютера або запустіть Luch від імені адміністратора."
+                ),
+            ),
+            (Cannot::SecureDesktop, Lang::En) => (
                 format!("{tv} cannot control this PC now"),
                 "Windows shows a UAC prompt or the lock screen (the secure desktop), which only this PC's own \
                  keyboard and mouse can answer. Answer it at the PC: control from the TV comes back after."
                     .to_string(),
             ),
-            (Cannot::SecureDesktop, true) => (
+            (Cannot::SecureDesktop, Lang::Ru) => (
                 format!("{tv} сейчас не может управлять этим ПК"),
                 "Windows показывает запрос UAC или экран блокировки (защищённый рабочий стол), на который отвечают \
                  только клавиатура и мышь самого ПК. Ответьте за ПК: управление с ТВ вернётся после этого."
+                    .to_string(),
+            ),
+            (Cannot::SecureDesktop, Lang::Uk) => (
+                format!("{tv} зараз не може керувати цим комп’ютером"),
+                "Windows показує запит UAC або екран блокування (захищений робочий стіл), на які можна відповісти лише \
+                 клавіатурою та мишею самого комп’ютера. Дайте відповідь на комп’ютері: після цього керування з ТБ \
+                 повернеться."
                     .to_string(),
             ),
         }
@@ -785,7 +807,7 @@ mod tests {
         );
         let admin = Cannot::of(true, Some(Some("regedit.exe"))).unwrap();
         assert_eq!(
-            admin.words("Living room TV", false),
+            admin.words("Living room TV", Lang::En),
             (
                 "Living room TV cannot control regedit.exe".to_string(),
                 "regedit.exe runs as administrator, and Windows lets only a program that runs as administrator too \
@@ -794,22 +816,33 @@ mod tests {
             )
         );
         assert_eq!(
-            Cannot::SecureDesktop.words("TV", false).0,
+            Cannot::SecureDesktop.words("TV", Lang::En).0,
             "TV cannot control this PC now"
         );
         assert!(Cannot::SecureDesktop
-            .words("ТВ", true)
+            .words("ТВ", Lang::Ru)
             .1
             .contains("защищённый рабочий стол"));
+        assert!(Cannot::SecureDesktop
+            .words("ТБ", Lang::Uk)
+            .1
+            .contains("захищений робочий стіл"));
+        let (title, text) = admin.words("Living room TV", Lang::Uk);
+        assert_eq!(title, "Living room TV не може керувати regedit.exe");
+        assert!(text.starts_with("regedit.exe запущено від імені адміністратора"));
         // A program Luch may not even look at: unnamed, in the person's language.
         let closed = Cannot::of(true, Some(None)).unwrap();
         assert_eq!(
-            closed.words("TV", false).0,
+            closed.words("TV", Lang::En).0,
             "TV cannot control a program here"
         );
         assert_eq!(
-            closed.words("ТВ", true).0,
+            closed.words("ТВ", Lang::Ru).0,
             "ТВ не может управлять программой"
+        );
+        assert_eq!(
+            closed.words("ТБ", Lang::Uk).0,
+            "ТБ не може керувати програмою"
         );
         let mut told = Told::default();
         assert!(told.news(Some(&admin)));

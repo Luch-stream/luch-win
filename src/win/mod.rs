@@ -1240,7 +1240,7 @@ impl CaptureWatch {
                 }
                 if crate::monitor::tell_hidden(hidden_since, ms(), told) {
                     told = true;
-                    let text = crate::monitor::hidden_words(&tv, tray::ru());
+                    let text = crate::monitor::hidden_words(&tv, sys::ui_lang());
                     eprintln!("[luch-win] {text}");
                     tray::note(&tv, &text, true);
                 }

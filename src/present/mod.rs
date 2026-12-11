@@ -387,6 +387,7 @@ fn connection(mut c: TcpStream, show: &Show, token: &str, port: u16) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::Lang;
 
     #[test]
     fn messages_are_cleaned_before_the_receiver_sees_them() {
@@ -548,14 +549,14 @@ mod tests {
         let e = sh.result().unwrap_err();
         let who = crate::cast::stopped_elsewhere(&e).unwrap();
         assert_eq!(
-            crate::show::stopped_text(who, false),
+            crate::show::stopped_text(who, Lang::En),
             "Anna's Phone stopped the show"
         );
         let nameless = show(false, Arc::new(Mutex::new(Vec::new())));
         nameless.heard(&json!({"t": "stop", "by": "receiver", "reason": "stopped_elsewhere"}));
         let e = nameless.result().unwrap_err();
         assert_eq!(
-            crate::show::stopped_text(crate::cast::stopped_elsewhere(&e).unwrap(), false),
+            crate::show::stopped_text(crate::cast::stopped_elsewhere(&e).unwrap(), Lang::En),
             "Another device stopped the show"
         );
         let back = show(false, Arc::new(Mutex::new(Vec::new())));

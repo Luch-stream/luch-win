@@ -29,7 +29,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::sys::ui_lang;
 use crate::cli::Options;
+use crate::lang::Lang;
 use crate::mdns::Found;
 use crate::pipeline::Signals;
 use crate::quality::{Preset, BITRATES, PRESETS};
@@ -151,7 +153,7 @@ const KEEP: Duration = Duration::from_secs(70);
 const SEARCH_EVERY: Duration = Duration::from_secs(15);
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// The words, in English or Russian as Windows speaks.
+/// The words, in the language Windows speaks (lang.rs).
 struct Words {
     showing_on: &'static str,
     none_yet: &'static str,
@@ -488,18 +490,130 @@ const RU: Words = Words {
     tick_two: "Отметьте два ТВ или больше (или один, с колонками этого ПК)",
 };
 
-/// The menu in Russian (words(), crate::ways): Windows shown in Russian.
-pub(super) fn ru() -> bool {
-    // SAFETY: no arguments.
-    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    lang & 0x3FF == 0x19
-}
+const UK: Words = Words {
+    showing_on: "Показ на",
+    none_yet: "Телевізорів поки не знайдено",
+    stop: "Зупинити показ",
+    search: "Шукати ще раз",
+    watch: "Стежити за нагрівом ТБ",
+    miracast_search: "Шукати Miracast-ТБ, поки відкрите це меню",
+    maybe_screen: "можливо, екран",
+    no_wifi_direct: "Цей комп’ютер не шукає через Wi-Fi Direct",
+    autostart: "Запускати разом із Windows",
+    explorer: "Додати «Show on TV» у меню Провідника",
+    quit: "Вимкнути Luch",
+    allow: "Дозвольте на ТБ підключення цього комп’ютера",
+    ended: "Показ закінчено",
+    failed: "Не вдалося показати екран",
+    explorer_done: "«Show on TV» тепер є в меню Провідника та в «Надіслати» для",
+    started: "Luch в області сповіщень: клацніть його значок, щоб вибрати ТБ",
+    paired: "Сполучено: надалі ТБ сам пускатиме цей комп’ютер",
+    sound: "Передавати звук комп’ютера",
+    show_screen: "Показати екран",
+    sound_only: "Тільки звук (як колонка)",
+    speakers: "Колонки",
+    play_sound_late: "Відтворювати звук цього комп’ютера (відстає приблизно на {} с)",
+    louder: "Гучніше",
+    quieter: "Тихіше",
+    mute: "Вимкнути звук",
+    turn_off: "Вимкнути ТБ",
+    show_file: "Показати файл…",
+    add_tv: "Додати ТБ за адресою чи посиланням…",
+    add_title: "Додати ТБ",
+    add_text: "Адреса телевізора або посилання з його QR-коду:",
+    added: "Додано: тепер він є в меню",
+    screen: "Екран",
+    codec: "Кодек",
+    codec_auto: "Автоматично",
+    quality: "Якість",
+    presets: [
+        "Авто · екран ТБ",
+        "Низька · 720p",
+        "Середня · 1080p",
+        "Висока · 2K",
+        "Максимум · 4K",
+    ],
+    bitrate: "Бітрейт",
+    sound_format: "Формат звуку",
+    sound_formats: ["Автоматично", "Opus", "PCM (без стиснення)"],
+    receive_pcm: "Приймати звук без стиснення (PCM)",
+    turned_off: "Вимкнено",
+    volume: "Гучність",
+    muted: ", без звуку",
+    forget: "Забути сполучення",
+    forgotten: "Забуто: наступного разу ТБ знову покаже код",
+    receive: "Приймати на цьому комп’ютері",
+    receive_failed: "Не вдалося ввімкнути приймання на цьому комп’ютері",
+    off: "вимкнено",
+    turn_on: "Увімкнути",
+    turning_on: "Вмикаю",
+    by: "Через",
+    wol: "Wake-on-LAN",
+    ble: "Bluetooth-сигнал пульта з іншого пристрою з Luch",
+    no_way: "Поки невідомо, як його ввімкнути: покажіть на ньому щось, поки він увімкнений",
+    no_way_xgimi: "У режимі очікування зникає з мережі: вмикається лише Bluetooth-сигналом свого пульта",
+    forget_tv: "Забути цей ТБ",
+    at_start: "Показувати екран після запуску Luch",
+    allow_input: "Дозволити ТБ керувати цим комп’ютером",
+    reports: "Звіти про проблеми від ТБ",
+    reports_check: "Запитати ТБ зараз",
+    reports_folder: "Відкрити теку",
+    reports_none: "Немає збережених",
+    reports_new: "Нові звіти про проблеми",
+    reports_log: "Зберегти журнали ТБ (адреси й назви приховано)",
+    auto_reports: "Автоматично надсилати звіти про збої",
+    update_to: "Оновити до {v}",
+    update_page: "Завантажити Luch {v}…",
+    update_after: "Оновити до {v}, коли показ закінчиться",
+    updating: "Оновлюю до {v}…",
+    update_check: "Перевірити оновлення",
+    update_auto: "Перевіряти оновлення автоматично",
+    update_ready: "Luch {v} готовий",
+    update_ready_text: "Клацніть тут, щоб оновити. Windows один раз запитає, чи дозволити Luch вносити зміни: натисніть «Так».",
+    update_out_text: "Клацніть тут, щоб відкрити його сторінку й завантажити.",
+    update_none: "Це найновіша версія Luch ({v})",
+    update_waits: "Luch оновиться, коли показ закінчиться",
+    update_now_text: "Показ закінчився: клацніть тут, щоб оновити. Windows запитає, чи дозволити Luch вносити зміни: натисніть «Так».",
+    update_failed: "Не вдалося оновити Luch",
+    updated: "Luch оновлено до {v}",
+    calibrate: "Вирівняти звук за допомогою мікрофона",
+    one_window: "Одне вікно",
+    no_windows: "Немає вікон для показу",
+    several: "Показати на кількох ТБ…",
+    latency: "Лабораторія затримки",
+    present: "Показати презентацію…",
+    present_filter: "PDF або фото",
+    group: super::group_dialog::Texts {
+        title: "Показати на кількох ТБ",
+        presets: [
+            (
+                "Цей екран на всіх ТБ",
+                "Картинка й звук усюди, все в такт",
+            ),
+            (
+                "Музика в усіх кімнатах",
+                "Тільки звук цього комп’ютера, ТБ — як колонки",
+            ),
+            (
+                "Екран тут, звук там",
+                "Картинка на одному ТБ одразу, звук на інших — підлаштований під неї",
+            ),
+        ],
+        tvs: "ТБ:",
+        picture_on: "Картинка на:",
+        here: "Також колонки цього комп’ютера, у такт із ТБ",
+        here_detail: "Його звук чекає разом з їхнім; сам цей екран лишається попереду",
+        play: "Показати",
+        cancel: "Скасувати",
+    },
+    tick_two: "Позначте два ТБ або більше (чи один і колонки цього комп’ютера)",
+};
 
 fn words() -> &'static Words {
-    if ru() {
-        &RU
-    } else {
-        &EN
+    match ui_lang() {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 
@@ -713,7 +827,7 @@ fn begin(entry: Session, moving: Option<Moving>) -> Arc<crate::handover::End> {
         crate::crash::private(&to);
         note(
             if moved.ok { "Luch" } else { words().failed },
-            &crate::handover::said(&moved.words, ru()),
+            &crate::handover::said(&moved.words, ui_lang()),
             !moved.ok,
         );
     });
@@ -785,12 +899,12 @@ fn show_failed(component: &str, tv: &str, e: &str) {
         return;
     }
     if e == crate::cast::NOBODY_OPENED {
-        note(tv, crate::tvs::words::get(ru()).nobody_opened, false);
+        note(tv, crate::tvs::words::get(ui_lang()).nobody_opened, false);
         return;
     }
     // Another device stopped it (PROTOCOL.md 4o): who, not a failure.
     if let Some(who) = crate::cast::stopped_elsewhere(e) {
-        note(tv, &crate::show::stopped_text(who, ru()), false);
+        note(tv, &crate::show::stopped_text(who, ui_lang()), false);
         return;
     }
     failed(component, words().failed, tv, e);
@@ -1281,7 +1395,7 @@ impl crate::control::PairUi for TrayUi {
     }
     fn not_shown(&mut self, tv: &str) {
         self.0.not_shown();
-        note(tv, crate::tvs::words::get(ru()).not_shown, true);
+        note(tv, crate::tvs::words::get(ui_lang()).not_shown, true);
     }
     fn shown_late(&mut self, _tv: &str) {
         self.0.shown();
@@ -1458,7 +1572,7 @@ fn start_session_as(
         match r {
             Ok(()) => note(
                 &name,
-                &crate::cast::ended_text(reason.as_deref(), by.as_deref(), ru())
+                &crate::cast::ended_text(reason.as_deref(), by.as_deref(), ui_lang())
                     .unwrap_or_else(|| w.ended.to_string()),
                 false,
             ),
@@ -1734,14 +1848,14 @@ fn row_icon(menu: HMENU, id: &str) {
 /// "Other ways…" of a TV: every way this PC has to it (`ways`: the way and what it does here), each with its icon and
 /// one line on what it is, the automatic one (`used`) checked; item `first + i` takes way `i`.
 fn other_ways(menu: HMENU, first: usize, ways: &[(&str, Vec<String>)], used: &str) {
-    let ru = ru();
+    let lang = ui_lang();
     // SAFETY: a submenu of ours, appended to `menu`, which destroys it with itself.
     unsafe {
         let Ok(sub) = CreatePopupMenu() else { return };
-        add(sub, 0, &crate::ways::word("auto_hint", ru), false, false);
+        add(sub, 0, &crate::ways::word("auto_hint", lang), false, false);
         separator(sub);
         for (i, (way, can)) in ways.iter().enumerate() {
-            let text = crate::ways::choice(way, can, *way == used, ru);
+            let text = crate::ways::choice(way, can, *way == used, lang);
             add(sub, first + i, &text, *way == used, true);
             way_icon(sub, way);
         }
@@ -1749,7 +1863,7 @@ fn other_ways(menu: HMENU, first: usize, ways: &[(&str, Vec<String>)], used: &st
             menu,
             MF_POPUP,
             sub.0 as usize,
-            &HSTRING::from(crate::ways::word("other_ways", ru)),
+            &HSTRING::from(crate::ways::word("other_ways", lang)),
         );
     }
 }
@@ -1912,7 +2026,7 @@ fn other_rows_menu(
     mine: Option<&Mine>,
     dests: &[Dest],
 ) {
-    let (w, tw, ru) = (words(), crate::tvs::words::get(ru()), ru());
+    let (w, tw, lang) = (words(), crate::tvs::words::get(ui_lang()), ui_lang());
     let paired = airplay_paired();
     let mut speakers_said = false;
     for (k, row) in rows
@@ -2000,7 +2114,7 @@ fn other_rows_menu(
             separator(sub);
             other_ways(sub, base + OTHER_WAY, &ways, auto);
             let can: Vec<String> = crate::tvs::can(&g).iter().map(|c| c.to_string()).collect();
-            let badges = crate::ways::row_note(auto, &can, crate::tvs::screen(&g), ru);
+            let badges = crate::ways::row_note(auto, &can, crate::tvs::screen(&g), lang);
             let mark = if on {
                 "● "
             } else if playing_other(&first.id) {
@@ -2128,7 +2242,7 @@ fn playing_other(id: &str) -> bool {
 
 /// A file (or several photos) picked here, played by the TV `d` of row `row` itself.
 fn play_file_other(row: String, d: crate::tvs::Device) {
-    let (w, tw) = (words(), crate::tvs::words::get(ru()));
+    let (w, tw) = (words(), crate::tvs::words::get(ui_lang()));
     let Some(files) = pick_files(
         &format!("{} {}", w.show_file, d.name),
         w.show_file,
@@ -2167,7 +2281,7 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
                 &crate::tvs::words::fill(
                     tw.plays,
                     &d.name,
-                    &crate::ways::name(d.kind.way(), ru()),
+                    &crate::ways::name(d.kind.way(), ui_lang()),
                     0,
                 ),
                 false,
@@ -2180,7 +2294,7 @@ fn play_file_other(row: String, d: crate::tvs::Device) {
 /// What a TV without Luch says of a file it plays, in a notification: its error, or its end.
 fn other_tell(name: String) -> Arc<dyn Fn(serde_json::Value) + Send + Sync> {
     Arc::new(move |v: serde_json::Value| {
-        let tw = crate::tvs::words::get(ru());
+        let tw = crate::tvs::words::get(ui_lang());
         match v["state"].as_str() {
             Some("error") => note(
                 words().failed,
@@ -2240,7 +2354,7 @@ fn other_ask(row: &[crate::tvs::Device], v: serde_json::Value) {
 /// Windows' own Connect panel (Win+K), for a Miracast TV over Wi-Fi Direct: Windows does not let an app drive Wi-Fi
 /// Direct as a Miracast source, nor pick the TV in that panel, so the person picks it there (docs/other-tvs.md).
 fn open_connect(tv: &str) {
-    let tw = crate::tvs::words::get(ru());
+    let tw = crate::tvs::words::get(ui_lang());
     note(
         tv,
         &crate::tvs::words::fill(tw.native_note, tv, "", 0),
@@ -2269,7 +2383,7 @@ struct TvUi {
 impl crate::tvs::show::Ui for TvUi {
     fn step(&self, s: crate::tvs::show::Step) {
         use crate::tvs::{show::Step, words::fill};
-        let (t, ru) = (crate::tvs::words::get(ru()), ru());
+        let (t, lang) = (crate::tvs::words::get(ui_lang()), ui_lang());
         let text = match s {
             Step::Connecting => fill(t.connecting, &self.name, "", 0),
             Step::AllowOnTv => fill(t.allow_on_tv, &self.name, "", 0),
@@ -2282,7 +2396,7 @@ impl crate::tvs::show::Ui for TvUi {
                     t.showing
                 },
                 &self.name,
-                &crate::ways::name(way.way(), ru),
+                &crate::ways::name(way.way(), lang),
                 0,
             ),
         };
@@ -2291,7 +2405,7 @@ impl crate::tvs::show::Ui for TvUi {
 
     fn code(&self, c: crate::tvs::show::Code) -> Option<String> {
         use crate::tvs::{show::Code, words::fill};
-        let t = crate::tvs::words::get(ru());
+        let t = crate::tvs::words::get(ui_lang());
         let title = fill(t.pair_title, &self.name, "", 0);
         let gone = || self.signals.stop.load(Ordering::Relaxed);
         match c {
@@ -2570,7 +2684,7 @@ fn show_menu() {
                             add(
                                 ctl,
                                 ID_SHOW + i * PER_SHOW + j,
-                                crate::show::label(b, ru()),
+                                crate::show::label(b, ui_lang()),
                                 false,
                                 true,
                             );
@@ -2618,7 +2732,7 @@ fn show_menu() {
             }
             separator(sub);
             other_ways(sub, base + TV_WAY, &ways, way);
-            let note = crate::ways::row_note(way, &crate::ways::can(way), None, ru());
+            let note = crate::ways::row_note(way, &crate::ways::can(way), None, ui_lang());
             // `&` as itself: a TV's name and the show's title are made up elsewhere.
             let name = crate::show::menu_text(&crate::levels::with_name(
                 &tv.name,
@@ -3101,7 +3215,7 @@ fn move_menu(sub: HMENU, from: &str, kind: &'static str, window: Option<isize>, 
             if all.len() >= MOVE_MAX {
                 break;
             }
-            let label = crate::show::menu_text(&crate::handover::item_label(it, ru()));
+            let label = crate::show::menu_text(&crate::handover::item_label(it, ui_lang()));
             add(m, ID_MOVE + all.len(), &label, false, it.enabled);
             all.push(MoveItem {
                 from: from.into(),
@@ -3115,7 +3229,7 @@ fn move_menu(sub: HMENU, from: &str, kind: &'static str, window: Option<isize>, 
             sub,
             MF_POPUP,
             m.0 as usize,
-            &HSTRING::from(crate::handover::move_to(ru())),
+            &HSTRING::from(crate::handover::move_to(ui_lang())),
         );
     }
 }
@@ -3145,7 +3259,11 @@ fn move_show(m: MoveItem) {
     };
     match moving_from() {
         Some(mv) => start(mv),
-        None => note(&m.to.name(), crate::handover::moving_already(ru()), true),
+        None => note(
+            &m.to.name(),
+            crate::handover::moving_already(ui_lang()),
+            true,
+        ),
     }
 }
 
@@ -3185,7 +3303,7 @@ fn move_media(m: MoveItem) {
     let shows = crate::handover::shows();
     let (key, name) = (m.to.key(), m.to.name());
     let Some(_claim) = Claim::take(&m.from, &key) else {
-        note(&name, crate::handover::moving_already(ru()), true);
+        note(&name, crate::handover::moving_already(ui_lang()), true);
         return;
     };
     let Some((own, _, _)) = shows.own(&m.from) else {
@@ -3227,7 +3345,7 @@ fn move_media(m: MoveItem) {
             shows.ended(&key, &flag);
         }
         let title = if r.ok { name.as_str() } else { words().failed };
-        note(title, &crate::handover::said(&r.words, ru()), !r.ok);
+        note(title, &crate::handover::said(&r.words, ui_lang()), !r.ok);
     };
     match (&m.to, way.as_str()) {
         (Dest::Luch(tv, _), "luch") => {
@@ -3312,7 +3430,7 @@ fn show_button(tv: Tv, b: crate::show::Button) {
         if let Err(e) = r {
             note(
                 &tv.name,
-                &format!("{}: {e}", crate::show::label(&b, ru())),
+                &format!("{}: {e}", crate::show::label(&b, ui_lang())),
                 true,
             );
         }
@@ -3535,7 +3653,7 @@ fn show_files(tv: Tv) {
                 }
                 crate::cast::Step::NotShown(_) => {
                     show.0.not_shown();
-                    note(&tv.name, crate::tvs::words::get(ru()).not_shown, true)
+                    note(&tv.name, crate::tvs::words::get(ui_lang()).not_shown, true)
                 }
                 crate::cast::Step::Showing(_) => {
                     show.0.answered();

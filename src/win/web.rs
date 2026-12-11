@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{mf, sound, sys, Picture};
 use crate::cli::Options;
+use crate::lang::Lang;
 use crate::pipeline::{Encoder, Signals};
 use crate::receiver::{Answer, Prompt};
 use crate::settings::LowLatency;
@@ -80,13 +81,29 @@ const RU: Words = Words {
     came: "Подключился браузер",
 };
 
+const UK: Words = Words {
+    title: "Веб-приймач",
+    on: "Дозволити браузерам дивитися цей екран",
+    open_on_tv: "Відкрийте в браузері на ТБ:",
+    no_network: "Немає мережі",
+    copy: "Скопіювати адресу",
+    qr: "Показати QR-код",
+    show_on: "Показати екран на",
+    allowed: "Дозволені браузери:",
+    forget: "Забути",
+    ask_title: "Дозволити браузеру дивитися цей екран?",
+    ask_text: "хоче показувати цей екран. Дозвольте, лише якщо там той самий код:",
+    allow: "Дозволити",
+    deny: "Не дозволяти",
+    failed: "Веб-приймач вимкнено",
+    came: "Підключився браузер",
+};
+
 pub fn words() -> &'static Words {
-    // SAFETY: no arguments.
-    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    if lang & 0x3FF == 0x19 {
-        &RU
-    } else {
-        &EN
+    match sys::ui_lang() {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 

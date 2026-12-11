@@ -12,6 +12,8 @@ pub use luch_proto::handover::*;
 use luch_proto::msg::MediaCmd;
 use serde_json::{json, Value};
 
+use crate::lang::Lang;
+
 /// The ways luch-win shows its screen on (tvs::show::run): a mirror may move to a TV reached by any of them.
 pub const MIRRORS: [&str; 5] = ["luch", "cast", "mice", "airplay", "dlna"];
 
@@ -59,32 +61,41 @@ pub fn extra(plan: &Plan) -> Value {
 // ---- Words ----
 
 /// The submenu's own name.
-pub fn move_to(ru: bool) -> &'static str {
-    if ru {
-        "Перенести на"
-    } else {
-        "Move to"
+pub fn move_to(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Move to",
+        Lang::Ru => "Перенести на",
+        Lang::Uk => "Перенести на",
     }
 }
 
-fn reason_ru(r: &str) -> &str {
-    match r {
-        NO_VIDEO => "не воспроизводит видео",
-        NO_SCREEN => "не может показать этот экран",
-        NO_SOUND => "не может воспроизвести этот звук",
-        r => r,
+fn reason_words(r: &str, lang: Lang) -> &str {
+    // As [Russian, Ukrainian].
+    let words = match r {
+        NO_VIDEO => ["не воспроизводит видео", "не відтворює відео"],
+        NO_SCREEN => ["не может показать этот экран", "не може показати цей екран"],
+        NO_SOUND => [
+            "не может воспроизвести этот звук",
+            "не може відтворити цей звук",
+        ],
+        r => return r,
+    };
+    match lang {
+        Lang::En => r,
+        Lang::Ru => words[0],
+        Lang::Uk => words[1],
     }
 }
 
 /// A TV under Move to as the menu shows it: its name, and why it is greyed out.
-pub fn item_label(item: &Item, ru: bool) -> String {
+pub fn item_label(item: &Item, lang: Lang) -> String {
     match item.reason {
-        Some(r) if ru => {
+        Some(r) if lang != Lang::En => {
             let name = item
                 .label
                 .strip_suffix(&format!(" — {r}"))
                 .unwrap_or(&item.label);
-            format!("{name} — {}", reason_ru(r))
+            format!("{name} — {}", reason_words(r, lang))
         }
         _ => item.label.clone(),
     }
@@ -110,7 +121,7 @@ pub fn plain_why(e: &str) -> String {
         .into();
     }
     if crate::pair::persons_answer(e) {
-        // By its kind, in fixed words (said in Russian too).
+        // By its kind, in fixed words (said in the other languages too).
         use crate::{pair, tvs};
         let kinds: [(&str, &[&str]); 5] = [
             (
@@ -208,39 +219,62 @@ fn without_brackets(e: &str) -> &str {
     e
 }
 
-fn why_ru(why: &str) -> String {
-    match why {
-        "it did not start" => "не запустилось".into(),
-        "it did not start within 30 s" => "не запустилось за 30 с".into(),
-        "it was not allowed on the TV" => "на телевизоре не разрешили".into(),
-        "the TV is busy" => "телевизор занят".into(),
-        "the TV could not start it" => "телевизор не смог его запустить".into(),
-        "the TV cannot play this picture" => "телевизор не может показать такую картинку".into(),
-        "the TV refused it" => "телевизор отказал".into(),
-        "nobody answered on the TV" => "на телевизоре никто не ответил".into(),
-        "the TV does not answer" => "телевизор не отвечает".into(),
-        "no code was entered" => "код не введён".into(),
-        "the TV cannot show this screen" => "телевизор не может показать этот экран".into(),
-        w => w.into(),
+/// `why` in `lang`; words not known here as they are.
+fn why_words(why: &str, lang: Lang) -> String {
+    // As [Russian, Ukrainian].
+    let words = match why {
+        "it did not start" => ["не запустилось", "не почав показувати"],
+        "it did not start within 30 s" => ["не запустилось за 30 с", "не почав показувати за 30 с"],
+        "it was not allowed on the TV" => {
+            ["на телевизоре не разрешили", "на телевізорі не дозволили"]
+        }
+        "the TV is busy" => ["телевизор занят", "телевізор зайнятий"],
+        "the TV could not start it" => [
+            "телевизор не смог его запустить",
+            "телевізор не зміг це запустити",
+        ],
+        "the TV cannot play this picture" => [
+            "телевизор не может показать такую картинку",
+            "телевізор не може показати таку картинку",
+        ],
+        "the TV refused it" => ["телевизор отказал", "телевізор відмовив"],
+        "nobody answered on the TV" => [
+            "на телевизоре никто не ответил",
+            "на телевізорі ніхто не відповів",
+        ],
+        "the TV does not answer" => ["телевизор не отвечает", "телевізор не відповідає"],
+        "no code was entered" => ["код не введён", "код не введено"],
+        "the TV cannot show this screen" => [
+            "телевизор не может показать этот экран",
+            "телевізор не може показати цей екран",
+        ],
+        w => return w.into(),
+    };
+    match lang {
+        Lang::En => why.into(),
+        Lang::Ru => words[0].into(),
+        Lang::Uk => words[1].into(),
     }
 }
 
 /// A second move of a show picked while its first is under way.
-pub fn moving_already(ru: bool) -> &'static str {
-    if ru {
-        "Этот показ уже переносится"
-    } else {
-        "This show is being moved already"
+pub fn moving_already(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "This show is being moved already",
+        Lang::Ru => "Этот показ уже переносится",
+        Lang::Uk => "Цей показ уже переноситься",
     }
 }
 
 /// luch-proto's sentence of a move (`Moved to …`, `Could not move to …: why. Still on ….`) in the menu's language.
-pub fn said(s: &str, ru: bool) -> String {
-    if !ru {
-        return s.into();
-    }
+pub fn said(s: &str, lang: Lang) -> String {
+    let (moved, failed, stays) = match lang {
+        Lang::En => return s.into(),
+        Lang::Ru => ("Перенесено на", "Не удалось перенести на", "Всё ещё на"),
+        Lang::Uk => ("Перенесено на", "Не вдалося перенести на", "Залишилося на"),
+    };
     if let Some(to) = s.strip_prefix("Moved to ") {
-        return format!("Перенесено на {to}");
+        return format!("{moved} {to}");
     }
     let Some(rest) = s.strip_prefix("Could not move to ") else {
         return s.into();
@@ -252,12 +286,10 @@ pub fn said(s: &str, ru: bool) -> String {
     let Some((to, why)) = rest.split_once(": ") else {
         return s.into();
     };
+    let why = why_words(why, lang);
     match still {
-        Some(on) => format!(
-            "Не удалось перенести на {to}: {}. Всё ещё на {on}.",
-            why_ru(why)
-        ),
-        None => format!("Не удалось перенести на {to}: {}.", why_ru(why)),
+        Some(on) => format!("{failed} {to}: {why}. {stays} {on}."),
+        None => format!("{failed} {to}: {why}."),
     }
 }
 
@@ -961,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn words_in_russian() {
+    fn words_in_every_language() {
         let items = targets(
             "media",
             "a",
@@ -971,24 +1003,34 @@ mod tests {
             ],
             &MIRRORS,
         );
-        assert_eq!(item_label(&items[0], false), "Hall — does not play videos");
-        assert_eq!(item_label(&items[0], true), "Hall — не воспроизводит видео");
-        assert_eq!(item_label(&items[1], true), "Den");
-        assert_eq!(said("Moved to Den", true), "Перенесено на Den");
         assert_eq!(
-            said(
-                "Could not move to Den: it did not start within 30 s. Still on Hall.",
-                true
-            ),
+            item_label(&items[0], Lang::En),
+            "Hall — does not play videos"
+        );
+        assert_eq!(
+            item_label(&items[0], Lang::Ru),
+            "Hall — не воспроизводит видео"
+        );
+        assert_eq!(item_label(&items[0], Lang::Uk), "Hall — не відтворює відео");
+        assert_eq!(item_label(&items[1], Lang::Uk), "Den");
+        assert_eq!(said("Moved to Den", Lang::Ru), "Перенесено на Den");
+        assert_eq!(said("Moved to Den", Lang::Uk), "Перенесено на Den");
+        let late = "Could not move to Den: it did not start within 30 s. Still on Hall.";
+        assert_eq!(
+            said(late, Lang::Ru),
             "Не удалось перенести на Den: не запустилось за 30 с. Всё ещё на Hall."
         );
         assert_eq!(
-            said("Could not move to Den: busy.", true),
+            said(late, Lang::Uk),
+            "Не вдалося перенести на Den: не почав показувати за 30 с. Залишилося на Hall."
+        );
+        assert_eq!(
+            said("Could not move to Den: busy.", Lang::Ru),
             "Не удалось перенести на Den: busy."
         );
-        assert_eq!(said("Moved to Den", false), "Moved to Den");
+        assert_eq!(said("Moved to Den", Lang::En), "Moved to Den");
         assert_eq!(
-            said("Could not move to Den: it did not start.", true),
+            said("Could not move to Den: it did not start.", Lang::Ru),
             "Не удалось перенести на Den: не запустилось."
         );
     }
@@ -1941,7 +1983,7 @@ mod tests {
         );
     }
 
-    /// A receiver's refusal in plain words by its code, in English and Russian; what the person decided as it is
+    /// A receiver's refusal in plain words by its code, in every language; what the person decided as it is
     /// told; anything else (the program's own text) as "it did not start".
     #[test]
     fn a_refusal_is_said_in_plain_words() {
@@ -1977,33 +2019,50 @@ mod tests {
             plain_why("DuplicateOutput: The parameter is incorrect. (0x80070057)"),
             "it did not start"
         );
+        let busy = "Could not move to Den: the TV is busy. Still on Living room TV.";
         assert_eq!(
-            said(
-                "Could not move to Den: the TV is busy. Still on Living room TV.",
-                true
-            ),
+            said(busy, Lang::Ru),
             "Не удалось перенести на Den: телевизор занят. Всё ещё на Living room TV."
         );
-        for (en, ru) in [
-            ("it was not allowed on the TV", "на телевизоре не разрешили"),
+        assert_eq!(
+            said(busy, Lang::Uk),
+            "Не вдалося перенести на Den: телевізор зайнятий. Залишилося на Living room TV."
+        );
+        for (en, ru, uk) in [
+            (
+                "it was not allowed on the TV",
+                "на телевизоре не разрешили",
+                "на телевізорі не дозволили",
+            ),
             (
                 "the TV could not start it",
                 "телевизор не смог его запустить",
+                "телевізор не зміг це запустити",
             ),
             (
                 "the TV cannot play this picture",
                 "телевизор не может показать такую картинку",
+                "телевізор не може показати таку картинку",
             ),
-            ("the TV refused it", "телевизор отказал"),
+            (
+                "the TV refused it",
+                "телевизор отказал",
+                "телевізор відмовив",
+            ),
         ] {
+            let s = format!("Could not move to Den: {en}.");
             assert_eq!(
-                said(&format!("Could not move to Den: {en}."), true),
+                said(&s, Lang::Ru),
                 format!("Не удалось перенести на Den: {ru}.")
+            );
+            assert_eq!(
+                said(&s, Lang::Uk),
+                format!("Не вдалося перенести на Den: {uk}.")
             );
         }
     }
 
-    /// What a person decided or the TV's state, by kind, as fixed words (Russian too); a TV's own guidance (AirPlay's
+    /// What a person decided or the TV's state, by kind, as fixed words (translated too); a TV's own guidance (AirPlay's
     /// settings) as it is told.
     #[test]
     fn a_persons_answer_is_said_by_its_kind() {
@@ -2057,24 +2116,32 @@ mod tests {
         for (e, why) in cases {
             assert_eq!(plain_why(e), why, "{e}");
         }
-        for (en, ru) in [
+        for (en, ru, uk) in [
             (
                 "nobody answered on the TV",
                 "на телевизоре никто не ответил",
+                "на телевізорі ніхто не відповів",
             ),
-            ("the TV does not answer", "телевизор не отвечает"),
-            ("no code was entered", "код не введён"),
+            (
+                "the TV does not answer",
+                "телевизор не отвечает",
+                "телевізор не відповідає",
+            ),
+            ("no code was entered", "код не введён", "код не введено"),
             (
                 "the TV cannot show this screen",
                 "телевизор не может показать этот экран",
+                "телевізор не може показати цей екран",
             ),
         ] {
+            let s = format!("Could not move to Den: {en}. Still on Hall.");
             assert_eq!(
-                said(
-                    &format!("Could not move to Den: {en}. Still on Hall."),
-                    true
-                ),
+                said(&s, Lang::Ru),
                 format!("Не удалось перенести на Den: {ru}. Всё ещё на Hall.")
+            );
+            assert_eq!(
+                said(&s, Lang::Uk),
+                format!("Не вдалося перенести на Den: {uk}. Залишилося на Hall.")
             );
         }
     }

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use luch_proto::screen_ask::{Person, Setting};
 
+use crate::lang::Lang;
+
 pub struct Words {
     /// `{tv}`: the TV's name.
     pub question: &'static str,
@@ -54,11 +56,26 @@ const RU: Words = Words {
     showing: "{tv} показывает этот экран (по его просьбе)",
 };
 
+const UK: Words = Words {
+    question: "{tv} просить показати екран цього комп’ютера.",
+    question_always:
+        "{tv} просить показати екран цього комп’ютера. «Завжди» пускатиме його надалі без запитання.",
+    allow: "Дозволити",
+    allow_always: "Завжди",
+    deny: "Не дозволяти",
+    menu: "Коли ТБ просить цей екран",
+    first: "Запитати, потім завжди",
+    first_allowed: "Дозволяти (дозволено завжди)",
+    every: "Запитувати щоразу",
+    never: "Ніколи",
+    showing: "{tv} показує цей екран (на його прохання)",
+};
+
 pub fn words() -> &'static Words {
-    if super::tray::ru() {
-        &RU
-    } else {
-        &EN
+    match super::sys::ui_lang() {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 
