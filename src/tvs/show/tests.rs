@@ -1117,4 +1117,13 @@ fn a_mistyped_code_in_the_console_is_asked_for_again_with_why() {
         ask(Code::Password, " open sesame \n").0.as_deref(),
         Some("open sesame")
     );
+    // Windows' console ends lines with CR LF; a line of spaces is giving up too.
+    assert_eq!(ask(airplay, "12a4\r\n12 34\r\n").0.as_deref(), Some("1234"));
+    assert_eq!(ask(airplay, "   \n1234\n").0, None);
+    assert_eq!(ask(Code::Digits(8), "1234 567a\n123456789\n1234\n").0, None);
+    assert_eq!(
+        ask(Code::Password, "12a\n").0.as_deref(),
+        Some("12a"),
+        "no code rule for a password"
+    );
 }
