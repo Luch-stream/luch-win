@@ -865,6 +865,50 @@ async fn ask(ui: &Arc<dyn Ui>, c: Code) -> Option<String> {
     (!typed.trim().is_empty()).then_some(typed)
 }
 
+/// How many times a console asks for a code typed so that it cannot be the TV's.
+pub const CONSOLE_TRIES: usize = 3;
+
+/// A code typed in a console (`luch-win other`), read from `input` line by line: one that cannot be the TV's (letters,
+/// too few or too many digits) is asked for again with why on `say`, at most CONSOLE_TRIES times; a password as typed.
+/// None when the person gives up (an empty line, the end of the input) or the tries run out.
+pub fn console_code(
+    c: Code,
+    input: &mut dyn std::io::BufRead,
+    say: &mut dyn FnMut(String),
+) -> Option<String> {
+    for n in 1..=CONSOLE_TRIES {
+        let mut line = String::new();
+        if input.read_line(&mut line).ok()? == 0 || line.trim().is_empty() {
+            return None;
+        }
+        let line = line.trim();
+        let why = match c {
+            Code::Password => return Some(line.into()),
+            Code::AirPlay { .. } => match airplay::clean_code(line) {
+                Ok(digits) => return Some(digits),
+                Err(why) => format!(
+                    "{why} ({} to {} digits)",
+                    airplay::CODE_DIGITS.start(),
+                    airplay::CODE_DIGITS.end()
+                ),
+            },
+            Code::Digits(want) => {
+                let digits: String = line.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+                if digits.len() == want && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(digits);
+                }
+                format!("type the {want} digits shown on the TV")
+            }
+        };
+        say(if n < CONSOLE_TRIES {
+            format!("{why}: type it again")
+        } else {
+            format!("{why}: no more tries")
+        });
+    }
+    None
+}
+
 // ---------- AirPlay ----------
 
 /// The person closed the window that asks for the code an AirPlay TV shows, or its password, without one: their
