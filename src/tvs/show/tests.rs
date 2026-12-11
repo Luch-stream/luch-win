@@ -344,7 +344,10 @@ async fn an_apple_tv_pairs_with_its_code_and_mirrors() {
     })
     .await;
     // Screen mirroring (7), sound (9), transient pairing (48): an AirPlay 2 TV.
-    let d = airplay_tv(&f, "AppleTV14,1", 1 << 7 | 1 << 9 | 1 << 48);
+    let mut d = airplay_tv(&f, "AppleTV14,1", 1 << 7 | 1 << 9 | 1 << 48);
+    // Its own id: a TV that showed a code is remembered for the run (airplay::showed_code), and the transient TVs of
+    // the other tests share the fake's.
+    d.id = "airplay:test-apple-tv-code".into();
     let dir = temp_dir("airplay");
     let ui = Arc::new(TestUi {
         answer: Some("4821".into()),
@@ -375,7 +378,7 @@ async fn an_apple_tv_pairs_with_its_code_and_mirrors() {
     assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
     assert!(std::fs::read_to_string(dir.join("airplay.json"))
         .unwrap()
-        .contains("airplay:aabbcc001122"));
+        .contains("airplay:test-apple-tv-code"));
 
     let ui = Arc::new(TestUi::default());
     let frames = f.log.lock().unwrap().frames.len();
@@ -440,6 +443,45 @@ async fn an_airplay_tv_whose_code_waits_gets_no_new_try() {
         None,
         "given up: free again"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// LUCH-6K: a TV that showed a code is asked for its code straight away next time: no transient pairing first, which
+/// such a TV refuses anyway and may count as a wrong code (as luchd's airplay_pin, the Mac's AirPlayGate).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_airplay_tv_that_showed_a_code_goes_straight_to_it() {
+    // As an LG says it: "pair once" in its flags, a transient pairing refused, the code shown after /pair-pin-start.
+    let f = Fake::start(fake::Config {
+        tv: true,
+        lose: None,
+        pairing: fake::Pairing::Code("4821".into()),
+        pin_in_info: false,
+        ..Default::default()
+    })
+    .await;
+    let mut d = airplay_tv(&f, "50UK6550PLD", 1 << 7 | 1 << 9 | 1 << 38 | 1 << 26);
+    d.id = "airplay:test-pin-first".into();
+    let dir = temp_dir("airplay-pin-first");
+    let ui = Arc::new(TestUi::default());
+    let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(e.starts_with(NO_CODE_ENTERED), "{e}");
+    let (transient, pins) = {
+        let l = f.log.lock().unwrap();
+        (l.transient_m1s, l.pin_starts)
+    };
+    assert_eq!(
+        (transient, pins),
+        (1, 1),
+        "tried transient once, then its code"
+    );
+    let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(e.starts_with(NO_CODE_ENTERED), "{e}");
+    let l = f.log.lock().unwrap();
+    assert_eq!(l.transient_m1s, 1, "straight to its code");
+    assert_eq!(l.pin_starts, 2);
+    assert_eq!(ui.asked.lock().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

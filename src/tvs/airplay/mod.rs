@@ -399,7 +399,29 @@ fn device(
     })
 }
 
-/// The session's target for a device found: who we are to it comes from this computer's id and name.
+/// AirPlay TVs that showed a code in this run: a later try goes straight to its code (`target`), no transient pairing
+/// first, which such a TV refuses anyway and may count as a wrong code (LUCH-6K; luchd's `airplay_pin`).
+static SHOWED_CODE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// TV `id` showed a code (true), or asks for its password now (false): what its next try asks for first.
+pub fn showed_code(id: &str, yes: bool) {
+    let mut l = SHOWED_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    l.retain(|x| x != id);
+    if yes {
+        l.push(id.to_string());
+    }
+}
+
+fn shows_codes(id: &str) -> bool {
+    SHOWED_CODE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|x| x == id)
+}
+
+/// The session's target for a device found: who we are to it comes from this computer's id and name; a TV that showed
+/// a code is asked for one straight away (`showed_code`).
 pub fn target(
     d: &crate::tvs::Device,
     info: &Info,
@@ -412,7 +434,12 @@ pub fn target(
         addr: std::net::SocketAddr::new(d.address, port),
         local: crate::tvs::local_of(d),
         proto,
-        flags: a.flags,
+        flags: a.flags
+            | if shows_codes(&d.id) {
+                session::SF_PIN
+            } else {
+                0
+            },
         features: if proto == Proto::FairPlay {
             info.all_features()
         } else {

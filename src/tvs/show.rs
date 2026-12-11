@@ -1048,6 +1048,7 @@ where
                 continue;
             }
             Fail::Code(p) => {
+                airplay::showed_code(id, true);
                 let hint = airplay::code_hint(model, "", airplay::third_party(t.features));
                 let code = ask(ui, Code::AirPlay { hint }).await;
                 let Some(code) = code else {
@@ -1061,6 +1062,7 @@ where
                 p.finish(&code).await
             }
             Fail::Password => {
+                airplay::showed_code(id, false);
                 let pw = ask(ui, Code::Password)
                     .await
                     .ok_or_else(|| format!("{NO_PASSWORD_ENTERED} {}", t.name))?;

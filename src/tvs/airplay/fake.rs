@@ -86,6 +86,9 @@ pub struct Config {
     /// A TV that locks pair-setup out after a wrong code (HomeKit's backoff): every pair-setup M1 for this many
     /// seconds after it is answered with error 3 and this retry delay.
     pub lock_after_wrong: Option<u8>,
+    /// A code TV that says so in its `/info` (status flag 3); without it, as an LG says it: "pair once" (flag 9),
+    /// a transient pairing refused with 470, the code shown after `/pair-pin-start`.
+    pub pin_in_info: bool,
 }
 
 impl Default for Config {
@@ -108,6 +111,7 @@ impl Default for Config {
             ends_at: 1,
             empty_setup: false,
             lock_after_wrong: None,
+            pin_in_info: true,
         }
     }
 }
@@ -119,6 +123,8 @@ pub struct Log {
     /// Each `/pair-pin-start` (each a new code on the screen), each pair-setup M1, and each wrong code at M3.
     pub pin_starts: u32,
     pub setup_m1s: u32,
+    /// The transient ones of them.
+    pub transient_m1s: u32,
     pub wrong_codes: u32,
     /// Until when it refuses pair-setup (`Config::lock_after_wrong`).
     pub locked_until: Option<Instant>,
@@ -352,7 +358,8 @@ impl Conn {
             ("GET", "/info") => {
                 let mut flags = 0u64;
                 match &self.cfg.pairing {
-                    Pairing::Code(_) => flags |= 1 << 3,
+                    Pairing::Code(_) if self.cfg.pin_in_info => flags |= 1 << 3,
+                    Pairing::Code(_) => flags |= 1 << 9,
                     Pairing::Password(_) => flags |= 1 << 7,
                     Pairing::Refuse => flags |= 1 << 9,
                     Pairing::Transient => {}
@@ -461,6 +468,7 @@ impl Conn {
                 if m1 {
                     let mut l = self.log.lock().unwrap();
                     l.setup_m1s += 1;
+                    l.transient_m1s += transient as u32;
                     if let (Some(secs), Some(until)) = (self.cfg.lock_after_wrong, l.locked_until) {
                         if Instant::now() < until {
                             let out = super::tlv::write(&[
