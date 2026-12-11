@@ -91,8 +91,11 @@ pub enum Step {
 /// What a TV asks for before it lets us in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
-    /// The digits it shows now: AirPlay's 4, a Miracast sink's 8.
+    /// The digits it shows now: a Miracast sink's 8.
     Digits(usize),
+    /// The code an AirPlay TV shows now: as many digits as the TV makes it (airplay::CODE_DIGITS, 4 to 8), `hint` how
+    /// many it likely has (an Apple TV's or an LG's 4: airplay::code_hint) for the window's words alone.
+    AirPlay { hint: Option<usize> },
     /// Its AirPlay password (set by its owner, not shown).
     Password,
 }
@@ -855,9 +858,55 @@ async fn ask(ui: &Arc<dyn Ui>, c: Code) -> Option<String> {
         .flatten()?;
     let typed = match c {
         Code::Digits(_) => typed.chars().filter(|c| !matches!(c, ' ' | '-')).collect(),
+        // The window lets only a code that can be the TV's through; anything else is no code.
+        Code::AirPlay { .. } => airplay::clean_code(&typed).ok()?,
         Code::Password => typed,
     };
     (!typed.trim().is_empty()).then_some(typed)
+}
+
+/// How many times a console asks for a code typed so that it cannot be the TV's.
+pub const CONSOLE_TRIES: usize = 3;
+
+/// A code typed in a console (`luch-win other`), read from `input` line by line: one that cannot be the TV's (letters,
+/// too few or too many digits) is asked for again with why on `say`, at most CONSOLE_TRIES times; a password as typed.
+/// None when the person gives up (an empty line, the end of the input) or the tries run out.
+pub fn console_code(
+    c: Code,
+    input: &mut dyn std::io::BufRead,
+    say: &mut dyn FnMut(String),
+) -> Option<String> {
+    for n in 1..=CONSOLE_TRIES {
+        let mut line = String::new();
+        if input.read_line(&mut line).ok()? == 0 || line.trim().is_empty() {
+            return None;
+        }
+        let line = line.trim();
+        let why = match c {
+            Code::Password => return Some(line.into()),
+            Code::AirPlay { .. } => match airplay::clean_code(line) {
+                Ok(digits) => return Some(digits),
+                Err(why) => format!(
+                    "{why} ({} to {} digits)",
+                    airplay::CODE_DIGITS.start(),
+                    airplay::CODE_DIGITS.end()
+                ),
+            },
+            Code::Digits(want) => {
+                let digits: String = line.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
+                if digits.len() == want && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(digits);
+                }
+                format!("type the {want} digits shown on the TV")
+            }
+        };
+        say(if n < CONSOLE_TRIES {
+            format!("{why}: type it again")
+        } else {
+            format!("{why}: no more tries")
+        });
+    }
+    None
 }
 
 // ---------- AirPlay ----------
@@ -882,6 +931,7 @@ fn refusal(name: &str, f: Fail) -> String {
 /// here and kept (airplay.json); a kept pairing it forgot is dropped and asked again once.
 async fn paired<T, F, Fut>(
     t: &ap::Target,
+    model: &str,
     id: &str,
     o: &Options,
     ui: &Arc<dyn Ui>,
@@ -908,7 +958,8 @@ where
                 continue;
             }
             Fail::Code(p) => {
-                let code = ask(ui, Code::Digits(4))
+                let hint = airplay::code_hint(model, "", airplay::third_party(t.features));
+                let code = ask(ui, Code::AirPlay { hint })
                     .await
                     .ok_or_else(|| format!("{NO_CODE_ENTERED} {}", t.name))?;
                 p.finish(&code).await
@@ -962,7 +1013,7 @@ async fn airplay(
     let (pcm_tx, pcm_rx) = mpsc::channel::<Chunk>(64);
     let mut threads = Threads::default();
     let run = if sound_only {
-        let s = paired(&t, &d.id, o, ui, |auth| {
+        let s = paired(&t, &d.model, &d.id, o, ui, |auth| {
             let t = t.clone();
             async move { ap::Session::start(&t, &auth, &ap::Options::default()).await }
         })
@@ -981,7 +1032,7 @@ async fn airplay(
         )?;
         tokio::spawn(s.run(pcm_rx, asks, stats))
     } else {
-        let link = paired(&t, &d.id, o, ui, |auth| {
+        let link = paired(&t, &d.model, &d.id, o, ui, |auth| {
             let t = t.clone();
             async move { ap::link(&t, &auth).await }
         })

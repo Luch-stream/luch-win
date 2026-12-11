@@ -232,7 +232,8 @@ impl Source for WinSource {
 }
 
 /// What a session from the command line (`luch-win other`) says: its steps in the console, a code asked for read
-/// from the console (none when there is no console: the session then gives up, as a person closing the window).
+/// from the console and asked again with why when mistyped (none when there is no console: the session then gives up,
+/// as a person closing the window).
 struct ConsoleUi;
 
 impl crate::tvs::show::Ui for ConsoleUi {
@@ -242,9 +243,9 @@ impl crate::tvs::show::Ui for ConsoleUi {
 
     fn code(&self, c: crate::tvs::show::Code) -> Option<String> {
         eprintln!("[luch-win] the TV asks for {c:?}: type it and Enter");
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line).ok()?;
-        Some(line.trim().to_string()).filter(|l| !l.is_empty())
+        crate::tvs::show::console_code(c, &mut std::io::stdin().lock(), &mut |why| {
+            eprintln!("[luch-win] {why}")
+        })
     }
 }
 

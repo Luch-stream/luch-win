@@ -342,7 +342,10 @@ async fn an_apple_tv_pairs_with_its_code_and_mirrors() {
         f.log.lock().unwrap().audio.len() >= 10
     })
     .await;
-    assert_eq!(ui.asked.lock().unwrap().clone(), [Code::Digits(4)]);
+    assert_eq!(
+        ui.asked.lock().unwrap().clone(),
+        [Code::AirPlay { hint: Some(4) }]
+    );
     {
         let l = f.log.lock().unwrap();
         assert!(l.pin_shown);
@@ -1072,4 +1075,55 @@ async fn a_dlna_tv_that_probes_before_play_gets_still_pictures_while_the_monitor
     assert_eq!(r.unwrap(), "stopped");
     assert!(old_tv.tv.lock().unwrap().app.is_none());
     assert_eq!(stop(&new, new_run).await.unwrap(), "stopped");
+}
+
+/// `luch-win other`'s console: a code that cannot be the TV's is asked for again with why (at most CONSOLE_TRIES
+/// times), not taken as no code at all; an empty line or the end of the input is giving up; a password goes as typed.
+#[test]
+fn a_mistyped_code_in_the_console_is_asked_for_again_with_why() {
+    let ask = |c: Code, typed: &str| {
+        let mut said = Vec::new();
+        let got = console_code(c, &mut std::io::Cursor::new(typed), &mut |s| said.push(s));
+        (got, said)
+    };
+    let airplay = Code::AirPlay { hint: Some(4) };
+    let (got, said) = ask(airplay, "12a4\n123\n12 34\n");
+    assert_eq!(got.as_deref(), Some("1234"));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(
+        said.iter()
+            .all(|s| s.contains("4 to 8 digits") && s.contains("again")),
+        "{said:?}"
+    );
+    assert_eq!(
+        ask(airplay, "123456789\n87654321\n").0.as_deref(),
+        Some("87654321")
+    );
+    let (got, said) = ask(airplay, "1\n2\n3\n1234\n");
+    assert_eq!(got, None, "the tries run out before the fourth");
+    assert_eq!(said.len(), CONSOLE_TRIES);
+    assert!(
+        !said.last().unwrap().contains("again"),
+        "the last says no more tries: {said:?}"
+    );
+    assert_eq!(ask(airplay, "\n1234\n").0, None, "an empty line gives up");
+    assert_eq!(ask(airplay, "").0, None, "so does the end of the input");
+    assert_eq!(
+        ask(Code::Digits(8), "1234\n1234 5678\n").0.as_deref(),
+        Some("12345678")
+    );
+    assert!(ask(Code::Digits(8), "1234\n").1[0].contains("8 digits"));
+    assert_eq!(
+        ask(Code::Password, " open sesame \n").0.as_deref(),
+        Some("open sesame")
+    );
+    // Windows' console ends lines with CR LF; a line of spaces is giving up too.
+    assert_eq!(ask(airplay, "12a4\r\n12 34\r\n").0.as_deref(), Some("1234"));
+    assert_eq!(ask(airplay, "   \n1234\n").0, None);
+    assert_eq!(ask(Code::Digits(8), "1234 567a\n123456789\n1234\n").0, None);
+    assert_eq!(
+        ask(Code::Password, "12a\n").0.as_deref(),
+        Some("12a"),
+        "no code rule for a password"
+    );
 }

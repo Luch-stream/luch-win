@@ -26,8 +26,8 @@ Started, Luch goes into the notification area.
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
 - **TVs without Luch are in the menu too**: Chromecasts and Google TVs (Google Cast), Apple TVs, AirPlay 2 TVs and
   AirPlay speakers, and Miracast sinks on the network. Each row has its way's icon; *Show Screen* takes the best way
-  (Luch, Google Cast, Miracast, then AirPlay) and *Other ways…* another. An AirPlay device may show a 4-digit code
-  and a Miracast sink an 8-digit PIN: they are typed in the same small window. A Miracast TV reached only over Wi-Fi
+  (Luch, Google Cast, Miracast, then AirPlay) and *Other ways…* another. An AirPlay device may show a code (as many
+  digits as it makes: 4 on an Apple TV or an LG, 4 to 8 taken) and a Miracast sink an 8-digit PIN: they are typed in the same small window. A Miracast TV reached only over Wi-Fi
   Direct opens Windows' own *Connect* panel (Win+K), where the TV is picked: Windows lets no app do that part
   ([other-tvs.md](other-tvs.md)).
 - **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
