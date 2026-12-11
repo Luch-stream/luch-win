@@ -193,7 +193,7 @@ pub fn words(why: Why, who: &str, lang: &str) -> String {
         ("uk", Why::AppHidden) => format!("{who} показує один застосунок, а його немає на екрані. Відкрийте його там, щоб побачити тут."),
         ("uk", Why::ScreenOff) => format!("Екран {who} вимкнено. Увімкніть його, щоб побачити тут."),
         ("uk", Why::NotMade) => format!("Звук від {who} іде, але зображення там не створюється. Зупиніть показ там і почніть знову."),
-        ("uk", Why::NotArriving) => format!("Звук від {who} іде, а зображення до цього ПК не доходить: його губить мережа. Спробуйте іншу Wi-Fi або поставте їх ближче."),
+        ("uk", Why::NotArriving) => format!("Звук від {who} іде, а зображення до цього комп’ютера не доходить: його губить мережа. Спробуйте іншу Wi-Fi або поставте їх ближче."),
         ("uk", Why::Unknown) => format!("Звук від {who} іде, зображення поки немає. Якщо воно не з’явиться, зупиніть показ там і почніть знову."),
         ("it", Why::AppHidden) => format!("{who} condivide una sola app, e quell'app non è sul suo schermo. Aprila lì per vederla qui."),
         ("it", Why::ScreenOff) => format!("Lo schermo di {who} è spento. Accendilo per vederlo qui."),

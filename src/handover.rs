@@ -223,8 +223,8 @@ fn without_brackets(e: &str) -> &str {
 fn why_words(why: &str, lang: Lang) -> String {
     // As [Russian, Ukrainian].
     let words = match why {
-        "it did not start" => ["не запустилось", "не запустилося"],
-        "it did not start within 30 s" => ["не запустилось за 30 с", "не запустилося за 30 с"],
+        "it did not start" => ["не запустилось", "не почав показувати"],
+        "it did not start within 30 s" => ["не запустилось за 30 с", "не почав показувати за 30 с"],
         "it was not allowed on the TV" => {
             ["на телевизоре не разрешили", "на телевізорі не дозволили"]
         }
@@ -271,7 +271,7 @@ pub fn said(s: &str, lang: Lang) -> String {
     let (moved, failed, stays) = match lang {
         Lang::En => return s.into(),
         Lang::Ru => ("Перенесено на", "Не удалось перенести на", "Всё ещё на"),
-        Lang::Uk => ("Перенесено на", "Не вдалося перенести на", "Лишається на"),
+        Lang::Uk => ("Перенесено на", "Не вдалося перенести на", "Залишилося на"),
     };
     if let Some(to) = s.strip_prefix("Moved to ") {
         return format!("{moved} {to}");
@@ -1022,7 +1022,7 @@ mod tests {
         );
         assert_eq!(
             said(late, Lang::Uk),
-            "Не вдалося перенести на Den: не запустилося за 30 с. Лишається на Hall."
+            "Не вдалося перенести на Den: не почав показувати за 30 с. Залишилося на Hall."
         );
         assert_eq!(
             said("Could not move to Den: busy.", Lang::Ru),
@@ -2026,7 +2026,7 @@ mod tests {
         );
         assert_eq!(
             said(busy, Lang::Uk),
-            "Не вдалося перенести на Den: телевізор зайнятий. Лишається на Living room TV."
+            "Не вдалося перенести на Den: телевізор зайнятий. Залишилося на Living room TV."
         );
         for (en, ru, uk) in [
             (
@@ -2141,7 +2141,7 @@ mod tests {
             );
             assert_eq!(
                 said(&s, Lang::Uk),
-                format!("Не вдалося перенести на Den: {uk}. Лишається на Hall.")
+                format!("Не вдалося перенести на Den: {uk}. Залишилося на Hall.")
             );
         }
     }
