@@ -368,6 +368,15 @@ impl Player {
             let deck = deck.clone();
             a.prepare = Some(Arc::new(move |n| Box::pin(deck.clone().ready(n))));
         }
+        // Which way, to what, with what, as every sender logs it (no names, no links): a black screen on the TV is
+        // otherwise a silent log.
+        eprintln!(
+            "[luch-win] show: {kind} x{} to {} ({}), {}",
+            msg["items"].as_array().map_or(1, |a| a.len().max(1)),
+            d.kind.as_str(),
+            d.model,
+            if converted { "converted" } else { "as it is" }
+        );
         let d2 = d.clone();
         let serves = Arc::new(serves);
         let airplay = match &d.control {

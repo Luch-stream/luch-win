@@ -390,17 +390,69 @@ pub async fn show_photos(
     let first = Turn::To(a.index);
     a.ready(first).await?;
     let _ = av.call("Stop", &[("InstanceID", "0")]).await;
-    show(&av, a.shows(first)).await?;
+    let label = Label::for_album(d, &a);
+    show(&av, a.shows(first), &label.of(first)).await?;
     let (s, mut ends, states) = session();
     a.tell(&mut ends.tell);
     ends.tell.asked();
     ends.tell.tell("playing", 0.0, None, 0.0);
-    tokio::spawn(run_album(av, rc, ends, a));
+    tokio::spawn(run_album(av, rc, ends, a, label));
     Ok((s, states))
 }
 
+/// How a picture is named in the log, as every sender names it: "photo 2/5 on dlna (model)"; never its name or link.
+struct Label {
+    model: String,
+    count: usize,
+}
+
+impl Label {
+    fn for_album(d: &Device, a: &Album) -> Label {
+        Label {
+            model: d.model.clone(),
+            count: a.items.len(),
+        }
+    }
+
+    fn of(&self, t: Turn) -> String {
+        match t {
+            Turn::To(n) => format!("photo {}/{} on dlna ({})", n + 1, self.count, self.model),
+            Turn::Blank(true) => format!("black picture on dlna ({})", self.model),
+            Turn::Blank(false) => format!("photo back on dlna ({})", self.model),
+        }
+    }
+}
+
+/// A refusal as the log keeps it: the TV's UPnP error, else only that it was not reached (a transport error may name
+/// the TV's address or the link).
+fn why_refused(e: &str) -> String {
+    match e.find("UPnP error") {
+        Some(_) => e.to_string(),
+        None => "the TV did not answer".to_string(),
+    }
+}
+
+/// One picture: its link, then Play; the log says which picture, and how it went (as the phone's does).
+async fn show(av: &Soap, m: &Media, what: &str) -> Result<(), String> {
+    let t0 = Instant::now();
+    let r = show_one(av, m).await;
+    match &r {
+        Ok(()) => eprintln!(
+            "[luch-win] {what}: {}, taken in {} ms",
+            if m.mime.is_empty() {
+                "a picture"
+            } else {
+                &m.mime
+            },
+            t0.elapsed().as_millis()
+        ),
+        Err(e) => eprintln!("[luch-win] {what}: refused, {}", why_refused(e)),
+    }
+    r
+}
+
 /// One picture: its link, then Play. A TV that takes no new link while it shows one is stopped first.
-async fn show(av: &Soap, m: &Media) -> Result<(), String> {
+async fn show_one(av: &Soap, m: &Media) -> Result<(), String> {
     let set = |av: &Soap| {
         let (url, meta) = (m.url.clone(), didl(m));
         let av = av.clone();
@@ -430,7 +482,7 @@ const PICTURE_POLL: Duration = Duration::from_secs(2);
 
 /// The session of an album: turns as asked; ends when the TV is gone or shows something else. A TV says STOPPED or
 /// PLAYING of a picture as it likes (many stop once it is on the screen), so neither ends it.
-async fn run_album(av: Soap, rc: Option<Soap>, mut ends: Ends, mut a: Album) {
+async fn run_album(av: Soap, rc: Option<Soap>, mut ends: Ends, mut a: Album, label: Label) {
     let mut failures = 0;
     let mut tick = tokio::time::interval(PICTURE_POLL);
     let why = loop {
@@ -452,7 +504,7 @@ async fn run_album(av: Soap, rc: Option<Soap>, mut ends: Ends, mut a: Album) {
                         let r = match a.turn(&c) {
                             Some(Ok(t)) if a.same(t) => Ok(json!({})),
                             Some(Ok(t)) => match a.ready(t).await {
-                                Ok(()) => show(&av, a.shows(t)).await.map(|_| {
+                                Ok(()) => show(&av, a.shows(t), &label.of(t)).await.map(|_| {
                                     a.turned(t);
                                     json!({})
                                 }),
@@ -910,5 +962,37 @@ mod tests {
         assert_eq!(parse_hms("0:00:01.1/2"), Some(1.5));
         assert_eq!(parse_hms("NOT_IMPLEMENTED"), None);
         assert_eq!(parse_hms(""), None);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_named_by_its_place_and_the_tvs_model_only() {
+        let l = Label {
+            model: "50UK6550PLD".into(),
+            count: 5,
+        };
+        assert_eq!(l.of(Turn::To(1)), "photo 2/5 on dlna (50UK6550PLD)");
+        assert_eq!(
+            l.of(Turn::Blank(true)),
+            "black picture on dlna (50UK6550PLD)"
+        );
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_upnp_error_and_nothing_that_names_an_address() {
+        assert_eq!(
+            why_refused("Play: UPnP error 701 (Transition not available)"),
+            "Play: UPnP error 701 (Transition not available)"
+        );
+        assert_eq!(
+            why_refused(
+                "error sending request for url (http://192.0.2.7:1400/AVTransport/Control)"
+            ),
+            "the TV did not answer"
+        );
     }
 }

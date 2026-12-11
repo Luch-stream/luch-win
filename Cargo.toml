@@ -1,6 +1,6 @@
 [package]
 name = "luch-win"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Luch sender for Windows: Desktop Duplication -> D3D11 NV12 -> hardware H.264/HEVC/AV1 -> Luch v1 UDP"
