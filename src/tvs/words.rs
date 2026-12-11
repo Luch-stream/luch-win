@@ -10,6 +10,11 @@ pub struct Words {
     pub sound_over: &'static str,
     pub code_prompt: &'static str,
     pub code_hint: &'static str,
+    /// An AirPlay TV's code: as long as the TV makes it, so no number in the prompt; `{n}` digits in the hint where
+    /// its length is known (an Apple TV's or an LG's 4).
+    pub airplay_prompt: &'static str,
+    pub airplay_hint: &'static str,
+    pub airplay_hint_unknown: &'static str,
     pub password_prompt: &'static str,
     pub pair_title: &'static str,
     pub native: &'static str,
@@ -36,6 +41,9 @@ pub const EN: Words = Words {
     sound_over: "This PC's sound plays on {tv} over {way}.",
     code_prompt: "Type the {n}-digit code {tv} shows:",
     code_hint: "It is on the TV's screen now. OK lights up once all {n} digits are in.",
+    airplay_prompt: "Type the code on the TV ({tv} shows it now):",
+    airplay_hint: "It is on the TV's screen now, likely {n} digits. OK lights up once the code is in.",
+    airplay_hint_unknown: "It is on the TV's screen now. OK lights up once the code is in.",
     password_prompt: "Type the AirPlay password of {tv}:",
     pair_title: "Pair with {tv}",
     native: "Windows' Connect (Win+K)…",
@@ -61,6 +69,9 @@ pub const RU: Words = Words {
     sound_over: "Звук этого ПК идёт на {tv} через {way}.",
     code_prompt: "Введите {n}-значный код, который показывает {tv}:",
     code_hint: "Он сейчас на экране ТВ. OK загорится, когда введены все {n} цифр.",
+    airplay_prompt: "Введите код с экрана ТВ (его сейчас показывает {tv}):",
+    airplay_hint: "Он сейчас на экране ТВ, скорее всего из {n} цифр. OK загорится, когда код введён.",
+    airplay_hint_unknown: "Он сейчас на экране ТВ. OK загорится, когда код введён.",
     password_prompt: "Введите пароль AirPlay устройства {tv}:",
     pair_title: "Сопряжение с {tv}",
     native: "Подключение Windows (Win+K)…",
@@ -98,7 +109,7 @@ pub fn fill(text: &str, tv: &str, way: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn all(w: &Words) -> [&'static str; 17] {
+    fn all(w: &Words) -> [&'static str; 20] {
         [
             w.show_screen_slow,
             w.showing_slow,
@@ -108,6 +119,9 @@ mod tests {
             w.sound_over,
             w.code_prompt,
             w.code_hint,
+            w.airplay_prompt,
+            w.airplay_hint,
+            w.airplay_hint_unknown,
             w.password_prompt,
             w.pair_title,
             w.native,
@@ -146,8 +160,18 @@ mod tests {
         assert_eq!(EN.show_screen_slow, "Screen (DLNA): several seconds late");
         assert!(fill(RU.showing_slow, "Den", "", 0).contains("несколько секунд"));
         assert_eq!(
-            fill(RU.code_prompt, "Living room TV", "", 4),
-            "Введите 4-значный код, который показывает Living room TV:"
+            fill(RU.code_prompt, "Living room TV", "", 8),
+            "Введите 8-значный код, который показывает Living room TV:"
         );
+        // An AirPlay TV's code: "the code on the TV", no number of digits but in the hint where it is known.
+        for w in [&EN, &RU] {
+            assert!(!w.airplay_prompt.contains("{n}") && !w.airplay_hint_unknown.contains("{n}"));
+            assert!(!w.airplay_prompt.chars().any(|c| c.is_ascii_digit()));
+        }
+        assert_eq!(
+            fill(EN.airplay_prompt, "LG TV", "", 0),
+            "Type the code on the TV (LG TV shows it now):"
+        );
+        assert!(fill(EN.airplay_hint, "LG TV", "", 4).contains("likely 4 digits"));
     }
 }

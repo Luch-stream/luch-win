@@ -55,6 +55,35 @@ pub(crate) const F_TRANSIENT_PAIRING: u32 = 48;
 pub(crate) const F_VIDEO_V2: u32 = 49;
 pub(crate) const F_THIRD_PARTY_TV: u32 = 51;
 
+/// How many digits the code an AirPlay TV shows after `/pair-pin-start` may have: as many as the TV makes it (4 on an
+/// Apple TV and on LG, Samsung and Roku TVs; GlitchTip 196 was an LG webOS TV), so a few more are let through and the
+/// TV judges them (a wrong code is its "the code or password is wrong").
+pub const CODE_DIGITS: std::ops::RangeInclusive<usize> = 4..=8;
+
+/// The code an AirPlay TV shows, as typed: its digits alone (spaces and dashes between them dropped), or why not, in
+/// words that name no number of digits. Its password is no code: as typed.
+pub fn clean_code(typed: &str) -> Result<String, String> {
+    let d: String = typed
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '\t' | '\n' | '\r'))
+        .collect();
+    if !CODE_DIGITS.contains(&d.len()) || !d.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("type the code shown on the TV, its digits alone".into());
+    }
+    Ok(d)
+}
+
+/// How many digits the code is likely to have, for the window's hint only (never a limit: nothing in the protocol says
+/// it, the code is SRP's password): 4 for an Apple TV (`model` AppleTV...) and for the AirPlay 2 TVs of other makers
+/// (their SDK's feature bits, or a `manufacturer` of LG, Samsung, Sony, Vizio, Roku); None when not known.
+pub fn code_hint(model: &str, manufacturer: &str, third_party_tv: bool) -> Option<usize> {
+    let maker = manufacturer.trim().to_ascii_lowercase();
+    let tv_maker = ["lg", "samsung", "sony", "vizio", "roku"].iter().any(|m| {
+        maker == *m || maker.starts_with(&format!("{m} ")) || maker.starts_with(&format!("{m},"))
+    });
+    (model.starts_with("AppleTV") || third_party_tv || tv_maker).then_some(4)
+}
+
 /// It pairs the HomeKit way (TLV8, a sealed RTSP connection), the only way luchd pairs.
 fn homekit(f: u64) -> bool {
     [
@@ -543,6 +572,32 @@ pub fn paired(dir: &std::path::Path) -> Vec<Value> {
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+
+    /// The code an AirPlay TV shows is as long as the TV makes it: 4 digits on an LG (GlitchTip 196) or an Apple TV,
+    /// 6 or 8 on others; spaces and dashes typed between them go; letters, fewer than 4 or more than 8 do not.
+    #[test]
+    fn an_airplay_code_is_four_to_eight_digits() {
+        assert_eq!(clean_code("1234").unwrap(), "1234");
+        assert_eq!(clean_code(" 12 34\n").unwrap(), "1234");
+        assert_eq!(clean_code("123-456").unwrap(), "123456");
+        assert_eq!(clean_code("1234 5678").unwrap(), "12345678");
+        for bad in ["", " ", "123", "123456789", "12a4", "12.34"] {
+            let e = clean_code(bad).unwrap_err();
+            assert!(!e.chars().any(|c| c.is_ascii_digit()), "{bad:?}: {e}");
+        }
+    }
+
+    /// The hint says 4 digits where the TV is known to show 4, and nothing else.
+    #[test]
+    fn the_code_hint_is_four_digits_on_tvs_known_to_show_four() {
+        assert_eq!(code_hint("AppleTV11,1", "Apple Inc.", false), Some(4));
+        assert_eq!(code_hint("OLED55C1", "", true), Some(4));
+        assert_eq!(code_hint("", "LG Electronics", false), Some(4));
+        assert_eq!(code_hint("", "Roku", false), Some(4));
+        assert_eq!(code_hint("Mac16,10", "Apple Inc.", false), None);
+        assert_eq!(code_hint("", "Lgx", false), None);
+        assert_eq!(code_hint("", "", false), None);
+    }
 
     fn txt(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

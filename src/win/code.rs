@@ -1,7 +1,8 @@
 //! The small window that asks this PC's person for one line: the code a TV shows while pairing (PROTOCOL.md 3a), or
 //! a TV's address. It runs on the calling thread until OK or Cancel, in any of luch-win's processes (the tray,
 //! Explorer's Show on TV, the browser extension's host). The code window says where the code is, takes only digits
-//! and lets OK through only once all six are there: a code of the wrong length never reaches the TV.
+//! and lets OK through only once the code can be whole (a Luch receiver's six digits, a Miracast PIN's eight, an AirPlay
+//! TV's 4 to 8): a code of the wrong length never reaches the TV. It is sent on OK or Enter only, never by itself.
 
 use std::cell::RefCell;
 
@@ -66,13 +67,13 @@ fn words() -> &'static Words {
     }
 }
 
-/// The window of this thread: what was typed (once OK), its edit box and OK button, and the digits of the code it
-/// asks for (0: a line).
+/// The window of this thread: what was typed (once OK), its edit box and OK button, and how many digits the code it
+/// asks for may have (0 to 0: a line).
 struct State {
     typed: Option<String>,
     edit: HWND,
     ok: HWND,
-    code: usize,
+    code: (usize, usize),
 }
 
 thread_local! {
@@ -81,7 +82,7 @@ thread_local! {
             typed: None,
             edit: HWND(std::ptr::null_mut()),
             ok: HWND(std::ptr::null_mut()),
-            code: 0,
+            code: (0, 0),
         })
     };
 }
@@ -94,14 +95,14 @@ fn text_of(edit: HWND) -> String {
 }
 
 /// Whether OK may take `text`: anything for a line, six digits (spaces and dashes aside) for a Luch code, as many as
-/// asked for another TV's code or PIN.
-fn acceptable(text: &str, code: usize) -> bool {
-    match code {
-        0 => true,
-        6 => crate::pair::clean_code(text).is_ok(),
-        n => {
+/// asked for another TV's code or PIN (`min` to `max`).
+fn acceptable(text: &str, (min, max): (usize, usize)) -> bool {
+    match (min, max) {
+        (0, 0) => true,
+        (6, 6) => crate::pair::clean_code(text).is_ok(),
+        _ => {
             let digits: Vec<char> = text.chars().filter(|c| !matches!(c, ' ' | '-')).collect();
-            digits.len() == n && digits.iter().all(char::is_ascii_digit)
+            (min..=max).contains(&digits.len()) && digits.iter().all(char::is_ascii_digit)
         }
     }
 }
@@ -176,7 +177,7 @@ pub fn ask_code(tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
         &format!("{} {tv}", w.title),
         w.prompt,
         Some(w.hint),
-        6,
+        (6, 6),
         false,
         9,
         "",
@@ -184,12 +185,13 @@ pub fn ask_code(tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
     )
 }
 
-/// The `digits`-digit code or PIN a TV without Luch shows (AirPlay's 4, a Miracast sink's 8), in the same window.
+/// The code or PIN a TV without Luch shows, of `digits` digits (a Miracast sink's 8, an AirPlay TV's 4 to 8), in the
+/// same window.
 pub fn ask_digits(
     title: &str,
     prompt: &str,
     hint: &str,
-    digits: usize,
+    digits: std::ops::RangeInclusive<usize>,
     gone: &dyn Fn() -> bool,
 ) -> Option<String> {
     // Room for a dash or spaces between the digits.
@@ -197,9 +199,9 @@ pub fn ask_digits(
         title,
         prompt,
         Some(hint),
-        digits,
+        (*digits.start(), *digits.end()),
         false,
-        digits + 3,
+        digits.end() + 3,
         "",
         gone,
     )
@@ -207,12 +209,14 @@ pub fn ask_digits(
 
 /// A password (an AirPlay device's), not shown as typed.
 pub fn ask_secret(title: &str, prompt: &str, gone: &dyn Fn() -> bool) -> Option<String> {
-    ask(title, prompt, None, 0, true, 256, "", gone)
+    ask(title, prompt, None, (0, 0), true, 256, "", gone)
 }
 
 /// One line typed (an address, a link), `initial` in it to begin with; None on Cancel.
 pub fn ask_line(title: &str, prompt: &str, limit: usize, initial: &str) -> Option<String> {
-    ask(title, prompt, None, 0, false, limit, initial, &|| false)
+    ask(title, prompt, None, (0, 0), false, limit, initial, &|| {
+        false
+    })
 }
 
 /// A notice on this PC that `tv` (empty: "the TV") asks its own person to Allow, and, `then_code`, that a code to
@@ -253,14 +257,14 @@ fn ask(
     title: &str,
     prompt: &str,
     hint: Option<&str>,
-    digits: usize,
+    digits: (usize, usize),
     secret: bool,
     limit: usize,
     initial: &str,
     gone: &dyn Fn() -> bool,
 ) -> Option<String> {
     let w = words();
-    let code = digits > 0;
+    let code = digits.1 > 0;
     // SAFETY: a window and its controls made, run and destroyed on this thread.
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;

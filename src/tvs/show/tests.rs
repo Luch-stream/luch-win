@@ -342,7 +342,10 @@ async fn an_apple_tv_pairs_with_its_code_and_mirrors() {
         f.log.lock().unwrap().audio.len() >= 10
     })
     .await;
-    assert_eq!(ui.asked.lock().unwrap().clone(), [Code::Digits(4)]);
+    assert_eq!(
+        ui.asked.lock().unwrap().clone(),
+        [Code::AirPlay { hint: Some(4) }]
+    );
     {
         let l = f.log.lock().unwrap();
         assert!(l.pin_shown);

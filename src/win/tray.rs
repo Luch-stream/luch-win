@@ -2299,7 +2299,19 @@ impl crate::tvs::show::Ui for TvUi {
                 &title,
                 &fill(t.code_prompt, &self.name, "", n),
                 &fill(t.code_hint, &self.name, "", n),
-                n,
+                n..=n,
+                &gone,
+            ),
+            // As long as the TV makes it: "the code on the TV", its likely length (an Apple TV's or an LG's 4) only
+            // as a hint.
+            Code::AirPlay { hint } => super::code::ask_digits(
+                &title,
+                &fill(t.airplay_prompt, &self.name, "", 0),
+                &match hint {
+                    Some(n) => fill(t.airplay_hint, &self.name, "", n),
+                    None => fill(t.airplay_hint_unknown, &self.name, "", 0),
+                },
+                crate::tvs::airplay::CODE_DIGITS,
                 &gone,
             ),
             Code::Password => {
