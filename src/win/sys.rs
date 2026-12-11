@@ -31,7 +31,14 @@ use windows::Win32::System::Threading::{
     TIMER_ALL_ACCESS,
 };
 
+use crate::lang::Lang;
 use crate::pipeline::Clock;
+
+/// The language the person reads: Windows' display language, as far as Luch has words for it (lang.rs).
+pub fn ui_lang() -> Lang {
+    // SAFETY: no arguments.
+    Lang::of_windows(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
+}
 
 /// QueryPerformanceCounter in microseconds: the clock DXGI stamps flips with (LastPresentTime) and WGC's
 /// SystemRelativeTime is in, so capture times need no conversion between clocks.

@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
+use crate::lang::Lang;
+
 /// Every way, best first, as `ways.json` names them.
 pub const ALL: [&str; 7] = [
     "luch", "cast", "miracast", "mice", "airplay", "browser", "dlna",
@@ -31,8 +33,8 @@ fn table() -> &'static Value {
     })
 }
 
-fn text(v: &Value, ru: bool) -> String {
-    v[if ru { "ru" } else { "en" }]
+fn text(v: &Value, lang: Lang) -> String {
+    v[lang.code()]
         .as_str()
         .or_else(|| v["en"].as_str())
         .unwrap_or("")
@@ -52,8 +54,8 @@ pub fn way_of(kind: &str, id: &str) -> Option<&'static str> {
 }
 
 /// The way's name: "Google Cast", "Миракаст по сети"...
-pub fn name(way: &str, ru: bool) -> String {
-    text(&table()["ways"][way]["name"], ru)
+pub fn name(way: &str, lang: Lang) -> String {
+    text(&table()["ways"][way]["name"], lang)
 }
 
 /// What the way can do when nothing more precise is known (a Luch receiver found here).
@@ -69,12 +71,12 @@ pub fn can(way: &str) -> Vec<String> {
 }
 
 /// One line on what the way is and why to pick it; the line without the screen when this way here cannot show it.
-pub fn line(way: &str, can: &[String], ru: bool) -> String {
+pub fn line(way: &str, can: &[String], lang: Lang) -> String {
     let w = &table()["ways"][way];
     if !can.iter().any(|c| c == "mirror") && w["line_no_mirror"].is_object() {
-        return text(&w["line_no_mirror"], ru);
+        return text(&w["line_no_mirror"], lang);
     }
-    text(&w["line"], ru)
+    text(&w["line"], lang)
 }
 
 /// The badges of a row: low delay, shows the screen, seconds late, plays videos, sound only, a speaker (`screen`
@@ -100,31 +102,31 @@ pub fn badges(way: &str, can: &[String], screen: Option<bool>) -> Vec<&'static s
 }
 
 /// A badge's name: "Low delay", "Plays videos"...
-pub fn badge(b: &str, ru: bool) -> String {
-    text(&table()["badges"][b]["name"], ru)
+pub fn badge(b: &str, lang: Lang) -> String {
+    text(&table()["badges"][b]["name"], lang)
 }
 
 /// One of the shared words: "auto", "other_ways", "ways", "auto_hint".
-pub fn word(key: &str, ru: bool) -> String {
-    text(&table()["words"][key], ru)
+pub fn word(key: &str, lang: Lang) -> String {
+    text(&table()["words"][key], lang)
 }
 
 /// The text after a TV's name in its row, in the menu's right-hand column: its badges, " · " between them.
-pub fn row_note(way: &str, can: &[String], screen: Option<bool>, ru: bool) -> String {
+pub fn row_note(way: &str, can: &[String], screen: Option<bool>, lang: Lang) -> String {
     badges(way, can, screen)
         .into_iter()
-        .map(|b| badge(b, ru))
+        .map(|b| badge(b, lang))
         .collect::<Vec<_>>()
         .join(" · ")
 }
 
 /// An item of "Other ways…": the way's name, "(automatic)" on the one Luch picks, then its line.
-pub fn choice(way: &str, can: &[String], automatic: bool, ru: bool) -> String {
-    let mut s = name(way, ru);
+pub fn choice(way: &str, can: &[String], automatic: bool, lang: Lang) -> String {
+    let mut s = name(way, lang);
     if automatic {
-        s.push_str(&format!(" ({})", word("auto", ru)));
+        s.push_str(&format!(" ({})", word("auto", lang)));
     }
-    format!("{s} — {}", line(way, can, ru))
+    format!("{s} — {}", line(way, can, lang))
 }
 
 /// The way's icon at `size` px (16, 20, 24 or 32: the nearest larger is taken), as PNG bytes.
@@ -257,14 +259,10 @@ mod tests {
     #[test]
     fn every_way_has_words_and_icons_at_every_size() {
         for w in ALL {
-            assert!(
-                !name(w, false).is_empty() && !name(w, true).is_empty(),
-                "{w}"
-            );
-            assert!(
-                !line(w, &can(w), false).is_empty() && !line(w, &can(w), true).is_empty(),
-                "{w}"
-            );
+            for lang in Lang::ALL {
+                assert!(!name(w, lang).is_empty(), "{w} {lang:?}");
+                assert!(!line(w, &can(w), lang).is_empty(), "{w} {lang:?}");
+            }
             for size in [16, 20, 24, 32] {
                 let (pw, ph, px) = icon_bgra(w, size).unwrap_or_else(|| panic!("{w} {size}"));
                 assert_eq!((pw, ph), (size, size), "{w}");
@@ -279,10 +277,9 @@ mod tests {
             }
         }
         for b in BADGES {
-            assert!(
-                !badge(b, false).is_empty() && !badge(b, true).is_empty(),
-                "{b}"
-            );
+            for lang in Lang::ALL {
+                assert!(!badge(b, lang).is_empty(), "{b} {lang:?}");
+            }
         }
         // The file lists exactly these ways, so a way added there is added here too.
         let listed: Vec<&str> = table()["ways"]
@@ -296,6 +293,34 @@ mod tests {
         let mut l = listed.clone();
         l.sort();
         assert_eq!(l, sorted);
+    }
+
+    /// Every text of the file is there in every language (`text` would quietly show the English one), with the same
+    /// `{way}` in each.
+    #[test]
+    fn every_text_is_in_every_language() {
+        fn walk(v: &Value, at: &str, seen: &mut usize) {
+            let Some(o) = v.as_object() else { return };
+            if o.contains_key("en") {
+                *seen += 1;
+                for lang in Lang::ALL {
+                    let s = o.get(lang.code()).and_then(Value::as_str).unwrap_or("");
+                    assert!(!s.is_empty(), "{at}: no {lang:?}");
+                    assert_eq!(
+                        s.contains("{way}"),
+                        o["en"].as_str().unwrap().contains("{way}"),
+                        "{at} {lang:?}"
+                    );
+                }
+                return;
+            }
+            for (k, x) in o {
+                walk(x, &format!("{at}.{k}"), seen);
+            }
+        }
+        let mut seen = 0;
+        walk(table(), "ways.json", &mut seen);
+        assert!(seen > 30, "{seen}");
     }
 
     #[test]
@@ -326,36 +351,45 @@ mod tests {
         );
         assert_eq!(badges("dlna", &v(&["media", "photo"]), None), ["media"]);
         assert_eq!(
-            row_note("dlna", &can("dlna"), None, true),
+            row_note("dlna", &can("dlna"), None, Lang::Ru),
             "Показ экрана · Задержка — секунды · Видео и фото"
         );
-        assert!(line("dlna", &can("dlna"), false).contains("seconds late"));
+        assert_eq!(
+            row_note("dlna", &can("dlna"), None, Lang::Uk),
+            "Показ екрана · Затримка — секунди · Відео та фото"
+        );
+        assert!(line("dlna", &can("dlna"), Lang::En).contains("seconds late"));
         assert_eq!(
             badges("airplay", &v(&["audio", "volume"]), Some(false)),
             ["audio", "speaker"]
         );
         assert_eq!(badges("miracast", &v(&["mirror"]), None), ["mirror"]);
         assert_eq!(
-            row_note("luch", &can("luch"), None, false),
+            row_note("luch", &can("luch"), None, Lang::En),
             "Low delay · Shows the screen · Plays videos"
         );
         assert_eq!(
-            row_note("luch", &can("luch"), None, true),
+            row_note("luch", &can("luch"), None, Lang::Ru),
             "Малая задержка · Показ экрана · Видео и фото"
+        );
+        assert_eq!(
+            row_note("luch", &can("luch"), None, Lang::Uk),
+            "Мала затримка · Показ екрана · Відео та фото"
         );
     }
 
     #[test]
     fn a_way_that_cannot_show_the_screen_says_so_in_its_line() {
         // A Cast row without mirroring: videos only, the line does not promise the screen.
-        let media_only = line("cast", &v(&["media", "photo", "volume"]), false);
+        let media_only = line("cast", &v(&["media", "photo", "volume"]), Lang::En);
         assert!(!media_only.contains("screen"), "{media_only}");
-        assert!(line("cast", &v(&["mirror", "media"]), false).contains("screen ~150 ms"));
+        assert!(line("cast", &v(&["mirror", "media"]), Lang::En).contains("screen ~150 ms"));
         assert_eq!(
-            choice("luch", &can("luch"), true, false),
+            choice("luch", &can("luch"), true, Lang::En),
             "Luch (automatic) — Luch on the TV: the lowest delay (~20–40 ms), everything works"
         );
-        assert!(choice("luch", &can("luch"), true, true).starts_with("Луч (автоматически) — "));
+        assert!(choice("luch", &can("luch"), true, Lang::Ru).starts_with("Луч (автоматически) — "));
+        assert!(choice("luch", &can("luch"), true, Lang::Uk).starts_with("Luch (автоматично) — "));
     }
 
     #[test]

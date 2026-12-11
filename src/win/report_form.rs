@@ -17,13 +17,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::lang::Lang;
+
 const ID_TEXT: usize = 100;
 const ID_ATTACH: usize = 101;
 const ID_SEND: usize = 102;
 const ID_CANCEL: usize = 103;
 const ID_FILES: usize = 104;
 
-/// The form's words, in English or Russian as Windows speaks.
+/// The form's words, in the language Windows speaks (lang.rs).
 pub(super) struct Words {
     pub menu: &'static str,
     title: &'static str,
@@ -69,11 +71,26 @@ const RU: Words = Words {
     saved: "Сохранено (эта сборка ничего не отправляет):",
 };
 
+const UK: Words = Words {
+    menu: "Повідомити про проблему…",
+    title: "Повідомити про проблему",
+    what: "Що пішло не так?",
+    tv: "ТБ {tv} повідомляє про проблему: опишіть її тут",
+    attach: "Додати файли…",
+    send: "Надіслати",
+    save: "Зберегти",
+    cancel: "Скасувати",
+    no_files: "Файли не додано. Журнали ТБ буде надіслано разом зі звітом.",
+    sending: "Надсилаю звіт…",
+    failed: "Звіт не надіслано",
+    saved: "Збережено (ця збірка нічого не надсилає):",
+};
+
 pub(super) fn words() -> &'static Words {
-    if super::tray::ru() {
-        &RU
-    } else {
-        &EN
+    match super::sys::ui_lang() {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 

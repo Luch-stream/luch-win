@@ -1,7 +1,9 @@
-//! What the tray says about TVs without Luch, in English and Russian as the rest of the tray (win/tray.rs): the
+//! What the tray says about TVs without Luch, in the languages of the rest of the tray (lang.rs): the
 //! steps of a session starting, the code or PIN asked, Windows' own Connect for Miracast over Wi-Fi Direct, and what
 //! plays there from a file, and the screen over DLNA, which is seconds late and says so.
 //! `{way}`, `{tv}` and `{n}` are filled in by `fill`.
+
+use crate::lang::Lang;
 
 pub struct Words {
     pub connecting: &'static str,
@@ -79,11 +81,36 @@ pub const RU: Words = Words {
     nobody_opened: "Никто не открыл показ на ТВ",
 };
 
-pub fn get(ru: bool) -> &'static Words {
-    if ru {
-        &RU
-    } else {
-        &EN
+pub const UK: Words = Words {
+    connecting: "Підключаюся до {tv}…",
+    allow_on_tv: "{tv} може спершу спитати на своєму екрані: натисніть «Дозволити» на ТБ.",
+    showing: "Екран показується на {tv} через {way}.",
+    sound_over: "Звук цього комп’ютера грає на {tv} через {way}.",
+    code_prompt: "Введіть {n}-значний код, який показує {tv}:",
+    code_hint: "Він зараз на екрані ТБ. OK запрацює, коли введете всі цифри ({n}).",
+    password_prompt: "Введіть пароль AirPlay пристрою {tv}:",
+    pair_title: "Сполучення з {tv}",
+    native: "Підключення Windows (Win+K)…",
+    native_note: "Miracast-ТБ, якого немає в мережі, доступний лише через Wi-Fi Direct, а це Windows дозволяє тільки \
+                  зі своєї панелі «Підключити»: виберіть там {tv}.",
+    forget_pairing: "Забути сполучення AirPlay",
+    toggle: "Пауза / відтворити",
+    stop_playing: "Зупинити відтворення",
+    plays: "{tv} відтворює це через {way}.",
+    ended: "{tv}: відтворення завершено.",
+    show_screen_slow: "Екран (DLNA): затримка кілька секунд",
+    showing_slow: "Екран передається на {tv} через DLNA як відеотрансляція: він з’являється із затримкою в кілька \
+                   секунд, коли ТБ заповнить буфер. Для слайдів і картинок це годиться, для миші та відео — ні.",
+    not_shown: "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). Щоб відкривалося \
+                без цього: на ТБ Luch → Налаштування → «Відкривати показ самому».",
+    nobody_opened: "Ніхто не відкрив показ на ТБ",
+};
+
+pub fn get(lang: Lang) -> &'static Words {
+    match lang {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 
@@ -98,7 +125,7 @@ pub fn fill(text: &str, tv: &str, way: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn all(w: &Words) -> [&'static str; 17] {
+    fn all(w: &Words) -> [&'static str; 19] {
         [
             w.show_screen_slow,
             w.showing_slow,
@@ -117,20 +144,24 @@ mod tests {
             w.stop_playing,
             w.plays,
             w.ended,
+            w.not_shown,
+            w.nobody_opened,
         ]
     }
 
-    /// Each text says the same in both languages: the same blanks, nothing left empty.
+    /// Each text says the same in every language: the same blanks, nothing left empty.
     #[test]
-    fn both_languages_have_every_text_with_the_same_blanks() {
-        for (en, ru) in all(&EN).into_iter().zip(all(&RU)) {
-            assert!(!en.is_empty() && !ru.is_empty());
-            for blank in ["{tv}", "{way}", "{n}"] {
-                assert_eq!(
-                    en.contains(blank),
-                    ru.contains(blank),
-                    "{blank}: {en} / {ru}"
-                );
+    fn every_language_has_every_text_with_the_same_blanks() {
+        for lang in Lang::ALL {
+            for (en, other) in all(&EN).into_iter().zip(all(get(lang))) {
+                assert!(!en.is_empty() && !other.is_empty(), "{lang:?}");
+                for blank in ["{tv}", "{way}", "{n}"] {
+                    assert_eq!(
+                        en.contains(blank),
+                        other.contains(blank),
+                        "{blank}: {en} / {other}"
+                    );
+                }
             }
         }
         assert_eq!(
@@ -145,9 +176,15 @@ mod tests {
         );
         assert_eq!(EN.show_screen_slow, "Screen (DLNA): several seconds late");
         assert!(fill(RU.showing_slow, "Den", "", 0).contains("несколько секунд"));
+        assert_eq!(UK.show_screen_slow, "Екран (DLNA): затримка кілька секунд");
+        assert!(fill(UK.showing_slow, "Den", "", 0).contains("кілька секунд"));
         assert_eq!(
             fill(RU.code_prompt, "Living room TV", "", 4),
             "Введите 4-значный код, который показывает Living room TV:"
+        );
+        assert_eq!(
+            fill(UK.code_prompt, "Living room TV", "", 4),
+            "Введіть 4-значний код, який показує Living room TV:"
         );
     }
 }

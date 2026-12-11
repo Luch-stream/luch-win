@@ -2,7 +2,7 @@
 <!-- Luch web receiver: one self-contained page. Served by luchd on WEB_PORT; on start it opens a
      websocket to the same origin, answers the usual receiver handshake and decodes the stream
      with WebCodecs (H.264 annexb -> canvas, Opus -> AudioContext). -->
-<html lang="ru">
+<html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Luch</title>
@@ -20,15 +20,23 @@ canvas{position:fixed;inset:0;width:100vw;height:100vh;object-fit:contain}
 <div id="msg"><h1>Luch</h1><p id="hint"></p><button id="go" autofocus></button></div>
 <script>
 'use strict';
-const RU = navigator.language.startsWith('ru');
-const T = RU ? {go:'Смотреть', hint:'Нажмите, чтобы принимать трансляцию с компьютера', wait:'Подключение…',
-                lost:'Связь потеряна', err:'Ошибка', stop:'Остановлено', noweb:'Браузер без WebCodecs — обновите его',
-                insecure:'Браузер блокирует WebCodecs по HTTP. Откройте Luch по HTTPS с доверенным сертификатом. Адрес 127.0.0.1 работает только на самом компьютере.',
-                confirm:'Разрешите на компьютере, если там тот же код', denied:'Не разрешено'}
-             : {go:'Watch', hint:'Press to receive the stream from your computer', wait:'Connecting…',
-                lost:'Connection lost', err:'Error', stop:'Stopped', noweb:'No WebCodecs in this browser — update it',
-                insecure:'The browser blocks WebCodecs over HTTP. Open Luch over HTTPS with a trusted certificate. The address 127.0.0.1 only works on the sender itself.',
-                confirm:'Allow it on the computer if it shows the same code', denied:'Not allowed'};
+const TEXTS = {
+  en: {go:'Watch', hint:'Press to receive the stream from your computer', wait:'Connecting…',
+       lost:'Connection lost', err:'Error', stop:'Stopped', noweb:'No WebCodecs in this browser — update it',
+       insecure:'The browser blocks WebCodecs over HTTP. Open Luch over HTTPS with a trusted certificate. The address 127.0.0.1 only works on the sender itself.',
+       confirm:'Allow it on the computer if it shows the same code', denied:'Not allowed'},
+  ru: {go:'Смотреть', hint:'Нажмите, чтобы принимать трансляцию с компьютера', wait:'Подключение…',
+       lost:'Связь потеряна', err:'Ошибка', stop:'Остановлено', noweb:'Браузер без WebCodecs — обновите его',
+       insecure:'Браузер блокирует WebCodecs по HTTP. Откройте Luch по HTTPS с доверенным сертификатом. Адрес 127.0.0.1 работает только на самом компьютере.',
+       confirm:'Разрешите на компьютере, если там тот же код', denied:'Не разрешено'},
+  uk: {go:'Дивитися', hint:'Натисніть, щоб приймати трансляцію з комп’ютера', wait:'Підключаюся…',
+       lost:'Зв’язок втрачено', err:'Помилка', stop:'Зупинено', noweb:'Браузер без WebCodecs — оновіть його',
+       insecure:'Браузер блокує WebCodecs через HTTP. Відкрийте Luch через HTTPS із довіреним сертифікатом. Адреса 127.0.0.1 працює лише на самому комп’ютері.',
+       confirm:'Дозвольте на комп’ютері, якщо там той самий код', denied:'Не дозволено'},
+};
+const LANG = ['ru', 'uk'].find(l => navigator.language.startsWith(l)) ?? 'en';
+const T = TEXTS[LANG];
+document.documentElement.lang = LANG;
 const $ = id => document.getElementById(id);
 // Luch datagram header, 24 bytes big-endian: kind, flags, idx, shards, parity, seq, pts_us, len, host_lat.
 const head = b => ({kind: b[0], flags: b[1], pts: (b[12]<<24|b[13]<<16|b[14]<<8|b[15])>>>0, len: b[16]<<24|b[17]<<16|b[18]<<8|b[19]});

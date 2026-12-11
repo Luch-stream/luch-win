@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::control::Channel;
+use crate::lang::Lang;
 
 /// The receiver takes at most so many photos in one list (PROTOCOL.md 4a).
 pub const MAX_PHOTOS: usize = 200;
@@ -549,9 +550,9 @@ pub const SCREEN_WAIT: Duration = Duration::from_secs(70);
 pub const NOBODY_OPENED: &str = "nobody opened the show on the TV";
 
 /// A cast's failure as the person reads it: the ones that are the TV's person's doing in the tray's language.
-pub fn said(e: &str, ru: bool) -> String {
+pub fn said(e: &str, lang: Lang) -> String {
     if e.contains(NOBODY_OPENED) {
-        return crate::tvs::words::get(ru).nobody_opened.to_string();
+        return crate::tvs::words::get(lang).nobody_opened.to_string();
     }
     e.to_string()
 }
@@ -561,17 +562,17 @@ pub const STOPPED_HERE: &str = "stopped on this PC";
 
 /// The words for a session the TV ended with `reason`, when they are not the plain "ended": a mirror nobody opened on
 /// the TV (`screen_not_shown`).
-pub fn ended_words(reason: Option<&str>, ru: bool) -> Option<&'static str> {
-    (reason == Some("screen_not_shown")).then(|| crate::tvs::words::get(ru).nobody_opened)
+pub fn ended_words(reason: Option<&str>, lang: Lang) -> Option<&'static str> {
+    (reason == Some("screen_not_shown")).then(|| crate::tvs::words::get(lang).nobody_opened)
 }
 
 /// A show's end as the person is told it when the TV said why: nobody opened it (`ended_words`), or another device
 /// stopped it (`stopped_elsewhere`, PROTOCOL.md 4o), named by `by` (`Signals::stopped_by`).
-pub fn ended_text(reason: Option<&str>, by: Option<&str>, ru: bool) -> Option<String> {
+pub fn ended_text(reason: Option<&str>, by: Option<&str>, lang: Lang) -> Option<String> {
     if reason == Some("stopped_elsewhere") {
-        return Some(crate::show::stopped_text(by.unwrap_or(""), ru));
+        return Some(crate::show::stopped_text(by.unwrap_or(""), lang));
     }
-    ended_words(reason, ru).map(String::from)
+    ended_words(reason, lang).map(String::from)
 }
 
 /// The end of a cast that another device stopped (PROTOCOL.md 4o), as `run_to` says it: this, ": ", and who.
@@ -1717,14 +1718,14 @@ mod tests {
         assert!(crate::pair::persons_answer(&e), "no error report: {e}");
         assert_eq!(stopped_elsewhere("the TV refused"), None);
         assert_eq!(
-            ended_text(Some("stopped_elsewhere"), Some("Phone"), false).as_deref(),
+            ended_text(Some("stopped_elsewhere"), Some("Phone"), Lang::En).as_deref(),
             Some("Phone stopped the show")
         );
         assert_eq!(
-            ended_text(Some("stopped_elsewhere"), None, false).as_deref(),
+            ended_text(Some("stopped_elsewhere"), None, Lang::En).as_deref(),
             Some("Another device stopped the show")
         );
-        assert_eq!(ended_text(Some("back"), None, false), None);
+        assert_eq!(ended_text(Some("back"), None, Lang::En), None);
         tv.join().unwrap();
     }
 
@@ -1856,8 +1857,9 @@ mod tests {
 
     #[test]
     fn the_words_for_a_screen_not_shown() {
-        let en = crate::tvs::words::get(false);
-        let ru = crate::tvs::words::get(true);
+        let en = crate::tvs::words::get(Lang::En);
+        let ru = crate::tvs::words::get(Lang::Ru);
+        let uk = crate::tvs::words::get(Lang::Uk);
         assert_eq!(
             en.not_shown,
             "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). \
@@ -1869,21 +1871,31 @@ mod tests {
             "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось \
              без этого: на ТВ Луч → Настройки → «Открывать показ самому»."
         );
+        assert_eq!(
+            uk.not_shown,
+            "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). Щоб відкривалося \
+             без цього: на ТБ Luch → Налаштування → «Відкривати показ самому»."
+        );
         assert_eq!(en.nobody_opened, "Nobody opened the show on the TV");
         assert_eq!(ru.nobody_opened, "Никто не открыл показ на ТВ");
-        assert_eq!(said(NOBODY_OPENED, true), "Никто не открыл показ на ТВ");
-        assert_eq!(said("other", true), "other");
+        assert_eq!(uk.nobody_opened, "Ніхто не відкрив показ на ТБ");
+        assert_eq!(said(NOBODY_OPENED, Lang::Ru), "Никто не открыл показ на ТВ");
+        assert_eq!(
+            said(NOBODY_OPENED, Lang::Uk),
+            "Ніхто не відкрив показ на ТБ"
+        );
+        assert_eq!(said("other", Lang::Ru), "other");
         // A mirror the TV ended because nobody opened it: the same words, not "ended".
         assert_eq!(
-            ended_words(Some("screen_not_shown"), true),
+            ended_words(Some("screen_not_shown"), Lang::Ru),
             Some("Никто не открыл показ на ТВ")
         );
         assert_eq!(
-            ended_words(Some("screen_not_shown"), false),
+            ended_words(Some("screen_not_shown"), Lang::En),
             Some("Nobody opened the show on the TV")
         );
-        assert_eq!(ended_words(Some("back"), false), None);
-        assert_eq!(ended_words(None, false), None);
+        assert_eq!(ended_words(Some("back"), Lang::En), None);
+        assert_eq!(ended_words(None, Lang::En), None);
     }
 
     #[test]
@@ -2012,7 +2024,7 @@ mod tests {
         let e = shown_until(&mut ch, &msg, &mut |s| steps.push(s), &stop).unwrap_err();
         assert_eq!(e, STOPPED_HERE);
         assert!(crate::pair::persons_answer(&e));
-        assert_eq!(said(&e, true), STOPPED_HERE);
+        assert_eq!(said(&e, Lang::Ru), STOPPED_HERE);
         assert!(began.elapsed() < Duration::from_secs(10));
         assert_eq!(steps, [Step::NotShown("photo".into())]);
     }

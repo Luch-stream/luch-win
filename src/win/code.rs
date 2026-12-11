@@ -15,6 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::lang::Lang;
+
 const ID_EDIT: i32 = 100;
 /// EN_CHANGE, in the high word of a WM_COMMAND from the edit box.
 const EN_CHANGE: usize = 0x0300;
@@ -51,18 +53,22 @@ const RU: Words = Words {
     cancel: "Отмена",
 };
 
-/// Russian for a Russian Windows, English otherwise (as the tray).
-pub fn ru() -> bool {
-    // SAFETY: no arguments.
-    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    lang & 0x3FF == 0x19
-}
+const UK: Words = Words {
+    allow_first: "спершу питає на своєму екрані: натисніть «Дозволити» на ТБ, а потім введіть тут код, який він покаже.",
+    allow_only: "питає на своєму екрані: натисніть «Дозволити» на ТБ.",
+    the_tv: "ТБ",
+    title: "Сполучення з",
+    prompt: "Введіть 6-значний код з екрана ТБ:",
+    hint: "Код — у кутку екрана ТБ (або в його сповіщеннях); спершу ТБ може попросити «Дозволити». OK запрацює, \
+           коли введете всі шість цифр.",
+    cancel: "Скасувати",
+};
 
 fn words() -> &'static Words {
-    if ru() {
-        &RU
-    } else {
-        &EN
+    match super::sys::ui_lang() {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 
@@ -240,7 +246,7 @@ pub fn allow_notice(tv: &str, then_code: bool) -> super::prompt::Asked {
 pub fn not_shown_notice() -> super::prompt::Asked {
     super::prompt::ask(
         "Luch",
-        crate::tvs::words::get(ru()).not_shown,
+        crate::tvs::words::get(super::sys::ui_lang()).not_shown,
         None,
         vec![("OK".into(), crate::receiver::Answer::Dismissed)],
     )
@@ -422,7 +428,7 @@ impl crate::control::PairUi for WindowUi {
         self.notice = None;
         super::shell::info(&format!(
             "{tv}: {}",
-            crate::tvs::words::get(ru()).nobody_opened
+            crate::tvs::words::get(super::sys::ui_lang()).nobody_opened
         ));
     }
 }

@@ -6,6 +6,8 @@
 //! DXGI lists the graphics cards and their outputs, none with AttachedToDesktop. That is the person's situation, not
 //! Luch's failure, and not a wrong monitor number.
 
+use crate::lang::Lang;
+
 /// Said when this session has no monitor at all.
 pub const NOT_SHOWN: &str =
     "this PC's screen is not shown in this session: it is locked or another user is signed in";
@@ -71,17 +73,20 @@ pub fn tell_hidden(since: Option<u64>, now: u64, told: bool) -> bool {
 }
 
 /// The words the person reads when the one shared window goes off the screen (Android's cast_app_hidden).
-pub fn hidden_words(tv: &str, ru: bool) -> String {
-    if ru {
-        format!(
+pub fn hidden_words(tv: &str, lang: Lang) -> String {
+    match lang {
+        Lang::Ru => format!(
             "На «{tv}» показывается одно окно, а сейчас оно свёрнуто: ТВ получает только звук. Разверните это окно \
              или в следующий раз выберите весь экран."
-        )
-    } else {
-        format!(
+        ),
+        Lang::Uk => format!(
+            "На «{tv}» показується одне вікно, а зараз воно згорнуте: ТБ отримує лише звук. Розгорніть це вікно або \
+             наступного разу виберіть увесь екран."
+        ),
+        Lang::En => format!(
             "Only one window is shown on \u{201c}{tv}\u{201d}, and it is minimized now: the TV gets its sound alone. \
              Open that window again, or share the whole screen next time."
-        )
+        ),
     }
 }
 
@@ -105,8 +110,9 @@ mod tests {
 
     #[test]
     fn the_hidden_window_is_told_with_the_tvs_name() {
-        assert!(hidden_words("Living room", false).contains("\u{201c}Living room\u{201d}"));
-        assert!(hidden_words("Гостиная", true).contains("«Гостиная»"));
+        assert!(hidden_words("Living room", Lang::En).contains("\u{201c}Living room\u{201d}"));
+        assert!(hidden_words("Гостиная", Lang::Ru).contains("«Гостиная»"));
+        assert!(hidden_words("Вітальня", Lang::Uk).contains("«Вітальня»"));
     }
 
     /// A window hidden for a moment is not said; one still hidden a second later is, once.

@@ -54,6 +54,8 @@
    "thinkpad",
    "ноутбук",
    "компьютер",
+   "комп’ютер",
+   "комп'ютер",
    "pc",
    "mac"
   ],
@@ -399,6 +401,24 @@
    "id": "laptop-in-russian",
    "row": {
     "name": "Ноутбук Антона",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "computer-in-ukrainian",
+   "row": {
+    "name": "Комп’ютер Антона",
+    "model": ""
+   },
+   "role": "receiver",
+   "want": "kind-computer"
+  },
+  {
+   "id": "computer-in-ukrainian-with-a-typewriter-apostrophe",
+   "row": {
+    "name": "КОМП'ЮТЕР",
     "model": ""
    },
    "role": "receiver",

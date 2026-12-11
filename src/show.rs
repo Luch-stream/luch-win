@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use luch_proto::msg::Message;
 pub use luch_proto::show::{Button, Show};
+
+use crate::lang::Lang;
 use serde_json::{json, Value};
 
 use crate::control::Stream;
@@ -132,12 +134,14 @@ pub fn who_stopped(v: &Value) -> String {
 
 /// What the person is told when another device stopped this PC's show: `who`, already one plain line, or another
 /// device when it is empty.
-pub fn stopped_text(who: &str, ru: bool) -> String {
-    match (ru, who.is_empty()) {
-        (true, true) => "Показ остановили с другого устройства".into(),
-        (true, false) => format!("{who} остановил(а) показ"),
-        (false, true) => "Another device stopped the show".into(),
-        (false, false) => format!("{who} stopped the show"),
+pub fn stopped_text(who: &str, lang: Lang) -> String {
+    match (lang, who.is_empty()) {
+        (Lang::Ru, true) => "Показ остановили с другого устройства".into(),
+        (Lang::Ru, false) => format!("{who} остановил(а) показ"),
+        (Lang::Uk, true) => "Показ зупинили з іншого пристрою".into(),
+        (Lang::Uk, false) => format!("{who} зупинив(-ла) показ"),
+        (Lang::En, true) => "Another device stopped the show".into(),
+        (Lang::En, false) => format!("{who} stopped the show"),
     }
 }
 
@@ -204,20 +208,23 @@ pub fn press_cmd(
     control(tls_to, None, Some((&me, pin)), who, &cmd, Some(&key))
 }
 
-/// A button's label in the tray's language: luch-proto's English, or Russian.
-pub fn label(b: &Button, ru: bool) -> &'static str {
-    if !ru {
-        return b.label;
-    }
-    match b.label {
-        "Previous" => "Предыдущее",
-        "Play" => "Воспроизвести",
-        "Pause" => "Пауза",
-        "Back 10 s" => "Назад на 10 с",
-        "Forward 10 s" => "Вперёд на 10 с",
-        "Next" => "Следующее",
-        "Stop the show" => "Остановить показ",
-        other => other,
+/// A button's label in the tray's language: luch-proto's English, or its translation.
+pub fn label(b: &Button, lang: Lang) -> &'static str {
+    // As [Russian, Ukrainian].
+    let words = match b.label {
+        "Previous" => ["Предыдущее", "Попереднє"],
+        "Play" => ["Воспроизвести", "Відтворити"],
+        "Pause" => ["Пауза", "Пауза"],
+        "Back 10 s" => ["Назад на 10 с", "Назад на 10 с"],
+        "Forward 10 s" => ["Вперёд на 10 с", "Вперед на 10 с"],
+        "Next" => ["Следующее", "Наступне"],
+        "Stop the show" => ["Остановить показ", "Зупинити показ"],
+        other => return other,
+    };
+    match lang {
+        Lang::En => b.label,
+        Lang::Ru => words[0],
+        Lang::Uk => words[1],
     }
 }
 
@@ -495,14 +502,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn labels_in_russian_and_menu_text() {
+    fn labels_in_every_language_and_menu_text() {
         let b = Button {
             do_: "stop",
             by: None,
             label: "Stop the show",
         };
-        assert_eq!(label(&b, false), "Stop the show");
-        assert_eq!(label(&b, true), "Остановить показ");
+        assert_eq!(label(&b, Lang::En), "Stop the show");
+        assert_eq!(label(&b, Lang::Ru), "Остановить показ");
+        assert_eq!(label(&b, Lang::Uk), "Зупинити показ");
         assert_eq!(menu_text("Tom & Jerry"), "Tom && Jerry");
     }
 
@@ -546,9 +554,17 @@ pub(crate) mod tests {
             format!("{}…", "A".repeat(60))
         );
         assert_eq!(who_stopped(&json!({"who": 3})), "");
-        assert_eq!(stopped_text("Phone", false), "Phone stopped the show");
-        assert_eq!(stopped_text("", false), "Another device stopped the show");
-        assert_eq!(stopped_text("Phone", true), "Phone остановил(а) показ");
+        assert_eq!(stopped_text("Phone", Lang::En), "Phone stopped the show");
+        assert_eq!(
+            stopped_text("", Lang::En),
+            "Another device stopped the show"
+        );
+        assert_eq!(stopped_text("Phone", Lang::Ru), "Phone остановил(а) показ");
+        assert_eq!(stopped_text("Phone", Lang::Uk), "Phone зупинив(-ла) показ");
+        assert_eq!(
+            stopped_text("", Lang::Uk),
+            "Показ зупинили з іншого пристрою"
+        );
     }
 
     /// A session's pushes keep the TV's row current: its show_state and volume; a refused command is not news.
@@ -582,7 +598,10 @@ pub(crate) mod tests {
         let (text, buttons) = row(key, "pc", true);
         assert_eq!(text, "▶ showing YouTube from Pixel 8");
         assert_eq!(
-            buttons.iter().map(|b| label(b, true)).collect::<Vec<_>>(),
+            buttons
+                .iter()
+                .map(|b| label(b, Lang::Ru))
+                .collect::<Vec<_>>(),
             ["Остановить показ"]
         );
         session_heard(

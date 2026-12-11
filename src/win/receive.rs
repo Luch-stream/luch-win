@@ -9,9 +9,10 @@ use luch_proto::msg::Welcome;
 use serde_json::Value;
 
 use super::announce::{self, Announced};
+use crate::lang::Lang;
 use crate::receiver::{self, Answer, AudioOut, Config, Event, Host, Prompt, Start, VideoOut};
 
-/// The words the person reads, in English or Russian as Windows speaks.
+/// The words the person reads, in the language Windows speaks (lang.rs).
 pub struct Words {
     pub allow: &'static str,
     pub deny: &'static str,
@@ -63,25 +64,40 @@ const RU: Words = Words {
     title_paused: "правый Ctrl: управлять отсюда",
 };
 
+const UK: Words = Words {
+    allow: "Дозволити",
+    deny: "Не дозволяти",
+    wants_show: "хоче показати свій екран на цьому комп’ютері. З’єднання не зашифроване.",
+    wants_pair: "хоче показати свій екран на цьому комп’ютері. Введіть на тому пристрої цей код:",
+    allowed: "дозволено на цьому комп’ютері",
+    paired: "сполучено: надалі пускатиметься без запитань",
+    refused: "відмовлено",
+    showing: "показує тут свій екран",
+    playing: "відтворює тут свій звук",
+    ended: "припинив показ",
+    control_on: "тепер керується клавіатурою, мишею та геймпадами цього комп’ютера у своєму вікні. Правий Ctrl вимикає (і вмикає) це",
+    control_off: "більше не керується з цього комп’ютера",
+    title_control: "керується звідси (правий Ctrl: відпустити)",
+    title_paused: "правий Ctrl: керувати звідси",
+};
+
 pub fn words() -> &'static Words {
-    // SAFETY: no arguments.
-    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    if lang & 0x3FF == 0x19 {
-        &RU
-    } else {
-        &EN
+    match super::sys::ui_lang() {
+        Lang::En => &EN,
+        Lang::Ru => &RU,
+        Lang::Uk => &UK,
     }
 }
 
 /// Windows' language as receiver::no_picture::words takes it: en, ru, uk or it.
 pub fn lang() -> &'static str {
     // SAFETY: no arguments.
-    let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    match lang & 0x3FF {
-        0x19 => "ru",
-        0x22 => "uk",
-        0x10 => "it",
-        _ => "en",
+    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    // Italian has words only there.
+    if id & 0x3FF == 0x10 {
+        "it"
+    } else {
+        Lang::of_windows(id).code()
     }
 }
 

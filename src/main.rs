@@ -13,6 +13,7 @@ use luch_win::{eprint, eprintln, print, println};
 use luch_win::cast::{self, Step};
 use luch_win::cli::{self, Command};
 use luch_win::gather;
+use luch_win::lang::Lang;
 
 fn main() {
     // Panics, fatal exceptions and the failures below reach the developers by themselves (crash.rs; the tray's
@@ -240,7 +241,7 @@ fn show(c: cli::Cast) -> Result<(), String> {
                 "{}",
                 match s {
                     Step::WaitingForAllow => "allow this PC on the TV".to_string(),
-                    Step::NotShown(_) => luch_win::tvs::words::get(false).not_shown.to_string(),
+                    Step::NotShown(_) => luch_win::tvs::words::get(Lang::En).not_shown.to_string(),
                     Step::Showing(kind) => format!("on the TV ({kind}); Ctrl-C ends it"),
                 }
             );
@@ -248,7 +249,7 @@ fn show(c: cli::Cast) -> Result<(), String> {
     });
     #[cfg(windows)]
     if let (Err(e), true) = (&r, shell) {
-        let said = cast::said(e, luch_win::win::code::ru());
+        let said = cast::said(e, luch_win::win::sys::ui_lang());
         if e == cast::NOBODY_OPENED {
             luch_win::win::shell::info(&said);
         } else {

@@ -55,6 +55,7 @@ pub mod handover;
 pub mod icons;
 pub mod input;
 pub mod ladder;
+pub mod lang;
 pub mod latency;
 pub mod levels;
 pub mod link;

@@ -401,7 +401,7 @@ impl Link {
                                     );
                                     if told.news(now.as_ref()) {
                                         if let Some(c) = now {
-                                            let (title, text) = c.words(&tv, super::tray::ru());
+                                            let (title, text) = c.words(&tv, super::sys::ui_lang());
                                             eprintln!("[luch-win] {title}: {text}");
                                             super::tray::note(&title, &text, true);
                                         }
@@ -628,7 +628,7 @@ mod tests {
         let now = input::Cannot::of(opens, above.as_ref().map(Option::as_deref));
         eprintln!("the input desktop opens: {opens}; above Luch: {above:?}; told: {now:?}");
         if let Some(c) = &now {
-            let (title, text) = c.words("Living room TV", false);
+            let (title, text) = c.words("Living room TV", crate::lang::Lang::En);
             eprintln!("{title}: {text}");
         }
         let Ok(expect) = std::env::var("LUCH_EXPECT") else {

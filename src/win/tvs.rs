@@ -9,6 +9,7 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 use super::{audio, mf, sys, Picture};
 use crate::cli::Options;
+use crate::lang::Lang;
 use crate::pipeline::{Capture, Clock, Encoder, Signals};
 use crate::settings::LowLatency;
 use crate::tvs::show::{Au, Encode, OnAu, OnPcm, Source};
@@ -445,7 +446,7 @@ pub fn play_command(p: &crate::cli::Play) -> Result<(), String> {
     eprintln!(
         "{} plays the {kind} over {}; Ctrl-C stops it, `luch-win playing` tells it what to do",
         d.name,
-        crate::ways::name(d.kind.way(), false)
+        crate::ways::name(d.kind.way(), Lang::En)
     );
     let mut last = String::new();
     // What the TV said went wrong, if it did: the play's end is a failure then.

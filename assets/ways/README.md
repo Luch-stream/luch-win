@@ -9,7 +9,7 @@ the brand decisions are explained. Licence: GPL-3.0-or-later, drawn for Luch; no
   for a light taskbar, white for a dark one, 16 to 48 px (`src/icons.rs`, `src/win/tray.rs`).
 - `../icons/<kind-*|state-*>-<template|white>-<size>.png`: a device's kind and a row's state in the menu, black and
   white.
-- `ways.json`: each way's name and one line on what it is and why to pick it (English, Russian), what it can do, the
+- `ways.json`: each way's name and one line on what it is and why to pick it (English, Russian, Ukrainian), what it can do, the
   badges and why something is greyed out. `src/ways.rs` reads it; its tests check that every way has its icons. This
   copy is ahead of luch-linux's main (DLNA's screen, the `slow` badge), so it is not yet in `icons.copies`.
 
