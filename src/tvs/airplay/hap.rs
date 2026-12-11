@@ -210,8 +210,14 @@ pub fn locked_out(items: &[(u8, Vec<u8>)]) -> Option<std::time::Duration> {
         .filter(|v| !v.is_empty() && v.len() <= 8)
         .map(|v| v.iter().rev().fold(0u64, |n, b| n << 8 | *b as u64))
         .filter(|s| *s > 0);
-    Some(secs.map_or(LOCKED_FOR, std::time::Duration::from_secs))
+    Some(
+        secs.map_or(LOCKED_FOR, std::time::Duration::from_secs)
+            .min(LOCKED_AT_MOST),
+    )
 }
+
+/// The longest lockout taken as said: a TV saying more (a broken retry delay) is tried again after an hour.
+pub const LOCKED_AT_MOST: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// How long a device that locked out without saying for how long is left alone: HomeKit's backoff starts at seconds
 /// and doubles with each wrong code; a minute covers the first few, and the TV's own answer after it says more.

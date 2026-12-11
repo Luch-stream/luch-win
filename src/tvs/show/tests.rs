@@ -434,7 +434,7 @@ async fn an_airplay_tv_whose_code_waits_gets_no_new_try() {
         .unwrap()
         .clone()
         .expect("held while the window was open");
-    assert!(held.contains("shows a code"), "{held}");
+    assert!(held.contains("pairing with it now"), "{held}");
     assert_eq!(
         airplay_held(&d.id, "Living room TV"),
         None,

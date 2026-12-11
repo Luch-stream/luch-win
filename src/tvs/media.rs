@@ -653,19 +653,27 @@ async fn airplay_play(
         f => format!("{}: {f}", d.name),
     }
     };
+    // Held back while another try to the TV goes on (its code window) or it is locked out (LUCH-6K, LUCH-5J).
     let link = || async {
+        let _trying = super::show::airplay_try(&d.id, &d.name)?;
         airplay::session::link(&t, &airplay::auth(&us.dir, &d.id))
             .await
-            .map_err(said)
+            .map_err(|f| {
+                if let Fail::Locked(l) = &f {
+                    super::show::airplay_lock(&d.id, *l);
+                }
+                said(f)
+            })
     };
     // A picture the TV ends at once (asleep, its screensaver): woken through its Cast way and linked to again.
     let again: Option<airplay::screen::Again> = cast.clone().map(|c| {
-        let (t, auth, name) = (t.clone(), airplay::auth(&us.dir, &d.id), d.name.clone());
+        let (t, auth, name, id) = (t.clone(), airplay::auth(&us.dir, &d.id), d.name.clone(), d.id.clone());
         Arc::new(move || {
-            let (t, auth, c, name) = (t.clone(), auth.clone(), c.clone(), name.clone());
+            let (t, auth, c, name, id) = (t.clone(), auth.clone(), c.clone(), name.clone(), id.clone());
             Box::pin(async move {
                 castv2::wake(&c).await?;
                 eprintln!("[luch-win] {name}: the TV ended the picture at once; woke it through Cast, again");
+                let _trying = super::show::airplay_try(&id, &name)?;
                 airplay::session::link(&t, &auth)
                     .await
                     .map_err(|e| e.to_string())

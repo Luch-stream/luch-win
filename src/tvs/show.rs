@@ -916,25 +916,33 @@ pub fn console_code(
 pub const NO_CODE_ENTERED: &str = "no code was entered for";
 pub const NO_PASSWORD_ENTERED: &str = "no password was entered for";
 
-/// AirPlay TVs that locked pair-setup out after wrong codes, until when, and those whose code waits in the code
-/// window now: nothing more goes to either meanwhile (LUCH-5J, LUCH-6K). A new try while a code waits would make the
-/// TV show another one (and may count as a wrong code); one while it is locked out would only lengthen the lockout.
+/// AirPlay TVs that locked pair-setup out after wrong codes, until when, and those a try goes to now (connecting,
+/// a code waiting in the code window, the code typed being checked): nothing more goes to either meanwhile (LUCH-5J,
+/// LUCH-6K). A second try while a code waits would make the TV show another one (and may count as a wrong code); one
+/// while it is locked out would only lengthen the lockout.
 static AIRPLAY_LOCKED: std::sync::Mutex<
     Option<std::collections::HashMap<String, std::time::Instant>>,
 > = std::sync::Mutex::new(None);
-static AIRPLAY_WAITING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static AIRPLAY_TRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-fn airplay_lock(id: &str, d: std::time::Duration) {
-    AIRPLAY_LOCKED
-        .lock()
-        .unwrap()
+/// A registry's lock, also after a panic elsewhere held it: what it keeps stays usable.
+fn held<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// AirPlay TV `id` refuses new tries for `d` (as it said, at most an hour: hap::locked_out).
+pub fn airplay_lock(id: &str, d: std::time::Duration) {
+    let until = std::time::Instant::now()
+        .checked_add(d)
+        .unwrap_or_else(std::time::Instant::now);
+    held(&AIRPLAY_LOCKED)
         .get_or_insert_with(Default::default)
-        .insert(id.to_string(), std::time::Instant::now() + d);
+        .insert(id.to_string(), until);
 }
 
 /// How long AirPlay TV `id` still refuses new tries, if it does.
 fn airplay_locked_left(id: &str) -> Option<std::time::Duration> {
-    let mut l = AIRPLAY_LOCKED.lock().unwrap();
+    let mut l = held(&AIRPLAY_LOCKED);
     let map = l.get_or_insert_with(Default::default);
     let until = *map.get(id)?;
     let now = std::time::Instant::now();
@@ -945,33 +953,42 @@ fn airplay_locked_left(id: &str) -> Option<std::time::Duration> {
     None
 }
 
-/// Why a show to AirPlay TV `id` (`name`) must not start now, in words: its code waits in the code window already
-/// (the person types it there), or it refuses new tries for a while. The tray says it instead of starting.
+/// Why a try to AirPlay TV `id` (`name`) must not start now, in words: it is locked out for a while, or a try to it
+/// goes on (its code waits in the window that asks for it). The tray says it instead of starting.
 pub fn airplay_held(id: &str, name: &str) -> Option<String> {
+    let trying = held(&AIRPLAY_TRYING);
+    airplay_held_locked(id, name, &trying)
+}
+
+/// A try to AirPlay TV `id`, as long as it lives: none other starts meanwhile.
+pub struct Trying(String);
+
+/// Starts a try to AirPlay TV `id`, unless it is held (`airplay_held`): then why, and nothing is sent to it.
+pub fn airplay_try(id: &str, name: &str) -> Result<Trying, String> {
+    let mut t = held(&AIRPLAY_TRYING);
+    if let Some(why) = airplay_held_locked(id, name, &t) {
+        eprintln!("[luch-win] {name}: AirPlay: not tried, {why}");
+        return Err(why);
+    }
+    t.push(id.to_string());
+    Ok(Trying(id.to_string()))
+}
+
+/// `airplay_held` with the tries' registry already locked.
+fn airplay_held_locked(id: &str, name: &str, trying: &[String]) -> Option<String> {
     if let Some(left) = airplay_locked_left(id) {
         return Some(format!("{name}: {}", Fail::Locked(left)));
     }
-    AIRPLAY_WAITING
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|w| w == id)
-        .then(|| format!("{name} shows a code: type it in the window that asks for it"))
+    trying.iter().any(|w| w == id).then(|| {
+        format!(
+            "{name}: connecting or pairing with it now (a code it shows is typed in the window that asks for it)"
+        )
+    })
 }
 
-/// While a code window is open for `id`.
-struct Waiting(String);
-
-impl Waiting {
-    fn new(id: &str) -> Waiting {
-        AIRPLAY_WAITING.lock().unwrap().push(id.to_string());
-        Waiting(id.to_string())
-    }
-}
-
-impl Drop for Waiting {
+impl Drop for Trying {
     fn drop(&mut self) {
-        let mut w = AIRPLAY_WAITING.lock().unwrap();
+        let mut w = held(&AIRPLAY_TRYING);
         if let Some(i) = w.iter().position(|x| *x == self.0) {
             w.remove(i);
         }
@@ -1004,6 +1021,8 @@ where
     F: FnMut(Auth) -> Fut,
     Fut: std::future::Future<Output = Result<T, Fail>>,
 {
+    // One try at a time to this TV, the code window and the check of the code typed included.
+    let _trying = airplay_try(id, &t.name)?;
     let mut auth = airplay::auth(&o.dir, id);
     for _ in 0..3 {
         if let Some(left) = airplay_locked_left(id) {
@@ -1030,10 +1049,7 @@ where
             }
             Fail::Code(p) => {
                 let hint = airplay::code_hint(model, "", airplay::third_party(t.features));
-                let code = {
-                    let _waiting = Waiting::new(id);
-                    ask(ui, Code::AirPlay { hint }).await
-                };
+                let code = ask(ui, Code::AirPlay { hint }).await;
                 let Some(code) = code else {
                     eprintln!("[luch-win] {}: AirPlay pairing given up", t.name);
                     return Err(format!("{NO_CODE_ENTERED} {}", t.name));
@@ -1180,9 +1196,15 @@ async fn airplay(
                          Cast, trying again",
                         t.name
                     );
+                    let _trying = airplay_try(&id, &t.name)?;
                     ap::link(&t, &airplay::auth(&dir, &id))
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| {
+                            if let Fail::Locked(d) = &e {
+                                airplay_lock(&id, *d);
+                            }
+                            e.to_string()
+                        })
                 }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<ap::Link, String>> + Send>>
             }) as airplay::screen::Again
         });
