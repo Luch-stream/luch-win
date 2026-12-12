@@ -73,13 +73,40 @@ fn words() -> &'static Words {
     }
 }
 
-/// The window of this thread: what was typed (once OK), its edit box and OK button, and how many digits the code it
-/// asks for may have (0 to 0: a line).
+/// An AirPlay TV in HomeKit's backoff (tvs::show `Code::AirPlay`'s `wait_s`): until when it refuses tries, the words
+/// counting it down and those for a code typed while more than `refuse_over` is left (`{n}`: the seconds left),
+/// which the window refuses and stays open.
+#[derive(Clone)]
+pub struct Wait {
+    pub until: std::time::Instant,
+    pub waiting: String,
+    pub early: String,
+    pub refuse_over: std::time::Duration,
+    /// A code was typed too early: `early` stays said (counting down) instead of `waiting`.
+    pub refused: bool,
+}
+
+impl Wait {
+    fn left(&self) -> std::time::Duration {
+        self.until
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    fn words(text: &str, left: std::time::Duration) -> String {
+        text.replace("{n}", &left.as_secs_f64().ceil().to_string())
+    }
+}
+
+/// The window of this thread: what was typed (once OK), its edit box, OK button and hint, how many digits the code it
+/// asks for may have (0 to 0: a line), and a TV's wait with the hint to put back after it.
 struct State {
     typed: Option<String>,
     edit: HWND,
     ok: HWND,
+    note: HWND,
     code: (usize, usize),
+    wait: Option<Wait>,
+    hint: String,
 }
 
 thread_local! {
@@ -88,9 +115,36 @@ thread_local! {
             typed: None,
             edit: HWND(std::ptr::null_mut()),
             ok: HWND(std::ptr::null_mut()),
+            note: HWND(std::ptr::null_mut()),
             code: (0, 0),
+            wait: None,
+            hint: String::new(),
         })
     };
+}
+
+/// A TV's wait, once more a quarter of a second on: its countdown in the hint, the hint back once it is over.
+fn tick_wait() {
+    let (note, text) = HERE.with(|h| {
+        let mut h = h.borrow_mut();
+        let Some(w) = h.wait.as_ref() else {
+            return (h.note, None);
+        };
+        let left = w.left();
+        if left.is_zero() {
+            h.wait = None;
+            (h.note, Some(h.hint.clone()))
+        } else {
+            let text = if w.refused { &w.early } else { &w.waiting };
+            (h.note, Some(Wait::words(text, left)))
+        }
+    });
+    if let Some(t) = text {
+        // SAFETY: our own static control, on its thread.
+        unsafe {
+            let _ = SetWindowTextW(note, &HSTRING::from(t));
+        }
+    }
 }
 
 fn text_of(edit: HWND) -> String {
@@ -127,7 +181,23 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let _ = EnableWindow(ok, acceptable(&text_of(edit), code));
                 } else if id == IDOK.0 {
                     let text = text_of(edit);
-                    if acceptable(&text, code) {
+                    // Typed while the TV still refuses tries for longer than a code waits: said, not sent.
+                    let early = acceptable(&text, code)
+                        && HERE.with(|h| {
+                            let mut h = h.borrow_mut();
+                            match h.wait.as_mut() {
+                                Some(w) if w.left() > w.refuse_over => {
+                                    w.refused = true;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        });
+                    if early {
+                        tick_wait();
+                        let _ =
+                            windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONWARNING);
+                    } else if acceptable(&text, code) {
                         HERE.with(|h| h.borrow_mut().typed = Some(text));
                         let _ = DestroyWindow(hwnd);
                     } else {
@@ -187,17 +257,19 @@ pub fn ask_code(tv: &str, gone: &dyn Fn() -> bool) -> Option<String> {
         false,
         9,
         "",
+        None,
         gone,
     )
 }
 
 /// The code or PIN a TV without Luch shows, of `digits` digits (a Miracast sink's 8, an AirPlay TV's 4 to 8), in the
-/// same window.
+/// same window; an AirPlay TV's `wait` counted down in it.
 pub fn ask_digits(
     title: &str,
     prompt: &str,
     hint: &str,
     digits: std::ops::RangeInclusive<usize>,
+    wait: Option<Wait>,
     gone: &dyn Fn() -> bool,
 ) -> Option<String> {
     // Room for a dash or spaces between the digits.
@@ -209,20 +281,29 @@ pub fn ask_digits(
         false,
         digits.end() + 3,
         "",
+        wait,
         gone,
     )
 }
 
 /// A password (an AirPlay device's), not shown as typed.
 pub fn ask_secret(title: &str, prompt: &str, gone: &dyn Fn() -> bool) -> Option<String> {
-    ask(title, prompt, None, (0, 0), true, 256, "", gone)
+    ask(title, prompt, None, (0, 0), true, 256, "", None, gone)
 }
 
 /// One line typed (an address, a link), `initial` in it to begin with; None on Cancel.
 pub fn ask_line(title: &str, prompt: &str, limit: usize, initial: &str) -> Option<String> {
-    ask(title, prompt, None, (0, 0), false, limit, initial, &|| {
-        false
-    })
+    ask(
+        title,
+        prompt,
+        None,
+        (0, 0),
+        false,
+        limit,
+        initial,
+        None,
+        &|| false,
+    )
 }
 
 /// A notice on this PC that `tv` (empty: "the TV") asks its own person to Allow, and, `then_code`, that a code to
@@ -267,6 +348,7 @@ fn ask(
     secret: bool,
     limit: usize,
     initial: &str,
+    wait: Option<Wait>,
     gone: &dyn Fn() -> bool,
 ) -> Option<String> {
     let w = words();
@@ -377,9 +459,13 @@ fn ask(
                 typed: None,
                 edit,
                 ok,
+                note: note.unwrap_or_default(),
                 code: digits,
+                wait: wait.filter(|_| note.is_some()),
+                hint: hint.unwrap_or("").to_string(),
             }
         });
+        tick_wait();
         let _ = EnableWindow(ok, acceptable(initial, digits));
         let _ = SetForegroundWindow(win);
         let _ = SetFocus(Some(edit));
@@ -391,6 +477,7 @@ fn ask(
                 if gone() {
                     let _ = DestroyWindow(win);
                 }
+                tick_wait();
                 continue;
             }
             if !IsDialogMessageW(win, &msg).as_bool() {

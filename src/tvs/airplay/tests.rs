@@ -229,6 +229,144 @@ async fn a_device_showing_a_code_pairs_once_and_lets_us_in_after() {
     p.ask(Ask::Stop).await.unwrap();
 }
 
+/// An LG webOS TV as the fake plays it (`fake::Config::lg`): "pair once" in its status flags, no PIN bit.
+fn lg_target(f: &Fake) -> Target {
+    let mut t = target(f.addr, Proto::AirPlay2);
+    t.name = "Living room TV".into();
+    t.flags = session::SF_ONE_TIME_PAIRING;
+    t.features = 1 << super::F_THIRD_PARTY;
+    t
+}
+
+fn code_of(r: Result<session::Link, Fail>) -> session::PendingCode {
+    match r {
+        Err(Fail::Code(p)) => *p,
+        Err(e) => panic!("no code asked for: {e}"),
+        Ok(_) => panic!("no code asked for: linked"),
+    }
+}
+
+/// The LG field report (luchd 0.7.3, a 50UK6550PLD): a TV whose flags say "pair once" (0x200, as OwnTone and pyatv
+/// read them: pairing needed) gets no transient try first, and only `/pair-pin-start` until its code is typed: such
+/// a TV counts each code shown as a try and answers an M1 sent at once after it with HomeKit's backoff (1 s, then
+/// 2, 4, 8...), which threw the code away while it stayed on the screen. The code typed then goes with M1 to M6 at
+/// once, as pyatv's `finish_pairing` does: one code, no wrong code, paired.
+#[tokio::test]
+async fn a_tv_that_pairs_once_shows_its_code_and_pair_setup_waits_for_it() {
+    let f = Fake::start(fake::Config::lg("6476", None)).await;
+    let t = lg_target(&f);
+    let pending = code_of(session::link(&t, &Auth::None).await);
+    {
+        let l = f.log.lock().unwrap();
+        assert_eq!(
+            (l.transient_m1s, l.wrong_codes, l.pin_starts, l.setup_m1s),
+            (0, 0, 1, 0),
+            "only the code shown: {:?}",
+            l.requests
+        );
+    }
+    assert_eq!(pending.wait_left(), None);
+    // The person reads the code and types it: longer than the TV's first backoff (1 s).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let pairing = pending.finish("6476").await.unwrap();
+    assert_eq!(pairing.their_id, f.id);
+    let l = f.log.lock().unwrap();
+    assert_eq!((l.pin_starts, l.setup_m1s, l.wrong_codes), (1, 1, 0));
+    assert_eq!(l.tries, 0, "a pairing starts its throttle over");
+}
+
+/// The code typed within the TV's backoff (a fast typist, or a TV a few tries in): M2 says the retry delay, and M1
+/// goes again after it on the same connection, with no new `/pair-pin-start` (it makes a new code; M1 makes none).
+#[tokio::test]
+async fn a_code_typed_within_the_backoff_goes_again_after_it_with_the_same_code() {
+    let f = Fake::start(fake::Config::lg("6476", None)).await;
+    let t = lg_target(&f);
+    let pending = code_of(session::link(&t, &Auth::None).await);
+    let at = Instant::now();
+    let pairing = pending.finish("6476").await.unwrap();
+    assert!(
+        at.elapsed() >= Duration::from_millis(900),
+        "M1 again only after the delay"
+    );
+    assert_eq!(pairing.their_id, f.id);
+    let l = f.log.lock().unwrap();
+    assert_eq!(
+        (l.pin_starts, l.setup_m1s, l.wrong_codes, l.transient_m1s),
+        (1, 2, 0, 0),
+        "{:?}",
+        l.requests
+    );
+}
+
+/// A backoff longer than finish waits but short enough for a person (`FINISH_WAITS` to `KEEP_CODE_FOR`): the code
+/// on the screen is given back with the wait, the connection kept, nothing more sent. Longer: the lockout.
+#[tokio::test]
+async fn a_longer_backoff_gives_the_code_back_with_the_wait_and_a_long_one_is_a_lockout() {
+    let f = Fake::start(fake::Config::lg("6476", Some(30))).await;
+    let t = lg_target(&f);
+    let pending = code_of(session::link(&t, &Auth::None).await);
+    let again = match pending.finish("6476").await {
+        Err(Fail::Code(p)) => p,
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("paired in a backoff"),
+    };
+    let left = again.wait_left().expect("its wait");
+    assert!(
+        left > session::FINISH_WAITS && left <= Duration::from_secs(30),
+        "{left:?}"
+    );
+    assert!(!again.closed());
+    {
+        let l = f.log.lock().unwrap();
+        assert_eq!((l.pin_starts, l.setup_m1s, l.wrong_codes), (1, 1, 0));
+    }
+
+    let f = Fake::start(fake::Config::lg("6476", Some(200))).await;
+    let t = lg_target(&f);
+    let pending = code_of(session::link(&t, &Auth::None).await);
+    match pending.finish("6476").await {
+        Err(Fail::Locked(d)) => assert!(d > session::KEEP_CODE_FOR, "{d:?}"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("paired in a backoff"),
+    }
+}
+
+/// An Apple device saying "pair once" (a Mac allowing anyone says 0x204) is not another maker's TV: it takes
+/// transient pairing, so it gets that first, one transient M1 and no code asked for.
+#[tokio::test]
+async fn an_apple_device_that_pairs_once_still_gets_transient_first() {
+    let f = Fake::start(fake::Config {
+        tv: true,
+        flags: Some(0x204),
+        ..Default::default()
+    })
+    .await;
+    let mut t = target(f.addr, Proto::AirPlay2);
+    t.flags = 0x204;
+    let link = session::link(&t, &Auth::None).await.unwrap();
+    assert_eq!(link.how, "transient");
+    let l = f.log.lock().unwrap();
+    assert_eq!((l.transient_m1s, l.setup_m1s, l.pin_starts), (1, 1, 0));
+}
+
+/// The fake LG as the field log shows it: each code shown is a try, and M1 waits 2^(n-1) s after the nth (luchd
+/// 0.7.3 sent M1 at once after each and met 1, 2, 4, 8 s).
+#[tokio::test]
+async fn the_fake_lg_counts_each_code_shown_and_doubles_its_backoff() {
+    let f = Fake::start(fake::Config::lg("6476", None)).await;
+    let t = lg_target(&f);
+    for _ in 0..4 {
+        drop(code_of(session::link(&t, &Auth::None).await));
+    }
+    let l = f.log.lock().unwrap();
+    assert_eq!((l.pin_starts, l.tries), (4, 4));
+    let left = l.locked_until.unwrap() - Instant::now();
+    assert!(
+        left > Duration::from_secs(7) && left <= Duration::from_secs(8),
+        "{left:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_password_is_asked_for_and_pairs() {
     let f = Fake::start(fake::Config {

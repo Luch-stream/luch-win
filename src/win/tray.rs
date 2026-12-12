@@ -2414,11 +2414,13 @@ impl crate::tvs::show::Ui for TvUi {
                 &fill(t.code_prompt, &self.name, "", n),
                 &fill(t.code_hint, &self.name, "", n),
                 n..=n,
+                None,
                 &gone,
             ),
             // As long as the TV makes it: "the code on the TV", its likely length (an Apple TV's or an LG's 4) only
             // as a hint.
-            Code::AirPlay { hint } => super::code::ask_digits(
+            // A TV in HomeKit's backoff: the window counts its wait down and refuses a code typed too early.
+            Code::AirPlay { hint, wait_s } => super::code::ask_digits(
                 &title,
                 &fill(t.airplay_prompt, &self.name, "", 0),
                 &match hint {
@@ -2426,6 +2428,13 @@ impl crate::tvs::show::Ui for TvUi {
                     None => fill(t.airplay_hint_unknown, &self.name, "", 0),
                 },
                 crate::tvs::airplay::CODE_DIGITS,
+                (wait_s > 0).then(|| super::code::Wait {
+                    until: std::time::Instant::now() + std::time::Duration::from_secs(wait_s),
+                    waiting: t.airplay_wait.to_string(),
+                    early: t.airplay_early.replace("{tv}", &self.name),
+                    refuse_over: crate::tvs::show::AIRPLAY_PAIR_WAITS,
+                    refused: false,
+                }),
                 &gone,
             ),
             Code::Password => {

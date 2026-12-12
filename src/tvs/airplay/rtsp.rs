@@ -118,6 +118,18 @@ pub const ANSWER_IN: Duration = Duration::from_secs(8);
 pub const CLOSED: &str = "the device closed the connection at";
 
 impl Client {
+    /// Whether the device closed the connection (or it broke), looked at without waiting or taking anything from it.
+    pub fn closed(&self) -> bool {
+        let mut b = [0u8; 1];
+        let mut buf = tokio::io::ReadBuf::new(&mut b);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.stream.poll_peek(&mut cx, &mut buf) {
+            std::task::Poll::Ready(Ok(n)) => n == 0,
+            std::task::Poll::Ready(Err(_)) => true,
+            std::task::Poll::Pending => false,
+        }
+    }
+
     pub fn new(stream: TcpStream) -> std::io::Result<Client> {
         let local = stream.local_addr()?;
         let peer = stream.peer_addr()?;

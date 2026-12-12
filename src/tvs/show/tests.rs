@@ -18,10 +18,12 @@ use crate::tvs::{
     wfd::{fake_sink::FakeSink, tests::MICROSOFT},
 };
 
-/// The tray, as far as a session sees it: the steps told, the codes asked and the answer it types.
+/// The tray, as far as a session sees it: the steps told, the codes asked and the answer it types (those of
+/// `script` first, one per question, then `answer`).
 #[derive(Default)]
 struct TestUi {
     answer: Option<String>,
+    script: Mutex<std::collections::VecDeque<Option<String>>>,
     steps: Mutex<Vec<Step>>,
     asked: Mutex<Vec<Code>>,
 }
@@ -33,7 +35,8 @@ impl Ui for TestUi {
 
     fn code(&self, c: Code) -> Option<String> {
         self.asked.lock().unwrap().push(c);
-        self.answer.clone()
+        let next = self.script.lock().unwrap().pop_front();
+        next.unwrap_or_else(|| self.answer.clone())
     }
 }
 
@@ -364,7 +367,10 @@ async fn an_apple_tv_pairs_with_its_code_and_mirrors() {
     .await;
     assert_eq!(
         ui.asked.lock().unwrap().clone(),
-        [Code::AirPlay { hint: Some(4) }]
+        [Code::AirPlay {
+            hint: Some(4),
+            wait_s: 0
+        }]
     );
     {
         let l = f.log.lock().unwrap();
@@ -446,8 +452,9 @@ async fn an_airplay_tv_whose_code_waits_gets_no_new_try() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// LUCH-6K: a TV that showed a code is asked for its code straight away next time: no transient pairing first, which
-/// such a TV refuses anyway and may count as a wrong code (as luchd's airplay_pin, the Mac's AirPlayGate).
+/// LUCH-6K and the LG field report (luchd 0.7.3): a TV that says "pair once" (status flag 9, as OwnTone and pyatv
+/// read it: pairing needed) is asked for its code straight away, the first time too: no transient pairing first,
+/// which such a TV checks against its code and counts as a wrong one (as luchd's link, the Mac's AirPlayGate).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_airplay_tv_that_showed_a_code_goes_straight_to_it() {
     // As an LG says it: "pair once" in its flags, a transient pairing refused, the code shown after /pair-pin-start.
@@ -472,28 +479,30 @@ async fn an_airplay_tv_that_showed_a_code_goes_straight_to_it() {
     };
     assert_eq!(
         (transient, pins),
-        (1, 1),
-        "tried transient once, then its code"
+        (0, 1),
+        "its code at once, no transient try"
     );
     let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
     let e = run.await.unwrap().unwrap_err();
     assert!(e.starts_with(NO_CODE_ENTERED), "{e}");
     let l = f.log.lock().unwrap();
-    assert_eq!(l.transient_m1s, 1, "straight to its code");
+    assert_eq!(l.transient_m1s, 0, "straight to its code");
     assert_eq!(l.pin_starts, 2);
     assert_eq!(ui.asked.lock().unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// LUCH-5J: a TV that locks pair-setup out after a wrong code says so at once on the next try, with how long to
-/// wait, without asking for a code it would refuse; until then nothing goes to it.
+/// LUCH-5J: a TV that locks pair-setup out after a wrong code (here longer than a code is kept through: 2 min) says
+/// so on the next try, with how long to wait; until then nothing goes to it. The next show puts a new code on the TV
+/// (`/pair-pin-start` only: nothing to refuse there), and the lockout is heard at M1, which goes only with a code
+/// typed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_locked_out_airplay_tv_is_left_alone_and_says_how_long() {
     let f = Fake::start(fake::Config {
         tv: true,
         lose: None,
         pairing: fake::Pairing::Code("4821".into()),
-        lock_after_wrong: Some(30),
+        lock_after_wrong: Some(200),
         ..Default::default()
     })
     .await;
@@ -512,14 +521,10 @@ async fn a_locked_out_airplay_tv_is_left_alone_and_says_how_long() {
     let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
     let e = run.await.unwrap().unwrap_err();
     assert!(
-        e.contains("refuses new tries") && e.contains("try again in 30 s"),
+        e.contains("refuses new tries") && e.contains("try again in 4 min"),
         "{e}"
     );
-    assert_eq!(
-        ui.asked.lock().unwrap().len(),
-        1,
-        "no code asked that it would refuse"
-    );
+    assert_eq!(ui.asked.lock().unwrap().len(), 2, "a new code, typed");
     let sent = f.log.lock().unwrap().requests.len();
     for _ in 0..5 {
         let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
@@ -533,6 +538,96 @@ async fn a_locked_out_airplay_tv_is_left_alone_and_says_how_long() {
     );
     let held = airplay_held(&d.id, "Living room TV").unwrap();
     assert!(held.contains("try again in"), "{held}");
+    let l = f.log.lock().unwrap();
+    assert_eq!((l.pin_starts, l.setup_m1s, l.wrong_codes), (2, 2, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The LG field report (luchd 0.7.3, a 50UK6550PLD showed its code and refused it at once): the first show puts one
+/// code on the TV and pair-setup waits for it; typed at once, within the TV's own backoff after the code it shows
+/// (1 s), it goes again after it on the same connection and pairs: one code, no wrong code, and the screen follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_lg_shows_one_code_and_pairs_with_it_typed_at_once() {
+    let f = Fake::start(fake::Config::lg("6476", None)).await;
+    let mut d = airplay_tv(&f, "50UK6550PLD", 1 << 7 | 1 << 9 | 1 << 38 | 1 << 26);
+    d.id = "airplay:test-lg-one-code".into();
+    let dir = temp_dir("airplay-lg-one-code");
+    let ui = Arc::new(TestUi {
+        answer: Some("6476".into()),
+        ..Default::default()
+    });
+    let (signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    until("pictures on the TV", || {
+        f.log.lock().unwrap().frames.len() >= 5
+    })
+    .await;
+    assert_eq!(
+        ui.asked.lock().unwrap().clone(),
+        [Code::AirPlay {
+            hint: Some(4),
+            wait_s: 0
+        }]
+    );
+    {
+        let l = f.log.lock().unwrap();
+        assert_eq!(
+            (l.transient_m1s, l.pin_starts, l.setup_m1s, l.wrong_codes),
+            (0, 1, 2, 0),
+            "{:?}",
+            l.requests
+        );
+    }
+    assert_eq!(stop(&signals, run).await.unwrap(), "stopped");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An LG still in a longer backoff from tries before (30 s: more than a code typed waits, less than 2 min): the code
+/// on its screen is asked for again with the wait (`wait_s`, the window counts it down), the connection kept and no
+/// new code shown; one typed before the wait is over is refused here and sent nowhere; given up, the TV is left
+/// alone for the rest of its wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_lg_in_a_backoff_keeps_its_code_with_the_wait() {
+    let f = Fake::start(fake::Config::lg("6476", Some(30))).await;
+    let mut d = airplay_tv(&f, "50UK6550PLD", 1 << 7 | 1 << 9 | 1 << 38 | 1 << 26);
+    d.id = "airplay:test-lg-backoff".into();
+    let dir = temp_dir("airplay-lg-backoff");
+    let ui = Arc::new(TestUi {
+        script: Mutex::new([Some("6476".into()), Some("6476".into()), None].into()),
+        ..Default::default()
+    });
+    let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(e.starts_with(NO_CODE_ENTERED), "{e}");
+    let asked = ui.asked.lock().unwrap().clone();
+    let waits: Vec<u64> = asked
+        .iter()
+        .map(|c| match c {
+            Code::AirPlay { wait_s, .. } => *wait_s,
+            c => panic!("{c:?}"),
+        })
+        .collect();
+    assert_eq!(waits.len(), 3, "{asked:?}");
+    assert_eq!(waits[0], 0);
+    assert!(
+        waits[1..].iter().all(|w| (28..=30).contains(w)),
+        "{waits:?}"
+    );
+    {
+        let l = f.log.lock().unwrap();
+        assert_eq!(
+            (l.pin_starts, l.setup_m1s, l.wrong_codes),
+            (1, 1, 0),
+            "the code typed early sent nowhere: {:?}",
+            l.requests
+        );
+    }
+    let held = airplay_held(&d.id, "Living room TV").expect("left alone for its wait");
+    assert!(held.contains("try again in"), "{held}");
+    let sent = f.log.lock().unwrap().requests.len();
+    let (_signals, _src, run) = start(d.clone(), options(&dir), ui.clone());
+    let e = run.await.unwrap().unwrap_err();
+    assert!(e.contains("try again in"), "{e}");
+    assert_eq!(f.log.lock().unwrap().requests.len(), sent);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -544,7 +639,10 @@ async fn an_airplay_speaker_plays_the_sound_alone() {
         ..Default::default()
     })
     .await;
-    let d = airplay_tv(&f, "Speaker1", 1 << 9 | 1 << 48);
+    let mut d = airplay_tv(&f, "Speaker1", 1 << 9 | 1 << 48);
+    // Its own id: one try at a time goes to an AirPlay TV by its id (airplay_try), and the other tests' fakes share
+    // the default one (under `cargo test airplay` one of them ran at the same time and it was "not tried").
+    d.id = "airplay:test-speaker".into();
     let dir = temp_dir("speaker");
     let ui = Arc::new(TestUi::default());
     let (signals, src, run) = start(d, options(&dir), ui.clone());
@@ -1247,7 +1345,10 @@ fn a_mistyped_code_in_the_console_is_asked_for_again_with_why() {
         let got = console_code(c, &mut std::io::Cursor::new(typed), &mut |s| said.push(s));
         (got, said)
     };
-    let airplay = Code::AirPlay { hint: Some(4) };
+    let airplay = Code::AirPlay {
+        hint: Some(4),
+        wait_s: 0,
+    };
     let (got, said) = ask(airplay, "12a4\n123\n12 34\n");
     assert_eq!(got.as_deref(), Some("1234"));
     assert_eq!(said.len(), 2, "{said:?}");

@@ -94,8 +94,10 @@ pub enum Code {
     /// The digits it shows now: a Miracast sink's 8.
     Digits(usize),
     /// The code an AirPlay TV shows now: as many digits as the TV makes it (airplay::CODE_DIGITS, 4 to 8), `hint` how
-    /// many it likely has (an Apple TV's or an LG's 4: airplay::code_hint) for the window's words alone.
-    AirPlay { hint: Option<usize> },
+    /// many it likely has (an Apple TV's or an LG's 4: airplay::code_hint) for the window's words alone. `wait_s`:
+    /// the TV refuses tries that many seconds more (HomeKit's backoff) and checks the code on its screen after it:
+    /// the window counts it down, and a code typed while more than AIRPLAY_PAIR_WAITS is left is refused there.
+    AirPlay { hint: Option<usize>, wait_s: u64 },
     /// Its AirPlay password (set by its owner, not shown).
     Password,
 }
@@ -1050,16 +1052,7 @@ where
             Fail::Code(p) => {
                 airplay::showed_code(id, true);
                 let hint = airplay::code_hint(model, "", airplay::third_party(t.features));
-                let code = ask(ui, Code::AirPlay { hint }).await;
-                let Some(code) = code else {
-                    eprintln!("[luch-win] {}: AirPlay pairing given up", t.name);
-                    return Err(format!("{NO_CODE_ENTERED} {}", t.name));
-                };
-                eprintln!(
-                    "[luch-win] {}: AirPlay pairing: the code typed goes to the TV",
-                    t.name
-                );
-                p.finish(&code).await
+                airplay_code(&t.name, id, hint, *p, ui).await?
             }
             Fail::Password => {
                 airplay::showed_code(id, false);
@@ -1088,6 +1081,52 @@ where
         auth = Auth::Paired(pairing);
     }
     Err(format!("{} would not pair", t.name))
+}
+
+/// The longest a code typed waits for a TV still refusing tries (`PendingCode::wait_left`) before it goes; typed
+/// while more is left, it is refused (the code window says so and stays open) and nothing goes to the TV.
+pub const AIRPLAY_PAIR_WAITS: Duration = ap::FINISH_WAITS;
+
+/// A code typed while AirPlay TV `name` refuses tries for `w` (HomeKit's backoff): kept, to be typed again then.
+pub fn airplay_code_later(name: &str, w: Duration) -> String {
+    format!(
+        "{name} refuses tries for {}: then type the code on its screen again",
+        ap::wait_words(w)
+    )
+}
+
+/// The code AirPlay TV `name` shows, asked for and checked: the code on its screen stays the one asked for through a
+/// backoff at M2 (`finish` giving it back with its wait), the window told the wait to count down; one typed before
+/// the wait is over goes nowhere. Given up while the TV still refuses tries, it is left alone for the rest (`id`).
+async fn airplay_code(
+    name: &str,
+    id: &str,
+    hint: Option<usize>,
+    mut p: ap::PendingCode,
+    ui: &Arc<dyn Ui>,
+) -> Result<Result<airplay::Pairing, Fail>, String> {
+    loop {
+        let wait_s = p.wait_left().map_or(0, |w| w.as_secs_f64().ceil() as u64);
+        let Some(code) = ask(ui, Code::AirPlay { hint, wait_s }).await else {
+            if let Some(w) = p.wait_left() {
+                airplay_lock(id, w);
+            }
+            eprintln!("[luch-win] {name}: AirPlay pairing given up");
+            return Err(format!("{NO_CODE_ENTERED} {name}"));
+        };
+        if let Some(w) = p.wait_left().filter(|w| *w > AIRPLAY_PAIR_WAITS) {
+            eprintln!(
+                "[luch-win] {name}: AirPlay pairing: a code typed while the TV refuses tries, not sent: {}",
+                airplay_code_later(name, w)
+            );
+            continue;
+        }
+        eprintln!("[luch-win] {name}: AirPlay pairing: the code typed goes to the TV");
+        match p.finish(&code).await {
+            Err(Fail::Code(again)) => p = *again,
+            r => return Ok(r),
+        }
+    }
 }
 
 async fn airplay(

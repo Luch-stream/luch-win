@@ -1,7 +1,8 @@
 //! One AirPlay audio session: this computer's sound to one device, until stopped.
 //!
 //! **AirPlay 2** (a device whose features say it pairs the HomeKit way): `GET /info` for its status flags; a
-//! pairing (pair-verify with a kept pairing, else transient pair-setup, else the code it shows or its password); the
+//! pairing (pair-verify with a kept pairing; the code it shows when its flags say PIN, or "pair once" on another
+//! maker's TV; its password; else transient pair-setup, then its code if refused); the
 //! RTSP connection sealed from then on; `SETUP` of the session (our timing port, NTP timing); `RECORD`; `SETUP` of a
 //! realtime stream (type 96, PCM 44100/16/2, the stream key `shk`, our control port), which answers the device's data
 //! and control ports; then packets, syncs and `POST /feedback` every 2 s; `TEARDOWN` at the end. As OwnTone's
@@ -257,16 +258,30 @@ async fn post_tlv(
     }
 }
 
-/// A pairing with the code a device shows, waiting for the code.
+/// The longest HomeKit backoff a code on the TV's screen is kept through (`PendingCode::wait_left`): the person types
+/// it again after the wait, and pair-setup goes on the same connection. A longer one is the lockout (`Fail::Locked`).
+pub const KEEP_CODE_FOR: Duration = Duration::from_secs(120);
+
+/// The longest backoff `PendingCode::finish` waits out by itself before M1 again; a longer one gives the code back
+/// (`Fail::Code` with its `wait_left`). A code typed while more than this is left is not sent (tvs::show).
+pub const FINISH_WAITS: Duration = Duration::from_secs(15);
+
+/// A pairing with the code a device shows, waiting for the code. Only `/pair-pin-start` has been sent: pair-setup
+/// (M1 to M6) goes when the code is typed, all at once, as Apple's senders and pyatv (`start_pairing`,
+/// `finish_pairing`) do. An LG counts each code it shows as a try and throttles M1 after it (HomeKit's backoff: 1 s,
+/// then 2, 4, 8... until a pairing succeeds); M1 sent at once after `/pair-pin-start` met that backoff every time and
+/// the code was thrown away while still on the screen (luchd 0.7.3's field log: 1, 2, 4, 8, 16, 32, 64 s, 3 min).
 pub struct PendingCode {
     rtsp_: Option<rtsp::Client>,
-    m2: Vec<u8>,
+    /// When a TV that answered M1 with HomeKit's backoff takes M1 again (its retry delay): pair-setup starts again
+    /// on the same connection then, without a new `/pair-pin-start`, so the code on its screen stays the one to type.
+    retry_at: Option<Instant>,
     /// The device's name, for the log of each step.
     name: String,
 }
 
 impl PendingCode {
-    /// Asks the device to show a code (`/pair-pin-start`) and starts pair-setup.
+    /// Asks the device to show a code (`/pair-pin-start`), keeping the connection for pair-setup once it is typed.
     pub async fn start(t: &Target) -> Result<PendingCode, Fail> {
         let mut c = connect(t).await?;
         eprintln!(
@@ -285,35 +300,83 @@ impl PendingCode {
         if r.code() != 200 {
             return Err(code_fail(r.code(), "the request to show a code"));
         }
-        let m2 = post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3")
-            .await?
-            .body;
-        // A TV locked out after wrong codes says so here, at M2: it shows no code to type then (LUCH-5J).
-        if let Err(e) = refused_in(&m2) {
-            eprintln!(
-                "[luch-win] {}: AirPlay pairing: it refused pair-setup ({e})",
-                t.name
-            );
-            return Err(e);
-        }
         eprintln!(
-            "[luch-win] {}: AirPlay pairing: it shows a code (pair-setup M1/M2 done), waiting for it to be typed",
+            "[luch-win] {}: AirPlay pairing: it shows a code, waiting for it to be typed (pair-setup then)",
             t.name
         );
         Ok(PendingCode {
             rtsp_: Some(c),
-            m2,
+            retry_at: None,
             name: t.name.clone(),
         })
     }
 
-    /// The code typed: the rest of pair-setup, and the pairing to keep.
+    /// How long the TV still refuses tries before the code on its screen can be checked; None when it takes it now.
+    pub fn wait_left(&self) -> Option<Duration> {
+        self.retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// Whether the device closed pair-setup's connection: its code is no longer on its screen.
+    pub fn closed(&self) -> bool {
+        self.rtsp_.as_ref().is_none_or(rtsp::Client::closed)
+    }
+
+    /// The code typed: pair-setup M1 to M6, and the pairing to keep. A backoff at M2 (HomeKit's, with its retry
+    /// delay) up to `FINISH_WAITS` is waited out and M1 goes again on the same connection; up to `KEEP_CODE_FOR`
+    /// the code is given back (`Fail::Code`, its `wait_left` set) for the person to type it after the wait; longer,
+    /// or the connection gone, it is the lockout (`Fail::Locked`).
     pub async fn finish(mut self, code: &str) -> Result<hap::Pairing, Fail> {
         let mut c = self
             .rtsp_
             .take()
             .ok_or_else(|| Fail::Other("no pairing going on".into()))?;
-        finish_setup(&mut c, &self.m2, code.as_bytes(), &self.name).await
+        let name = self.name.clone();
+        let say = |what: &str| eprintln!("[luch-win] {name}: AirPlay pairing: {what}");
+        let mut waited = false;
+        loop {
+            // A wait already given (the code let through with some of it left) is the one waited out here.
+            if let Some(at) = self.retry_at.take() {
+                waited = true;
+                tokio::time::sleep_until(at.into()).await;
+            }
+            say("pair-setup M1 for the code typed");
+            let m2 = match post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3").await {
+                Ok(r) => r.body,
+                // Closed in the wait: the code went with the connection.
+                Err(Fail::Other(e)) if waited => {
+                    return Err(Fail::Other(format!(
+                        "it ended the pairing while it refused tries ({e}): start showing on it again for a new code"
+                    )))
+                }
+                Err(e) => return Err(e),
+            };
+            match refused_in(&m2) {
+                Ok(()) => return finish_setup(&mut c, &m2, code.as_bytes(), &self.name).await,
+                Err(Fail::Locked(d)) if !waited && d <= FINISH_WAITS && !c.closed() => {
+                    say(&format!(
+                        "it refuses tries for {}: M1 again after that, same code",
+                        wait_words(d)
+                    ));
+                    waited = true;
+                    self.retry_at = Some(Instant::now() + d);
+                }
+                Err(Fail::Locked(d)) if d <= KEEP_CODE_FOR && !c.closed() => {
+                    say(&format!(
+                        "it refuses tries for {}: the code is kept for then",
+                        wait_words(d)
+                    ));
+                    self.retry_at = Some(Instant::now() + d);
+                    self.rtsp_ = Some(c);
+                    return Err(Fail::Code(Box::new(self)));
+                }
+                Err(e) => {
+                    say(&format!("it refused pair-setup ({e})"));
+                    return Err(e);
+                }
+            }
+        }
     }
 }
 
@@ -562,8 +625,8 @@ pub async fn web_link(t: &Target, port: u16) -> Result<Link, Fail> {
     })
 }
 
-/// Connects to an AirPlay 2 device and pairs as it asks: a kept pairing (pair-verify), else transient pairing, else
-/// it asks for its code or its password (`Fail::Code`, `Fail::Password`).
+/// Connects to an AirPlay 2 device and pairs as it asks: a kept pairing (pair-verify); its code when its flags say
+/// PIN, or "pair once" on another maker's TV (`Fail::Code`), its password (`Fail::Password`); else transient pairing.
 pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
     if t.proto == Proto::FairPlay {
         return legacy_link(t).await;
@@ -580,22 +643,25 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
     if flags & SF_BUSY != 0 {
         return Err(Fail::Busy);
     }
+    // Another maker's TV (feature 26 or 51, from its /info, else as announced): its "pair once" means its code.
+    let features = info.get("features").and_then(Plist::as_bits).unwrap_or(0) | t.features;
     let (secret, how) = match auth {
         Auth::Paired(p) => (verify(&mut c, p).await?, "paired"),
         _ if t.home_only => return Err(Fail::Refused(HOME_ONLY_WORDS.into())),
         _ if flags & SF_PASSWORD != 0 => return Err(Fail::Password),
         _ if flags & SF_PIN != 0 => return Err(Fail::Code(Box::new(PendingCode::start(t).await?))),
+        // "Pair once" on another maker's TV (an LG): pairing is needed, as OwnTone and pyatv read the flag, so its
+        // code straight away. A transient try first is checked against the code by such a TV and counted as a wrong
+        // one: HomeKit's backoff then refused the code it showed next (luchd 0.7.3's LG report).
+        _ if flags & SF_ONE_TIME_PAIRING != 0 && super::third_party(features) => {
+            return Err(one_time_code(t, false).await)
+        }
         _ => match transient(&mut c, t).await {
             Ok(s) => (s, "transient"),
-            // A device that wants to be paired once (an Apple TV, a Mac for its own user) may show a code.
+            // An Apple device saying "pair once" (a Mac's 0x204) takes transient when it allows anyone; refused, it
+            // may show a code.
             Err(Fail::Refused(_)) if flags & SF_ONE_TIME_PAIRING != 0 => {
-                return Err(match PendingCode::start(t).await {
-                    Ok(p) => Fail::Code(Box::new(p)),
-                    Err(Fail::Refused(_)) | Err(Fail::Other(_)) => {
-                        Fail::Refused(REFUSED_WORDS.into())
-                    }
-                    Err(e) => e,
-                });
+                return Err(one_time_code(t, true).await)
             }
             Err(e) => return Err(e),
         },
@@ -608,6 +674,18 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
         how,
         fair: None,
     })
+}
+
+/// A device that wants to be paired once: its code shown (`Fail::Code`); a refusal of the request for it (a Mac
+/// allowing only its own user answers 403) in the words of what to allow. `apple`: an Apple device that refused a
+/// transient pairing, whose any failure there is that setting; another maker's TV keeps its own words.
+async fn one_time_code(t: &Target, apple: bool) -> Fail {
+    match PendingCode::start(t).await {
+        Ok(p) => Fail::Code(Box::new(p)),
+        Err(Fail::Refused(_)) => Fail::Refused(REFUSED_WORDS.into()),
+        Err(Fail::Other(_)) if apple => Fail::Refused(REFUSED_WORDS.into()),
+        Err(e) => e,
+    }
 }
 
 /// The link of the old way: `/info`, the raw pairing where the device has it (feature 27), FairPlay's setup and our

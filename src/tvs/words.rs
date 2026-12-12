@@ -17,6 +17,10 @@ pub struct Words {
     pub airplay_prompt: &'static str,
     pub airplay_hint: &'static str,
     pub airplay_hint_unknown: &'static str,
+    /// The TV refuses tries `{n}` seconds more (HomeKit's backoff) and then checks the code on its screen: the window
+    /// counts it down; and what it says to a code typed before then (not sent).
+    pub airplay_wait: &'static str,
+    pub airplay_early: &'static str,
     pub password_prompt: &'static str,
     pub pair_title: &'static str,
     pub native: &'static str,
@@ -46,6 +50,8 @@ pub const EN: Words = Words {
     airplay_prompt: "Type the code on the TV ({tv} shows it now):",
     airplay_hint: "It is on the TV's screen now, likely {n} digits. OK lights up once the code is in.",
     airplay_hint_unknown: "It is on the TV's screen now. OK lights up once the code is in.",
+    airplay_wait: "The TV takes the code in {n} s.",
+    airplay_early: "{tv} refuses tries for {n} s: then type the code on its screen again.",
     password_prompt: "Type the AirPlay password of {tv}:",
     pair_title: "Pair with {tv}",
     native: "Windows' Connect (Win+K)…",
@@ -74,6 +80,8 @@ pub const RU: Words = Words {
     airplay_prompt: "Введите код с экрана ТВ (его сейчас показывает {tv}):",
     airplay_hint: "Он сейчас на экране ТВ, скорее всего из {n} цифр. OK загорится, когда код введён.",
     airplay_hint_unknown: "Он сейчас на экране ТВ. OK загорится, когда код введён.",
+    airplay_wait: "ТВ примет код через {n} с.",
+    airplay_early: "{tv} не принимает попытки ещё {n} с: потом снова введите код с его экрана.",
     password_prompt: "Введите пароль AirPlay устройства {tv}:",
     pair_title: "Сопряжение с {tv}",
     native: "Подключение Windows (Win+K)…",
@@ -102,6 +110,8 @@ pub const UK: Words = Words {
     airplay_prompt: "Введіть код з екрана ТБ (його зараз показує {tv}):",
     airplay_hint: "Він зараз на екрані ТБ, найімовірніше з {n} цифр. OK запрацює, коли код введено.",
     airplay_hint_unknown: "Він зараз на екрані ТБ. OK запрацює, коли код введено.",
+    airplay_wait: "ТБ прийме код через {n} с.",
+    airplay_early: "{tv} не приймає спроб ще {n} с: потім знову введіть код з його екрана.",
     password_prompt: "Введіть пароль AirPlay пристрою {tv}:",
     pair_title: "Сполучення з {tv}",
     native: "Підключення Windows (Win+K)…",
@@ -139,7 +149,7 @@ pub fn fill(text: &str, tv: &str, way: &str, n: usize) -> String {
 mod tests {
     use super::*;
 
-    fn all(w: &Words) -> [&'static str; 22] {
+    fn all(w: &Words) -> [&'static str; 24] {
         [
             w.show_screen_slow,
             w.showing_slow,
@@ -152,6 +162,8 @@ mod tests {
             w.airplay_prompt,
             w.airplay_hint,
             w.airplay_hint_unknown,
+            w.airplay_wait,
+            w.airplay_early,
             w.password_prompt,
             w.pair_title,
             w.native,
@@ -213,5 +225,14 @@ mod tests {
             "Type the code on the TV (LG TV shows it now):"
         );
         assert!(fill(EN.airplay_hint, "LG TV", "", 4).contains("likely 4 digits"));
+        // A TV in HomeKit's backoff: the wait counted down, a code typed early refused with it.
+        assert_eq!(
+            fill(EN.airplay_wait, "LG TV", "", 28),
+            "The TV takes the code in 28 s."
+        );
+        assert_eq!(
+            fill(EN.airplay_early, "LG TV", "", 28),
+            "LG TV refuses tries for 28 s: then type the code on its screen again."
+        );
     }
 }
