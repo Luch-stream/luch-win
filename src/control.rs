@@ -446,9 +446,19 @@ fn tcp(to: SocketAddr, local: Option<IpAddr>) -> io::Result<TcpStream> {
 }
 
 /// `tcp`, the connection given `within`: from the LAN address on the receiver's network (PROTOCOL.md 2), in either
-/// family, an IPv6 one bound to its interface (addr::connect).
+/// family, an IPv6 one bound to its interface; a receiver mDNS found at several addresses raced over them all
+/// (addr::connect_raced: where it went is `addr::reached`).
 fn tcp_within(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::Result<TcpStream> {
-    let s = crate::addr::connect(to, local_for_sock(to, local), within).map_err(not_answering)?;
+    let s =
+        crate::addr::connect_raced(to, local_for_sock(to, local), within).map_err(not_answering)?;
+    s.set_nodelay(true)?;
+    Ok(s)
+}
+
+/// `tcp` to `to` alone, not raced: the address a probe's connection was kept on (PROTOCOL.md 2: TLS and the hello go
+/// over it).
+fn tcp_pinned(to: SocketAddr, local: Option<IpAddr>) -> io::Result<TcpStream> {
+    let s = crate::addr::connect(to, local_for_sock(to, local), ANSWER).map_err(not_answering)?;
     s.set_nodelay(true)?;
     Ok(s)
 }
@@ -495,7 +505,23 @@ impl Channel {
         name: &str,
         want: &[&str],
     ) -> io::Result<Channel> {
-        let s = tcp(to, local)?;
+        Channel::open_on(to, local, id, name, want, false)
+    }
+
+    /// `open`; `pinned`: to `to` alone, not raced over the receiver's other addresses.
+    fn open_on(
+        to: SocketAddr,
+        local: Option<IpAddr>,
+        id: &str,
+        name: &str,
+        want: &[&str],
+        pinned: bool,
+    ) -> io::Result<Channel> {
+        let s = if pinned {
+            tcp_pinned(to, local)?
+        } else {
+            tcp(to, local)?
+        };
         let to = crate::addr::reached(to, &s);
         let wr = Stream::Plain(Arc::new(s));
         let mut rd = Reader::new(wr.clone());
@@ -566,8 +592,15 @@ impl Channel {
     ) -> io::Result<Channel> {
         // Not known from discovery (an address typed, Explorer's list): asked on the plain port first.
         let mut t = target.clone();
-        if t.id.is_empty() {
+        let mut local = local;
+        // Asked first: TLS and the plain hello go over the address that answered (PROTOCOL.md 2).
+        let asked = t.id.is_empty();
+        if asked {
             t = Channel::ask(t.to, local, id, name)?;
+            if !crate::addr::same_host(t.to.ip(), target.to.ip()) {
+                // Another of its addresses answered: the local address given was for the one that did not.
+                local = None;
+            }
         }
         let dir = pair::config_dir()?;
         let expected = pair::pinned_fp(&dir, &t.id);
@@ -577,6 +610,9 @@ impl Channel {
                     "{} was paired with encryption and now offers none: another device may be using its name",
                     t.name
                 )));
+            }
+            if asked {
+                return Channel::open_on(t.to, local, id, name, want, true);
             }
             return Channel::open(t.to, local, id, name, want);
         }
@@ -589,7 +625,11 @@ impl Channel {
         // The same address, its scope kept (a link-local IPv6 one).
         let mut tls_to = t.to;
         tls_to.set_port(t.tls_port);
-        let sock = tcp(tls_to, local)?;
+        let sock = if asked {
+            tcp_pinned(tls_to, local)?
+        } else {
+            tcp(tls_to, local)?
+        };
         // A link-local address without a zone: the scope it answered on, for the media and the rest.
         tls_to = crate::addr::reached(tls_to, &sock);
         let port = t.to.port();

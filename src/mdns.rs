@@ -33,7 +33,7 @@ pub struct Found {
     /// `ways`.
     pub to: SocketAddr,
     /// Every address it was found at, in the order to try them (addr::order, PROTOCOL.md 2): a connection races
-    /// them (addr::connect), so one that refuses (an IPv6 address of a receiver listening on IPv4 alone) is not the
+    /// them (addr::connect_raced), so one that refuses (an IPv6 address of a receiver listening on IPv4 alone) is not the
     /// end of it.
     pub ways: Vec<SocketAddr>,
     /// The TLS port (TXT `tls`, protocol v1): 0 on an older receiver.
@@ -370,7 +370,7 @@ pub fn browse_both(
     })?;
     let mut found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
     for f in &found {
-        crate::addr::remember_ways(&f.ways);
+        crate::addr::remember_ways(&f.id, &f.ways);
     }
     found.sort_by_key(|f| f.name.to_lowercase());
     Ok(without_own(found, own_id().as_deref()))

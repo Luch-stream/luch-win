@@ -835,6 +835,12 @@ pub fn with_scope(to: SocketAddr) -> SocketAddr {
 pub fn reached(to: SocketAddr, s: &TcpStream) -> SocketAddr {
     match (to, s.peer_addr().map(canonical_sock)) {
         (_, Ok(p)) if !same_host(p.ip(), to.ip()) => p,
+        // The same link-local address on another interface: another way to it, the one that answered.
+        (SocketAddr::V6(v), Ok(SocketAddr::V6(p)))
+            if v.scope_id() != 0 && p.scope_id() != 0 && v.scope_id() != p.scope_id() =>
+        {
+            SocketAddr::V6(p)
+        }
         (SocketAddr::V6(mut v), Ok(SocketAddr::V6(p)))
             if v.scope_id() == 0 && is_link_local_v6(v.ip()) && p.scope_id() != 0 =>
         {
@@ -862,9 +868,15 @@ pub fn scoped(to: SocketAddr) -> Vec<SocketAddr> {
     }
 }
 
-/// Every address one receiver was found at, in `order`'s order (mdns::browse_both): a connection to one of them
-/// races them all (`connect`). A few dozen receivers at most: the oldest go first.
-static WAYS: std::sync::Mutex<Vec<Vec<SocketAddr>>> = std::sync::Mutex::new(Vec::new());
+/// Every address each receiver was found at, in `order`'s order (mdns::browse_both), by its id, with when: a
+/// connection to one of them races them all (`connect_raced`). A few dozen receivers at most: the oldest go first.
+#[allow(clippy::type_complexity)]
+static WAYS: std::sync::Mutex<Vec<(String, std::time::Instant, Vec<SocketAddr>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How long what mDNS said of a receiver's addresses is raced: an address given to another device since is then
+/// not taken for it.
+const WAYS_KEPT: Duration = Duration::from_secs(30 * 60);
 
 /// The same address of a receiver: the same host, and for a link-local IPv6 one the same scope (none matches any).
 fn same_way(a: &SocketAddr, b: &SocketAddr) -> bool {
@@ -877,28 +889,32 @@ fn same_way(a: &SocketAddr, b: &SocketAddr) -> bool {
         }
 }
 
-/// Remembers every address one receiver was found at, in the order to try them; what was remembered of any of them
-/// before is forgotten.
-pub fn remember_ways(ways: &[SocketAddr]) {
+/// Remembers every address receiver `id` was found at, in the order to try them, in place of what was remembered
+/// of it before.
+pub fn remember_ways(id: &str, ways: &[SocketAddr]) {
     let ways: Vec<SocketAddr> = ways.iter().map(|w| canonical_sock(*w)).collect();
     let mut all = WAYS.lock().unwrap();
-    all.retain(|known| !known.iter().any(|k| ways.iter().any(|w| same_way(k, w))));
+    all.retain(|(known, at, _)| known != id && at.elapsed() < WAYS_KEPT);
     if ways.len() < 2 {
         return;
     }
     if all.len() >= 64 {
         all.remove(0);
     }
-    all.push(ways);
+    all.push((id.to_string(), std::time::Instant::now(), ways));
 }
 
 /// The addresses to race for `to`: `to` first (the one asked for, often the one that answered last time), then the
-/// receiver's other addresses in their order, each on `to`'s port; `to` alone when none are known.
+/// receiver's other addresses in their order, each on `to`'s port; `to` alone when none are known, or when `to` is
+/// an address of two receivers (a bridge both have): racing one's other addresses could reach the other.
 pub fn ways_to(to: SocketAddr) -> Vec<SocketAddr> {
     let to = canonical_sock(to);
     let mut out = vec![to];
     let all = WAYS.lock().unwrap();
-    if let Some(known) = all.iter().find(|k| k.iter().any(|w| same_way(w, &to))) {
+    let mut of = all
+        .iter()
+        .filter(|(_, at, k)| at.elapsed() < WAYS_KEPT && k.iter().any(|w| same_way(w, &to)));
+    if let (Some((_, _, known)), None) = (of.next(), of.next()) {
         for w in known.iter().filter(|w| !same_way(w, &to)) {
             let mut w = *w;
             w.set_port(to.port());
@@ -933,8 +949,11 @@ where
     let start = |i: usize| {
         let (tx, dial, (to, local)) = (tx.clone(), dial.clone(), ways[i]);
         std::thread::spawn(move || {
+            // A dial that panicked failed: the race does not wait for it.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dial(to, local)))
+                .unwrap_or_else(|_| Err(io::Error::other("the connection's thread panicked")));
             // Sent after the race ended, it is dropped here: a late connection is closed.
-            let _ = tx.send((i, dial(to, local)));
+            let _ = tx.send((i, r));
         });
     };
     let (mut next, mut pending, mut failed) = (0, 0, Vec::new());
@@ -976,13 +995,15 @@ where
     }
 }
 
-/// The local address for another of a receiver's addresses than the one asked for: `local` when it is of the same
-/// family, else what the platform says (`set_local_for_way`), else the system's choice.
+/// The local address for another of a receiver's addresses than the one asked for: what the platform says
+/// (`set_local_for_way`: the LAN address on that address's own network, maybe another adapter's), else `local` when
+/// it is of the same kind, else the system's choice.
 fn local_for_way(way: SocketAddr, local: Option<IpAddr>) -> Option<IpAddr> {
-    local
-        .map(canonical)
-        .filter(|l| l.is_ipv4() == way.is_ipv4() && is_link_local(l) == is_link_local(&way.ip()))
-        .or_else(|| LOCAL_FOR_WAY.get().and_then(|f| f(way)))
+    LOCAL_FOR_WAY.get().and_then(|f| f(way)).or_else(|| {
+        local.map(canonical).filter(|l| {
+            l.is_ipv4() == way.is_ipv4() && is_link_local(l) == is_link_local(&way.ip())
+        })
+    })
 }
 
 /// The local address this computer reaches an address from (PROTOCOL.md 2: the LAN address on its network), set once
@@ -1007,17 +1028,18 @@ fn all_failed(failed: Vec<(SocketAddr, io::Error)>) -> io::Error {
     io::Error::new(kind, why.join("; "))
 }
 
-/// A TCP connection to `to` from `local` when it is given (PROTOCOL.md 2: bound before connecting, so it leaves by
-/// that interface), an IPv6 one bound to its interface too; within `within` for each address. A receiver found at
-/// several addresses (`remember_ways`) is raced over them all, `to` first (`race_with`): each that failed is logged
-/// with why, and only when all failed does the connection fail. A link-local IPv6 address without a zone goes by the
-/// interface it was last reached on; one never reached (or no longer there) is tried on each LAN interface in turn,
-/// the time shared between them, and the one that answers is remembered (`with_scope`). The address reached, its
-/// scope included: `reached(to, &stream)`.
-pub fn connect(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::Result<TcpStream> {
+/// `connect` to a receiver mDNS found: when it was found at several addresses (`remember_ways`), raced over them
+/// all, `to` first (`race_with`), each from the LAN address on its own network: each that failed is logged with why,
+/// and only when all failed does the connection fail. `within` is each address's: the race takes at most `within`
+/// and `STAGGER` for each address after the first. The address reached, its scope included: `reached(to, &stream)`.
+pub fn connect_raced(
+    to: SocketAddr,
+    local: Option<IpAddr>,
+    within: Duration,
+) -> io::Result<TcpStream> {
     let ways = ways_to(to);
     if ways.len() < 2 {
-        return connect_scoped(to, local, within);
+        return connect(to, local, within);
     }
     let tried: Vec<(SocketAddr, Option<IpAddr>)> = ways
         .iter()
@@ -1033,7 +1055,7 @@ pub fn connect(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::R
             )
         })
         .collect();
-    let r = race_with(&tried, move |w, l| connect_scoped(w, l, within));
+    let r = race_with(&tried, move |w, l| connect(w, l, within));
     for (a, e) in &r.failed {
         eprintln!("[luch-win] {a} did not answer: {e}");
     }
@@ -1043,12 +1065,13 @@ pub fn connect(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::R
     }
 }
 
-/// `connect` to one address.
-fn connect_scoped(
-    to: SocketAddr,
-    local: Option<IpAddr>,
-    within: Duration,
-) -> io::Result<TcpStream> {
+/// A TCP connection to `to` from `local` when it is given (PROTOCOL.md 2: bound before connecting, so it leaves by
+/// that interface), an IPv6 one bound to its interface too; within `within`. A link-local IPv6 address without a
+/// zone goes by the interface it was last reached on; one never reached (or no longer there) is tried on each LAN
+/// interface in turn, the time shared between them, and the one that answers is remembered (`with_scope`,
+/// `reached`). The address reached, its scope included: `reached(to, &stream)`. This one address alone: a
+/// receiver's others are raced by `connect_raced`.
+pub fn connect(to: SocketAddr, local: Option<IpAddr>, within: Duration) -> io::Result<TcpStream> {
     let to = canonical_sock(to);
     let zoneless = match to {
         SocketAddr::V6(v) if v.scope_id() == 0 && is_link_local_v6(v.ip()) => Some(*v.ip()),
@@ -1232,7 +1255,7 @@ mod tests {
                 continue;
             }
             let at = std::time::Instant::now();
-            let got = race_with(&ways, |to, l| connect_scoped(to, l, Duration::from_secs(2)));
+            let got = race_with(&ways, |to, l| connect(to, l, Duration::from_secs(2)));
             let ms = at.elapsed().as_millis() as u64;
             let want = &r["want"];
             assert_eq!(
@@ -1315,10 +1338,10 @@ mod tests {
         };
         let to: SocketAddr = format!("[::1]:{port}").parse().unwrap();
         let four: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        remember_ways(&[to, four]);
+        remember_ways("v6-refuses", &[to, four]);
         assert_eq!(ways_to(to), [to, four]);
         let at = std::time::Instant::now();
-        let s = connect(to, None, Duration::from_secs(2)).unwrap();
+        let s = connect_raced(to, None, Duration::from_secs(2)).unwrap();
         assert!(at.elapsed() < STAGGER, "{:?}", at.elapsed());
         let _ = v4.accept().unwrap();
         assert_eq!(reached(to, &s), four);
@@ -1328,8 +1351,16 @@ mod tests {
         let mut other = to;
         other.set_port(5);
         assert_eq!(ways_to(tls), [tls, other]);
+        // An address two receivers have (a bridge of both): neither's others are raced for it.
+        let elsewhere: SocketAddr = format!("10.9.9.9:{port}").parse().unwrap();
+        remember_ways("another", &[elsewhere, four]);
+        assert_eq!(ways_to(four), [four]);
+        assert_eq!(ways_to(to), [to, four], "still the first's alone");
+        remember_ways("another", &[]);
+        // A plain connect is to the address given alone.
+        assert!(connect(to, None, Duration::from_secs(2)).is_err());
         // Found again at one address alone: nothing else is raced.
-        remember_ways(&[four]);
+        remember_ways("v6-refuses", &[four]);
         assert_eq!(ways_to(to), [to]);
     }
 

@@ -18,7 +18,7 @@ use windows::Win32::NetworkManagement::Dns::{
 /// The registrations while they last, one per interface announced on; dropped, the service is withdrawn (a goodbye
 /// on the network).
 pub struct Announced {
-    regs: Vec<Registration>,
+    _regs: Vec<Registration>,
 }
 
 /// One registration on one interface (0: every one).
@@ -119,7 +119,7 @@ pub fn announce_as(
         }
         regs.push(register(kind, name, port, txt, 0)?);
     }
-    Ok(Announced { regs })
+    Ok(Announced { _regs: regs })
 }
 
 /// One registration on interface `index` (0: every one).
