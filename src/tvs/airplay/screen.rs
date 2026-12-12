@@ -761,7 +761,7 @@ fn refused(code: u16, what: &str, t: &Target) -> Fail {
     match code {
         403 if t.home_only => Fail::Refused(session::HOME_ONLY_WORDS.into()),
         403 => Fail::Refused(session::REFUSED_WORDS.into()),
-        453 => Fail::Busy,
+        453 => Fail::Busy(None),
         401 => Fail::Refused(
             "it asks for its AirPlay password once more for the session (HTTP digest), which Luch does not send yet: \
              turn the password off for this computer"

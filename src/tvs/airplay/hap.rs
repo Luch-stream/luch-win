@@ -257,8 +257,10 @@ impl Setup {
     pub fn m3(m2: &[u8], code: &[u8]) -> Result<(Setup, Vec<u8>), String> {
         let items = tlv::read(m2)?;
         expect_state(&items, 2)?;
-        let salt = tlv::get(&items, SALT).ok_or("the device sent no salt")?;
-        let b = tlv::get(&items, PUBLIC_KEY).ok_or("the device sent no key")?;
+        let salt =
+            tlv::get(&items, SALT).ok_or("the TV did not start the pairing: it sent no salt")?;
+        let b = tlv::get(&items, PUBLIC_KEY)
+            .ok_or("the TV did not start the pairing: it sent no key")?;
         let c = srp::Client::new(&srp::group_3072(), USER, code, salt, b, &random::<32>())?;
         let m3 = tlv::write(&[(STATE, &[3]), (PUBLIC_KEY, &c.a_pub), (PROOF, &c.m1)]);
         Ok((Setup { srp: c }, m3))
@@ -268,11 +270,9 @@ impl Setup {
     pub fn m4(&self, m4: &[u8]) -> Result<Vec<u8>, String> {
         let items = tlv::read(m4)?;
         expect_state(&items, 4)?;
-        let proof = tlv::get(&items, PROOF).ok_or("the device sent no proof")?;
+        let proof = tlv::get(&items, PROOF).ok_or("the TV could not prove it knows the code")?;
         if !self.srp.check(proof) {
-            return Err(
-                "the device could not prove the code: not the device it claims to be".into(),
-            );
+            return Err("the TV could not prove it knows the code".into());
         }
         Ok(self.srp.key.clone())
     }
@@ -298,33 +298,59 @@ impl Setup {
         tlv::write(&[(STATE, &[5]), (ENCRYPTED_DATA, &sealed)])
     }
 
-    /// M6: the device's long-term identity, its signature checked.
-    pub fn m6(&self, m6: &[u8], our_id: &str, seed: &[u8; 32]) -> Result<Pairing, String> {
+    /// M6: the device's long-term identity. Returns the pairing and, when the device's signature over it does not
+    /// check out, why (for a warning in the log): the pairing is kept all the same.
+    ///
+    /// Interop with LG's AirPlay SDK ("AirPlay;2.3.1-f.1", statusFlags 0x244): a TV built on it took the code (M4
+    /// proved it) and then sent an M6 whose Ed25519 signature did not verify against the key it sent with it. pyatv,
+    /// which pairs with those TVs, does not verify M6 at all (`hap_srp.py` step4: "TODO: verify signature here").
+    /// Nothing is lost by going on: M6 is sealed with the key of the SRP exchange the code just proved, so it can only
+    /// come from the device that knows the code; and every later session's pair-verify checks the device's signature
+    /// with the key kept here (strict, as pyatv's `verify1`), so a wrong key fails there, at V2, and is paired again.
+    /// What M6 must have: a seal that opens, the device's identifier and its key.
+    pub fn m6(
+        &self,
+        m6: &[u8],
+        our_id: &str,
+        seed: &[u8; 32],
+    ) -> Result<(Pairing, Option<String>), String> {
         let items = tlv::read(m6)?;
         expect_state(&items, 6)?;
         let k = &self.srp.key;
         let sk = derive("Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info", k);
-        let sealed = tlv::get(&items, ENCRYPTED_DATA).ok_or("the device sent no identity")?;
-        let inner = tlv::read(&open(&sk, label("PS-Msg06"), &[], sealed)?)?;
-        let id = tlv::get(&inner, IDENTIFIER).ok_or("the device sent no id")?;
+        let sealed = tlv::get(&items, ENCRYPTED_DATA)
+            .ok_or("the TV did not confirm itself at the last step: it sent nothing sealed")?;
+        let opened = open(&sk, label("PS-Msg06"), &[], sealed).map_err(|_| {
+            "the TV did not confirm itself at the last step: its answer did not open"
+        })?;
+        let inner = tlv::read(&opened)?;
+        let id = tlv::get(&inner, IDENTIFIER)
+            .filter(|id| !id.is_empty())
+            .ok_or("the TV did not confirm itself at the last step: it sent no identifier")?;
         let ltpk: [u8; 32] = tlv::get(&inner, PUBLIC_KEY)
             .and_then(|k| k.try_into().ok())
-            .ok_or("the device sent no key")?;
-        let sig = tlv::get(&inner, SIGNATURE).ok_or("the device sent no signature")?;
+            .ok_or("the TV did not confirm itself at the last step: it sent no key")?;
         let x = derive(
             "Pair-Setup-Accessory-Sign-Salt",
             "Pair-Setup-Accessory-Sign-Info",
             k,
         );
-        signature::UnparsedPublicKey::new(&signature::ED25519, ltpk)
-            .verify(&[&x[..], id, &ltpk].concat(), sig)
-            .map_err(|_| "the device's signature is wrong")?;
-        Ok(Pairing {
-            our_id: our_id.to_string(),
-            our_seed: *seed,
-            their_id: id.to_vec(),
-            their_key: ltpk,
-        })
+        let warning = match tlv::get(&inner, SIGNATURE) {
+            None => Some("the TV sent no signature"),
+            Some(sig) => signature::UnparsedPublicKey::new(&signature::ED25519, ltpk)
+                .verify(&[&x[..], id, &ltpk].concat(), sig)
+                .err()
+                .map(|_| "the TV's signature does not match its key"),
+        };
+        Ok((
+            Pairing {
+                our_id: our_id.to_string(),
+                our_seed: *seed,
+                their_id: id.to_vec(),
+                their_key: ltpk,
+            },
+            warning.map(String::from),
+        ))
     }
 }
 
@@ -355,29 +381,34 @@ impl Verify {
         let items = tlv::read(m2)?;
         expect_state(&items, 2)?;
         let theirs = tlv::get(&items, PUBLIC_KEY)
-            .ok_or("the device sent no key")?
+            .ok_or("the TV sent no key")?
             .to_vec();
-        let sealed = tlv::get(&items, ENCRYPTED_DATA).ok_or("the device sent no identity")?;
+        let sealed = tlv::get(&items, ENCRYPTED_DATA).ok_or("the TV sent nothing sealed")?;
         let shared = agreement::agree_ephemeral(
             self.ours,
             &agreement::UnparsedPublicKey::new(&agreement::X25519, &theirs),
             |s| s.to_vec(),
         )
-        .map_err(|_| "the device sent a bad key")?;
+        .map_err(|_| "the TV sent a bad key")?;
         let sk = derive(
             "Pair-Verify-Encrypt-Salt",
             "Pair-Verify-Encrypt-Info",
             &shared,
         );
-        let inner = tlv::read(&open(&sk, label("PV-Msg02"), &[], sealed)?)?;
-        let id = tlv::get(&inner, IDENTIFIER).ok_or("the device sent no id")?;
-        let sig = tlv::get(&inner, SIGNATURE).ok_or("the device sent no signature")?;
+        let inner = tlv::read(
+            &open(&sk, label("PV-Msg02"), &[], sealed)
+                .map_err(|_| "the TV's answer did not open")?,
+        )?;
+        let id = tlv::get(&inner, IDENTIFIER).ok_or("the TV sent no identifier")?;
+        let sig = tlv::get(&inner, SIGNATURE).ok_or("the TV sent no signature")?;
         if id != p.their_id.as_slice() {
-            return Err("another device answers at this address: pair again".into());
+            return Err("another device answers at this address".into());
         }
+        // Strict, unlike M6 (Setup::m6): this is the check that the TV is the one paired with, and pyatv makes it too
+        // (`verify1`: "signature error").
         signature::UnparsedPublicKey::new(&signature::ED25519, p.their_key)
             .verify(&[&theirs[..], id, &self.public].concat(), sig)
-            .map_err(|_| "the device is not the one paired with: pair again")?;
+            .map_err(|_| "the TV is not the one paired with")?;
         let kp = Ed25519KeyPair::from_seed_unchecked(&p.our_seed).expect("an Ed25519 seed");
         let our_sig = kp.sign(&[&self.public[..], p.our_id.as_bytes(), &theirs].concat());
         let inner = tlv::write(&[
@@ -391,8 +422,13 @@ impl Verify {
         Ok((m3, shared))
     }
 
+    /// M4: the TV took our proof; an error here is a TV that forgot our key (reset, or paired with too many).
     pub fn m4(m4: &[u8]) -> Result<(), String> {
-        expect_state(&tlv::read(m4)?, 4)
+        let items = tlv::read(m4)?;
+        if tlv::get(&items, ERROR).is_some() {
+            return Err("the TV refused this computer's key".into());
+        }
+        expect_state(&items, 4)
     }
 }
 
@@ -589,6 +625,49 @@ pub mod device {
     /// A controller that paired: its id and its long-term public key.
     pub type Controller = (Vec<u8>, [u8; 32]);
 
+    /// A step a fake device gets wrong, for the tests of what each failure says (luch-parity pair_codes.json, its
+    /// `pair_step` rows).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault {
+        /// `/pair-pin-start` answered 500.
+        PinStart,
+        /// M2 with error 7 (busy pairing with another controller).
+        M2Busy,
+        /// M2 with error 6 (it does not pair now).
+        M2Unavailable,
+        /// M4 with a proof that is not SRP's.
+        M4BadProof,
+        /// M6 with a signature that does not match its key (what a local LG test receiver on LG's AirPlay SDK sent).
+        M6BadSignature,
+        /// M6 without its identifier.
+        M6NoIdentifier,
+        /// M6 sealed with another key.
+        M6Undecryptable,
+        /// pair-verify M2 signed with another key than the one paired.
+        V2BadSignature,
+        /// pair-verify M4 with error 2 (it forgot us).
+        V4Refused,
+    }
+
+    impl Fault {
+        /// Its name in luch-parity's rows (its driver parity_pair_gates.rs).
+        #[allow(dead_code)]
+        pub fn parse(s: &str) -> Option<Fault> {
+            Some(match s {
+                "pin_start" => Fault::PinStart,
+                "m2_busy" => Fault::M2Busy,
+                "m2_unavailable" => Fault::M2Unavailable,
+                "m4_bad_proof" => Fault::M4BadProof,
+                "m6_bad_signature" => Fault::M6BadSignature,
+                "m6_no_identifier" => Fault::M6NoIdentifier,
+                "m6_undecryptable" => Fault::M6Undecryptable,
+                "v2_bad_signature" => Fault::V2BadSignature,
+                "v4_refused" => Fault::V4Refused,
+                _ => return None,
+            })
+        }
+    }
+
     /// What a device answers to pair-setup: with `code` (3939 for transient) and its own identity.
     pub struct SetupServer {
         pub code: Vec<u8>,
@@ -597,6 +676,7 @@ pub mod device {
         srp: Option<(srp::Server, [u8; 16])>,
         pub key: Option<Vec<u8>>,
         pub transient: bool,
+        pub fault: Option<Fault>,
     }
 
     impl SetupServer {
@@ -608,6 +688,7 @@ pub mod device {
                 srp: None,
                 key: None,
                 transient: false,
+                fault: None,
             }
         }
 
@@ -616,6 +697,14 @@ pub mod device {
             let items = tlv::read(body).unwrap();
             let g = srp::group_3072();
             match tlv::get(&items, STATE) {
+                Some([1]) if matches!(self.fault, Some(Fault::M2Busy | Fault::M2Unavailable)) => {
+                    let e = if self.fault == Some(Fault::M2Busy) {
+                        tlv::ERR_BUSY
+                    } else {
+                        tlv::ERR_UNAVAILABLE
+                    };
+                    (tlv::write(&[(STATE, &[2]), (ERROR, &[e])]), None)
+                }
                 Some([1]) => {
                     self.transient = tlv::get(&items, tlv::FLAGS) == Some(&[tlv::TRANSIENT][..]);
                     let code = if self.transient {
@@ -636,6 +725,11 @@ pub mod device {
                     match s.verify(&g, USER, a, m1) {
                         Some((key, m2)) => {
                             self.key = Some(key);
+                            let m2 = if self.fault == Some(Fault::M4BadProof) {
+                                random::<64>().to_vec()
+                            } else {
+                                m2
+                            };
                             (tlv::write(&[(STATE, &[4]), (PROOF, &m2)]), None)
                         }
                         None => (
@@ -678,14 +772,28 @@ pub mod device {
                     let kp = Ed25519KeyPair::from_seed_unchecked(&self.seed).unwrap();
                     let pk = kp.public_key().as_ref().to_vec();
                     let sig = kp.sign(&[&ax[..], &self.id, &pk].concat());
-                    let inner = tlv::write(&[
-                        (IDENTIFIER, &self.id),
-                        (PUBLIC_KEY, &pk),
-                        (SIGNATURE, sig.as_ref()),
-                    ]);
+                    // A signature over other bytes: the key and identifier are right, the signature is not.
+                    let sig = if self.fault == Some(Fault::M6BadSignature) {
+                        kp.sign(b"not what M6 signs").as_ref().to_vec()
+                    } else {
+                        sig.as_ref().to_vec()
+                    };
+                    let inner = if self.fault == Some(Fault::M6NoIdentifier) {
+                        tlv::write(&[(PUBLIC_KEY, &pk), (SIGNATURE, &sig)])
+                    } else {
+                        tlv::write(&[(IDENTIFIER, &self.id), (PUBLIC_KEY, &pk), (SIGNATURE, &sig)])
+                    };
+                    let seal_key = if self.fault == Some(Fault::M6Undecryptable) {
+                        random::<32>()
+                    } else {
+                        sk
+                    };
                     let out = tlv::write(&[
                         (STATE, &[6]),
-                        (ENCRYPTED_DATA, &seal(&sk, label("PS-Msg06"), &[], &inner)),
+                        (
+                            ENCRYPTED_DATA,
+                            &seal(&seal_key, label("PS-Msg06"), &[], &inner),
+                        ),
                     ]);
                     (out, Some((cid, cpk)))
                 }
@@ -700,6 +808,7 @@ pub mod device {
         pub seed: [u8; 32],
         state: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>, // (their public, our public, shared)
         pub secret: Option<Vec<u8>>,
+        pub fault: Option<Fault>,
     }
 
     impl VerifyServer {
@@ -709,6 +818,7 @@ pub mod device {
                 seed,
                 state: None,
                 secret: None,
+                fault: None,
             }
         }
 
@@ -734,7 +844,12 @@ pub mod device {
                         "Pair-Verify-Encrypt-Info",
                         &shared,
                     );
-                    let kp = Ed25519KeyPair::from_seed_unchecked(&self.seed).unwrap();
+                    let seed = if self.fault == Some(Fault::V2BadSignature) {
+                        random::<32>()
+                    } else {
+                        self.seed
+                    };
+                    let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
                     let sig = kp.sign(&[&public[..], &self.id, &theirs].concat());
                     let inner = tlv::write(&[(IDENTIFIER, &self.id), (SIGNATURE, sig.as_ref())]);
                     let out = tlv::write(&[
@@ -772,7 +887,7 @@ pub mod device {
                                 )
                                 .is_ok()
                     });
-                    if ok {
+                    if ok && self.fault != Some(Fault::V4Refused) {
                         self.secret = Some(shared);
                         tlv::write(&[(STATE, &[4])])
                     } else {
@@ -886,7 +1001,8 @@ sunscreen would be it.";
         setup.m4(&m4).unwrap();
         let (our_id, our_seed) = new_identity();
         let (m6, controller) = server.step(&setup.m5(&our_id, &our_seed));
-        let pairing = setup.m6(&m6, &our_id, &our_seed).unwrap();
+        let (pairing, warning) = setup.m6(&m6, &our_id, &our_seed).unwrap();
+        assert_eq!(warning, None);
         assert_eq!(pairing.their_key, seed_public(&dev_seed));
         let known = vec![controller.unwrap()];
         assert_eq!(
@@ -917,6 +1033,44 @@ sunscreen would be it.";
         let mut other = device::VerifyServer::new(&dev_id, random::<32>());
         let v = Verify::start();
         let m2 = other.step(&v.m1.clone(), &known);
-        assert!(v.m3(&m2, &pairing).unwrap_err().contains("pair again"));
+        assert_eq!(
+            v.m3(&m2, &pairing).unwrap_err(),
+            "the TV is not the one paired with"
+        );
+    }
+
+    /// M6 the way each fault makes it: a signature that does not match is a warning and the pairing is kept (LG's
+    /// AirPlay SDK; pyatv does not check it); no identifier, or a seal that does not open, is no pairing.
+    #[test]
+    fn m6_keeps_a_pairing_with_a_wrong_signature_and_nothing_else_wrong() {
+        let (dev_id, dev_seed) = (b"A2:8C:C9:00:40:60".to_vec(), random::<32>());
+        let m6_with = |fault| {
+            let mut server = device::SetupServer::new(b"1234", &dev_id, dev_seed);
+            server.fault = Some(fault);
+            let (m2, _) = server.step(&setup_m1(false));
+            let (setup, m3) = Setup::m3(&m2, b"1234").unwrap();
+            let (m4, _) = server.step(&m3);
+            setup.m4(&m4).unwrap();
+            let (our_id, our_seed) = new_identity();
+            let (m6, _) = server.step(&setup.m5(&our_id, &our_seed));
+            setup.m6(&m6, &our_id, &our_seed)
+        };
+        let (p, warning) = m6_with(device::Fault::M6BadSignature).unwrap();
+        assert_eq!(
+            warning.as_deref(),
+            Some("the TV's signature does not match its key")
+        );
+        assert_eq!(
+            (p.their_id.as_slice(), p.their_key),
+            (&dev_id[..], seed_public(&dev_seed))
+        );
+        assert_eq!(
+            m6_with(device::Fault::M6NoIdentifier).unwrap_err(),
+            "the TV did not confirm itself at the last step: it sent no identifier"
+        );
+        assert_eq!(
+            m6_with(device::Fault::M6Undecryptable).unwrap_err(),
+            "the TV did not confirm itself at the last step: its answer did not open"
+        );
     }
 }

@@ -655,7 +655,7 @@ async fn airplay_play(
              then play it again",
             d.name
         ),
-        Fail::Busy => format!("{} is busy with another AirPlay sender", d.name),
+        Fail::Busy(None) => format!("{} is busy with another AirPlay sender", d.name),
         f => format!("{}: {f}", d.name),
     }
     };
@@ -665,7 +665,7 @@ async fn airplay_play(
         airplay::session::link(&t, &airplay::auth(&us.dir, &d.id))
             .await
             .map_err(|f| {
-                if let Fail::Locked(l) = &f {
+                if let Fail::Locked(l, _) = &f {
                     super::show::airplay_lock(&d.id, *l);
                 }
                 said(f)

@@ -1288,7 +1288,7 @@ fn refused(code: u16, what: &str, t: &Target) -> Fail {
     match code {
         403 if t.home_only => Fail::Refused(session::HOME_ONLY_WORDS.into()),
         403 => Fail::Refused(session::REFUSED_WORDS.into()),
-        453 => Fail::Busy,
+        453 => Fail::Busy(None),
         c => Fail::Other(format!("it answered {what} with {c}")),
     }
 }

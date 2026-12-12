@@ -747,8 +747,10 @@ fn failed(component: &str, title: &str, who: &str, e: &str) {
     if !crate::pair::persons_answer(e) {
         crate::crash::error(component, e);
     }
+    // An AirPlay pairing that failed at a step: in the person's words, with the step (tvs::words::pair_step).
+    let e = crate::tvs::words::pair_step(e, ui_lang()).unwrap_or_else(|| e.to_string());
     let text = if who.is_empty() {
-        e.to_string()
+        e
     } else {
         format!("{who}: {e}")
     };

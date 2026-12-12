@@ -246,6 +246,137 @@ fn code_of(r: Result<session::Link, Fail>) -> session::PendingCode {
     }
 }
 
+/// A fake LG that gets `fault` wrong, named after it (the log lines of each test told apart).
+async fn faulty_lg(fault: super::hap::device::Fault) -> (Fake, Target) {
+    let f = Fake::start(fake::Config {
+        fault: Some(fault),
+        ..fake::Config::lg("6476", None)
+    })
+    .await;
+    let mut t = lg_target(&f);
+    t.name = format!("TV with {fault:?}");
+    (f, t)
+}
+
+/// Whether luchd logged a pairing line for `name` holding `words`.
+fn logged(name: &str, words: &str) -> bool {
+    crate::out::last()
+        .iter()
+        .any(|l| l.contains(&format!("[luch-win] {name}: AirPlay pairing")) && l.contains(words))
+}
+
+/// Each step of pair-setup a TV gets wrong is named in the failure (what front-ends show) and in luchd's log line:
+/// the request to show a code, M2 (busy, unavailable, the lockout), M4 (a wrong code, the TV's proof), M6 (its
+/// identity sealed wrong or without its identifier).
+#[tokio::test]
+async fn each_pair_setup_steps_failure_names_its_step() {
+    use super::hap::device::Fault;
+    for (fault, words) in [
+        (Fault::PinStart, "the TV did not show a code: it answered the request to show a code with 500 (pin-start)"),
+        (Fault::M2Busy, "it is busy pairing with another device (M2)"),
+        (Fault::M2Unavailable, "it does not pair now (M2)"),
+        (Fault::M4BadProof, "the TV could not prove it knows the code (M4)"),
+        (
+            Fault::M6NoIdentifier,
+            "the TV did not confirm itself at the last step: it sent no identifier (M6)",
+        ),
+        (
+            Fault::M6Undecryptable,
+            "the TV did not confirm itself at the last step: its answer did not open (M6)",
+        ),
+    ] {
+        let (f, t) = faulty_lg(fault).await;
+        let e = match session::link(&t, &Auth::None).await {
+            Err(Fail::Code(p)) => p.finish("6476").await.err().expect("no pairing"),
+            Err(e) => e,
+            Ok(_) => panic!("{fault:?}: linked"),
+        };
+        assert_eq!(e.to_string(), words, "{fault:?}");
+        assert!(logged(&t.name, words), "{fault:?}: {:?}", crate::out::last());
+        assert!(f.log.lock().unwrap().paired.len() <= 1);
+    }
+
+    // The special cases as they were, with their step: a wrong code, and the lockout with its countdown.
+    let f = Fake::start(fake::Config::lg("6476", None)).await;
+    let mut t = lg_target(&f);
+    t.name = "TV with a wrong code".into();
+    let e = code_of(session::link(&t, &Auth::None).await)
+        .finish("0000")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(e.to_string(), "the code or password is wrong (M4)");
+    assert!(logged(&t.name, "M4"), "{:?}", crate::out::last());
+    let f = Fake::start(fake::Config::lg("6476", Some(200))).await;
+    let mut t = lg_target(&f);
+    t.name = "TV locked out".into();
+    let e = code_of(session::link(&t, &Auth::None).await)
+        .finish("6476")
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, Fail::Locked(_, Some(session::Step::M2))));
+    let w = e.to_string();
+    assert!(
+        w.starts_with("it refuses new tries for a while after wrong codes (M2): try again in "),
+        "{w}"
+    );
+    assert!(logged(&t.name, "(M2)"), "{:?}", crate::out::last());
+}
+
+/// A TV whose M6 signature does not match the key it sends (a local LG test receiver on LG's AirPlay SDK
+/// "AirPlay;2.3.1-f.1"; pyatv does not check it): paired all the same, with a warning in the log naming M6; the key
+/// it sent is the one pair-verify then checks, strictly, and the next session goes in with it.
+#[tokio::test]
+async fn a_tv_whose_m6_signature_is_wrong_pairs_with_a_warning() {
+    let (f, t) = faulty_lg(super::hap::device::Fault::M6BadSignature).await;
+    let pairing = code_of(session::link(&t, &Auth::None).await)
+        .finish("6476")
+        .await
+        .unwrap();
+    assert_eq!(pairing.their_id, f.id);
+    assert!(
+        logged(
+            &t.name,
+            "M6: warning: the TV's signature does not match its key"
+        ),
+        "{:?}",
+        crate::out::last()
+    );
+    let l = session::link(&t, &Auth::Paired(pairing)).await;
+    assert_eq!(l.ok().map(|l| l.how), Some("paired"));
+}
+
+/// Pair-verify stays strict (pyatv's `verify1` checks the TV's signature too): a TV signing V2 with another key, or
+/// refusing our proof at V4, is no longer paired, and the failure names its step.
+#[tokio::test]
+async fn pair_verifys_failures_name_their_step() {
+    use super::hap::device::Fault;
+    for (fault, words) in [
+        (
+            Fault::V2BadSignature,
+            "it no longer knows this computer: the TV is not the one paired with (V2); pair again",
+        ),
+        (
+            Fault::V4Refused,
+            "it no longer knows this computer: the TV refused this computer's key (V4); pair again",
+        ),
+    ] {
+        let (_f, t) = faulty_lg(fault).await;
+        let pairing = code_of(session::link(&t, &Auth::None).await)
+            .finish("6476")
+            .await
+            .unwrap();
+        let e = session::link(&t, &Auth::Paired(pairing))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(e, Fail::Unpaired(_)), "{fault:?}: {e}");
+        assert_eq!(e.to_string(), words, "{fault:?}");
+        assert!(logged(&t.name, "pair-verify"), "{:?}", crate::out::last());
+    }
+}
+
 /// The LG field report (luchd 0.7.3, a 50UK6550PLD): a TV whose flags say "pair once" (0x200, as OwnTone and pyatv
 /// read them: pairing needed) gets no transient try first, and only `/pair-pin-start` until its code is typed: such
 /// a TV counts each code shown as a try and answers an M1 sent at once after it with HomeKit's backoff (1 s, then
@@ -325,7 +456,7 @@ async fn a_longer_backoff_gives_the_code_back_with_the_wait_and_a_long_one_is_a_
     let t = lg_target(&f);
     let pending = code_of(session::link(&t, &Auth::None).await);
     match pending.finish("6476").await {
-        Err(Fail::Locked(d)) => assert!(d > session::KEEP_CODE_FOR, "{d:?}"),
+        Err(Fail::Locked(d, _)) => assert!(d > session::KEEP_CODE_FOR, "{d:?}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("paired in a backoff"),
     }
