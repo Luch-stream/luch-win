@@ -3,7 +3,7 @@
 ; optionally starting with Windows for everyone, and an entry in Apps & features to remove it. Each user's own
 ; settings and pairings stay in their %APPDATA%\Luch, through updates too.
 ;
-;   makensis -INPUTCHARSET UTF8 -DVERSION=0.7.1 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
+;   makensis -INPUTCHARSET UTF8 -DVERSION=0.7.3 -DEXE=path\to\luch-win.exe -DOUT=luch-win-setup.exe installer/luch-win.nsi
 ;
 ; UTF-8 with a BOM, and said so on the command line too: makensis reads a file without either in the build
 ; machine's own codepage, and the Russian and Ukrainian strings would come out garbled.
