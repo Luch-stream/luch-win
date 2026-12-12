@@ -107,6 +107,8 @@ struct State {
     code: (usize, usize),
     wait: Option<Wait>,
     hint: String,
+    /// What the hint says now: set again only when it changes.
+    said: String,
 }
 
 thread_local! {
@@ -119,6 +121,7 @@ thread_local! {
             code: (0, 0),
             wait: None,
             hint: String::new(),
+            said: String::new(),
         })
     };
 }
@@ -131,13 +134,17 @@ fn tick_wait() {
             return (h.note, None);
         };
         let left = w.left();
-        if left.is_zero() {
+        let text = if left.is_zero() {
             h.wait = None;
-            (h.note, Some(h.hint.clone()))
+            h.hint.clone()
         } else {
-            let text = if w.refused { &w.early } else { &w.waiting };
-            (h.note, Some(Wait::words(text, left)))
+            Wait::words(if w.refused { &w.early } else { &w.waiting }, left)
+        };
+        if text == h.said {
+            return (h.note, None);
         }
+        h.said = text.clone();
+        (h.note, Some(text))
     });
     if let Some(t) = text {
         // SAFETY: our own static control, on its thread.
@@ -463,6 +470,7 @@ fn ask(
                 code: digits,
                 wait: wait.filter(|_| note.is_some()),
                 hint: hint.unwrap_or("").to_string(),
+                said: hint.unwrap_or("").to_string(),
             }
         });
         tick_wait();

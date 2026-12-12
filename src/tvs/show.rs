@@ -1106,6 +1106,13 @@ async fn airplay_code(
     ui: &Arc<dyn Ui>,
 ) -> Result<Result<airplay::Pairing, Fail>, String> {
     loop {
+        // Closed in its wait: the code went with the connection, and the TV still refuses tries that long.
+        if let Some(w) = p.wait_left().filter(|_| p.closed()) {
+            eprintln!(
+                "[luch-win] {name}: AirPlay pairing: it ended the pairing while it refused tries"
+            );
+            return Ok(Err(Fail::Locked(w)));
+        }
         let wait_s = p.wait_left().map_or(0, |w| w.as_secs_f64().ceil() as u64);
         let Some(code) = ask(ui, Code::AirPlay { hint, wait_s }).await else {
             if let Some(w) = p.wait_left() {

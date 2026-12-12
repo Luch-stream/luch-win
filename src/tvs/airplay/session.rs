@@ -171,6 +171,22 @@ pub fn lockout_in(body: &[u8]) -> Option<Duration> {
     hap::locked_out(&tlv::read(body).ok()?)
 }
 
+/// HomeKit's backoff a TV says at M2: error 3 with its retry delay (0, said in its last moment, taken as 1 s). None
+/// for any other refusal, also error 5 (too many tries) or a backoff without a delay: those are the lockout.
+fn backoff_in(body: &[u8]) -> Option<Duration> {
+    let items = tlv::read(body).ok()?;
+    if tlv::get(&items, tlv::ERROR)?.first() != Some(&tlv::ERR_BACKOFF) {
+        return None;
+    }
+    let v = tlv::get(&items, tlv::RETRY_DELAY).filter(|v| !v.is_empty() && v.len() <= 8)?;
+    let secs = v.iter().rev().fold(0u64, |n, b| n << 8 | *b as u64);
+    Some(Duration::from_secs(secs.max(1)))
+}
+
+/// Past a TV's retry delay before M1 goes again: a TV that says its delay in whole seconds rounded down is not met
+/// a moment early.
+const RETRY_MARGIN: Duration = Duration::from_millis(500);
+
 /// A pair-setup answer the device refused: its lockout (`Fail::Locked`), else its words; Ok when it did not refuse.
 fn refused_in(body: &[u8]) -> Result<(), Fail> {
     if let Some(d) = lockout_in(body) {
@@ -352,22 +368,25 @@ impl PendingCode {
                 }
                 Err(e) => return Err(e),
             };
+            let backoff = backoff_in(&m2);
             match refused_in(&m2) {
                 Ok(()) => return finish_setup(&mut c, &m2, code.as_bytes(), &self.name).await,
-                Err(Fail::Locked(d)) if !waited && d <= FINISH_WAITS && !c.closed() => {
+                Err(Fail::Locked(d))
+                    if !waited && backoff.is_some() && d <= FINISH_WAITS && !c.closed() =>
+                {
                     say(&format!(
                         "it refuses tries for {}: M1 again after that, same code",
                         wait_words(d)
                     ));
                     waited = true;
-                    self.retry_at = Some(Instant::now() + d);
+                    self.retry_at = Some(Instant::now() + d + RETRY_MARGIN);
                 }
-                Err(Fail::Locked(d)) if d <= KEEP_CODE_FOR && !c.closed() => {
+                Err(Fail::Locked(d)) if backoff.is_some() && d <= KEEP_CODE_FOR && !c.closed() => {
                     say(&format!(
                         "it refuses tries for {}: the code is kept for then",
                         wait_words(d)
                     ));
-                    self.retry_at = Some(Instant::now() + d);
+                    self.retry_at = Some(Instant::now() + d + RETRY_MARGIN);
                     self.rtsp_ = Some(c);
                     return Err(Fail::Code(Box::new(self)));
                 }
@@ -1633,5 +1652,28 @@ impl Media {
                 "volume": s.volume_json(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    /// Only HomeKit's backoff with its delay keeps a code through it; too many tries, or no delay, is the lockout.
+    #[test]
+    fn only_a_backoff_with_its_delay_keeps_the_code() {
+        let m2 = |items: &[(u8, &[u8])]| tlv::write(items);
+        let (st, e, d) = (tlv::STATE, tlv::ERROR, tlv::RETRY_DELAY);
+        assert_eq!(
+            backoff_in(&m2(&[(st, &[2]), (e, &[3]), (d, &[30])])),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            backoff_in(&m2(&[(st, &[2]), (e, &[3]), (d, &[0])])),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(backoff_in(&m2(&[(st, &[2]), (e, &[3])])), None);
+        assert_eq!(backoff_in(&m2(&[(st, &[2]), (e, &[5]), (d, &[30])])), None);
+        assert_eq!(backoff_in(&m2(&[(st, &[2]), (e, &[7])])), None);
     }
 }

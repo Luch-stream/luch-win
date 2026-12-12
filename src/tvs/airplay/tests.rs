@@ -312,7 +312,7 @@ async fn a_longer_backoff_gives_the_code_back_with_the_wait_and_a_long_one_is_a_
     };
     let left = again.wait_left().expect("its wait");
     assert!(
-        left > session::FINISH_WAITS && left <= Duration::from_secs(30),
+        left > session::FINISH_WAITS && left <= Duration::from_secs(31),
         "{left:?}"
     );
     assert!(!again.closed());

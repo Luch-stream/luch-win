@@ -609,7 +609,7 @@ async fn an_lg_in_a_backoff_keeps_its_code_with_the_wait() {
     assert_eq!(waits.len(), 3, "{asked:?}");
     assert_eq!(waits[0], 0);
     assert!(
-        waits[1..].iter().all(|w| (28..=30).contains(w)),
+        waits[1..].iter().all(|w| (28..=31).contains(w)),
         "{waits:?}"
     );
     {
