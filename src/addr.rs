@@ -1230,7 +1230,10 @@ mod tests {
     }
 
     /// spec/addresses.json `fallback`: the race over real sockets on loopback, a port that refuses and one that
-    /// listens; the whole race within the row's time (a refusal starts the next at once).
+    /// listens; the whole race within the row's time (a refusal starts the next at once). Windows retries a SYN its
+    /// peer refused (TcpMaxConnectRetransmissions, on loopback too), so there a refusal is known only after about
+    /// 2 s: the next address starts at `STAGGER` instead, the same one is kept, and a refusal still pending when the
+    /// race is won is not among those that failed.
     #[test]
     fn the_race_is_the_specs() {
         let rows = spec()["fallback"].as_array().unwrap().clone();
@@ -1255,8 +1258,10 @@ mod tests {
                 continue;
             }
             let at = std::time::Instant::now();
-            let got = race_with(&ways, |to, l| connect(to, l, Duration::from_secs(2)));
+            let got = race_with(&ways, |to, l| connect(to, l, Duration::from_secs(5)));
             let ms = at.elapsed().as_millis() as u64;
+            // Windows: up to its own retries of a refused SYN later, and STAGGER for each address after the first.
+            let late = if cfg!(windows) { 5000 } else { 0 };
             let want = &r["want"];
             assert_eq!(
                 json!(got.won.as_ref().map(|(_, a)| a.ip().to_string())),
@@ -1265,9 +1270,23 @@ mod tests {
                 r["id"]
             );
             let failed: Vec<String> = got.failed.iter().map(|(a, _)| a.ip().to_string()).collect();
-            assert_eq!(json!(failed), want["failed"], "{}", r["id"]);
+            if cfg!(windows) {
+                let all: Vec<&str> = want["failed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert!(
+                    all.starts_with(&failed.iter().map(|f| f.as_str()).collect::<Vec<_>>()),
+                    "{}: {failed:?}",
+                    r["id"]
+                );
+            } else {
+                assert_eq!(json!(failed), want["failed"], "{}", r["id"]);
+            }
             assert!(
-                ms < want["within_ms"].as_u64().unwrap(),
+                ms < want["within_ms"].as_u64().unwrap() + late,
                 "{}: {ms} ms",
                 r["id"]
             );
@@ -1342,7 +1361,9 @@ mod tests {
         assert_eq!(ways_to(to), [to, four]);
         let at = std::time::Instant::now();
         let s = connect_raced(to, None, Duration::from_secs(2)).unwrap();
-        assert!(at.elapsed() < STAGGER, "{:?}", at.elapsed());
+        // At once; on Windows, which retries a refused SYN, at STAGGER (`the_race_is_the_specs`).
+        let soon = if cfg!(windows) { STAGGER * 2 } else { STAGGER };
+        assert!(at.elapsed() < soon, "{:?}", at.elapsed());
         let _ = v4.accept().unwrap();
         assert_eq!(reached(to, &s), four);
         // The address that answered goes first next time, the other still raced, on the port asked for.
