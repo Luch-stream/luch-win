@@ -201,12 +201,16 @@ pub fn pair_step(error: &str, lang: Lang, airplay_pairing: bool) -> Option<Strin
     use super::airplay::session::Step;
     let step = super::airplay::session::step_in(error)?;
     // Said as they were, with their step: a wrong code, the lockout's countdown, what to allow on the TV (a 403), a TV
-    // busy playing for another device (a 453).
+    // busy playing for another device (a 453), a code asked for first (470 at M2), the fixed code of a transient
+    // pairing refused (M4), a TV that cannot take more paired devices (error 4).
     if error.contains("code or password is wrong")
         || error.contains("refuses new tries")
         || error.contains(super::airplay::session::REFUSED_WORDS)
         || error.contains(super::airplay::session::HOME_ONLY_WORDS)
         || error.contains("busy playing for another device")
+        || error.contains("asks for a code first")
+        || error.contains("does not take the fixed code")
+        || error.contains("cannot take more paired devices")
     {
         return None;
     }
@@ -413,5 +417,12 @@ mod tests {
             pair_step("Miracast: the sink refused (M6)", Lang::Ru, false),
             None
         );
+        for error in [
+            "Den: it refused this computer: it asks for a code first (M2)",
+            "Den: it refused this computer: it does not take the fixed code of a pairing for one session (M4)",
+            "Den: it cannot take more paired devices (M2)",
+        ] {
+            assert_eq!(pair_step(error, Lang::Ru, true), None, "{error}");
+        }
     }
 }
