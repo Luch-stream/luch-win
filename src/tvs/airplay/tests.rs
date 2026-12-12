@@ -287,7 +287,7 @@ async fn each_pair_setup_steps_failure_names_its_step() {
     ] {
         let (f, t) = faulty_lg(fault).await;
         let e = match session::link(&t, &Auth::None).await {
-            Err(Fail::Code(p)) => p.finish("6476").await.err().expect("no pairing"),
+            Err(Fail::Code(p)) => p.finish("6476").await.expect_err("no pairing"),
             Err(e) => e,
             Ok(_) => panic!("{fault:?}: linked"),
         };
