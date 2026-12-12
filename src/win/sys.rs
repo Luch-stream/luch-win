@@ -313,6 +313,136 @@ pub fn own_addresses() -> Vec<(std::net::IpAddr, bool)> {
     out
 }
 
+/// One adapter as GetAdaptersAddresses lists it, every unicast address of both families with its on-link prefix.
+struct Adapter {
+    name: String,
+    index: u32,
+    if_type: u32,
+    up: bool,
+    gateway: bool,
+    lan: bool,
+    addrs: Vec<(std::net::IpAddr, u8)>,
+}
+
+/// Every adapter, up or not, loopback, VPNs and virtual switches included, each judged a LAN or not by its type,
+/// driver and gateway (find::lan_adapter).
+fn every_adapter() -> Vec<Adapter> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+        GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
+    // SAFETY: `sa` is null or a sockaddr the adapter list holds; its family says which it is.
+    let ip = |sa: *const SOCKADDR| -> Option<std::net::IpAddr> {
+        if sa.is_null() {
+            return None;
+        }
+        unsafe {
+            if (*sa).sa_family == AF_INET {
+                let sin = &*(sa as *const SOCKADDR_IN);
+                Some(std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr)).into())
+            } else if (*sa).sa_family == AF_INET6 {
+                let sin = &*(sa as *const SOCKADDR_IN6);
+                Some(std::net::Ipv6Addr::from(sin.sin6_addr.u.Byte).into())
+            } else {
+                None
+            }
+        }
+    };
+    let mut size = 32 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    // SAFETY: as in `adapters`: a u64-aligned buffer of `size` bytes, walked while it lives.
+    unsafe {
+        for _ in 0..3 {
+            buf = vec![0u64; size as usize / 8 + 1];
+            let r = GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+            if r == 0 {
+                break;
+            }
+            if r != 111 {
+                return Vec::new(); // not ERROR_BUFFER_OVERFLOW
+            }
+        }
+        let mut out = Vec::new();
+        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !a.is_null() {
+            let ad = &*a;
+            let name = ad.FriendlyName.to_string().unwrap_or_default();
+            let description = ad.Description.to_string().unwrap_or_default();
+            let gateway = !ad.FirstGatewayAddress.is_null();
+            let mut addrs = Vec::new();
+            let mut u = ad.FirstUnicastAddress;
+            while !u.is_null() {
+                if let Some(ip) = ip((*u).Address.lpSockaddr) {
+                    addrs.push((ip, (*u).OnLinkPrefixLength));
+                }
+                u = (*u).Next;
+            }
+            let index = match ad.Anonymous1.Anonymous.IfIndex {
+                0 => ad.Ipv6IfIndex,
+                i => i,
+            };
+            out.push(Adapter {
+                lan: crate::find::lan_adapter(ad.IfType, &name, &description, gateway),
+                name,
+                index,
+                if_type: ad.IfType,
+                up: ad.OperStatus == IfOperStatusUp,
+                gateway,
+                addrs,
+            });
+            a = ad.Next;
+        }
+        out
+    }
+}
+
+/// This PC's own addresses with their prefixes, each with whether its adapter is a LAN (find::lan_adapter: a
+/// Hyper-V or WSL switch without a gateway, a VPN, a tunnel is not): addr::order leaves out a receiver's address in a
+/// subnet that is this PC's own virtual one.
+pub fn own_nets() -> Vec<crate::addr::Own> {
+    every_adapter()
+        .into_iter()
+        .filter(|a| a.up)
+        .flat_map(|a| {
+            let lan = a.lan;
+            a.addrs
+                .into_iter()
+                .map(move |(ip, prefix)| crate::addr::Own { ip, prefix, lan })
+        })
+        .collect()
+}
+
+/// Every adapter as addr::announce takes it: its number, its addresses, up or not, loopback or not, with a gateway
+/// (the default route) or not, a LAN by type (find::lan_adapter) rather than by a name.
+pub fn ifaces() -> Vec<crate::addr::Iface> {
+    every_adapter()
+        .into_iter()
+        .map(|a| crate::addr::Iface {
+            name: a.name,
+            index: a.index,
+            addrs: a.addrs.into_iter().map(|(ip, _)| ip).collect(),
+            up: a.up,
+            loopback: a.if_type == 24,
+            default_route: a.gateway,
+            lan: a.lan,
+        })
+        .collect()
+}
+
 /// Every IPv6 address of the adapters that are up, but loopback, tunnels and VPNs' adapters (find::vpn_adapter), as
 /// find::Lan6; an address that is not preferred (tentative, duplicate, deprecated) left out.
 pub fn lans6() -> Vec<crate::find::Lan6> {
@@ -555,6 +685,7 @@ pub fn find_receivers(scan: bool) -> Vec<(crate::mdns::Found, crate::find::Via)>
             &all,
             &lan_scopes(),
             &on_lan,
+            &own_nets(),
             std::time::Duration::from_millis(2500),
         )
         .unwrap_or_default();

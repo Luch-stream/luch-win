@@ -295,7 +295,7 @@ pub fn start(o: &Options, say: Say) -> Result<Running, String> {
             ("dec", decoders.join(",")),
             ("tls", r.tls_port().to_string()),
         ];
-        match announce::announce(&name, r.port(), &txt) {
+        match announce::announce(&name, r.port(), &txt, r.listens()) {
             Ok(a) => Some(a),
             Err(e) => {
                 eprintln!("[luch-win] not announced in mDNS: {e}");

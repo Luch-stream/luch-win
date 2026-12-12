@@ -285,6 +285,7 @@ struct Server {
     gate: Mutex<Gate>,
     conns: Mutex<Vec<(u64, Stream)>>,
     next: AtomicU64,
+    listens: crate::addr::Listens,
 }
 
 /// The receiver while it runs; `stop` ends it (the session, every connection, the ports).
@@ -313,7 +314,16 @@ impl Receiver {
             Some(_) => listen(cfg.tls_port)?,
             None => Vec::new(),
         };
+        // What its ports take, for what it announces (addr::announce: an address of a family it does not listen on
+        // would be refused).
+        let bound: Vec<std::net::SocketAddr> = plain
+            .iter()
+            .chain(&secure)
+            .filter_map(|l| l.local_addr().ok())
+            .collect();
+        let listens = crate::addr::Listens::of(&bound);
         let srv = Arc::new(Server {
+            listens,
             port: plain[0].local_addr()?.port(),
             tls_port: match secure.first() {
                 Some(l) => l.local_addr()?.port(),
@@ -342,6 +352,11 @@ impl Receiver {
 
     pub fn port(&self) -> u16 {
         self.srv.port
+    }
+
+    /// The families its ports take: both on one dual-stack socket, IPv4 alone where this PC has no IPv6.
+    pub fn listens(&self) -> crate::addr::Listens {
+        self.srv.listens
     }
 
     /// A sender is showing something here now.

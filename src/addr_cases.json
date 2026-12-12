@@ -1,5 +1,5 @@
 {
- "about": "Addresses of both families (PROTOCOL.md 1e, 2). `links`: what a sender reads from a receiver's QR code or a person's text: the host (an IPv4 address, or an IPv6 one written as RFC 5952 says: lower case, the longest run of zeros as ::, no zone), the port (47800 when none) and the token, or null when it is refused. A zone in a link names the receiver's own interface and is dropped. `hosts`: what a receiver writes as `host=` for one of its addresses (brackets around IPv6, never a zone). `pick`: which of a receiver's addresses a sender connects to, of all that mDNS resolved (`found`, each with the interface it came on, in the order they came): IPv4 on a LAN interface outside 169.254/16 first; else a global or unique-local IPv6 one; else IPv6 link-local, written with the zone of its interface; IPv4 link-local last. Never an interface that is not a LAN (sweep.json `not_a_lan`), except Apple's peer-to-peer Wi-Fi (`awdl`, `llw`) for an IPv6 link-local address alone, and that only when no LAN interface gives an address of the same rank. Ties: the order found. An address that comes with a zone keeps it only when no interface is named (`iface` empty); an IPv4-mapped IPv6 address is the IPv4 one; a port is digits alone. null: nothing usable.",
+ "about": "Addresses of both families (PROTOCOL.md 1e, 2). `links`: what a sender reads from a receiver's QR code or a person's text: the host (an IPv4 address, or an IPv6 one written as RFC 5952 says: lower case, the longest run of zeros as ::, no zone), the port (47800 when none) and the token, or null when it is refused. A zone in a link names the receiver's own interface and is dropped. `hosts`: what a receiver writes as `host=` for one of its addresses (brackets around IPv6, never a zone). `pick`: which of a receiver's addresses a sender connects to, of all that mDNS resolved (`found`, each with the interface it came on, in the order they came): IPv4 on a LAN interface outside 169.254/16 first; else a global or unique-local IPv6 one; else IPv6 link-local, written with the zone of its interface; IPv4 link-local last. Never an interface that is not a LAN (sweep.json `not_a_lan`), except Apple's peer-to-peer Wi-Fi (`awdl`, `llw`) for an IPv6 link-local address alone, and that only when no LAN interface gives an address of the same rank. Ties: the order found. An address that comes with a zone keeps it only when no interface is named (`iface` empty); an IPv4-mapped IPv6 address is the IPv4 one; a port is digits alone. null: nothing usable. `order`: every address worth trying, in the order a sender tries them (PROTOCOL.md 2), of all that mDNS resolved (`found`) and the sender's own interfaces (`own`, each address with its prefix): IPv4 on a subnet of one of the sender's LAN interfaces first; then other IPv4 outside 169.254/16; then global or unique-local IPv6; then IPv6 link-local, with the zone of the interface it was heard on (one per interface: the same fe80:: heard on two is two addresses); IPv4 link-local last. Left out: an address heard on an interface that is not a LAN (as `pick`, Apple's peer-to-peer Wi-Fi for an IPv6 link-local address alone, after a LAN's of the same rank); an address (not link-local) whose most specific subnet among the sender's own is that of an interface that is not a LAN (it would go into this computer's own Docker or VM bridge); the same address twice (an IPv4-mapped one is the IPv4 one). Ties: the order found. `pick` is `order` with no `own`, its first. `announce`: which of a receiver's own addresses it announces in mDNS, and on which interface (`ifaces`, each up or not, loopback or not, with the default route or not; `listens`: `both`, `ipv4` or `ipv6`, the families its control ports take; `only`: the interface a person chose, if any): an interface that is up, not loopback and not in `not_a_lan` (Apple's peer-to-peer Wi-Fi with its IPv6 link-local address alone, last); when none has an address, every interface up and not loopback (a VPN that is the only network). Only addresses of a family it listens on. The interface with the default route first, then the order given. `only` names an interface: that one alone, when it is up with an address; else the rule as if no `only`. `fallback`: a sender given several addresses (`targets`, in `order`'s order) tries them as a race (RFC 8305): the first at once, each next one when the one before failed or 250 ms after it started, whichever is first; the first connection made is kept and the others closed; each address that failed is logged with why. `listens` false: the port refuses. `want.connected`: the address kept (null: none); `want.failed`: those that failed, in the order they failed; `within_ms`: the whole race ends sooner (a refusal starts the next at once).",
  "links": [
   {
    "id": "ipv4",
@@ -323,6 +323,912 @@
     }
    ],
    "want": "fe80::1%en0"
+  }
+ ],
+ "order": [
+  {
+   "id": "docker-bridge-plus-wifi",
+   "found": [
+    {
+     "addr": "fe80::1c78:19ff:fe7f:d6dd",
+     "iface": "wlan0"
+    },
+    {
+     "addr": "172.17.0.1",
+     "iface": "wlan0"
+    },
+    {
+     "addr": "192.168.0.26",
+     "iface": "wlan0"
+    },
+    {
+     "addr": "2001:db8::26",
+     "iface": "wlan0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.10/24"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::10/64"
+    },
+    {
+     "iface": "docker0",
+     "addr": "172.17.0.1/16"
+    }
+   ],
+   "want": [
+    "192.168.0.26",
+    "2001:db8::26",
+    "fe80::1c78:19ff:fe7f:d6dd%wlan0"
+   ]
+  },
+  {
+   "id": "every-address-kept-in-rank",
+   "found": [
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    },
+    {
+     "addr": "2001:db8::20",
+     "iface": "en0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    }
+   ],
+   "own": [],
+   "want": [
+    "192.168.1.20",
+    "2001:db8::20",
+    "fe80::1%en0"
+   ]
+  },
+  {
+   "id": "own-subnet-ipv4-before-another-ipv4",
+   "found": [
+    {
+     "addr": "10.8.0.5",
+     "iface": "wlan0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "wlan0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.1.5/24"
+    }
+   ],
+   "want": [
+    "192.168.1.20",
+    "10.8.0.5"
+   ]
+  },
+  {
+   "id": "ipv4-link-local-last",
+   "found": [
+    {
+     "addr": "169.254.3.4",
+     "iface": "eth0"
+    },
+    {
+     "addr": "fe80::1",
+     "iface": "eth0"
+    },
+    {
+     "addr": "fd12:3456:789a::20",
+     "iface": "eth0"
+    }
+   ],
+   "own": [],
+   "want": [
+    "fd12:3456:789a::20",
+    "fe80::1%eth0",
+    "169.254.3.4"
+   ]
+  },
+  {
+   "id": "heard-on-a-virtual-bridge-is-left-out",
+   "found": [
+    {
+     "addr": "192.168.122.5",
+     "iface": "virbr0"
+    },
+    {
+     "addr": "fe80::5054:ff:fe12:3456",
+     "iface": "virbr0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "eth0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "eth0",
+     "addr": "192.168.1.5/24"
+    },
+    {
+     "iface": "virbr0",
+     "addr": "192.168.122.1/24"
+    }
+   ],
+   "want": [
+    "192.168.1.20"
+   ]
+  },
+  {
+   "id": "the-most-specific-own-subnet-decides",
+   "found": [
+    {
+     "addr": "172.20.1.7",
+     "iface": "eth0"
+    },
+    {
+     "addr": "172.17.0.3",
+     "iface": "eth0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "eth0",
+     "addr": "172.20.1.5/24"
+    },
+    {
+     "iface": "br-3f2a",
+     "addr": "172.16.0.1/12"
+    }
+   ],
+   "want": [
+    "172.20.1.7"
+   ]
+  },
+  {
+   "id": "ipv6-in-a-virtual-subnet-left-out",
+   "found": [
+    {
+     "addr": "fd00:dead::5",
+     "iface": "eth0"
+    },
+    {
+     "addr": "2001:db8::20",
+     "iface": "eth0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "eth0",
+     "addr": "2001:db8::10/64"
+    },
+    {
+     "iface": "docker0",
+     "addr": "fd00:dead::1/64"
+    }
+   ],
+   "want": [
+    "2001:db8::20"
+   ]
+  },
+  {
+   "id": "the-same-address-once",
+   "found": [
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    },
+    {
+     "addr": "::ffff:192.168.1.20",
+     "iface": "en0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    }
+   ],
+   "own": [],
+   "want": [
+    "192.168.1.20"
+   ]
+  },
+  {
+   "id": "the-same-link-local-on-two-interfaces-is-two",
+   "found": [
+    {
+     "addr": "fe80::1",
+     "iface": "eth0"
+    },
+    {
+     "addr": "fe80::1",
+     "iface": "wlan0"
+    }
+   ],
+   "own": [],
+   "want": [
+    "fe80::1%eth0",
+    "fe80::1%wlan0"
+   ]
+  },
+  {
+   "id": "the-zone-is-the-interface-heard-on",
+   "found": [
+    {
+     "addr": "fe80::1%eth9",
+     "iface": "wlan0"
+    }
+   ],
+   "own": [],
+   "want": [
+    "fe80::1%wlan0"
+   ]
+  },
+  {
+   "id": "peer-to-peer-after-the-lan",
+   "found": [
+    {
+     "addr": "fe80::a",
+     "iface": "awdl0"
+    },
+    {
+     "addr": "10.0.0.9",
+     "iface": "awdl0"
+    },
+    {
+     "addr": "fe80::1",
+     "iface": "en0"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "en0"
+    }
+   ],
+   "own": [],
+   "want": [
+    "192.168.1.20",
+    "fe80::1%en0",
+    "fe80::a%awdl0"
+   ]
+  },
+  {
+   "id": "a-vpn-alone-is-nothing",
+   "found": [
+    {
+     "addr": "10.8.0.1",
+     "iface": "tun0"
+    },
+    {
+     "addr": "fd7a:115c:a1e0::1",
+     "iface": "tailscale0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "tun0",
+     "addr": "10.8.0.2/24"
+    }
+   ],
+   "want": []
+  },
+  {
+   "id": "kubernetes-bridges-are-not-a-lan",
+   "found": [
+    {
+     "addr": "10.244.0.1",
+     "iface": "cni0"
+    },
+    {
+     "addr": "10.42.0.1",
+     "iface": "flannel.1"
+    },
+    {
+     "addr": "192.168.1.20",
+     "iface": "eth0"
+    }
+   ],
+   "own": [
+    {
+     "iface": "cni0",
+     "addr": "10.244.0.1/24"
+    }
+   ],
+   "want": [
+    "192.168.1.20"
+   ]
+  }
+ ],
+ "announce": [
+  {
+   "id": "docker-bridges-plus-wifi",
+   "ifaces": [
+    {
+     "name": "lo",
+     "addrs": [
+      "127.0.0.1/8",
+      "::1/128"
+     ],
+     "up": true,
+     "loopback": true,
+     "default_route": false
+    },
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    },
+    {
+     "name": "docker0",
+     "addrs": [
+      "172.17.0.1/16",
+      "fe80::42:acff:fe11:1/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "br-3f2a9c",
+     "addrs": [
+      "172.18.0.1/16",
+      "fe80::1c78:19ff:fe7f:d6dd/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "veth12ab34",
+     "addrs": [
+      "fe80::9c3b:aff:fe00:1/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    }
+   ]
+  },
+  {
+   "id": "only-what-it-listens-on",
+   "ifaces": [
+    {
+     "name": "lo",
+     "addrs": [
+      "127.0.0.1/8",
+      "::1/128"
+     ],
+     "up": true,
+     "loopback": true,
+     "default_route": false
+    },
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    }
+   ],
+   "listens": "ipv4",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    }
+   ]
+  },
+  {
+   "id": "ipv6-alone",
+   "ifaces": [
+    {
+     "name": "lo",
+     "addrs": [
+      "127.0.0.1/8",
+      "::1/128"
+     ],
+     "up": true,
+     "loopback": true,
+     "default_route": false
+    },
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    }
+   ],
+   "listens": "ipv6",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    }
+   ]
+  },
+  {
+   "id": "the-default-route-first",
+   "ifaces": [
+    {
+     "name": "eth0",
+     "addrs": [
+      "10.0.0.5/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    },
+    {
+     "iface": "eth0",
+     "addr": "10.0.0.5"
+    }
+   ]
+  },
+  {
+   "id": "down-and-loopback-never",
+   "ifaces": [
+    {
+     "name": "lo",
+     "addrs": [
+      "127.0.0.1/8",
+      "::1/128"
+     ],
+     "up": true,
+     "loopback": true,
+     "default_route": false
+    },
+    {
+     "name": "eth0",
+     "addrs": [
+      "10.0.0.5/24"
+     ],
+     "up": false,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    }
+   ]
+  },
+  {
+   "id": "kubernetes-libvirt-and-lxd-bridges",
+   "ifaces": [
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    },
+    {
+     "name": "cni0",
+     "addrs": [
+      "10.244.0.1/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "flannel.1",
+     "addrs": [
+      "10.42.0.0/32"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "virbr0",
+     "addrs": [
+      "192.168.122.1/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "lxdbr0",
+     "addrs": [
+      "10.10.10.1/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "podman0",
+     "addrs": [
+      "10.88.0.1/16"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "cali1234",
+     "addrs": [
+      "fe80::ecee:eeff:feee:eeee/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    }
+   ]
+  },
+  {
+   "id": "vpn-tunnels-are-not-announced",
+   "ifaces": [
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    },
+    {
+     "name": "tun0",
+     "addrs": [
+      "10.8.0.2/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "wg0",
+     "addrs": [
+      "10.9.0.2/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "tailscale0",
+     "addrs": [
+      "100.64.0.5/32",
+      "fd7a:115c:a1e0::5/128"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    }
+   ]
+  },
+  {
+   "id": "a-vpn-that-is-the-only-network",
+   "ifaces": [
+    {
+     "name": "lo",
+     "addrs": [
+      "127.0.0.1/8",
+      "::1/128"
+     ],
+     "up": true,
+     "loopback": true,
+     "default_route": false
+    },
+    {
+     "name": "tun0",
+     "addrs": [
+      "10.8.0.2/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    },
+    {
+     "name": "eth0",
+     "addrs": [],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "tun0",
+     "addr": "10.8.0.2"
+    }
+   ]
+  },
+  {
+   "id": "peer-to-peer-wifi-link-local-alone-last",
+   "ifaces": [
+    {
+     "name": "awdl0",
+     "addrs": [
+      "fe80::a/64",
+      "10.0.0.9/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    },
+    {
+     "name": "en0",
+     "addrs": [
+      "192.168.1.20/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    }
+   ],
+   "listens": "both",
+   "want": [
+    {
+     "iface": "en0",
+     "addr": "192.168.1.20"
+    },
+    {
+     "iface": "awdl0",
+     "addr": "fe80::a"
+    }
+   ]
+  },
+  {
+   "id": "the-chosen-interface-alone",
+   "ifaces": [
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    },
+    {
+     "name": "eth0",
+     "addrs": [
+      "10.0.0.5/24"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": false
+    }
+   ],
+   "listens": "both",
+   "only": "eth0",
+   "want": [
+    {
+     "iface": "eth0",
+     "addr": "10.0.0.5"
+    }
+   ]
+  },
+  {
+   "id": "a-chosen-interface-that-is-gone",
+   "ifaces": [
+    {
+     "name": "wlan0",
+     "addrs": [
+      "192.168.0.26/24",
+      "fe80::649:ab55:1ba4:f7dc/64",
+      "2001:db8::26/64"
+     ],
+     "up": true,
+     "loopback": false,
+     "default_route": true
+    },
+    {
+     "name": "eth0",
+     "addrs": [
+      "10.0.0.5/24"
+     ],
+     "up": false,
+     "loopback": false,
+     "default_route": false
+    }
+   ],
+   "listens": "both",
+   "only": "eth0",
+   "want": [
+    {
+     "iface": "wlan0",
+     "addr": "192.168.0.26"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "fe80::649:ab55:1ba4:f7dc"
+    },
+    {
+     "iface": "wlan0",
+     "addr": "2001:db8::26"
+    }
+   ]
+  }
+ ],
+ "fallback": [
+  {
+   "id": "ipv6-refuses-ipv4-answers",
+   "targets": [
+    {
+     "addr": "::1",
+     "listens": false
+    },
+    {
+     "addr": "127.0.0.1",
+     "listens": true
+    }
+   ],
+   "want": {
+    "connected": "127.0.0.1",
+    "failed": [
+     "::1"
+    ],
+    "within_ms": 200
+   }
+  },
+  {
+   "id": "the-first-that-answers-is-kept",
+   "targets": [
+    {
+     "addr": "127.0.0.1",
+     "listens": true
+    },
+    {
+     "addr": "::1",
+     "listens": true
+    }
+   ],
+   "want": {
+    "connected": "127.0.0.1",
+    "failed": [],
+    "within_ms": 200
+   }
+  },
+  {
+   "id": "every-address-refuses",
+   "targets": [
+    {
+     "addr": "127.0.0.1",
+     "listens": false
+    },
+    {
+     "addr": "::1",
+     "listens": false
+    }
+   ],
+   "want": {
+    "connected": null,
+    "failed": [
+     "127.0.0.1",
+     "::1"
+    ],
+    "within_ms": 200
+   }
   }
  ]
 }

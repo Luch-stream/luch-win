@@ -368,7 +368,8 @@ pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced
     let screen = host.takes_screen();
     let asks = crate::ask::Asks::new(dir, &ident, host, host_name()).map_err(|e| e.to_string())?;
     let listener = crate::ask::Asks::bind().map_err(|e| format!("the ask port: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    let port = bound.port();
     std::thread::spawn(move || asks.serve(listener));
     let (id, name) = (sender_id(), host_name());
     // The sender listens on no control port; 9 (discard) stands in, the TXT is what matters (as luchd).
@@ -377,6 +378,7 @@ pub fn start_asks(host: Arc<dyn crate::ask::Host>) -> Result<announce::Announced
         &name,
         9,
         &crate::ask::txt(&id, &name, port, screen),
+        crate::addr::Listens::of(&[bound]),
     )
 }
 
