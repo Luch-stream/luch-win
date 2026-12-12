@@ -103,6 +103,8 @@ pub struct Config {
     pub throttle: bool,
     /// Another maker's TV in its `/info` (an LG): features 26 and 51 too, manufacturer "LG Electronics".
     pub other_maker: bool,
+    /// A pairing step it gets wrong (hap::device::Fault): `/pair-pin-start`, M2, M4, M6, pair-verify's M2 or M4.
+    pub fault: Option<device::Fault>,
 }
 
 impl Config {
@@ -160,6 +162,7 @@ impl Default for Config {
             transient_is_a_try: false,
             throttle: false,
             other_maker: false,
+            fault: None,
         }
     }
 }
@@ -291,9 +294,13 @@ impl Conn {
             _ => b"0000".to_vec(),
         };
         let fp_mode = cfg.fp_mode;
+        let mut setup = device::SetupServer::new(&code, &id, seed);
+        setup.fault = cfg.fault;
+        let mut verify = device::VerifyServer::new(&id, seed);
+        verify.fault = cfg.fault;
         Conn {
-            setup: device::SetupServer::new(&code, &id, seed),
-            verify: device::VerifyServer::new(&id, seed),
+            setup,
+            verify,
             cfg,
             log,
             chan: None,
@@ -472,6 +479,9 @@ impl Conn {
                     ("name", "Fake speaker".into()),
                     ("model", "AudioAccessory5,1".into()),
                 ])))
+            }
+            ("POST", "/pair-pin-start") if self.cfg.fault == Some(device::Fault::PinStart) => {
+                (500, Vec::new(), Vec::new(), None)
             }
             ("POST", "/pair-pin-start") => match self.cfg.pairing {
                 Pairing::Code(_) => {

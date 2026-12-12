@@ -145,6 +145,94 @@ pub fn fill(text: &str, tv: &str, way: &str, n: usize) -> String {
         .replace("{n}", &n.to_string())
 }
 
+/// An AirPlay pairing that failed at a step (tvs::airplay::session::Step), from the sender's English words: which
+/// kind, matched in order, by what the words say.
+const PAIR_STEP_KINDS: [(&str, usize); 7] = [
+    ("did not show a code", 0),
+    ("busy pairing with another device", 1),
+    ("does not pair now", 2),
+    ("did not start the pairing", 3),
+    ("could not prove it knows the code", 4),
+    ("did not confirm itself at the last step", 5),
+    ("no longer knows this", 6),
+];
+
+/// The kinds' words by language, `{step}` the step's name: the request to show a code, the TV busy, not pairing now,
+/// not starting, not confirming the code, not confirming itself at M6, no longer knowing this PC at pair-verify, and
+/// any other step's failure of an AirPlay pairing (`pair_step`'s `airplay_pairing`).
+const PAIR_STEP_WORDS: [[&str; 8]; 3] = [
+    [
+        "The TV did not show a code ({step}). Try again.",
+        "The TV is connecting another device now ({step}). Wait a moment and try again.",
+        "The TV does not take new connections now ({step}). Try again later.",
+        "The TV did not start connecting ({step}). Try again.",
+        "The TV did not confirm the code ({step}). Try again: it will show a new code.",
+        "The TV did not confirm itself at the last step ({step}). Try again: it will show a new code.",
+        "The TV no longer recognises this computer ({step}). Connect again: it will show a new code.",
+        "The TV ended the connection at step {step}. Try again: it will show a new code.",
+    ],
+    [
+        "ТВ не показал код ({step}). Попробуйте снова.",
+        "ТВ сейчас подключает другое устройство ({step}). Подождите немного и попробуйте снова.",
+        "ТВ сейчас не принимает новые подключения ({step}). Попробуйте позже.",
+        "ТВ не начал подключение ({step}). Попробуйте снова.",
+        "ТВ не подтвердил код ({step}). Попробуйте снова: он покажет новый код.",
+        "ТВ не подтвердил себя на последнем шаге ({step}). Попробуйте снова: он покажет новый код.",
+        "ТВ больше не узнаёт этот компьютер ({step}). Подключитесь снова: он покажет новый код.",
+        "ТВ прервал подключение на шаге {step}. Попробуйте снова: он покажет новый код.",
+    ],
+    [
+        "ТБ не показав код ({step}). Спробуйте знову.",
+        "ТБ зараз підключає інший пристрій ({step}). Зачекайте трохи й спробуйте знову.",
+        "ТБ зараз не приймає нових підключень ({step}). Спробуйте пізніше.",
+        "ТБ не почав підключення ({step}). Спробуйте знову.",
+        "ТБ не підтвердив код ({step}). Спробуйте знову: він покаже новий код.",
+        "ТБ не підтвердив себе на останньому кроці ({step}). Спробуйте знову: він покаже новий код.",
+        "ТБ більше не впізнає цей комп’ютер ({step}). Підключіться знову: він покаже новий код.",
+        "ТБ перервав підключення на кроці {step}. Спробуйте знову: він покаже новий код.",
+    ],
+];
+
+/// The person's words for an AirPlay pairing that failed at a step, from the sender's English `error` (its last step
+/// marker, "(M6)", is the step); None for anything else, and for a wrong code and the lockout with its countdown,
+/// which stay said as they were (with their step). A failure no kind names gets the generic words only when it is
+/// surely an AirPlay pairing's (`airplay_pairing`: tvs::show::is_pairing_failure; a Miracast failure says "(M6)" too).
+pub fn pair_step(error: &str, lang: Lang, airplay_pairing: bool) -> Option<String> {
+    use super::airplay::session::Step;
+    let step = super::airplay::session::step_in(error)?;
+    // Said as they were, with their step: a wrong code, the lockout's countdown, what to allow on the TV (a 403), a TV
+    // busy playing for another device (a 453), a code asked for first (470 at M2), the fixed code of a transient
+    // pairing refused (M4), a TV that cannot take more paired devices (error 4).
+    if error.contains("code or password is wrong")
+        || error.contains("refuses new tries")
+        || error.contains(super::airplay::session::REFUSED_WORDS)
+        || error.contains(super::airplay::session::HOME_ONLY_WORDS)
+        || error.contains("busy playing for another device")
+        || error.contains("asks for a code first")
+        || error.contains("does not take the fixed code")
+        || error.contains("cannot take more paired devices")
+    {
+        return None;
+    }
+    let kind = PAIR_STEP_KINDS
+        .iter()
+        .find(|(w, _)| error.contains(w))
+        .map(|(_, k)| *k)
+        // A code not shown only at pin-start; pair-verify's words only with pair-verify's steps.
+        .filter(|k| match k {
+            0 => step == Step::PinStart,
+            6 => matches!(step, Step::V2 | Step::V4),
+            _ => true,
+        })
+        .or(airplay_pairing.then_some(7))?;
+    let i = match lang {
+        Lang::En => 0,
+        Lang::Ru => 1,
+        Lang::Uk => 2,
+    };
+    Some(PAIR_STEP_WORDS[i][kind].replace("{step}", step.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +322,107 @@ mod tests {
             fill(EN.airplay_early, "LG TV", "", 28),
             "LG TV refuses tries for 28 s: then type the code on its screen again."
         );
+    }
+
+    /// Each pairing step's failure in the person's words, its step kept; a wrong code and the lockout stay as they
+    /// were.
+    #[test]
+    fn a_pairing_step_failure_is_said_in_words_with_its_step() {
+        let cases = [
+            (
+                "Living room TV: the TV did not show a code: it answered the request to show a code with 500 (pin-start)",
+                "The TV did not show a code (pin-start). Try again.",
+            ),
+            (
+                "Living room TV: it is busy pairing with another device (M2)",
+                "The TV is connecting another device now (M2). Wait a moment and try again.",
+            ),
+            (
+                "Living room TV: it does not pair now (M2)",
+                "The TV does not take new connections now (M2). Try again later.",
+            ),
+            (
+                "Living room TV: the TV did not start the pairing: it sent no salt (M2)",
+                "The TV did not start connecting (M2). Try again.",
+            ),
+            (
+                "Living room TV: the TV could not prove it knows the code (M4)",
+                "The TV did not confirm the code (M4). Try again: it will show a new code.",
+            ),
+            (
+                "Living room TV: the TV did not confirm itself at the last step: it sent no identifier (M6)",
+                "The TV did not confirm itself at the last step (M6). Try again: it will show a new code.",
+            ),
+            (
+                "Living room TV no longer knows this PC: the TV is not the one paired with (V2)",
+                "The TV no longer recognises this computer (V2). Connect again: it will show a new code.",
+            ),
+        ];
+        for (error, en) in cases {
+            assert_eq!(
+                pair_step(error, Lang::En, false).as_deref(),
+                Some(en),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            pair_step(cases[5].0, Lang::Ru, false).as_deref(),
+            Some("ТВ не подтвердил себя на последнем шаге (M6). Попробуйте снова: он покажет новый код.")
+        );
+        assert_eq!(
+            pair_step(cases[6].0, Lang::Uk, false).as_deref(),
+            Some("ТБ більше не впізнає цей комп’ютер (V2). Підключіться знову: він покаже новий код.")
+        );
+        for lang in Lang::ALL {
+            for (error, _) in cases {
+                assert!(pair_step(error, lang, false).unwrap().contains(&format!(
+                    "({})",
+                    super::super::airplay::session::step_in(error).unwrap()
+                )));
+            }
+        }
+        // As they were: a wrong code, the lockout's countdown, words without a step.
+        for error in [
+            "Living room TV: the code or password is wrong (M4)",
+            "Living room TV: it refuses new tries for a while after wrong codes (M2): try again in 4 min",
+            "Living room TV: it did not show a code",
+        ] {
+            assert_eq!(pair_step(error, Lang::Ru, true), None, "{error}");
+        }
+        // A 403 or a 453 at pin-start keeps its own words (no pinStart, no generic words); a TV's name holds no step; another step's failure of an
+        // AirPlay pairing gets the generic words, and only an AirPlay pairing's (Miracast says "(M6)" too).
+        let refused = format!(
+            "Den: it refused this computer: {} (pin-start)",
+            super::super::airplay::session::REFUSED_WORDS
+        );
+        assert_eq!(pair_step(&refused, Lang::En, true), None);
+        assert_eq!(
+            pair_step(
+                "Den: it is busy playing for another device (pin-start)",
+                Lang::En,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            pair_step("Den (M4): it does not pair now (M2)", Lang::En, false).as_deref(),
+            Some("The TV does not take new connections now (M2). Try again later.")
+        );
+        let other = "Den: the TV answered out of turn (not M6) (M6)";
+        assert_eq!(
+            pair_step(other, Lang::Ru, true).as_deref(),
+            Some("ТВ прервал подключение на шаге M6. Попробуйте снова: он покажет новый код.")
+        );
+        assert_eq!(
+            pair_step("Miracast: the sink refused (M6)", Lang::Ru, false),
+            None
+        );
+        for error in [
+            "Den: it refused this computer: it asks for a code first (M2)",
+            "Den: it refused this computer: it does not take the fixed code of a pairing for one session (M4)",
+            "Den: it cannot take more paired devices (M2)",
+        ] {
+            assert_eq!(pair_step(error, Lang::Ru, true), None, "{error}");
+        }
     }
 }

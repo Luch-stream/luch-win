@@ -927,6 +927,30 @@ static AIRPLAY_LOCKED: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 static AIRPLAY_TRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// The last AirPlay pairings that failed at a step, as their words went out of `paired`: the tray says those in the
+/// person's words even when no kind of its own names them (tvs::words::pair_step's generic one), and only those (a
+/// Miracast failure's "(M6)" is another protocol's step).
+static PAIRING_FAILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `words` of an AirPlay pairing that failed, kept when they name a step (`is_pairing_failure`).
+fn pairing_failed(words: String) -> String {
+    if ap::step_in(&words).is_some() {
+        let mut f = held(&PAIRING_FAILED);
+        if f.len() >= 8 {
+            f.remove(0);
+        }
+        f.push(words.clone());
+    }
+    words
+}
+
+/// Whether `text` holds the words of an AirPlay pairing that failed at a step, as `paired` gave them.
+pub fn is_pairing_failure(text: &str) -> bool {
+    held(&PAIRING_FAILED)
+        .iter()
+        .any(|w| text.contains(w.as_str()))
+}
+
 /// A registry's lock, also after a panic elsewhere held it: what it keeps stays usable.
 fn held<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -979,7 +1003,7 @@ pub fn airplay_try(id: &str, name: &str) -> Result<Trying, String> {
 /// `airplay_held` with the tries' registry already locked.
 fn airplay_held_locked(id: &str, name: &str, trying: &[String]) -> Option<String> {
     if let Some(left) = airplay_locked_left(id) {
-        return Some(format!("{name}: {}", Fail::Locked(left)));
+        return Some(format!("{name}: {}", Fail::Locked(left, None)));
     }
     trying.iter().any(|w| w == id).then(|| {
         format!(
@@ -1000,10 +1024,11 @@ impl Drop for Trying {
 /// An AirPlay refusal as words for the person.
 fn refusal(name: &str, f: Fail) -> String {
     match f {
-        f @ Fail::Locked(_) => format!("{name}: {f}"),
-        Fail::Busy => format!("{name} is busy with another AirPlay sender"),
+        f @ Fail::Locked(..) => format!("{name}: {f}"),
+        Fail::Busy(None) => format!("{name} is busy with another AirPlay sender"),
+        f @ Fail::Busy(Some(_)) => format!("{name}: {f}"),
         Fail::Refused(why) => format!("{name}: {why}"),
-        Fail::Unpaired(why) => format!("{name} no longer knows this PC ({why})"),
+        Fail::Unpaired(why) => format!("{name} no longer knows this PC: {why}"),
         Fail::Code(_) | Fail::Password => format!("{name} wants to be paired"),
         Fail::Other(why) => format!("{name}: {why}"),
     }
@@ -1028,7 +1053,7 @@ where
     let mut auth = airplay::auth(&o.dir, id);
     for _ in 0..3 {
         if let Some(left) = airplay_locked_left(id) {
-            let e = Fail::Locked(left);
+            let e = Fail::Locked(left, None);
             eprintln!("[luch-win] {}: AirPlay: not tried, {e}", t.name);
             return Err(format!("{}: {e}", t.name));
         }
@@ -1036,7 +1061,7 @@ where
             Ok(x) => return Ok(x),
             Err(f) => f,
         };
-        if let Fail::Locked(d) = &fail {
+        if let Fail::Locked(d, _) = &fail {
             airplay_lock(id, *d);
         }
         let pairing = match fail {
@@ -1071,12 +1096,12 @@ where
                     }
                 }
             }
-            f => return Err(refusal(&t.name, f)),
+            f => return Err(pairing_failed(refusal(&t.name, f))),
         };
-        if let Err(Fail::Locked(d)) = &pairing {
+        if let Err(Fail::Locked(d, _)) = &pairing {
             airplay_lock(id, *d);
         }
-        let pairing = pairing.map_err(|e| format!("{}: {e}", t.name))?;
+        let pairing = pairing.map_err(|e| pairing_failed(format!("{}: {e}", t.name)))?;
         airplay::save_pairing(&o.dir, id, &t.name, &pairing).map_err(|e| e.to_string())?;
         auth = Auth::Paired(pairing);
     }
@@ -1111,7 +1136,7 @@ async fn airplay_code(
             eprintln!(
                 "[luch-win] {name}: AirPlay pairing: it ended the pairing while it refused tries"
             );
-            return Ok(Err(Fail::Locked(w)));
+            return Ok(Err(Fail::Locked(w, Some(ap::Step::M2))));
         }
         let wait_s = p.wait_left().map_or(0, |w| w.as_secs_f64().ceil() as u64);
         let Some(code) = ask(ui, Code::AirPlay { hint, wait_s }).await else {
@@ -1248,7 +1273,7 @@ async fn airplay(
                     ap::link(&t, &airplay::auth(&dir, &id))
                         .await
                         .map_err(|e| {
-                            if let Fail::Locked(d) = &e {
+                            if let Fail::Locked(d, _) = &e {
                                 airplay_lock(&id, *d);
                             }
                             e.to_string()
