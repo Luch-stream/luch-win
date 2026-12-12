@@ -28,6 +28,8 @@ fn main() {
         luch_win::control::set_local_for_scoped(luch_win::win::sys::local_for_scoped);
         luch_win::addr::set_interface_of(luch_win::win::sys::interface_of);
         luch_win::addr::set_lan_scopes(luch_win::win::sys::lan_scopes);
+        // Each of a receiver's addresses raced from the LAN address on its own network.
+        luch_win::addr::set_local_for_way(luch_win::win::sys::local_for_scoped);
     }
     // A browser starting the extension's host gives it pipes: no console for it.
     #[cfg(windows)]

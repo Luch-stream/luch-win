@@ -1,9 +1,9 @@
 //! Finding Luch receivers on the LAN: one mDNS question for `_luch._tcp.local` to the multicast group, and the
 //! answers read for a moment (RFC 6762), over IPv4 (224.0.0.251) and IPv6 (ff02::fb on each LAN interface). Each
 //! answer names the receiver (its TXT `name` and `id`) and its port (SRV); its addresses are its host's A and AAAA
-//! records and where the answer came from, and the one connected to is addr::pick's (PROTOCOL.md 2: IPv4 first, then
-//! a global IPv6, then link-local IPv6 with the interface it was heard on). Plain sockets, so it is tested off Windows
-//! too.
+//! records and where the answer came from, all kept in addr::order's order (PROTOCOL.md 2: IPv4 on this PC's LAN
+//! first, then other IPv4, then a global IPv6, then link-local IPv6 with the interface it was heard on; none in this
+//! PC's own virtual subnets), and a connection races them. Plain sockets, so it is tested off Windows too.
 //!
 //! The same question finds the TVs without Luch (tvs/mdns.rs): any DNS-SD service types can be asked at once, and
 //! every service in an answer is read the same way (`services`).
@@ -29,8 +29,13 @@ pub struct Found {
     pub id: String,
     pub name: String,
     pub model: String,
-    /// Its control address: IPv4, or IPv6 (a link-local one with its interface as the scope id).
+    /// Its control address: IPv4, or IPv6 (a link-local one with its interface as the scope id). The first of
+    /// `ways`.
     pub to: SocketAddr,
+    /// Every address it was found at, in the order to try them (addr::order, PROTOCOL.md 2): a connection races
+    /// them (addr::connect_raced), so one that refuses (an IPv6 address of a receiver listening on IPv4 alone) is not the
+    /// end of it.
+    pub ways: Vec<SocketAddr>,
     /// The TLS port (TXT `tls`, protocol v1): 0 on an older receiver.
     pub tls_port: u16,
 }
@@ -257,9 +262,9 @@ pub fn services(msg: &[u8], from: SocketAddr, types: &[&str]) -> Vec<Service> {
 }
 
 /// The receivers one mDNS answer from `from` describes: every `_luch._tcp` service in it with its TXT and SRV, at
-/// the address addr::pick takes of its addresses.
+/// its addresses in addr::order's order.
 pub fn parse(msg: &[u8], from: SocketAddr) -> Vec<Found> {
-    heard(msg, from, &|_| true)
+    heard(msg, from, &|_| true, &[])
         .into_iter()
         .map(|(f, _)| f)
         .collect()
@@ -268,11 +273,13 @@ pub fn parse(msg: &[u8], from: SocketAddr) -> Vec<Found> {
 /// `parse`, each receiver with all its addresses (to pick again with those of another answer), but those
 /// `on_lan` says are on none of this PC's LANs: an address of the receiver's other network (a second adapter, a
 /// VPN of its own) or of the family this PC has no LAN in is no way to it. Where the answer came from is always one,
-/// and so is a link-local IPv6 address heard over IPv6 (its interface is known).
+/// and so is a link-local IPv6 address heard over IPv6 (its interface is known). `own`: this PC's own addresses
+/// (addr::order: one in a virtual adapter's subnet here is left out).
 fn heard(
     msg: &[u8],
     from: SocketAddr,
     on_lan: &dyn Fn(&IpAddr) -> bool,
+    own: &[crate::addr::Own],
 ) -> Vec<(Found, Vec<(IpAddr, String)>)> {
     let from_ip = crate::addr::canonical(from.ip());
     services(msg, from, &[LUCH])
@@ -295,7 +302,8 @@ fn heard(
                 }
             }
             let port = if s.port == 0 { CONTROL_PORT } else { s.port };
-            let to = reach(&s.addresses, port)?;
+            let ways = reach_all(&s.addresses, port, own);
+            let to = *ways.first()?;
             Some((
                 Found {
                     id: s
@@ -306,6 +314,7 @@ fn heard(
                     name: s.txt.get("name").cloned().unwrap_or(s.instance),
                     model: s.txt.get("model").cloned().unwrap_or_default(),
                     to,
+                    ways,
                     tls_port: s.txt.get("tls").and_then(|p| p.parse().ok()).unwrap_or(0),
                 },
                 s.addresses,
@@ -314,47 +323,65 @@ fn heard(
         .collect()
 }
 
-/// The address to connect to of a receiver's `addresses` (addr::pick), on `port`.
+/// The address to connect to first of a receiver's `addresses` (addr::pick), on `port`.
 pub fn reach(addresses: &[(IpAddr, String)], port: u16) -> Option<SocketAddr> {
+    reach_all(addresses, port, &[]).into_iter().next()
+}
+
+/// Every address worth trying of a receiver's `addresses`, in the order tried (addr::order with this PC's own
+/// addresses `own`), on `port`.
+pub fn reach_all(
+    addresses: &[(IpAddr, String)],
+    port: u16,
+    own: &[crate::addr::Own],
+) -> Vec<SocketAddr> {
     let texts: Vec<(String, &str)> = addresses
         .iter()
         .map(|(a, i)| (a.to_string(), i.as_str()))
         .collect();
     let found: Vec<(&str, &str)> = texts.iter().map(|(a, i)| (a.as_str(), *i)).collect();
-    crate::addr::socket_addr(&crate::addr::pick(&found)?, port)
+    crate::addr::order(&found, own)
+        .iter()
+        .filter_map(|a| crate::addr::socket_addr(a, port))
+        .collect()
 }
 
 /// Asks the LAN from each of `locals` (the LAN interfaces' addresses; none: the system's choice) and collects the
 /// answers for `wait`, one per id. A PC with a VPN, a virtual machine's network or a capture driver has several
 /// interfaces, and the system's choice for multicast is often not the Wi-Fi the TV is on.
 pub fn browse(locals: &[Ipv4Addr], wait: Duration) -> std::io::Result<Vec<Found>> {
-    browse_both(locals, &[], &|_| true, wait)
+    browse_both(locals, &[], &|_| true, &[], wait)
 }
 
 /// `browse` over IPv6 too, on the LAN interfaces numbered `v6` (ff02::fb joined on each): a receiver's addresses of
-/// every answer are put together, those `on_lan` says are on one of this PC's LANs, and the one connected to is
-/// picked of them all (PROTOCOL.md 2).
+/// every answer are put together, those `on_lan` says are on one of this PC's LANs, and put in the order to try them
+/// with this PC's own addresses `own` (PROTOCOL.md 2). Each receiver's addresses are what a connection to it races
+/// (addr::remember_ways).
 pub fn browse_both(
     locals: &[Ipv4Addr],
     v6: &[u32],
     on_lan: &dyn Fn(&IpAddr) -> bool,
+    own: &[crate::addr::Own],
     wait: Duration,
 ) -> std::io::Result<Vec<Found>> {
     let mut found: Vec<(Found, Vec<(IpAddr, String)>)> = Vec::new();
     listen(locals, v6, &[LUCH], wait, |msg, from| {
-        merge(&mut found, heard(msg, from, on_lan));
+        merge(&mut found, heard(msg, from, on_lan, own), own);
     })?;
-    let found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
-    let mut found = found;
+    let mut found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
+    for f in &found {
+        crate::addr::remember_ways(&f.id, &f.ways);
+    }
     found.sort_by_key(|f| f.name.to_lowercase());
     Ok(without_own(found, own_id().as_deref()))
 }
 
 /// What one answer said of each receiver, put with what earlier ones said: the newest name and port, the addresses
-/// of all, the address picked again of them.
+/// of all, put in order again (`own`: this PC's own addresses).
 fn merge(
     found: &mut Vec<(Found, Vec<(IpAddr, String)>)>,
     new: Vec<(Found, Vec<(IpAddr, String)>)>,
+    own: &[crate::addr::Own],
 ) {
     for (f, addrs) in new {
         match found.iter_mut().find(|(x, _)| x.id == f.id) {
@@ -365,8 +392,14 @@ fn merge(
                     }
                 }
                 let port = f.to.port();
+                let ways = reach_all(known, port, own);
                 *x = Found {
-                    to: reach(known, port).unwrap_or(f.to),
+                    to: ways.first().copied().unwrap_or(f.to),
+                    ways: if ways.is_empty() {
+                        f.ways.clone()
+                    } else {
+                        ways
+                    },
                     ..f
                 };
             }
@@ -556,6 +589,7 @@ mod tests {
             name: name.into(),
             model: String::new(),
             to: "192.168.1.88:47800".parse().unwrap(),
+            ways: vec!["192.168.1.88:47800".parse().unwrap()],
             tls_port: 0,
         };
         let heard = vec![at("own-id", "Station"), at("tv-id", "MoGo")];
@@ -671,12 +705,13 @@ mod tests {
             SocketAddrV6::new("fe80::1c2b".parse().unwrap(), 5353, 0, 12).into();
         let mut found = Vec::new();
         let any = |_: &IpAddr| true;
-        merge(&mut found, heard(&answer(), from6, &any));
+        merge(&mut found, heard(&answer(), from6, &any, &[]), &[]);
         merge(
             &mut found,
-            heard(&answer(), "192.168.1.20:5353".parse().unwrap(), &any),
+            heard(&answer(), "192.168.1.20:5353".parse().unwrap(), &any, &[]),
+            &[],
         );
-        merge(&mut found, heard(&answer(), from6, &any));
+        merge(&mut found, heard(&answer(), from6, &any, &[]), &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.to, "192.168.1.20:41395".parse().unwrap());
     }
@@ -706,14 +741,55 @@ mod tests {
             IpAddr::V6(v) => v.segments()[..4] == [0x2001, 0xdb8, 0, 0],
             IpAddr::V4(_) => false,
         };
-        let f = heard(&m, from6, &ipv6_only);
+        let f = heard(&m, from6, &ipv6_only, &[]);
         assert_eq!(f[0].0.to, "[2001:db8::20]:41395".parse().unwrap());
         assert!(f[0].1.iter().all(|(a, _)| a.is_ipv6()), "{:?}", f[0].1);
-        let none = heard(&m, from6, &|_| false);
+        let none = heard(&m, from6, &|_| false, &[]);
         assert_eq!(none[0].0.to.to_string(), "[fe80::1c2b%12]:41395");
         // Over IPv4 the answer's own address stays whatever the LANs say.
-        let f4 = heard(&m, "192.168.1.20:5353".parse().unwrap(), &|_| false);
+        let f4 = heard(&m, "192.168.1.20:5353".parse().unwrap(), &|_| false, &[]);
         assert_eq!(f4[0].0.to, "192.168.1.20:41395".parse().unwrap());
+    }
+
+    /// The field report: a receiver on a PC with Docker heard over IPv6 announces its Docker bridge's IPv4 address
+    /// and its Wi-Fi's IPv6 ones. Every address is kept, in the order to try them (its LAN IPv4 first, the bridge's
+    /// left out where it is this PC's own virtual subnet too), and a connection races them.
+    #[test]
+    fn every_address_is_kept_in_the_order_tried() {
+        let from6: SocketAddr =
+            SocketAddrV6::new("fe80::1c78".parse().unwrap(), 5353, 0, 12).into();
+        let m = answer_with(&[
+            (AAAA, &v6("2001:db8::26")),
+            (A, &[172, 17, 0, 1]),
+            (A, &[192, 168, 0, 26]),
+        ]);
+        let own = [
+            crate::addr::Own {
+                ip: "192.168.0.10".parse().unwrap(),
+                prefix: 24,
+                lan: true,
+            },
+            crate::addr::Own {
+                ip: "172.17.0.1".parse().unwrap(),
+                prefix: 16,
+                lan: false,
+            },
+        ];
+        let f = heard(&m, from6, &|_| true, &own);
+        let ways: Vec<String> = f[0].0.ways.iter().map(|w| w.to_string()).collect();
+        assert_eq!(
+            ways,
+            [
+                "192.168.0.26:41395",
+                "[2001:db8::26]:41395",
+                "[fe80::1c78%12]:41395"
+            ]
+        );
+        assert_eq!(f[0].0.to, f[0].0.ways[0]);
+        // No own addresses known: the bridge's is tried too, after the LAN's of its rank.
+        let all = heard(&m, from6, &|_| true, &[]);
+        assert_eq!(all[0].0.ways.len(), 4);
+        assert_eq!(all[0].0.ways[1].to_string(), "192.168.0.26:41395");
     }
 
     #[test]
@@ -733,6 +809,7 @@ mod tests {
                 name: "Pixel 10 Pro XL (dev)".into(),
                 model: "Google Pixel".into(),
                 to: "192.168.1.20:41395".parse().unwrap(),
+                ways: vec!["192.168.1.20:41395".parse().unwrap()],
                 tls_port: 47802,
             }]
         );

@@ -35,6 +35,7 @@ pub fn from_welcome(w: &Value, to: SocketAddr) -> Option<Found> {
         name: w["name"].as_str().unwrap_or(id).into(),
         model: w["model"].as_str().unwrap_or("").into(),
         to,
+        ways: vec![to],
         tls_port: w["tls_port"].as_u64().unwrap_or(0) as u16,
     })
 }
@@ -256,6 +257,32 @@ pub fn vpn_adapter(name: &str, description: &str) -> bool {
     VPN_DRIVERS.iter().any(|w| n.contains(w) || d.contains(w))
 }
 
+/// Words in a driver's description that make an adapter a virtual machine's own switch: Hyper-V's (WSL's and the
+/// Default Switch's vEthernet), VirtualBox's host-only network, VMware's VMnet. Without a gateway it leads only into
+/// this PC's own machines (a Hyper-V external switch's vEthernet has the LAN's gateway: that one is the LAN).
+pub const VM_SWITCHES: [&str; 3] = [
+    "hyper-v virtual ethernet",
+    "virtualbox host-only",
+    "vmware virtual ethernet",
+];
+
+/// Whether an adapter is a virtual machine's switch with no way out (no gateway): Windows' names are no ifnames, so
+/// it is told by its name (`vEthernet (WSL)`) or driver (`VM_SWITCHES`).
+pub fn vm_switch(name: &str, description: &str, gateway: bool) -> bool {
+    let (n, d) = (name.to_lowercase(), description.to_lowercase());
+    !gateway && (n.starts_with("vethernet") || VM_SWITCHES.iter().any(|w| d.contains(w)))
+}
+
+/// Whether an adapter is a LAN a receiver may be on, for what is tried and announced (addr::order's `own`,
+/// addr::announce): of no type that is never swept (loopback, a tunnel, PPP, a VPN's virtual adapter, mobile
+/// broadband), no VPN's driver, no virtual machine's switch without a gateway. The judgement a name in
+/// addr::NOT_A_LAN makes on Linux and macOS.
+pub fn lan_adapter(if_type: u32, name: &str, description: &str, gateway: bool) -> bool {
+    !NEVER_SWEPT.contains(&if_type)
+        && !vpn_adapter(name, description)
+        && !vm_switch(name, description, gateway)
+}
+
 /// Whether an adapter with IPv6 is a LAN a receiver may be on: of no type that is a VPN, a tunnel or a cellular
 /// link, and with a gateway or Wi-Fi (an IPv6-only network has no IPv4 address to judge it by).
 pub fn lan6(l: &Lan6) -> bool {
@@ -302,6 +329,63 @@ pub fn on_lan_v6(lans: &[Lan6], to: std::net::Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Hyper-V, WSL, VirtualBox or VMware switch without a gateway is no LAN; one with the LAN's gateway (Hyper-V's
+    /// external switch) is; a VPN's or a tunnel's never.
+    #[test]
+    fn virtual_switches_and_vpns_are_no_lan_by_type() {
+        let ether = 6;
+        assert!(!lan_adapter(
+            ether,
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+            false
+        ));
+        assert!(!lan_adapter(
+            ether,
+            "vEthernet (Default Switch)",
+            "Hyper-V Virtual Ethernet Adapter #2",
+            false
+        ));
+        assert!(!lan_adapter(
+            ether,
+            "Ethernet 4",
+            "VirtualBox Host-Only Ethernet Adapter",
+            false
+        ));
+        assert!(!lan_adapter(
+            ether,
+            "VMware Network Adapter VMnet8",
+            "VMware Virtual Ethernet Adapter for VMnet8",
+            false
+        ));
+        assert!(lan_adapter(
+            ether,
+            "vEthernet (External)",
+            "Hyper-V Virtual Ethernet Adapter",
+            true
+        ));
+        assert!(lan_adapter(
+            ether,
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller",
+            false
+        ));
+        assert!(lan_adapter(
+            WIFI,
+            "Wi-Fi",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            true
+        ));
+        assert!(!lan_adapter(
+            ether,
+            "Ethernet 3",
+            "TAP-Windows Adapter V9",
+            true
+        ));
+        assert!(!lan_adapter(53, "WireGuard", "", false));
+        assert!(!lan_adapter(24, "Loopback Pseudo-Interface 1", "", false));
+    }
 
     #[test]
     fn a_vpns_adapter_is_never_a_lan_whatever_type_it_says() {
