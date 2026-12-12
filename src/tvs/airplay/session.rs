@@ -168,7 +168,8 @@ pub enum Fail {
     /// It refuses new tries for this long after wrong codes (HomeKit's backoff): nothing is sent to it meanwhile. The
     /// step that said so, when one did (none for a lockout kept from before).
     Locked(Duration, Option<Step>),
-    /// It is busy with another device (RTSP 453, or pair-setup's error 7 at the step named).
+    /// It is busy playing for another device (RTSP 453), at the pairing step named when it said so there. HomeKit's
+    /// error 7 (busy pairing with another device) is `Other` in its own words.
     Busy(Option<Step>),
     Refused(String),
     Other(String),
@@ -189,7 +190,7 @@ impl std::fmt::Display for Fail {
                 wait_words(*d)
             ),
             Fail::Busy(None) => write!(f, "it is busy playing for another device"),
-            Fail::Busy(Some(s)) => write!(f, "it is busy pairing with another device ({s})"),
+            Fail::Busy(Some(s)) => write!(f, "it is busy playing for another device ({s})"),
             Fail::Refused(why) => write!(f, "it refused this computer: {why}"),
             Fail::Other(why) => write!(f, "{why}"),
         }
@@ -235,7 +236,6 @@ fn refused_in(body: &[u8]) -> Result<(), Fail> {
     }
     let items = tlv::read(body).map_err(Fail::Other)?;
     match hap::device_error(&items) {
-        Some(e) if e.contains("pairing with another device") => Err(Fail::Busy(None)),
         Some(e) => Err(Fail::Other(e)),
         None => Ok(()),
     }
@@ -274,7 +274,9 @@ pub fn step_in(words: &str) -> Option<Step> {
         Step::V4,
     ]
     .into_iter()
-    .find(|s| words.contains(&format!("({s})")))
+    .filter_map(|s| words.rfind(&format!("({s})")).map(|at| (at, s)))
+    .max_by_key(|(at, _)| *at)
+    .map(|(_, s)| s)
 }
 
 impl std::fmt::Debug for Fail {
@@ -551,9 +553,14 @@ pub async fn pair_with_password(t: &Target, password: &str) -> Result<hap::Pairi
         "[luch-win] {}: AirPlay pairing with its password (pair-setup M1)",
         t.name
     );
-    let m2 = post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3")
-        .await?
-        .body;
+    let m2 = match post_tlv(&mut c, "/pair-setup", &hap::setup_m1(false), "3").await {
+        Ok(r) => r.body,
+        Err(e) => {
+            let e = e.at(Step::M2);
+            eprintln!("[luch-win] {}: AirPlay pairing: {e}", t.name);
+            return Err(e);
+        }
+    };
     finish_setup(&mut c, &m2, password.as_bytes(), &t.name).await
 }
 
@@ -617,9 +624,7 @@ async fn verify(c: &mut rtsp::Client, p: &hap::Pairing, name: &str) -> Result<Ve
 }
 
 fn classify(e: String) -> Fail {
-    if e.contains("pairing with another device") {
-        Fail::Busy(None)
-    } else if e.contains("code or password is wrong") {
+    if e.contains("code or password is wrong") {
         Fail::Refused("it does not take the fixed code of a pairing for one session".into())
     } else {
         Fail::Other(e)
@@ -842,8 +847,8 @@ pub async fn link(t: &Target, auth: &Auth) -> Result<Link, Fail> {
 async fn one_time_code(t: &Target, apple: bool) -> Fail {
     match PendingCode::start(t).await {
         Ok(p) => Fail::Code(Box::new(p)),
-        Err(Fail::Refused(_)) => Fail::Refused(REFUSED_WORDS.into()),
-        Err(Fail::Other(_)) if apple => Fail::Refused(REFUSED_WORDS.into()),
+        Err(Fail::Refused(_)) => Fail::Refused(REFUSED_WORDS.into()).at(Step::PinStart),
+        Err(Fail::Other(_)) if apple => Fail::Refused(REFUSED_WORDS.into()).at(Step::PinStart),
         Err(e) => e,
     }
 }

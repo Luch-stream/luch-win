@@ -927,6 +927,30 @@ static AIRPLAY_LOCKED: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 static AIRPLAY_TRYING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// The last AirPlay pairings that failed at a step, as their words went out of `paired`: the tray says those in the
+/// person's words even when no kind of its own names them (tvs::words::pair_step's generic one), and only those (a
+/// Miracast failure's "(M6)" is another protocol's step).
+static PAIRING_FAILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `words` of an AirPlay pairing that failed, kept when they name a step (`is_pairing_failure`).
+fn pairing_failed(words: String) -> String {
+    if ap::step_in(&words).is_some() {
+        let mut f = held(&PAIRING_FAILED);
+        if f.len() >= 8 {
+            f.remove(0);
+        }
+        f.push(words.clone());
+    }
+    words
+}
+
+/// Whether `text` holds the words of an AirPlay pairing that failed at a step, as `paired` gave them.
+pub fn is_pairing_failure(text: &str) -> bool {
+    held(&PAIRING_FAILED)
+        .iter()
+        .any(|w| text.contains(w.as_str()))
+}
+
 /// A registry's lock, also after a panic elsewhere held it: what it keeps stays usable.
 fn held<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1072,12 +1096,12 @@ where
                     }
                 }
             }
-            f => return Err(refusal(&t.name, f)),
+            f => return Err(pairing_failed(refusal(&t.name, f))),
         };
         if let Err(Fail::Locked(d, _)) = &pairing {
             airplay_lock(id, *d);
         }
-        let pairing = pairing.map_err(|e| format!("{}: {e}", t.name))?;
+        let pairing = pairing.map_err(|e| pairing_failed(format!("{}: {e}", t.name)))?;
         airplay::save_pairing(&o.dir, id, &t.name, &pairing).map_err(|e| e.to_string())?;
         auth = Auth::Paired(pairing);
     }

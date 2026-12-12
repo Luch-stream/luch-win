@@ -192,7 +192,7 @@ pub fn device_error(items: &[(u8, Vec<u8>)]) -> Option<String> {
             }
             tlv::ERR_MAX_PEERS => "it cannot take more paired devices",
             tlv::ERR_UNAVAILABLE => "it does not pair now",
-            tlv::ERR_BUSY => "it is pairing with another device",
+            tlv::ERR_BUSY => "it is busy pairing with another device",
             _ => "it refused to pair",
         }
         .to_string(),
@@ -229,7 +229,7 @@ fn expect_state(items: &[(u8, Vec<u8>)], state: u8) -> Result<(), String> {
     }
     match tlv::get(items, STATE) {
         Some([s]) if *s == state => Ok(()),
-        _ => Err(format!("the device answered out of turn (not M{state})")),
+        _ => Err(format!("the TV answered out of turn (not M{state})")),
     }
 }
 
