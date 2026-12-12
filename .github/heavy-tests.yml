@@ -1,0 +1,18 @@
+# The statistical sound tests: the receiver's playout through minutes of simulated Wi-Fi, loss and clock drift
+# (receiver::playout::tests, src/receiver/playout_tests.rs). CI runs them when a change touches what they test (the
+# paths below, for dorny/paths-filter in windows.yml), on every v* tag, and when a run is started by hand with
+# "heavy tests" ticked; otherwise they are skipped and every other test runs.
+#
+# The tests are named in windows.yml's HEAVY (libtest's --skip): keep the two together.
+heavy:
+  - Cargo.lock
+  - Cargo.toml
+  - .github/heavy-tests.yml
+  - .github/workflows/windows.yml
+  - src/receiver/playout.rs
+  - src/receiver/playout_tests.rs
+  - src/receiver/pcm.rs
+  - src/opus.rs
+  - src/red.rs
+  - src/sound_format.rs
+  - build.rs
