@@ -75,7 +75,9 @@ Started, Luch goes into the notification area.
   one event in the developers' GlitchTip with this PC's facts and, in a zip, the paired TVs' logs (addresses and
   names replaced) and kept reports; small files go in the event, the others to luch-files next to it, as every Luch
   device sends them (luch-android PROTOCOL.md 6b). "Thanks for the feedback!" and the number (`LUCH-` and 8 letters
-  and digits) are shown once it is in, with the files that did not go. Only a build with sending turned off
+  and digits) are shown once it is in, with the files that did not go. When the network or a busy server keeps it
+  from going, it waits in `%APPDATA%\Luch\reports\queue` (at most 10, a week each) and goes by itself while the
+  tray runs; a notification says when it is delivered. One the server refuses is not sent and its zip is shown. Only a build with sending turned off
   (`LUCH_REPORT_DSN` empty) has Save instead of Send and says it cannot send reports. When a paired TV's person
   starts a report there, a notification here ("The TV ... is reporting a problem") opens the form joined to it:
   one number for both (6d; the TV reaches this PC on its ask port, TLS on 47804 or any free one, announced as

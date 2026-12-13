@@ -25,6 +25,16 @@ pub struct Words {
     pub cannot_send: &'static str,
     /// Before the files that did not go with it.
     pub files_not_sent: &'static str,
+    /// Under the thanks when the report waits to go by itself (report/queue.rs): no number yet.
+    pub thanks_later: &'static str,
+    /// The end window's one button.
+    pub close: &'static str,
+    /// A notification once a waiting report is in; `{number}`: LUCH-….
+    pub delivered: &'static str,
+    /// A notification for a waiting report given up; `{number}`, `{why}`.
+    pub given_up: &'static str,
+    /// The report was refused (not to be tried later): where its zip is kept, `{why}`.
+    pub refused: &'static str,
 }
 
 const EN: Words = Words {
@@ -43,6 +53,11 @@ const EN: Words = Words {
     thanks_number: "Report number: {number}",
     cannot_send: "This build can't send reports. Save the file and send it to us yourself.",
     files_not_sent: "These files did not go with it:",
+    thanks_later: "It will be sent by itself as soon as the server can be reached.",
+    close: "Close",
+    delivered: "Report {number} delivered",
+    given_up: "Report {number} could not be delivered: {why}",
+    refused: "Not sent: {why}. The report is saved in this folder: send the file to us yourself.",
 };
 
 const RU: Words = Words {
@@ -61,6 +76,11 @@ const RU: Words = Words {
     thanks_number: "Номер отчёта: {number}",
     cannot_send: "Эта сборка не умеет отправлять отчёты. Сохраните файл и пришлите его нам сами.",
     files_not_sent: "Эти файлы не ушли с ним:",
+    thanks_later: "Он отправится сам, как только сервер станет доступен.",
+    close: "Закрыть",
+    delivered: "Отчёт {number} доставлен",
+    given_up: "Отчёт {number} не удалось доставить: {why}",
+    refused: "Не отправлено: {why}. Отчёт сохранён в этой папке: пришлите файл нам сами.",
 };
 
 const UK: Words = Words {
@@ -79,6 +99,11 @@ const UK: Words = Words {
     thanks_number: "Номер звіту: {number}",
     cannot_send: "Ця збірка не вміє надсилати звіти. Збережіть файл і надішліть його нам самі.",
     files_not_sent: "Ці файли не пішли з ним:",
+    thanks_later: "Він надішлеться сам, щойно сервер стане доступним.",
+    close: "Закрити",
+    delivered: "Звіт {number} доставлено",
+    given_up: "Звіт {number} не вдалося доставити: {why}",
+    refused: "Не надіслано: {why}. Звіт збережено в цій теці: надішліть файл нам самі.",
 };
 
 pub fn words(lang: Lang) -> &'static Words {
@@ -120,6 +145,8 @@ mod tests {
                 ("thanks", w.thanks),
                 ("thanks_number", w.thanks_number),
                 ("cannot_send", w.cannot_send),
+                ("thanks_later", w.thanks_later),
+                ("close", w.close),
             ] {
                 assert_eq!(ours, spec["strings"][key][code], "{key} in {code}");
             }

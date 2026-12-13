@@ -4724,6 +4724,8 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
         load_settings();
+        // Problem reports the network kept from going, sent again now and every few minutes.
+        super::send_waiting_reports();
         // The TV ways' Windows parts: Media Foundation's AAC, the Wi-Fi check.
         super::tvs::init();
         // What a crash left turned down for this PC's speakers is put back first.

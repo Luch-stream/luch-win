@@ -544,8 +544,35 @@ impl Sent {
 
 /// Sends the report: the event, then the files that do not fit in it. Err: the event was not taken (nothing sent).
 pub fn send(http: &dyn Http, dsn: &Dsn, m: &Made, pause: &dyn Fn(u64)) -> Result<Sent, String> {
+    try_send(http, dsn, m, pause).map_err(|f| f.why)
+}
+
+/// Why the event was not taken, and whether the same report may go later (queue.rs): the network, or the server
+/// busy (429) or failing (5xx). A refusal (a bad key, too big) would be refused again.
+#[derive(Debug, PartialEq)]
+pub struct NotTaken {
+    pub why: String,
+    pub later: bool,
+}
+
+impl NotTaken {
+    fn now(why: impl Into<String>) -> NotTaken {
+        NotTaken {
+            why: why.into(),
+            later: false,
+        }
+    }
+}
+
+/// `send`, saying whether a report not taken may go later.
+pub fn try_send(
+    http: &dyn Http,
+    dsn: &Dsn,
+    m: &Made,
+    pause: &dyn Fn(u64),
+) -> Result<Sent, NotTaken> {
     if !rules::is_report_id(&m.report) {
-        return Err("not a report id".into());
+        return Err(NotTaken::now("not a report id"));
     }
     // The person's files first, as attached, then the zip: (title, path, size or why it is not sent).
     let all: Vec<(String, PathBuf, Result<u64, String>)> = m
@@ -566,7 +593,8 @@ pub fn send(http: &dyn Http, dsn: &Dsn, m: &Made, pause: &dyn Fn(u64)) -> Result
         .collect();
     let plan = rules::plan_files(&sizes);
     let id = new_report_id();
-    let base = rules::files_base(&dsn.url).ok_or("the report address has no host")?;
+    let base = rules::files_base(&dsn.url)
+        .ok_or_else(|| NotTaken::now("the report address has no host"))?;
     let mut out = Vec::new();
     let (mut inline, mut uploads, mut b64) = (Vec::new(), Vec::new(), 0);
     for ((title, p, size), planned) in all.iter().zip(&plan) {
@@ -634,8 +662,14 @@ pub fn send(http: &dyn Http, dsn: &Dsn, m: &Made, pause: &dyn Fn(u64)) -> Result
             ],
             Body::Bytes(&body),
         )
-        .map_err(|e| format!("cannot reach the developers' server: {e}"))?;
-    event_answer(&a)?;
+        .map_err(|e| NotTaken {
+            why: format!("cannot reach the developers' server: {e}"),
+            later: true,
+        })?;
+    event_answer(&a).map_err(|why| NotTaken {
+        why,
+        later: a.status == 429 || a.status >= 500,
+    })?;
     // The event is in: the report is sent, whatever the uploads do.
     let mut stop: Option<String> = None;
     let mut no_check = false;
@@ -892,6 +926,8 @@ pub fn make(
         attached,
     })
 }
+
+pub mod queue;
 
 #[cfg(test)]
 mod tests;

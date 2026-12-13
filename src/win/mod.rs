@@ -284,6 +284,10 @@ pub enum ReportDone {
     Sent(crate::report::Sent),
     /// Only saved (a build without a report address): the zip.
     Saved(std::path::PathBuf),
+    /// Not taken now (the network, the server busy): kept to go by itself (report/queue.rs).
+    Queued,
+    /// Refused (it would be refused again): why, and the zip, kept for the person to send.
+    Refused(String, std::path::PathBuf),
 }
 
 /// Makes a problem report (PROTOCOL.md 6b) of `what`, the files at `files` and the paired TVs' logs and kept reports,
@@ -333,10 +337,56 @@ pub fn send_report(
         return Ok(ReportDone::Saved(made.zip));
     };
     let http = crate::report::http();
-    crate::report::send(http.as_ref(), &dsn, &made, &|s| {
+    match crate::report::try_send(http.as_ref(), &dsn, &made, &|s| {
         std::thread::sleep(std::time::Duration::from_secs(s))
-    })
-    .map(ReportDone::Sent)
+    }) {
+        Ok(sent) => Ok(ReportDone::Sent(sent)),
+        Err(e) if e.later => {
+            eprintln!(
+                "[luch] report {} kept to go later: {}",
+                crate::report::number(report),
+                e.why
+            );
+            crate::report::queue::keep(&crate::report::queue::dir_of(&dir), &made, now())
+                .map_err(|k| format!("{} (and it could not be kept: {k})", e.why))?;
+            Ok(ReportDone::Queued)
+        }
+        Err(e) => Ok(ReportDone::Refused(e.why, made.zip)),
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The reports waiting (report/queue.rs) sent again at the tray's start and every few minutes after; each one
+/// delivered or given up is said in a notification.
+pub fn send_waiting_reports() {
+    std::thread::spawn(|| loop {
+        if let (Some(dsn), Some(dir)) = (crate::crash::dsn(), reports_dir()) {
+            let q = crate::report::queue::dir_of(&dir);
+            if crate::report::queue::waiting(&q) > 0 {
+                let w = report_form::words();
+                let http = crate::report::http();
+                let pause = |s| std::thread::sleep(std::time::Duration::from_secs(s));
+                for o in crate::report::queue::flush(&q, http.as_ref(), &dsn, now(), &pause) {
+                    let text = match o {
+                        crate::report::queue::Outcome::Delivered(s) => {
+                            w.delivered.replace("{number}", &s.number)
+                        }
+                        crate::report::queue::Outcome::GaveUp(n, why) => {
+                            w.given_up.replace("{number}", &n).replace("{why}", &why)
+                        }
+                    };
+                    tray::note("Luch", &text, false);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5 * 60));
+    });
 }
 
 /// `report`: the same as the form, from the command line.
@@ -355,6 +405,15 @@ pub fn report_command(r: &crate::cli::Report) -> Result<(), String> {
                 p.display()
             );
             Ok(())
+        }
+        ReportDone::Queued => {
+            println!(
+                "not sent yet: it goes by itself when the tray runs and the server can be reached"
+            );
+            Ok(())
+        }
+        ReportDone::Refused(why, zip) => {
+            Err(format!("not sent: {why}; the report is {}", zip.display()))
         }
     }
 }

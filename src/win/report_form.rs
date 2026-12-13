@@ -3,7 +3,9 @@
 //! this PC's facts (pressing Report and then Send is the consent). Only a build that sends nothing (LUCH_REPORT_DSN
 //! empty) has Save instead, and says so. Opened from the tray, or from a TV's notification (PROTOCOL.md 6d) joined to
 //! that TV's report. The report is made and sent on a thread of its own once the window goes; "Thanks for the
-//! feedback!" with its number (LUCH-…) and the files that did not go are said in a message box at the end. One form at a time: a TV's report while one is open does not replace it.
+//! feedback!" with its number (LUCH-…) and the files that did not go, or that it goes by itself as soon as the server
+//! can be reached (report/queue.rs), are said in a small window with one button, Close. One form at a time: a TV's
+//! report while one is open does not replace it.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -95,34 +97,155 @@ fn send(hwnd: HWND) {
     std::thread::spawn(move || {
         let w = words();
         super::tray::note(w.title, w.sending, false);
-        let (title, text, warn) =
-            match super::send_report(&what, &s.report, s.tv.as_deref(), &s.files) {
-                Ok(super::ReportDone::Sent(sent)) => (w.thanks.to_string(), w.sent(&sent), false),
-                Ok(super::ReportDone::Saved(path)) => {
-                    super::open_path(path.parent().unwrap_or(&path));
-                    (
-                        w.title.to_string(),
-                        format!("{}\n{}", w.cannot_send, path.display()),
-                        false,
-                    )
-                }
-                Err(e) => (w.failed.to_string(), e, true),
-            };
-        let icon = if warn {
-            MB_ICONWARNING
-        } else {
-            MB_ICONINFORMATION
+        let folder = |p: &std::path::Path| super::open_path(p.parent().unwrap_or(p));
+        let (title, text) = match super::send_report(&what, &s.report, s.tv.as_deref(), &s.files) {
+            Ok(super::ReportDone::Sent(sent)) => (w.thanks.to_string(), w.sent(&sent)),
+            Ok(super::ReportDone::Queued) => (w.thanks.to_string(), w.thanks_later.to_string()),
+            Ok(super::ReportDone::Saved(path)) => {
+                folder(&path);
+                (
+                    w.title.to_string(),
+                    format!("{}\n\n{}", w.cannot_send, path.display()),
+                )
+            }
+            Ok(super::ReportDone::Refused(why, zip)) => {
+                folder(&zip);
+                (
+                    w.failed.to_string(),
+                    format!("{}\n\n{}", w.refused.replace("{why}", &why), zip.display()),
+                )
+            }
+            Err(e) => (w.failed.to_string(), e),
         };
-        // SAFETY: plain strings for the call.
-        unsafe {
-            MessageBoxW(
-                None,
-                &HSTRING::from(text),
-                &HSTRING::from(title),
-                icon | MB_OK | MB_TOPMOST | MB_SETFOREGROUND,
-            )
-        };
+        done(&title, &text);
     });
+}
+
+/// The end of a report: a heading (the thanks, or why not), a few lines and one button, Close.
+fn done(title: &str, text: &str) {
+    extern "system" fn done_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            // Close, Enter (the default button) or Esc.
+            WM_COMMAND if matches!(wp.0 & 0xFFFF, id if id == ID_CANCEL || id == IDOK.0 as usize || id == IDCANCEL.0 as usize) =>
+            {
+                // SAFETY: our own window, on its thread.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                // SAFETY: our own window, on its thread.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: ends this thread's message loop.
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            // SAFETY: the default handling of everything else.
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+    let w = words();
+    // SAFETY: a window and its controls made, run and destroyed on this thread.
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
+        let class = w!("LuchReportDone");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(done_proc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let k = windows::Win32::UI::HiDpi::GetDpiForSystem() as i32;
+        let px = |v: i32| v * k / 96;
+        let (cw, ch) = (px(460), px(250));
+        let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
+        let Ok(win) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
+            class,
+            w!("Luch"),
+            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            x,
+            y,
+            cw,
+            ch,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            return;
+        };
+        let (big, normal) = (font(px(20)), font(px(15)));
+        let child = |cls: PCWSTR,
+                     text: &str,
+                     style: WINDOW_STYLE,
+                     r: (i32, i32, i32, i32),
+                     id: usize,
+                     f: HFONT| {
+            let c = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                cls,
+                &HSTRING::from(text),
+                WS_CHILD | WS_VISIBLE | style,
+                px(r.0),
+                px(r.1),
+                px(r.2),
+                px(r.3),
+                Some(win),
+                Some(HMENU(id as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .unwrap_or_default();
+            SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+            c
+        };
+        child(
+            w!("STATIC"),
+            title,
+            WINDOW_STYLE(0),
+            (16, 14, 420, 30),
+            0,
+            big,
+        );
+        // SS_EDITCONTROL: long lines (a folder's path) wrap.
+        child(
+            w!("STATIC"),
+            text,
+            WINDOW_STYLE(0x2000),
+            (16, 50, 420, 110),
+            0,
+            normal,
+        );
+        // BS_DEFPUSHBUTTON
+        let close = child(
+            w!("BUTTON"),
+            w.close,
+            WS_TABSTOP | WINDOW_STYLE(0x1),
+            (328, 168, 108, 32),
+            ID_CANCEL,
+            normal,
+        );
+        let _ = SetForegroundWindow(win);
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(close));
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if !IsDialogMessageW(win, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = DeleteObject(big.into());
+        let _ = DeleteObject(normal.into());
+    }
 }
 
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
