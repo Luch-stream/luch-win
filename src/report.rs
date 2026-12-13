@@ -544,7 +544,11 @@ impl Sent {
 
 /// Sends the report: the event, then the files that do not fit in it. Err: the event was not taken (nothing sent).
 pub fn send(http: &dyn Http, dsn: &Dsn, m: &Made, pause: &dyn Fn(u64)) -> Result<Sent, String> {
-    try_send(http, dsn, m, pause).map_err(|f| f.why)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    try_send(http, dsn, m, &new_report_id(), now, pause).map_err(|f| f.why)
 }
 
 /// Why the event was not taken, and whether the same report may go later (queue.rs): the network, or the server
@@ -564,11 +568,15 @@ impl NotTaken {
     }
 }
 
-/// `send`, saying whether a report not taken may go later.
+/// `send` as event `id` of the time `when` (when the person reported it), saying whether a report not taken may go
+/// later. A report tried again keeps its id: an event that did get in before its answer was lost is the same event
+/// (GlitchTip takes a repeated id with 200), and so are its files at luch-files.
 pub fn try_send(
     http: &dyn Http,
     dsn: &Dsn,
     m: &Made,
+    id: &str,
+    when: u64,
     pause: &dyn Fn(u64),
 ) -> Result<Sent, NotTaken> {
     if !rules::is_report_id(&m.report) {
@@ -592,7 +600,7 @@ pub fn try_send(
         .map(|(t, _, s)| (t.as_str(), s.as_ref().ok().copied()))
         .collect();
     let plan = rules::plan_files(&sizes);
-    let id = new_report_id();
+    let id = id.to_string();
     let base = rules::files_base(&dsn.url)
         .ok_or_else(|| NotTaken::now("the report address has no host"))?;
     let mut out = Vec::new();
@@ -647,7 +655,7 @@ pub fn try_send(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let header = json!({"event_id": id, "sent_at": utc(now)});
-    let mut ev = event(m, &id, now, b64);
+    let mut ev = event(m, &id, when, b64);
     rules::describe(&mut ev, &m.report, &inline, &uploads);
     let ev = ev.to_string();
     let body = envelope(&header, &[(json!({"type": "event"}), ev.as_bytes())]);

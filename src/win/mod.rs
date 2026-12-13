@@ -337,7 +337,9 @@ pub fn send_report(
         return Ok(ReportDone::Saved(made.zip));
     };
     let http = crate::report::http();
-    match crate::report::try_send(http.as_ref(), &dsn, &made, &|s| {
+    // One event id for every try (report/queue.rs): an event that got in before its answer was lost is not sent twice.
+    let (event_id, when) = (crate::report::new_report_id(), now());
+    match crate::report::try_send(http.as_ref(), &dsn, &made, &event_id, when, &|s| {
         std::thread::sleep(std::time::Duration::from_secs(s))
     }) {
         Ok(sent) => Ok(ReportDone::Sent(sent)),
@@ -347,9 +349,18 @@ pub fn send_report(
                 crate::report::number(report),
                 e.why
             );
-            crate::report::queue::keep(&crate::report::queue::dir_of(&dir), &made, now())
-                .map_err(|k| format!("{} (and it could not be kept: {k})", e.why))?;
-            Ok(ReportDone::Queued)
+            match crate::report::queue::keep(
+                &crate::report::queue::dir_of(&dir),
+                &made,
+                &event_id,
+                when,
+            ) {
+                Ok(()) => Ok(ReportDone::Queued),
+                Err(k) => Ok(ReportDone::Refused(
+                    format!("{} (and it could not be kept: {k})", e.why),
+                    made.zip,
+                )),
+            }
         }
         Err(e) => Ok(ReportDone::Refused(e.why, made.zip)),
     }
@@ -366,16 +377,25 @@ fn now() -> u64 {
 /// delivered or given up is said in a notification.
 pub fn send_waiting_reports() {
     std::thread::spawn(|| loop {
-        if let (Some(dsn), Some(dir)) = (crate::crash::dsn(), reports_dir()) {
+        if let Some(dir) = reports_dir() {
             let q = crate::report::queue::dir_of(&dir);
-            if crate::report::queue::waiting(&q) > 0 {
+            // Also when none waits: a keep a process left half made is tidied here.
+            {
                 let w = report_form::words();
                 let http = crate::report::http();
                 let pause = |s| std::thread::sleep(std::time::Duration::from_secs(s));
-                for o in crate::report::queue::flush(&q, http.as_ref(), &dsn, now(), &pause) {
+                let dsn = crate::crash::dsn();
+                for o in crate::report::queue::flush(&q, http.as_ref(), dsn.as_ref(), now(), &pause)
+                {
                     let text = match o {
                         crate::report::queue::Outcome::Delivered(s) => {
-                            w.delivered.replace("{number}", &s.number)
+                            let mut t = w.delivered.replace("{number}", &s.number);
+                            let not: Vec<String> =
+                                s.not_sent().into_iter().map(|(n, _)| n).collect();
+                            if !not.is_empty() {
+                                t.push_str(&format!("\n{} {}", w.files_not_sent, not.join(", ")));
+                            }
+                            t
                         }
                         crate::report::queue::Outcome::GaveUp(n, why) => {
                             w.given_up.replace("{number}", &n).replace("{why}", &why)

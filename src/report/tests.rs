@@ -828,6 +828,9 @@ fn closed_port() -> u16 {
         .port()
 }
 
+/// The event id a kept report goes as, every try.
+const EVENT: &str = "e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0";
+
 fn report_id(n: u8) -> String {
     format!("{n:02x}{}", &REPORT[2..])
 }
@@ -836,7 +839,7 @@ fn report_id(n: u8) -> String {
 fn only_the_network_or_a_busy_or_failing_server_is_tried_later() {
     let (dir, m) = made(&[]);
     let (pause, _) = pauses();
-    let e = try_send(&Plain::default(), &dsn(closed_port()), &m, &pause).unwrap_err();
+    let e = try_send(&Plain::default(), &dsn(closed_port()), &m, EVENT, 1, &pause).unwrap_err();
     assert!(e.later && e.why.starts_with("cannot reach"), "{e:?}");
     for (status, later) in [
         (429, true),
@@ -847,7 +850,7 @@ fn only_the_network_or_a_busy_or_failing_server_is_tried_later() {
         (400, false),
     ] {
         let (port, _got) = server(vec![reply(status, "{}")]);
-        let e = try_send(&Plain::default(), &dsn(port), &m, &pause).unwrap_err();
+        let e = try_send(&Plain::default(), &dsn(port), &m, EVENT, 1, &pause).unwrap_err();
         assert_eq!(e.later, later, "{status}");
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -857,16 +860,16 @@ fn only_the_network_or_a_busy_or_failing_server_is_tried_later() {
 fn a_report_kept_goes_later_with_its_files_and_is_gone_once_delivered() {
     let (dir, m) = made(&[("voice.m4a", b"voice!".to_vec())]);
     let q = queue::dir_of(&dir);
-    queue::keep(&q, &m, 1000).unwrap();
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
     // The person's own file may change or go meanwhile: the copy goes.
     std::fs::remove_file(dir.join("voice.m4a")).unwrap();
     assert_eq!(queue::waiting(&q), 1);
     let (pause, _) = pauses();
     // Not before its pause is over.
     let (port, got) = server(vec![reply(200, r#"{"id":"x"}"#)]);
-    assert!(queue::flush(&q, &Plain::default(), &dsn(port), 1059, &pause).is_empty());
+    assert!(queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1059, &pause).is_empty());
     assert!(lines(&got).is_empty());
-    let out = queue::flush(&q, &Plain::default(), &dsn(port), 1060, &pause);
+    let out = queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1060, &pause);
     let ev = got.recv().unwrap();
     let body = String::from_utf8_lossy(&ev.body);
     assert!(body.contains("HEVC stutters on Receiver 1"), "{body}");
@@ -886,16 +889,16 @@ fn a_report_kept_goes_later_with_its_files_and_is_gone_once_delivered() {
 fn a_report_the_network_still_cannot_take_waits_longer_each_time() {
     let (dir, m) = made(&[]);
     let q = queue::dir_of(&dir);
-    queue::keep(&q, &m, 1000).unwrap();
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
     let (pause, _) = pauses();
     let gone = dsn(closed_port());
-    assert!(queue::flush(&q, &Plain::default(), &gone, 1060, &pause).is_empty());
+    assert!(queue::flush(&q, &Plain::default(), Some(&gone), 1060, &pause).is_empty());
     assert_eq!(queue::waiting(&q), 1);
     // Next in 120 s, then 240 s.
     let (port, got) = server(vec![reply(503, "{}")]);
-    assert!(queue::flush(&q, &Plain::default(), &dsn(port), 1179, &pause).is_empty());
+    assert!(queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1179, &pause).is_empty());
     assert!(lines(&got).is_empty());
-    assert!(queue::flush(&q, &Plain::default(), &dsn(port), 1180, &pause).is_empty());
+    assert!(queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1180, &pause).is_empty());
     assert_eq!(lines(&got).len(), 1);
     let r: Value =
         serde_json::from_str(&std::fs::read_to_string(q.join(REPORT).join("report.json")).unwrap())
@@ -911,22 +914,22 @@ fn a_report_the_network_still_cannot_take_waits_longer_each_time() {
 fn a_refused_report_or_one_a_week_old_is_given_up() {
     let (dir, m) = made(&[]);
     let q = queue::dir_of(&dir);
-    queue::keep(&q, &m, 1000).unwrap();
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
     let (pause, _) = pauses();
     let (port, _got) = server(vec![reply(403, "{}")]);
-    match &queue::flush(&q, &Plain::default(), &dsn(port), 2000, &pause)[..] {
+    match &queue::flush(&q, &Plain::default(), Some(&dsn(port)), 2000, &pause)[..] {
         [queue::Outcome::GaveUp(n, why)] => {
             assert!(n == "LUCH-7F3C0A1B" && why.contains("403"), "{why}")
         }
         o => panic!("{o:?}"),
     }
     assert_eq!(queue::waiting(&q), 0);
-    queue::keep(&q, &m, 1000).unwrap();
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
     let (port, got) = server(vec![reply(200, "{}")]);
     let out = queue::flush(
         &q,
         &Plain::default(),
-        &dsn(port),
+        Some(&dsn(port)),
         1000 + queue::GIVE_UP + 1,
         &pause,
     );
@@ -942,7 +945,7 @@ fn at_most_ten_reports_wait_the_oldest_going_first() {
     let q = queue::dir_of(&dir);
     for n in 0..12u8 {
         m.report = report_id(n);
-        queue::keep(&q, &m, 1000 + u64::from(n)).unwrap();
+        queue::keep(&q, &m, EVENT, 1000 + u64::from(n)).unwrap();
     }
     assert_eq!(queue::waiting(&q), queue::MAX);
     assert!(!q.join(report_id(0)).exists() && !q.join(report_id(1)).exists());
@@ -953,17 +956,115 @@ fn at_most_ten_reports_wait_the_oldest_going_first() {
 #[test]
 fn a_file_past_what_a_kept_report_may_hold_is_said_not_kept() {
     let (dir, mut m) = made(&[("a.txt", b"note".to_vec())]);
-    m.attached[0].bytes = queue::MAX_BYTES + 1; // as if it were that big
+    // That big without writing it: a sparse file, never copied.
+    let big = dir.join("a.txt");
+    std::fs::File::options()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(queue::MAX_BYTES + 1)
+        .unwrap();
+    m.attached[0] = attach(&big).unwrap();
     let q = queue::dir_of(&dir);
-    queue::keep(&q, &m, 1000).unwrap();
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
     let (port, _got) = server(vec![reply(200, "{}")]);
     let (pause, _) = pauses();
-    match &queue::flush(&q, &Plain::default(), &dsn(port), 1060, &pause)[..] {
+    match &queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1060, &pause)[..] {
         [queue::Outcome::Delivered(s)] => assert_eq!(
             s.not_sent(),
             [("a.txt".to_string(), "too big to keep for later".to_string())]
         ),
         o => panic!("{o:?}"),
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn every_try_of_a_kept_report_is_the_same_event_of_when_it_was_reported() {
+    let (dir, m) = made(&[]);
+    let q = queue::dir_of(&dir);
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
+    let (pause, _) = pauses();
+    // The first try's answer is lost (a timeout after GlitchTip took it); the next is answered as a repeat is: 200.
+    let (port, got) = server(vec![reply(503, "{}"), reply(200, "{}")]);
+    queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1060, &pause);
+    let out = queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1180, &pause);
+    assert!(
+        matches!(&out[..], [queue::Outcome::Delivered(s)] if s.event_id == EVENT),
+        "{out:?}"
+    );
+    for g in got.try_iter() {
+        let body = String::from_utf8_lossy(&g.body).into_owned();
+        assert!(
+            body.starts_with(&format!(r#"{{"event_id":"{EVENT}""#)),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#""timestamp":1000"#),
+            "when it was reported: {body}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_keep_half_made_is_never_taken_for_a_report() {
+    let (dir, m) = made(&[]);
+    let q = queue::dir_of(&dir);
+    let half = q.join(format!("{REPORT}.tmp"));
+    std::fs::create_dir_all(half.join("files")).unwrap();
+    assert_eq!(queue::waiting(&q), 0);
+    let (port, got) = server(vec![reply(200, "{}")]);
+    let (pause, _) = pauses();
+    assert!(queue::flush(&q, &Plain::default(), Some(&dsn(port)), 5000, &pause).is_empty());
+    assert!(lines(&got).is_empty());
+    assert!(half.exists(), "a keep under way is left alone");
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
+    assert!(!half.exists() && q.join(REPORT).join("report.json").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_changed_since_it_was_attached_is_not_kept() {
+    let (dir, m) = made(&[("a.mp4", vec![7; 1000])]);
+    std::fs::write(dir.join("a.mp4"), vec![7; 1001]).unwrap();
+    let q = queue::dir_of(&dir);
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
+    assert!(!q.join(REPORT).join("files").join("0").exists());
+    let (port, _got) = server(vec![reply(200, "{}")]);
+    let (pause, _) = pauses();
+    match &queue::flush(&q, &Plain::default(), Some(&dsn(port)), 1060, &pause)[..] {
+        [queue::Outcome::Delivered(s)] => assert_eq!(
+            s.not_sent(),
+            [(
+                "a.mp4".to_string(),
+                "it changed after it was attached: attach it again".to_string()
+            )]
+        ),
+        o => panic!("{o:?}"),
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn with_sending_turned_off_nothing_goes_but_a_week_old_report_is_still_given_up() {
+    let (dir, mut m) = made(&[]);
+    let q = queue::dir_of(&dir);
+    queue::keep(&q, &m, EVENT, 1000).unwrap();
+    m.report = report_id(1);
+    queue::keep(&q, &m, EVENT, 1000 + queue::GIVE_UP).unwrap();
+    let (pause, _) = pauses();
+    let out = queue::flush(
+        &q,
+        &Plain::default(),
+        None,
+        1000 + queue::GIVE_UP + 1,
+        &pause,
+    );
+    assert!(
+        matches!(&out[..], [queue::Outcome::GaveUp(n, _)] if n == "LUCH-7F3C0A1B"),
+        "{out:?}"
+    );
+    assert_eq!(queue::waiting(&q), 1);
     let _ = std::fs::remove_dir_all(dir);
 }

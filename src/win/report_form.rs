@@ -208,19 +208,21 @@ fn done(title: &str, text: &str) {
             SendMessageW(c, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
             c
         };
+        // SS_NOPREFIX: an & in it is shown, not taken for a shortcut.
         child(
             w!("STATIC"),
             title,
-            WINDOW_STYLE(0),
+            WINDOW_STYLE(0x80),
             (16, 14, 420, 30),
             0,
             big,
         );
-        // SS_EDITCONTROL: long lines (a folder's path) wrap.
+        // A read-only edit box without a border (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY): long lines (a folder's
+        // path) wrap, more lines scroll, and the number can be selected and copied.
         child(
-            w!("STATIC"),
-            text,
-            WINDOW_STYLE(0x2000),
+            w!("EDIT"),
+            &text.replace('\n', "\r\n"),
+            WS_VSCROLL | WINDOW_STYLE(0x4 | 0x40 | 0x800),
             (16, 50, 420, 110),
             0,
             normal,
