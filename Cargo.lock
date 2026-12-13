@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "luch-win"
-version = "0.7.4"
+version = "0.7.6"
 dependencies = [
  "aes",
  "audiopus_sys",
