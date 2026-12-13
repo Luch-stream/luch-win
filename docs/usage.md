@@ -71,11 +71,12 @@ Started, Luch goes into the notification area.
   asked; each opens as text with a link that files it as an issue (nothing is sent by itself).
   *Save the TVs' Logs* there asks each paired TV for its own Luch log and opens it as a text file, addresses and
   names replaced (`luch-win reports --log`; `--keep-names` keeps them), for a problem report made by hand.
-- *Report a Problem…* (in a build with a report address): what went wrong, Attach Files… and Send. The report is
+- *Report a Problem…*: what went wrong, Attach Files… and Send (pressing it is the consent). The report is
   one event in the developers' GlitchTip with this PC's facts and, in a zip, the paired TVs' logs (addresses and
   names replaced) and kept reports; small files go in the event, the others to luch-files next to it, as every Luch
-  device sends them (luch-android PROTOCOL.md 6b). The number (`LUCH-` and 8 letters and digits) is shown at the
-  end, with the files that did not go. Without a report address it only saves the zip. When a paired TV's person
+  device sends them (luch-android PROTOCOL.md 6b). "Thanks for the feedback!" and the number (`LUCH-` and 8 letters
+  and digits) are shown once it is in, with the files that did not go. Only a build with sending turned off
+  (`LUCH_REPORT_DSN` empty) has Save instead of Send and says it cannot send reports. When a paired TV's person
   starts a report there, a notification here ("The TV ... is reporting a problem") opens the form joined to it:
   one number for both (6d; the TV reaches this PC on its ask port, TLS on 47804 or any free one, announced as
   `_luchsrc._tcp` with `ask=` and `asks=report`). `luch-win report [--file F]... [--join ID] TEXT` does the same.
@@ -85,8 +86,10 @@ Started, Luch goes into the notification area.
   code, luch-win's version, the Windows version and the CPU architecture. Never logs, files, the user's, the PC's or
   the TVs' names, home folders, IP, MAC or e-mail addresses; the same failure at most once an hour, 30 a day. A
   crash is written to `%APPDATA%\Luch\crashes` first and sent then or at the next start. Unticked, nothing is kept
-  or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Only a build given `LUCH_REPORT_DSN=<DSN>` (at build time,
-  or in the environment) sends anything; the release builds take it from CI.
+  or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Release builds send to the DSN CI gives them
+  (`LUCH_REPORT_DSN` at build time, GitHub's and ALS's REPORT_DSN secret); a build given none (a local or dev
+  build) sends to Luch's own as environment `dev`. `LUCH_REPORT_DSN` in the environment points it elsewhere, empty
+  turns all sending off (the tests run so).
 - **The Luch browser extension** ([Chrome Web Store](https://chromewebstore.google.com/detail/luch-%E2%80%94-send-videos-to-a-t/ekjbcgaelnobmdedabnbedpflgphhdfk); source in luch-linux `browser-extension`) casts a page's video to a TV
   through luch-win, which lets the browsers reach it each time the tray starts (the installer registers it for everyone;
   `luch-win browser install` by hand): the TV plays the link itself, the page's controls follow it. A link the TV

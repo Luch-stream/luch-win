@@ -38,6 +38,9 @@ jobs:
       - name: Build
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          # "Send" in Report a Problem and the automatic crash reports go to this DSN (crash.rs, built in with
+          # option_env!), as GitHub's build; without it a build sends to crash.rs's fallback as environment "dev".
+          LUCH_REPORT_DSN: ${{ secrets.REPORT_DSN }}
         run: cargo build --release --locked --target x86_64-pc-windows-gnu
       - name: Package
         run: |
@@ -65,6 +68,8 @@ jobs:
       image: ghcr.io/catthehacker/ubuntu:act-24.04
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      # The tests never send a real report: empty is "off" at run time (crash.rs).
+      LUCH_REPORT_DSN: ""
     steps:
       - name: Install tools
         run: |

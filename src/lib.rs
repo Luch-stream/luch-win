@@ -76,6 +76,7 @@ pub mod receiver;
 pub mod red;
 pub mod relay;
 pub mod report;
+pub mod report_words;
 pub mod reports;
 pub mod settings;
 pub mod shell;

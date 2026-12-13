@@ -338,6 +338,7 @@ pub fn event(m: &Made, event_id: &str, now: u64, files: usize) -> Value {
         "logger": "luch.report",
         "message": if title.is_empty() { "Problem report".to_string() } else { format!("Problem report: {title}") },
         "release": format!("luch-win@{version}"),
+        "environment": crate::crash::ENVIRONMENT,
         "tags": tags,
         "contexts": {
             "os": {"name": m.os, "kernel_version": m.kernel},

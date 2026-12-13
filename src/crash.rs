@@ -10,7 +10,8 @@
 //! architecture. Never logs, never the user's or the computer's name, the TVs' names, home directories, IP or MAC
 //! addresses or e-mail addresses (`Scrub`). One event per kind of failure an hour and 30 a day per computer at most.
 //!
-//! Only in a build given a DSN (`LUCH_REPORT_DSN`); the person turns it off in the tray menu
+//! Every build sends: to the DSN it was given (`LUCH_REPORT_DSN`), else to `FALLBACK_DSN` as environment `dev`;
+//! `LUCH_REPORT_DSN` empty at run time turns it off. The person turns it off in the tray menu
 //! (%APPDATA%\Luch\auto-reports: `off`). Reporting never blocks and never fails the program.
 
 use std::collections::hash_map::RandomState;
@@ -25,12 +26,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-/// The DSN this build sends to; empty (the default) sends nothing. A packager sets it with
-/// `LUCH_REPORT_DSN=... cargo build`; the same variable at run time overrides it (empty: off).
-const BUILT_DSN: &str = match option_env!("LUCH_REPORT_DSN") {
-    Some(d) => d,
-    None => "",
-};
+/// Luch's own GlitchTip project (luch-parity spec/report_send.json): where a build given no DSN sends, so that local
+/// and dev builds report too. A DSN is a public key that only lets events in; every release carries it.
+pub const FALLBACK_DSN: &str = "https://7aa3cb49763641b895d881468fe74084@glitch.toxblh.ru/1";
+
+/// The DSN given when building (`LUCH_REPORT_DSN=... cargo build`, CI's REPORT_DSN secret) and the environment its
+/// events say: `production` with one, `dev` with the fallback (none given, or an empty one: a fork's CI).
+const fn built(given: Option<&'static str>) -> (&'static str, &'static str) {
+    match given {
+        Some(d) if !d.is_empty() => (d, "production"),
+        _ => (FALLBACK_DSN, "dev"),
+    }
+}
+const BUILT: (&str, &str) = built(option_env!("LUCH_REPORT_DSN"));
+/// The DSN this build sends to; `LUCH_REPORT_DSN` at run time overrides it (empty: off, as the tests run it).
+const BUILT_DSN: &str = BUILT.0;
+/// Every event's `environment`: `production` for a build given its DSN, `dev` for one on the fallback.
+pub const ENVIRONMENT: &str = BUILT.1;
 /// In the config directory: `off` turns automatic reports off.
 pub const SWITCH: &str = "auto-reports";
 /// In the config directory: reports not sent yet, and when each kind was last sent (`sent/`).
@@ -826,6 +838,7 @@ pub fn event(r: &Value, event_id: &str) -> Value {
         "platform": "native",
         "logger": "luch.crash",
         "release": format!("{}@{}", s("prog"), s("version")),
+        "environment": ENVIRONMENT,
         "exception": {"values": [exception]},
         "fingerprint": [s("signature")],
         "tags": tags,
@@ -1437,6 +1450,46 @@ pub fn caught<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// luch-parity's spec/report_send.json, copied.
+    fn report_send() -> Value {
+        serde_json::from_str(include_str!("report_send_cases.json")).unwrap()
+    }
+
+    #[test]
+    fn a_build_given_no_dsn_sends_to_luchs_own_as_dev() {
+        let spec = report_send();
+        let d = &spec["dsn"];
+        assert_eq!(FALLBACK_DSN, d["fallback"].as_str().unwrap());
+        let parsed = Dsn::parse(FALLBACK_DSN).unwrap();
+        assert_eq!(parsed.key, d["key"].as_str().unwrap());
+        assert_eq!(
+            parsed.url,
+            format!(
+                "https://{}/api/{}/envelope/",
+                d["host"].as_str().unwrap(),
+                d["project"].as_str().unwrap()
+            )
+        );
+        assert_eq!(built(None), (FALLBACK_DSN, "dev"));
+        // An empty secret (a fork's CI) is no DSN either.
+        assert_eq!(built(Some("")), (FALLBACK_DSN, "dev"));
+        assert_eq!(
+            built(Some("https://k@reports.example.org/3")),
+            ("https://k@reports.example.org/3", "production")
+        );
+        assert_eq!(d["environment"]["fallback"], "dev");
+        assert_eq!(d["environment"]["given_at_build"], "production");
+        // Whatever this build was given, what it sends to parses.
+        Dsn::parse(BUILT_DSN).unwrap();
+        assert!(ENVIRONMENT == "dev" || ENVIRONMENT == "production");
+    }
+
+    #[test]
+    fn every_crash_event_says_its_environment() {
+        let r = json!({"prog": "luch-win", "version": "1.0", "kind": "panic", "message": "x", "signature": "s"});
+        assert_eq!(event(&r, "0123")["environment"], ENVIRONMENT);
+    }
 
     #[test]
     fn a_panic_is_caught_as_an_error() {

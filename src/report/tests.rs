@@ -604,6 +604,16 @@ fn a_report_made_is_a_zip_of_its_texts_with_names_replaced() {
 }
 
 #[test]
+fn every_report_event_says_its_environment() {
+    let (dir, m) = made(&[]);
+    assert_eq!(
+        event(&m, "0123", 1, 0)["environment"],
+        crate::crash::ENVIRONMENT
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_service_without_the_question_is_not_asked_again_in_that_report() {
     for unknown in [405, 501] {
         let (dir, m) = made(&[("a.mp4", vec![7; BIG]), ("b.mp4", vec![8; BIG])]);

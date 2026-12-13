@@ -1,0 +1,85 @@
+{
+ "about": "\"Report a problem\", the same on every platform. The person opens the form and types or dictates what went wrong; no report number or id is shown before it is sent. ONE button, `send`, nothing else in the main path (no Make file, Save or Share). It always collects the full data: this device's log, about, crash reports and kept reports, and the logs of the devices connected to it wherever the protocol allows (on a TV the phones and computers that send to it, PROTOCOL.md 6d; on a sender the receivers it shows on), with what the person gave (text, voice, files from a phone). Pressing Report and then Send is the consent; hiding addresses and names stays on by default. Delivery: the event to GlitchTip, big files to luch-files after it (PROTOCOL.md 6b); if the network fails the queue keeps it and retries. Then the thank-you screen: `thanks`, with `thanks_number` (the report's LUCH-... number, its `report` tag in GlitchTip) only once it is delivered; queued: `thanks_later` and no number; one button `close`. ({number}: LUCH-...; each platform writes placeholders its own way.) `dsn`: a build given a DSN when built (CI's REPORT_DSN, GitHub and ALS) sends there as environment `production`; one given none (local and dev builds) falls back to `fallback` as environment `dev`. A build that sends nothing on purpose (F-Droid's, or LUCH_REPORT_DSN empty) says `cannot_send` and offers the file instead, its only way. Tests never send real events.",
+ "dsn": {
+  "fallback": "https://7aa3cb49763641b895d881468fe74084@glitch.toxblh.ru/1",
+  "key": "7aa3cb49763641b895d881468fe74084",
+  "host": "glitch.toxblh.ru",
+  "project": "1",
+  "environment": {
+   "given_at_build": "production",
+   "fallback": "dev"
+  }
+ },
+ "outcomes": [
+  {
+   "id": "sent",
+   "shows": [
+    "thanks",
+    "thanks_number"
+   ],
+   "buttons": [
+    "close"
+   ]
+  },
+  {
+   "id": "queued",
+   "shows": [
+    "thanks",
+    "thanks_later"
+   ],
+   "buttons": [
+    "close"
+   ]
+  },
+  {
+   "id": "no_dsn",
+   "shows": [
+    "cannot_send"
+   ],
+   "buttons": [
+    "the file (save or share)"
+   ]
+  }
+ ],
+ "strings": {
+  "send": {
+   "en": "Send",
+   "ru": "Отправить",
+   "uk": "Надіслати",
+   "it": "Invia"
+  },
+  "thanks": {
+   "en": "Thanks for the feedback!",
+   "ru": "Спасибо за отзыв!",
+   "uk": "Дякуємо за відгук!",
+   "it": "Grazie per il feedback!"
+  },
+  "thanks_number": {
+   "en": "Report number: {number}",
+   "ru": "Номер отчёта: {number}",
+   "uk": "Номер звіту: {number}",
+   "it": "Numero della segnalazione: {number}"
+  },
+  "cannot_send": {
+   "en": "This build can't send reports. Save the file and send it to us yourself.",
+   "ru": "Эта сборка не умеет отправлять отчёты. Сохраните файл и пришлите его нам сами.",
+   "uk": "Ця збірка не вміє надсилати звіти. Збережіть файл і надішліть його нам самі.",
+   "it": "Questa build non può inviare segnalazioni. Salva il file e mandacelo tu."
+  },
+  "thanks_later": {
+   "en": "It will be sent by itself as soon as the server can be reached.",
+   "ru": "Он отправится сам, как только сервер станет доступен.",
+   "uk": "Він надішлеться сам, щойно сервер стане доступним.",
+   "it": "Verrà inviata da sola appena il server sarà raggiungibile."
+  },
+  "close": {
+   "en": "Close",
+   "ru": "Закрыть",
+   "uk": "Закрити",
+   "it": "Chiudi"
+  }
+ },
+ "buttons": [
+  "send"
+ ]
+}

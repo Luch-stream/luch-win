@@ -1,8 +1,9 @@
 //! "Report a Problem…" (report.rs): a small window with what went wrong (text), Attach Files… (Windows' Open window,
-//! several at once) and Send (Save in a build without a report address: the zip is only kept). Opened from the tray,
-//! or from a TV's notification (PROTOCOL.md 6d) joined to that TV's report: its number is the TV's. The report is
-//! made and sent on a thread of its own once the window goes; the number and the files that did not go are said in a
-//! message box at the end. One form at a time: a TV's report while one is open does not replace it.
+//! several at once) and Send, which sends it all at once: the text, the files, the paired TVs' logs and kept reports,
+//! this PC's facts (pressing Report and then Send is the consent). Only a build that sends nothing (LUCH_REPORT_DSN
+//! empty) has Save instead, and says so. Opened from the tray, or from a TV's notification (PROTOCOL.md 6d) joined to
+//! that TV's report. The report is made and sent on a thread of its own once the window goes; "Thanks for the
+//! feedback!" with its number (LUCH-…) and the files that did not go are said in a message box at the end. One form at a time: a TV's report while one is open does not replace it.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -17,81 +18,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::lang::Lang;
-
 const ID_TEXT: usize = 100;
 const ID_ATTACH: usize = 101;
 const ID_SEND: usize = 102;
 const ID_CANCEL: usize = 103;
 const ID_FILES: usize = 104;
 
+pub(super) use crate::report_words::Words;
+
 /// The form's words, in the language Windows speaks (lang.rs).
-pub(super) struct Words {
-    pub menu: &'static str,
-    title: &'static str,
-    what: &'static str,
-    pub tv: &'static str,
-    attach: &'static str,
-    send: &'static str,
-    save: &'static str,
-    cancel: &'static str,
-    no_files: &'static str,
-    sending: &'static str,
-    failed: &'static str,
-    saved: &'static str,
-}
-
-const EN: Words = Words {
-    menu: "Report a Problem…",
-    title: "Report a problem",
-    what: "What went wrong?",
-    tv: "The TV {tv} is reporting a problem: describe it here",
-    attach: "Attach Files…",
-    send: "Send",
-    save: "Save",
-    cancel: "Cancel",
-    no_files: "No files attached. The TVs' logs go with it.",
-    sending: "Sending the report…",
-    failed: "The report was not sent",
-    saved: "Saved (this build sends nothing):",
-};
-
-const RU: Words = Words {
-    menu: "Сообщить о проблеме…",
-    title: "Сообщить о проблеме",
-    what: "Что пошло не так?",
-    tv: "ТВ {tv} сообщает о проблеме: опишите её здесь",
-    attach: "Приложить файлы…",
-    send: "Отправить",
-    save: "Сохранить",
-    cancel: "Отмена",
-    no_files: "Файлов нет. Журналы ТВ уйдут вместе с отчётом.",
-    sending: "Отчёт отправляется…",
-    failed: "Отчёт не отправлен",
-    saved: "Сохранено (эта сборка ничего не отправляет):",
-};
-
-const UK: Words = Words {
-    menu: "Повідомити про проблему…",
-    title: "Повідомити про проблему",
-    what: "Що пішло не так?",
-    tv: "ТБ {tv} повідомляє про проблему: опишіть її тут",
-    attach: "Додати файли…",
-    send: "Надіслати",
-    save: "Зберегти",
-    cancel: "Скасувати",
-    no_files: "Файли не додано. Журнали ТБ буде надіслано разом зі звітом.",
-    sending: "Надсилаю звіт…",
-    failed: "Звіт не надіслано",
-    saved: "Збережено (ця збірка нічого не надсилає):",
-};
-
 pub(super) fn words() -> &'static Words {
-    match super::sys::ui_lang() {
-        Lang::En => &EN,
-        Lang::Ru => &RU,
-        Lang::Uk => &UK,
-    }
+    crate::report_words::words(super::sys::ui_lang())
 }
 
 /// The form open now (its window), so a second is not opened.
@@ -146,7 +83,8 @@ fn show_files(s: &State) {
     set_text(s.list, &shown);
 }
 
-/// The person pressed Send (or Save): the window goes and the report is made and sent on a thread of its own.
+/// The person pressed Send (or Save): the window goes and the report is made and sent on a thread of its own. Its
+/// number is said only once it is in (the thanks); before that it is "the report".
 fn send(hwnd: HWND) {
     let Some(s) = HERE.with(|h| h.borrow_mut().take()) else {
         return;
@@ -156,14 +94,17 @@ fn send(hwnd: HWND) {
     let _ = unsafe { DestroyWindow(hwnd) };
     std::thread::spawn(move || {
         let w = words();
-        let number = luch_proto::report_files::number(&s.report);
-        super::tray::note(&number, w.sending, false);
+        super::tray::note(w.title, w.sending, false);
         let (title, text, warn) =
             match super::send_report(&what, &s.report, s.tv.as_deref(), &s.files) {
-                Ok(super::ReportDone::Sent(sent)) => (number, sent.words(), false),
+                Ok(super::ReportDone::Sent(sent)) => (w.thanks.to_string(), w.sent(&sent), false),
                 Ok(super::ReportDone::Saved(path)) => {
                     super::open_path(path.parent().unwrap_or(&path));
-                    (number, format!("{}\n{}", w.saved, path.display()), false)
+                    (
+                        w.title.to_string(),
+                        format!("{}\n{}", w.cannot_send, path.display()),
+                        false,
+                    )
                 }
                 Err(e) => (w.failed.to_string(), e, true),
             };
@@ -303,7 +244,8 @@ fn run(tv: Option<String>, report: String) {
         let (cw, ch) = (px(520), px(360));
         let x = (GetSystemMetrics(SM_CXSCREEN) - cw) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - ch) / 2;
-        let title = format!("{} {}", w.title, luch_proto::report_files::number(&report));
+        // No number yet: it is said with the thanks once the report is in.
+        let title = w.title.to_string();
         let Ok(win) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
             class,
