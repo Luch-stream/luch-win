@@ -47,8 +47,12 @@ use super::convert::Converter;
 use crate::pipeline::{Capture, CaptureError, Captured};
 
 /// Whether this Windows has the API at all (Windows 10 1803+).
+/// Whether one window can be captured: the capture API and its window interop. Windows 10 1803 and 1809 (LTSC 2019,
+/// build 17763) answer IsSupported, but their GraphicsCaptureItem factory has no IGraphicsCaptureItemInterop
+/// ("interface not supported", LUCH-9C); one window takes 1903 or later.
 pub fn supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
+        && windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().is_ok()
 }
 
 /// The windows one could show alone, as Alt+Tab lists them: visible, titled, not cloaked (another virtual desktop,
