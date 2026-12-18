@@ -217,7 +217,8 @@ impl Converter {
             // SAFETY: valid interfaces, descriptor and out-pointer.
             unsafe {
                 self.vdev
-                    .CreateVideoProcessorInputView(src, &self.venum, &iv, Some(&mut view))?
+                    .CreateVideoProcessorInputView(src, &self.venum, &iv, Some(&mut view))
+                    .map_err(|e| said_of(e, "the video processor's view of", src))?
             };
             self.in_views.insert(key, view.unwrap());
         }
@@ -235,8 +236,26 @@ impl Converter {
         let [mut s] = streams;
         // SAFETY: taken once, the struct is not used again.
         unsafe { ManuallyDrop::drop(&mut s.pInputSurface) };
-        r
+        r.map_err(|e| said_of(e, "the video processor drawing", src))
     }
+}
+
+/// `e` with the step that failed and the picture it was given (its size and DXGI format), so a report says what the
+/// video processor would not take (LUCH-A6: "convert: The parameter is incorrect" alone told nothing).
+fn said_of(e: windows::core::Error, step: &str, src: &ID3D11Texture2D) -> windows::core::Error {
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a valid texture and a local out-value.
+    unsafe { src.GetDesc(&mut d) };
+    windows::core::Error::new(
+        e.code(),
+        format!(
+            "{}; {step} a {}x{} picture in DXGI format {}",
+            e.message(),
+            d.Width,
+            d.Height,
+            d.Format.0
+        ),
+    )
 }
 
 /// The encoder's NV12 picture: drawn by the video processor, or on the processor when the device has none.
