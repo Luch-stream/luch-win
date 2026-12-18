@@ -807,7 +807,8 @@ fn rows_of(devices: &[Device], luch: &[IpAddr]) -> Vec<Vec<Device>> {
     rows
 }
 
-/// The row `tv` names (its name, any of its ways' ids, or its address; names without regard to case) and the device
+/// The row `tv` names (its name or that of any of its ways, any of their ids, or its address; names without regard
+/// to case) and the device
 /// its links go to: the way `way` when given, else its best for links (`RANKING`). Returns the row's id with it.
 pub fn pick(
     devices: &[Device],
@@ -821,6 +822,12 @@ pub fn pick(
         .find(|r| r.iter().any(|d| d.id == tv))
         .or_else(|| rows.iter().find(|r| r[0].address.to_string() == tv))
         .or_else(|| rows.iter().find(|r| r[0].name.eq_ignore_ascii_case(tv)))
+        // A TV says another name on each of its ways (LUCH-AC: "创维电视H5F" over one, "创维电视H5F Pro_8EA" over
+        // the row's best): the name of any of them is the TV's.
+        .or_else(|| {
+            rows.iter()
+                .find(|r| r.iter().any(|d| d.name.eq_ignore_ascii_case(tv)))
+        })
         .ok_or_else(|| {
             let names: Vec<&str> = rows.iter().map(|r| r[0].name.as_str()).collect();
             if names.is_empty() {
@@ -1344,6 +1351,15 @@ mod tests {
             "the TVs there are named"
         );
         assert!(pick(&all, &[], "Office", Some(Kind::Cast)).is_err());
+        // LUCH-AC: the TV's name over its other way names it too.
+        let named = [
+            device(Kind::Cast, "cast:5", "创维电视H5F Pro_8EA", "192.0.2.8"),
+            device(Kind::Dlna, "dlna:6", "创维电视H5F", "192.0.2.8"),
+        ];
+        assert_eq!(
+            pick(&named, &[], "创维电视H5F", None).unwrap().1.id,
+            "cast:5"
+        );
         let lines = listing(&all, &[]);
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(
@@ -1606,7 +1622,7 @@ mod tests {
         let cast_way = crate::tvs::mdns::device("127.0.0.1", cast.port, &txt).unwrap();
         let bits = [0u32, 1, 7, 9, 48, 49].iter().fold(0u64, |a, b| a | 1 << b);
         let d = crate::tvs::Device {
-            id: "airplay:0200005e1022".into(),
+            id: "airplay:0200005e1023".into(),
             kind: crate::tvs::Kind::AirPlay,
             name: "Projector".into(),
             model: "AppleTV14,1".into(),
@@ -1645,7 +1661,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
         until(&states, |v| v["state"] == "playing");
-        assert_eq!(*asked.lock().unwrap(), ["airplay:0200005e1022"]);
+        assert_eq!(*asked.lock().unwrap(), ["airplay:0200005e1023"]);
         let records = || {
             f.log
                 .lock()
