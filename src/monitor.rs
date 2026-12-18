@@ -25,6 +25,23 @@ pub fn missing(index: u32, attached: u32) -> &'static str {
     }
 }
 
+/// Whether the capture could not be opened because the screen is out of this session's reach for now, not for good:
+/// the secure desktop of a UAC prompt or the lock screen, which only SYSTEM duplicates ("DuplicateOutput: Access is
+/// denied (0x80070005)", LUCH-75), a mode change still going (0x887A0025, LUCH-9U), the output not available yet
+/// (0x887A0022), the session disconnected (0x887A0028) or with no monitor of its own (`NOT_SHOWN`). A show that was
+/// already going waits for it (pipeline::pump); one that starts so is refused as before.
+pub fn away(error: &str) -> bool {
+    [
+        "0x80070005",
+        "0x887A0025",
+        "0x887A0022",
+        "0x887A0028",
+        NOT_SHOWN,
+    ]
+    .iter()
+    .any(|c| error.contains(c))
+}
+
 /// Whether to wake the monitor's display now: the capture has had no picture at all yet (DDA gives none while the
 /// display is asleep, and setting ES_DISPLAY_REQUIRED does not wake one already off), and it was not woken already.
 pub fn wake_display(has_picture: bool, woken: bool) -> bool {
@@ -143,6 +160,22 @@ mod tests {
             !wake_display(true, false),
             "a still screen that gave its picture is left alone"
         );
+    }
+
+    /// LUCH-75, LUCH-9U: the errors of a UAC prompt, the lock screen and a mode change are waited out; a GPU gone
+    /// or a monitor unplugged is not.
+    #[test]
+    fn a_screen_out_of_reach_for_now_is_told_from_one_gone() {
+        assert!(away("DuplicateOutput: Отказано в доступе. (0x80070005)"));
+        assert!(away("DuplicateOutput: Access is denied. (0x80070005)"));
+        assert!(away("DuplicateOutput: … (0x887A0025)"));
+        assert!(away(&format!("monitor 0: {NOT_SHOWN} (0x887A0026)")));
+        assert!(
+            !away("DuplicateOutput: … (0x887A0005)"),
+            "the GPU went away"
+        );
+        assert!(!away(&format!("monitor 1: {NO_SUCH_MONITOR} (0x887A0026)")));
+        assert!(!away("CreateTexture2D: E_OUTOFMEMORY (0x8007000E)"));
     }
 
     #[test]

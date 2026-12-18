@@ -113,6 +113,8 @@ pub struct Counts {
     pub repeated: u64,
     pub skipped: u64,
     pub reopened: u64,
+    /// Times the screen went out of reach mid-show and was waited for (monitor::away).
+    pub away: u64,
 }
 
 /// How often a still picture goes while the monitor is another session's (`while_held`).
@@ -219,7 +221,38 @@ where
                 eprintln!("[luch-win] capture reopens: {why}");
                 drop(cap);
                 std::thread::sleep(REOPEN_PAUSE);
-                cap = open()?;
+                // The screen may be out of this session's reach for a while (a UAC prompt, the lock screen, a mode
+                // change still going: monitor::away, LUCH-75): the show goes on with its last picture, sent again
+                // so the receiver keeps it and its keyframe requests are answered, until the capture opens.
+                let mut away = false;
+                cap = loop {
+                    match open() {
+                        Err(e) if crate::monitor::away(&e) => {
+                            if !away {
+                                eprintln!(
+                                    "[luch-win] the screen is out of reach ({e}): the last picture goes on until it is back"
+                                );
+                                away = true;
+                                counts.away += 1;
+                            }
+                            if signals.stop.load(Ordering::Relaxed) {
+                                return Ok(counts);
+                            }
+                            if let Some(f) = &last {
+                                idr |= signals.want_idr.swap(false, Ordering::Relaxed);
+                                let pkt = enc.encode(f, idr)?;
+                                idr = false;
+                                counts.repeated += 1;
+                                send(&pkt, clock.now_us(), 0);
+                            }
+                            std::thread::sleep(REOPEN_PAUSE);
+                        }
+                        r => break r?,
+                    }
+                };
+                if away {
+                    eprintln!("[luch-win] the screen is back");
+                }
                 if cap.size() != size {
                     eprintln!(
                         "[luch-win] the screen is now {}x{}, was {}x{}: fitted into the same stream",
@@ -936,6 +969,72 @@ mod tests {
             }
         });
         (r, sent, opened.get(), enc.0)
+    }
+
+    /// `pump` over `steps`, the capture's opens after the first failing with each of `opens` in turn.
+    fn run_reopening(
+        steps: Vec<Step>,
+        opens: Vec<&'static str>,
+    ) -> (Result<Counts, String>, Vec<(u32, bool)>, usize) {
+        let clock = FakeClock::default();
+        let signals = Rc::new(Signals::default());
+        let steps = Rc::new(std::cell::RefCell::new(VecDeque::from(steps)));
+        let opened = Rc::new(Cell::new(0usize));
+        let (c, s, o) = (clock.clone(), signals.clone(), opened.clone());
+        let mode = Rc::new(Cell::new((1920, 1080)));
+        let mut opens = VecDeque::from(opens);
+        let open = move || {
+            o.set(o.get() + 1);
+            if o.get() > 1 {
+                if let Some(e) = opens.pop_front() {
+                    return Err(e.to_string());
+                }
+            }
+            Ok(FakeCapture {
+                steps: steps.clone(),
+                clock: c.clone(),
+                signals: s.clone(),
+                size: mode.get(),
+                mode: mode.clone(),
+                hidden: false,
+            })
+        };
+        let mut sent = Vec::new();
+        let mut enc = FakeEncoder::default();
+        let r = pump(open, &mut enc, &clock, 60, &signals, |p, _, _| {
+            sent.push((u32::from_be_bytes(p.data[..4].try_into().unwrap()), p.idr));
+        });
+        (r, sent, opened.get())
+    }
+
+    /// LUCH-75: a UAC prompt or the lock screen takes the screen mid-show ("DuplicateOutput: Access is denied"). The
+    /// show does not end: its last picture goes on until the capture opens again, then the new one from an IDR.
+    #[test]
+    fn a_screen_out_of_reach_mid_show_is_waited_for_with_the_last_picture() {
+        let denied = "DuplicateOutput: Access is denied. (0x80070005)";
+        let (r, sent, opened) = run_reopening(
+            vec![Step::Frame(1, 0), Step::Reinit, Step::Frame(2, 900_000)],
+            vec![denied, denied],
+        );
+        let counts = r.unwrap();
+        assert_eq!(
+            sent,
+            vec![(1, true), (1, false), (1, false), (2, true)],
+            "the last picture while away, the new capture's from an IDR"
+        );
+        assert_eq!(opened, 4, "the start, two refused, the one that opened");
+        assert_eq!((counts.away, counts.reopened, counts.repeated), (1, 1, 2));
+    }
+
+    /// Any other failure to open the capture again still ends the show with its error.
+    #[test]
+    fn a_capture_that_cannot_be_opened_again_for_another_reason_ends_the_show() {
+        let (r, sent, opened) = run_reopening(
+            vec![Step::Frame(1, 0), Step::Reinit, Step::Frame(2, 900_000)],
+            vec!["DuplicateOutput: … (0x887A0005)"],
+        );
+        assert_eq!(r.unwrap_err(), "DuplicateOutput: … (0x887A0005)");
+        assert_eq!((sent, opened), (vec![(1, true)], 2));
     }
 
     #[test]
