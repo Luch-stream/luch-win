@@ -142,6 +142,9 @@ Section "!$(SecApp)" SecMain
   ; here once, so Windows never asks. Every network type: a home network Windows calls Public (Windows 11 names a new
   ; network so) has the TVs on it too.
   nsExec::Exec 'netsh advfirewall firewall delete rule name="Luch"'
+  ; Rules Windows made for this program when its own question was answered Cancel (a copy run here before): they
+  ; block, and a block wins over the rule below.
+  nsExec::Exec 'netsh advfirewall firewall delete rule name=all dir=in program="$INSTDIR\luch-win.exe"'
   nsExec::Exec 'netsh advfirewall firewall add rule name="Luch" dir=in action=allow program="$INSTDIR\luch-win.exe" profile=any enable=yes'
 
   ; The browser extension finds luch-win for every user and browser (a browser installed later too).
