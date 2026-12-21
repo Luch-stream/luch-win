@@ -11,6 +11,7 @@
 
 pub mod auth;
 pub mod tls;
+pub mod words;
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -28,7 +29,11 @@ use crate::pipeline::Signals;
 use crate::present::ws;
 
 /// The whole receiver in one file, served at any path.
-pub const PAGE: &str = include_str!("page.html");
+pub fn page() -> &'static str {
+    static PAGE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| words::with_words(include_str!("page.html")));
+    &PAGE
+}
 
 /// Pictures queued for a browser at most: one that cannot keep up skips to the next keyframe rather than fall behind.
 pub const VIDEO_QUEUE: usize = 4;
@@ -527,7 +532,7 @@ fn connection(c: TcpStream, peer: SocketAddr, st: &State) -> io::Result<()> {
     }
     // Any GET (not only /) is the page: TV browsers add to paths or mangle them.
     let (code, body, kind) = if first.starts_with("GET ") {
-        ("200 OK", PAGE, "text/html; charset=utf-8")
+        ("200 OK", page(), "text/html; charset=utf-8")
     } else {
         ("404 Not Found", "not found", "text/plain")
     };
