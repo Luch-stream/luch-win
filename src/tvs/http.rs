@@ -160,18 +160,25 @@ pub fn parse(all: &[u8]) -> Option<Response> {
     };
     let body =
         if find("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+            // Every slice is checked: an answer read so far may stop anywhere, inside a size line, a chunk or the
+            // CRLF after it (LUCH-BL: a read that ended right after a chunk's bytes panicked).
             let mut out = Vec::new();
-            let mut at = 0;
+            let mut at = 0usize;
             loop {
-                let end = at + rest[at..].windows(2).position(|w| w == b"\r\n")?;
-                let size = std::str::from_utf8(&rest[at..end]).ok()?;
+                let line = rest.get(at..)?;
+                let end = line.windows(2).position(|w| w == b"\r\n")?;
+                let size = std::str::from_utf8(&line[..end]).ok()?;
                 let n = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
-                at = end + 2;
+                at = at.checked_add(end + 2)?;
                 if n == 0 {
                     break;
                 }
-                out.extend_from_slice(rest.get(at..at + n)?);
-                at += n + 2;
+                let data_end = at.checked_add(n)?;
+                out.extend_from_slice(rest.get(at..data_end)?);
+                if rest.get(data_end..data_end.checked_add(2)?)? != b"\r\n" {
+                    return None;
+                }
+                at = data_end + 2;
             }
             out
         } else {
@@ -206,6 +213,39 @@ mod tests {
         assert_eq!(r.text(), "all of it");
         assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort").is_none());
         assert!(parse(b"garbage").is_none());
+    }
+
+    /// LUCH-BL: an SSDP description read so far ended right after a chunk's bytes, before its CRLF (2781 bytes
+    /// after the head, the next size line looked for at 2783): not whole yet, and no panic.
+    #[test]
+    fn a_chunked_answer_cut_anywhere_is_not_whole_yet() {
+        let mut all =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+        let head = all.len();
+        all.extend_from_slice(b"ad8\r\n");
+        all.extend_from_slice(&[b'x'; 0xad8]);
+        assert_eq!(all.len() - head, 2781);
+        assert!(parse(&all).is_none());
+        assert!(whole(&all).is_none());
+        all.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(parse(&all).unwrap().body.len(), 0xad8);
+        // Cut at every byte: never a panic, and nothing parses before the last chunk's size line.
+        for cut in 0..all.len() {
+            let _ = whole(&all[..cut]);
+            if cut > head && cut < all.len() - 2 {
+                assert!(parse(&all[..cut]).is_none(), "cut at {cut}");
+            }
+        }
+        // A chunk not followed by CRLF, and a size that would overflow.
+        assert!(
+            parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n")
+                .is_none()
+        );
+        assert!(parse(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n"
+        )
+        .is_none());
     }
 
     #[tokio::test]

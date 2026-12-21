@@ -83,6 +83,9 @@ pub struct Config {
     /// The session's SETUP answered 200 with no body (LUCH-48: "SETUP: not a binary property list"): no events port,
     /// no timing port, nothing to say.
     pub empty_setup: bool,
+    /// The sound's SETUP in a screen session answered 200 with no body (LUCH-72: "the sound's SETUP: not a binary
+    /// property list"): no ports for the sound.
+    pub empty_audio_setup: bool,
     /// A TV that locks pair-setup out after a wrong code (HomeKit's backoff): every pair-setup M1 for this many
     /// seconds after it is answered with error 3 and this retry delay.
     pub lock_after_wrong: Option<u8>,
@@ -155,6 +158,7 @@ impl Default for Config {
             ends: 0,
             ends_at: 1,
             empty_setup: false,
+            empty_audio_setup: false,
             lock_after_wrong: None,
             pin_in_info: true,
             locked_at_start: None,
@@ -709,6 +713,9 @@ impl Conn {
                         }
                     }
                     self.log.lock().unwrap().setup_stream = Some(p.clone());
+                    if self.cfg.empty_audio_setup {
+                        return (200, Vec::new(), Vec::new(), None);
+                    }
                     // Media first: the session's keys come with the sound's SETUP.
                     let mut answer = Vec::new();
                     if let Some(tp) = p.get("timingPort").and_then(Plist::as_u64) {

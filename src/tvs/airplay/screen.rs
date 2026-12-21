@@ -1000,8 +1000,9 @@ impl Screen {
         if r.code() != 200 {
             return Err(refused(r.code(), "the sound's SETUP", t));
         }
-        let answer =
-            plist::decode(&r.body).map_err(|e| Fail::Other(format!("the sound's SETUP: {e}")))?;
+        // A 200 with no property list (LUCH-72) is taken as the session's SETUP is (LUCH-48): it says nothing, and
+        // without a port for the sound the picture goes without it.
+        let answer = super::session::session_answer(&r.body, "the sound's SETUP");
         if media_first {
             said = SessionAnswer::of(&answer);
             record_pending = !said.skip_record;
@@ -1044,6 +1045,13 @@ impl Screen {
                     },
                     sound,
                 })
+            }
+            (Some(_), None, true) => {
+                eprintln!(
+                    "[luch-win] {}: the sound's SETUP gave no port: the picture goes without sound",
+                    t.name
+                );
+                None
             }
             (None, _, true) => {
                 eprintln!(

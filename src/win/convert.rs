@@ -45,6 +45,8 @@ pub struct Converter {
     out_view: ID3D11VideoProcessorOutputView,
     /// One input view per pool texture, made once.
     in_views: HashMap<usize, ID3D11VideoProcessorInputView>,
+    /// The sizes it was made for (its source rectangle is the whole input), said in a failure's report.
+    sizes: ((u32, u32), (u32, u32)),
 }
 
 impl Converter {
@@ -195,6 +197,7 @@ impl Converter {
                 nv12,
                 out_view: out_view.unwrap(),
                 in_views: HashMap::new(),
+                sizes: (input, output),
             })
         }
     }
@@ -218,7 +221,7 @@ impl Converter {
             unsafe {
                 self.vdev
                     .CreateVideoProcessorInputView(src, &self.venum, &iv, Some(&mut view))
-                    .map_err(|e| said_of(e, "the video processor's view of", src))?
+                    .map_err(|e| said_of(e, "the video processor's view of", src, self.sizes))?
             };
             self.in_views.insert(key, view.unwrap());
         }
@@ -236,24 +239,33 @@ impl Converter {
         let [mut s] = streams;
         // SAFETY: taken once, the struct is not used again.
         unsafe { ManuallyDrop::drop(&mut s.pInputSurface) };
-        r.map_err(|e| said_of(e, "the video processor drawing", src))
+        r.map_err(|e| said_of(e, "the video processor drawing", src, self.sizes))
     }
 }
 
-/// `e` with the step that failed and the picture it was given (its size and DXGI format), so a report says what the
-/// video processor would not take (LUCH-A6: "convert: The parameter is incorrect" alone told nothing).
-fn said_of(e: windows::core::Error, step: &str, src: &ID3D11Texture2D) -> windows::core::Error {
+/// `e` with the step that failed, the picture it was given (its size, DXGI format, bind and misc flags) and the sizes
+/// the processor was made for, so a report says what the video processor would not take (LUCH-A6: "convert: The
+/// parameter is incorrect" alone told nothing; a picture of another size than the input would be one cause).
+fn said_of(
+    e: windows::core::Error,
+    step: &str,
+    src: &ID3D11Texture2D,
+    ((iw, ih), (ow, oh)): ((u32, u32), (u32, u32)),
+) -> windows::core::Error {
     let mut d = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: a valid texture and a local out-value.
     unsafe { src.GetDesc(&mut d) };
     windows::core::Error::new(
         e.code(),
         format!(
-            "{}; {step} a {}x{} picture in DXGI format {}",
+            "{}; {step} a {}x{} picture in DXGI format {} (bind {:#x}, misc {:#x}), the processor made for \
+             {iw}x{ih} into {ow}x{oh}",
             e.message(),
             d.Width,
             d.Height,
-            d.Format.0
+            d.Format.0,
+            d.BindFlags,
+            d.MiscFlags
         ),
     )
 }

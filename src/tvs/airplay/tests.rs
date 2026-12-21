@@ -2052,6 +2052,34 @@ async fn a_speaker_that_asks_the_time_during_the_setup_gets_it() {
     }
 }
 
+/// LUCH-72: a TV that answers the screen's sound SETUP with 200 and no property list has said nothing (as the
+/// session's SETUP in LUCH-48): the screen goes on, its picture set up, without sound.
+#[tokio::test]
+async fn a_sound_setup_answered_without_a_property_list_goes_on_without_sound() {
+    use super::screen::{Options as ScreenOptions, Screen};
+    let f = Fake::start(fake::Config {
+        empty_audio_setup: true,
+        lose: None,
+        ..tv()
+    })
+    .await;
+    let t = target(f.addr, Proto::AirPlay2);
+    let link = session::link(&t, &Auth::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let o = ScreenOptions {
+        latency: "normal".into(),
+        audio: true,
+        ..Default::default()
+    };
+    let _s = Screen::start(&t, link, &o)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let l = f.log.lock().unwrap();
+    assert!(l.setup_stream.is_some(), "the sound's SETUP was asked");
+    assert!(l.setup_video.is_some(), "the picture's SETUP came after it");
+}
+
 /// Our file server, for the fake TV on this computer.
 fn files() -> crate::cast::FileServer {
     let lo = std::net::Ipv4Addr::LOCALHOST;
