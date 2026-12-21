@@ -218,8 +218,30 @@ jobs:
       CARGO_PROFILE_DEV_OPT_LEVEL: "1"
       # The tests never send a real report: empty is "off" at run time (crash.rs).
       LUCH_REPORT_DSN: ""
+      # The pages' words (lang/pages) have the texts of luchd's (web/words.rs): compared with this checkout.
+      LUCH_LINUX: ${{ github.workspace }}/.luch-linux
     steps:
       - uses: actions/checkout@v4
+      # luch-linux's branch of this branch's name when there is one (the two follow each other until both are
+      # merged), else its main.
+      - name: The luch-linux to compare with
+        id: linux
+        continue-on-error: true
+        run: |
+          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          ref=main
+          if git ls-remote --exit-code --heads https://github.com/Luch-stream/luch-linux.git "$branch" >/dev/null; then
+            ref=$branch
+          fi
+          echo "luch-linux $ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          repository: Luch-stream/luch-linux
+          ref: ${{ steps.linux.outputs.ref || 'main' }}
+          path: .luch-linux
+          sparse-checkout: luchd
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build the tests

@@ -342,7 +342,7 @@ fn connection(mut c: TcpStream, show: &Show, token: &str, port: u16) -> io::Resu
             &mut c,
             "200 OK",
             "text/javascript; charset=utf-8",
-            SCRIPT.as_bytes(),
+            crate::web::words::with_words(SCRIPT).as_bytes(),
         ),
         "ws" => {
             let key = header(&head, "Sec-WebSocket-Key").unwrap_or("").to_string();
@@ -477,6 +477,14 @@ mod tests {
         let (h, body) = get(&server.url, &base, &host);
         assert!(
             h.starts_with("HTTP/1.1 200") && String::from_utf8_lossy(&body).contains("present.js")
+        );
+        let (h, body) = get(&server.url, &format!("{base}present.js"), &host);
+        let script = String::from_utf8_lossy(&body);
+        assert!(h.starts_with("HTTP/1.1 200"));
+        assert!(
+            script.contains(crate::web::words::words())
+                && !script.contains(crate::web::words::MARK),
+            "the script is served with its words"
         );
         let (h, body) = get(&server.url, &format!("{base}slide/2.png?w=800"), &host);
         assert!(h.starts_with("HTTP/1.1 200"));

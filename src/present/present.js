@@ -198,25 +198,10 @@ export const COLORS = [
     {name: 'marker', color: '#fff17660', width: 0.02},
 ];
 
-const TEXTS = {
-    en: {
-        next: 'Next', notes: 'Notes', noNotes: 'No notes', ended: 'The presentation is over', offline: 'Lost Luch',
-        blank: 'Black screen', laser: 'Laser', undo: 'Undo', clear: 'Clear', reset: 'Reset', last: 'Last slide',
-        noPicture: 'No picture of this slide',
-    },
-    ru: {
-        next: 'Следующий', notes: 'Заметки', noNotes: 'Нет заметок', ended: 'Показ окончен', offline: 'Нет связи с Лучом',
-        blank: 'Чёрный экран', laser: 'Указка', undo: 'Отменить', clear: 'Стереть', reset: 'Сбросить',
-        last: 'Последний слайд', noPicture: 'Нет картинки этого слайда',
-    },
-    uk: {
-        next: 'Наступний', notes: 'Нотатки', noNotes: 'Немає нотаток', ended: 'Показ завершено',
-        offline: 'Немає зв’язку з Luch', blank: 'Чорний екран', laser: 'Указка', undo: 'Скасувати', clear: 'Стерти',
-        reset: 'Скинути', last: 'Останній слайд', noPicture: 'Немає картинки цього слайда',
-    },
-};
-const LANG = ['ru', 'uk'].find(l => (globalThis.navigator?.language ?? '').startsWith(l)) ?? 'en';
-export const T = TEXTS[LANG];
+// The words, every language's (lang/pages/*.json): luch-win puts them in for the mark as it serves this script.
+const TEXTS = /*luch:words*/{};
+const LANG = Object.keys(TEXTS).find(l => l !== 'en' && (globalThis.navigator?.language ?? '').startsWith(l)) ?? 'en';
+export const T = {...TEXTS.en?.present, ...TEXTS[LANG]?.present};
 
 /** Draws strokes (fractions of the picture) on a 2D canvas over rectangle `r` (canvas pixels). */
 export function drawStrokes(ctx, strokes, r) {

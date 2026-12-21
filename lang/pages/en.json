@@ -1,0 +1,28 @@
+{
+  "web": {
+    "go": "Watch",
+    "hint": "Press to receive the stream from your computer",
+    "wait": "Connecting…",
+    "lost": "Connection lost",
+    "err": "Error",
+    "stop": "Stopped",
+    "noweb": "No WebCodecs in this browser — update it",
+    "insecure": "The browser blocks WebCodecs over HTTP. Open Luch over HTTPS with a trusted certificate. The address 127.0.0.1 only works on the sender itself.",
+    "confirm": "Allow it on the computer if it shows the same code",
+    "denied": "Not allowed"
+  },
+  "present": {
+    "next": "Next",
+    "notes": "Notes",
+    "noNotes": "No notes",
+    "ended": "The presentation is over",
+    "offline": "Lost Luch",
+    "blank": "Black screen",
+    "laser": "Laser",
+    "undo": "Undo",
+    "clear": "Clear",
+    "reset": "Reset",
+    "last": "Last slide",
+    "noPicture": "No picture of this slide"
+  }
+}
