@@ -90,6 +90,7 @@ pub mod update;
 pub mod wake;
 pub mod ways;
 pub mod web;
+pub mod words;
 
 #[cfg(windows)]
 pub mod win;
