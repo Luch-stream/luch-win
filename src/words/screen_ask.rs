@@ -1,8 +1,12 @@
-//! The words of a paired TV asking for this PC's screen (win/screen_ask.rs). The language is the one
-//! Windows speaks (lang.rs).
+//! The words of a paired TV asking for this PC's screen (win/screen_ask.rs), in lang/*.ftl (`screen-ask-*`), in the
+//! language Windows speaks (lang.rs).
 
+use std::sync::LazyLock;
+
+use crate::i18n;
 use crate::lang::Lang;
 
+#[derive(Debug)]
 pub struct Words {
     /// `{tv}`: the TV's name.
     pub question: &'static str,
@@ -21,55 +25,24 @@ pub struct Words {
     pub showing: &'static str,
 }
 
-const EN: Words = Words {
-    question: "{tv} asks to show this computer's screen.",
-    question_always:
-        "{tv} asks to show this computer's screen. Allow always lets it in from now on without asking.",
-    allow: "Allow",
-    allow_always: "Allow always",
-    deny: "Deny",
-    menu: "When a TV Asks for This Screen",
-    first: "Ask, then allow always",
-    first_allowed: "Allow (allowed always)",
-    every: "Ask every time",
-    never: "Never",
-    showing: "{tv} is showing this screen (it asked)",
-};
-
-const RU: Words = Words {
-    question: "{tv} просит показать экран этого компьютера.",
-    question_always:
-        "{tv} просит показать экран этого компьютера. «Всегда» пускает его впредь без вопроса.",
-    allow: "Разрешить",
-    allow_always: "Всегда",
-    deny: "Отказать",
-    menu: "Когда ТВ просит этот экран",
-    first: "Спросить, потом всегда",
-    first_allowed: "Разрешать (разрешено всегда)",
-    every: "Спрашивать каждый раз",
-    never: "Никогда",
-    showing: "{tv} показывает этот экран (по его просьбе)",
-};
-
-const UK: Words = Words {
-    question: "{tv} просить показати екран цього комп’ютера.",
-    question_always:
-        "{tv} просить показати екран цього комп’ютера. «Завжди» пускатиме його надалі без запитання.",
-    allow: "Дозволити",
-    allow_always: "Завжди",
-    deny: "Не дозволяти",
-    menu: "Коли ТБ просить цей екран",
-    first: "Запитати, потім завжди",
-    first_allowed: "Дозволяти (дозволено завжди)",
-    every: "Запитувати щоразу",
-    never: "Ніколи",
-    showing: "{tv} показує цей екран (на його прохання)",
-};
+/// The words in `lang`, from lang/*.ftl.
+fn of(lang: Lang) -> Words {
+    Words {
+        question: i18n::word_with(lang, "screen-ask-question", &[("tv", "{tv}")]),
+        question_always: i18n::word_with(lang, "screen-ask-question-always", &[("tv", "{tv}")]),
+        allow: i18n::word(lang, "screen-ask-allow"),
+        allow_always: i18n::word(lang, "screen-ask-allow-always"),
+        deny: i18n::word(lang, "screen-ask-deny"),
+        menu: i18n::word(lang, "screen-ask-menu"),
+        first: i18n::word(lang, "screen-ask-first"),
+        first_allowed: i18n::word(lang, "screen-ask-first-allowed"),
+        every: i18n::word(lang, "screen-ask-every"),
+        never: i18n::word(lang, "screen-ask-never"),
+        showing: i18n::word_with(lang, "screen-ask-showing", &[("tv", "{tv}")]),
+    }
+}
 
 pub fn get(lang: Lang) -> &'static Words {
-    match lang {
-        Lang::En => &EN,
-        Lang::Ru => &RU,
-        Lang::Uk => &UK,
-    }
+    static ALL: LazyLock<[Words; 3]> = LazyLock::new(|| Lang::ALL.map(of));
+    &ALL[lang as usize]
 }

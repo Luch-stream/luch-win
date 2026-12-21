@@ -1,8 +1,11 @@
-//! The words of the code window (win/code.rs). The language is the one
-//! Windows speaks (lang.rs).
+//! The words of the code window (win/code.rs), in lang/*.ftl (`code-*`), in the language Windows speaks (lang.rs).
 
+use std::sync::LazyLock;
+
+use crate::i18n;
 use crate::lang::Lang;
 
+#[derive(Debug)]
 pub struct Words {
     pub allow_first: &'static str,
     pub allow_only: &'static str,
@@ -13,43 +16,20 @@ pub struct Words {
     pub cancel: &'static str,
 }
 
-const EN: Words = Words {
-    allow_first: "asks its person first: press Allow on the TV, then type here the code it shows.",
-    allow_only: "asks its person: press Allow on the TV.",
-    the_tv: "The TV",
-    title: "Pair with",
-    prompt: "Type the 6-digit code the TV shows:",
-    hint: "The code is in a corner of the TV's screen (or in its notifications); the TV may ask Allow first. OK \
-           lights up once all six digits are in.",
-    cancel: "Cancel",
-};
-
-const RU: Words = Words {
-    allow_first: "сначала спрашивает на своём экране: нажмите «Разрешить» на ТВ, затем введите здесь код, который он покажет.",
-    allow_only: "спрашивает на своём экране: нажмите «Разрешить» на ТВ.",
-    the_tv: "ТВ",
-    title: "Сопряжение с",
-    prompt: "Введите 6-значный код с экрана ТВ:",
-    hint: "Код — в углу экрана ТВ (или в его уведомлениях); сначала ТВ может спросить «Разрешить». OK загорится, \
-           когда введены все шесть цифр.",
-    cancel: "Отмена",
-};
-
-const UK: Words = Words {
-    allow_first: "спершу питає на своєму екрані: натисніть «Дозволити» на ТБ, а потім введіть тут код, який він покаже.",
-    allow_only: "питає на своєму екрані: натисніть «Дозволити» на ТБ.",
-    the_tv: "ТБ",
-    title: "Сполучення з",
-    prompt: "Введіть 6-значний код з екрана ТБ:",
-    hint: "Код — у кутку екрана ТБ (або в його сповіщеннях); спершу ТБ може попросити «Дозволити». OK запрацює, \
-           коли введете всі шість цифр.",
-    cancel: "Скасувати",
-};
+/// The words in `lang`, from lang/*.ftl.
+fn of(lang: Lang) -> Words {
+    Words {
+        allow_first: i18n::word(lang, "code-allow-first"),
+        allow_only: i18n::word(lang, "code-allow-only"),
+        the_tv: i18n::word(lang, "code-the-tv"),
+        title: i18n::word(lang, "code-title"),
+        prompt: i18n::word(lang, "code-prompt"),
+        hint: i18n::word(lang, "code-hint"),
+        cancel: i18n::word(lang, "code-cancel"),
+    }
+}
 
 pub fn get(lang: Lang) -> &'static Words {
-    match lang {
-        Lang::En => &EN,
-        Lang::Ru => &RU,
-        Lang::Uk => &UK,
-    }
+    static ALL: LazyLock<[Words; 3]> = LazyLock::new(|| Lang::ALL.map(of));
+    &ALL[lang as usize]
 }

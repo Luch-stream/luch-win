@@ -1,7 +1,7 @@
 //! The language Luch speaks to its person: Windows' display language when it is Russian or Ukrainian, else English.
 
 /// A language the tray, the windows and the notifications have their words in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
     En,
     Ru,

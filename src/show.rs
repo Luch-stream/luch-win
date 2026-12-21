@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use luch_proto::msg::Message;
 pub use luch_proto::show::{Button, Show};
 
+use crate::i18n;
 use crate::lang::Lang;
 use serde_json::{json, Value};
 
@@ -135,13 +136,10 @@ pub fn who_stopped(v: &Value) -> String {
 /// What the person is told when another device stopped this PC's show: `who`, already one plain line, or another
 /// device when it is empty.
 pub fn stopped_text(who: &str, lang: Lang) -> String {
-    match (lang, who.is_empty()) {
-        (Lang::Ru, true) => "Показ остановили с другого устройства".into(),
-        (Lang::Ru, false) => format!("{who} остановил(а) показ"),
-        (Lang::Uk, true) => "Показ зупинили з іншого пристрою".into(),
-        (Lang::Uk, false) => format!("{who} зупинив(-ла) показ"),
-        (Lang::En, true) => "Another device stopped the show".into(),
-        (Lang::En, false) => format!("{who} stopped the show"),
+    if who.is_empty() {
+        i18n::t(lang, "show-stopped-elsewhere")
+    } else {
+        i18n::tf(lang, "show-stopped-by", &[("who", who)])
     }
 }
 
@@ -210,21 +208,15 @@ pub fn press_cmd(
 
 /// A button's label in the tray's language: luch-proto's English, or its translation.
 pub fn label(b: &Button, lang: Lang) -> &'static str {
-    // As [Russian, Ukrainian].
-    let words = match b.label {
-        "Previous" => ["Предыдущее", "Попереднє"],
-        "Play" => ["Воспроизвести", "Відтворити"],
-        "Pause" => ["Пауза", "Пауза"],
-        "Back 10 s" => ["Назад на 10 с", "Назад на 10 с"],
-        "Forward 10 s" => ["Вперёд на 10 с", "Вперед на 10 с"],
-        "Next" => ["Следующее", "Наступне"],
-        "Stop the show" => ["Остановить показ", "Зупинити показ"],
-        other => return other,
-    };
-    match lang {
-        Lang::En => b.label,
-        Lang::Ru => words[0],
-        Lang::Uk => words[1],
+    match b.label {
+        "Previous" => i18n::word(lang, "show-button-previous"),
+        "Play" => i18n::word(lang, "show-button-play"),
+        "Pause" => i18n::word(lang, "show-button-pause"),
+        "Back 10 s" => i18n::word(lang, "show-button-back"),
+        "Forward 10 s" => i18n::word(lang, "show-button-forward"),
+        "Next" => i18n::word(lang, "show-button-next"),
+        "Stop the show" => i18n::word(lang, "show-button-stop"),
+        other => other,
     }
 }
 

@@ -52,6 +52,9 @@ pub mod frames;
 pub mod gather;
 pub mod h264;
 pub mod handover;
+pub mod i18n;
+#[cfg(test)]
+mod i18n_golden;
 pub mod icons;
 pub mod input;
 pub mod ladder;
