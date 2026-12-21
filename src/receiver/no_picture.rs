@@ -4,6 +4,8 @@
 //! hidden, its screen off) from one it sends that never arrives. Times in ms from the caller, any clock; luch-parity's
 //! spec/no_picture.json is its test (a copy in no_picture_cases.json), as Android's NoPicture.
 
+use crate::i18n;
+
 /// The file in the receiver's directory with what its last session said, for a problem report.
 pub const LAST_SESSION: &str = "receiver-last-session.txt";
 
@@ -184,27 +186,13 @@ pub fn video_line(from: std::net::SocketAddr, after_ms: u64, late: bool) -> Stri
 /// The words on the receiver's screen, in its person's language (`lang`: en, ru, uk or it; others read English);
 /// `who` the sender's name. As Android's no_picture_* strings.
 pub fn words(why: Why, who: &str, lang: &str) -> String {
-    match (lang, why) {
-        ("ru", Why::AppHidden) => format!("{who} показывает одно приложение, а его нет на экране. Откройте его там, чтобы увидеть здесь."),
-        ("ru", Why::ScreenOff) => format!("Экран {who} выключен. Включите его, чтобы увидеть здесь."),
-        ("ru", Why::NotMade) => format!("Звук от {who} идёт, но изображение там не создаётся. Остановите показ там и начните снова."),
-        ("ru", Why::NotArriving) => format!("Звук от {who} идёт, а изображение до этого ПК не доходит: его теряет сеть. Попробуйте другую Wi-Fi или поставьте их ближе."),
-        ("ru", Why::Unknown) => format!("Звук от {who} идёт, изображения пока нет. Если оно не появится, остановите показ там и начните снова."),
-        ("uk", Why::AppHidden) => format!("{who} показує один застосунок, а його немає на екрані. Відкрийте його там, щоб побачити тут."),
-        ("uk", Why::ScreenOff) => format!("Екран {who} вимкнено. Увімкніть його, щоб побачити тут."),
-        ("uk", Why::NotMade) => format!("Звук від {who} іде, але зображення там не створюється. Зупиніть показ там і почніть знову."),
-        ("uk", Why::NotArriving) => format!("Звук від {who} іде, а зображення до цього комп’ютера не доходить: його губить мережа. Спробуйте іншу Wi-Fi або поставте їх ближче."),
-        ("uk", Why::Unknown) => format!("Звук від {who} іде, зображення поки немає. Якщо воно не з’явиться, зупиніть показ там і почніть знову."),
-        ("it", Why::AppHidden) => format!("{who} condivide una sola app, e quell'app non è sul suo schermo. Aprila lì per vederla qui."),
-        ("it", Why::ScreenOff) => format!("Lo schermo di {who} è spento. Accendilo per vederlo qui."),
-        ("it", Why::NotMade) => format!("Arriva l'audio da {who}, ma l'immagine non viene creata. Ferma la trasmissione lì e riavviala."),
-        ("it", Why::NotArriving) => format!("Arriva l'audio da {who}, ma la sua immagine non raggiunge questo PC: la rete la perde. Prova un'altra Wi-Fi o avvicina i due dispositivi."),
-        ("it", Why::Unknown) => format!("Arriva l'audio da {who}, ma ancora nessuna immagine. Se non arriva, ferma la trasmissione lì e riavviala."),
-        (_, Why::AppHidden) => format!("{who} shares one app, and that app is not on its screen. Open it there to see it here."),
-        (_, Why::ScreenOff) => format!("The screen of {who} is off. Turn it on to see it here."),
-        (_, Why::NotMade) => format!("Sound comes from {who}, but it makes no picture. Stop the show there and start it again."),
-        (_, Why::NotArriving) => format!("Sound comes from {who}, but its picture does not reach this PC. The network drops it: try another Wi-Fi, or bring the two closer."),
-        (_, Why::Unknown) => format!("Sound comes from {who}, but no picture yet. If it does not come, stop the show there and start it again."),
+    let args = &[("who", who)];
+    match why {
+        Why::AppHidden => i18n::screen(lang, "no-picture-app-hidden", args),
+        Why::ScreenOff => i18n::screen(lang, "no-picture-screen-off", args),
+        Why::NotMade => i18n::screen(lang, "no-picture-not-made", args),
+        Why::NotArriving => i18n::screen(lang, "no-picture-not-arriving", args),
+        Why::Unknown => i18n::screen(lang, "no-picture-unknown", args),
     }
 }
 

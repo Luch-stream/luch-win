@@ -52,6 +52,7 @@ pub mod frames;
 pub mod gather;
 pub mod h264;
 pub mod handover;
+pub mod i18n;
 pub mod icons;
 pub mod input;
 pub mod ladder;
@@ -90,6 +91,7 @@ pub mod update;
 pub mod wake;
 pub mod ways;
 pub mod web;
+pub mod words;
 
 #[cfg(windows)]
 pub mod win;

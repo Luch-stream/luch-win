@@ -16,61 +16,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::lang::Lang;
+use crate::words::code::Words;
 
 const ID_EDIT: i32 = 100;
 /// EN_CHANGE, in the high word of a WM_COMMAND from the edit box.
 const EN_CHANGE: usize = 0x0300;
 
-struct Words {
-    allow_first: &'static str,
-    allow_only: &'static str,
-    the_tv: &'static str,
-    title: &'static str,
-    prompt: &'static str,
-    hint: &'static str,
-    cancel: &'static str,
-}
-
-const EN: Words = Words {
-    allow_first: "asks its person first: press Allow on the TV, then type here the code it shows.",
-    allow_only: "asks its person: press Allow on the TV.",
-    the_tv: "The TV",
-    title: "Pair with",
-    prompt: "Type the 6-digit code the TV shows:",
-    hint: "The code is in a corner of the TV's screen (or in its notifications); the TV may ask Allow first. OK \
-           lights up once all six digits are in.",
-    cancel: "Cancel",
-};
-
-const RU: Words = Words {
-    allow_first: "сначала спрашивает на своём экране: нажмите «Разрешить» на ТВ, затем введите здесь код, который он покажет.",
-    allow_only: "спрашивает на своём экране: нажмите «Разрешить» на ТВ.",
-    the_tv: "ТВ",
-    title: "Сопряжение с",
-    prompt: "Введите 6-значный код с экрана ТВ:",
-    hint: "Код — в углу экрана ТВ (или в его уведомлениях); сначала ТВ может спросить «Разрешить». OK загорится, \
-           когда введены все шесть цифр.",
-    cancel: "Отмена",
-};
-
-const UK: Words = Words {
-    allow_first: "спершу питає на своєму екрані: натисніть «Дозволити» на ТБ, а потім введіть тут код, який він покаже.",
-    allow_only: "питає на своєму екрані: натисніть «Дозволити» на ТБ.",
-    the_tv: "ТБ",
-    title: "Сполучення з",
-    prompt: "Введіть 6-значний код з екрана ТБ:",
-    hint: "Код — у кутку екрана ТБ (або в його сповіщеннях); спершу ТБ може попросити «Дозволити». OK запрацює, \
-           коли введете всі шість цифр.",
-    cancel: "Скасувати",
-};
-
 fn words() -> &'static Words {
-    match super::sys::ui_lang() {
-        Lang::En => &EN,
-        Lang::Ru => &RU,
-        Lang::Uk => &UK,
-    }
+    crate::words::code::get(super::sys::ui_lang())
 }
 
 /// An AirPlay TV in HomeKit's backoff (tvs::show `Code::AirPlay`'s `wait_s`): until when it refuses tries, the words

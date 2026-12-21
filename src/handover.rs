@@ -12,6 +12,7 @@ pub use luch_proto::handover::*;
 use luch_proto::msg::MediaCmd;
 use serde_json::{json, Value};
 
+use crate::i18n;
 use crate::lang::Lang;
 
 /// The ways luch-win shows its screen on (tvs::show::run): a mirror may move to a TV reached by any of them.
@@ -62,28 +63,15 @@ pub fn extra(plan: &Plan) -> Value {
 
 /// The submenu's own name.
 pub fn move_to(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "Move to",
-        Lang::Ru => "Перенести на",
-        Lang::Uk => "Перенести на",
-    }
+    i18n::word(lang, "move-to")
 }
 
 fn reason_words(r: &str, lang: Lang) -> &str {
-    // As [Russian, Ukrainian].
-    let words = match r {
-        NO_VIDEO => ["не воспроизводит видео", "не відтворює відео"],
-        NO_SCREEN => ["не может показать этот экран", "не може показати цей екран"],
-        NO_SOUND => [
-            "не может воспроизвести этот звук",
-            "не може відтворити цей звук",
-        ],
-        r => return r,
-    };
-    match lang {
-        Lang::En => r,
-        Lang::Ru => words[0],
-        Lang::Uk => words[1],
+    match r {
+        NO_VIDEO => i18n::word(lang, "move-no-video"),
+        NO_SCREEN => i18n::word(lang, "move-no-screen"),
+        NO_SOUND => i18n::word(lang, "move-no-sound"),
+        r => r,
     }
 }
 
@@ -221,60 +209,35 @@ fn without_brackets(e: &str) -> &str {
 
 /// `why` in `lang`; words not known here as they are.
 fn why_words(why: &str, lang: Lang) -> String {
-    // As [Russian, Ukrainian].
-    let words = match why {
-        "it did not start" => ["не запустилось", "не почав показувати"],
-        "it did not start within 30 s" => ["не запустилось за 30 с", "не почав показувати за 30 с"],
-        "it was not allowed on the TV" => {
-            ["на телевизоре не разрешили", "на телевізорі не дозволили"]
-        }
-        "the TV is busy" => ["телевизор занят", "телевізор зайнятий"],
-        "the TV could not start it" => [
-            "телевизор не смог его запустить",
-            "телевізор не зміг це запустити",
-        ],
-        "the TV cannot play this picture" => [
-            "телевизор не может показать такую картинку",
-            "телевізор не може показати таку картинку",
-        ],
-        "the TV refused it" => ["телевизор отказал", "телевізор відмовив"],
-        "nobody answered on the TV" => [
-            "на телевизоре никто не ответил",
-            "на телевізорі ніхто не відповів",
-        ],
-        "the TV does not answer" => ["телевизор не отвечает", "телевізор не відповідає"],
-        "no code was entered" => ["код не введён", "код не введено"],
-        "the TV cannot show this screen" => [
-            "телевизор не может показать этот экран",
-            "телевізор не може показати цей екран",
-        ],
-        w => return w.into(),
-    };
-    match lang {
-        Lang::En => why.into(),
-        Lang::Ru => words[0].into(),
-        Lang::Uk => words[1].into(),
+    match why {
+        "it did not start" => i18n::t(lang, "move-why-not-started"),
+        "it did not start within 30 s" => i18n::t(lang, "move-why-not-started-30"),
+        "it was not allowed on the TV" => i18n::t(lang, "move-why-not-allowed"),
+        "the TV is busy" => i18n::t(lang, "move-why-busy"),
+        "the TV could not start it" => i18n::t(lang, "move-why-could-not-start"),
+        "the TV cannot play this picture" => i18n::t(lang, "move-why-picture"),
+        "the TV refused it" => i18n::t(lang, "move-why-refused"),
+        "nobody answered on the TV" => i18n::t(lang, "move-why-nobody"),
+        "the TV does not answer" => i18n::t(lang, "move-why-no-answer"),
+        "no code was entered" => i18n::t(lang, "move-why-no-code"),
+        "the TV cannot show this screen" => i18n::t(lang, "move-why-screen"),
+        w => w.into(),
     }
 }
 
 /// A second move of a show picked while its first is under way.
 pub fn moving_already(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "This show is being moved already",
-        Lang::Ru => "Этот показ уже переносится",
-        Lang::Uk => "Цей показ уже переноситься",
-    }
+    i18n::word(lang, "move-moving-already")
 }
 
 /// luch-proto's sentence of a move (`Moved to …`, `Could not move to …: why. Still on ….`) in the menu's language.
 pub fn said(s: &str, lang: Lang) -> String {
-    let (moved, failed, stays) = match lang {
-        Lang::En => return s.into(),
-        Lang::Ru => ("Перенесено на", "Не удалось перенести на", "Всё ещё на"),
-        Lang::Uk => ("Перенесено на", "Не вдалося перенести на", "Залишилося на"),
-    };
+    // In English as luch-proto said it.
+    if lang == Lang::En {
+        return s.into();
+    }
     if let Some(to) = s.strip_prefix("Moved to ") {
-        return format!("{moved} {to}");
+        return i18n::tf(lang, "move-moved", &[("to", to)]);
     }
     let Some(rest) = s.strip_prefix("Could not move to ") else {
         return s.into();
@@ -288,8 +251,12 @@ pub fn said(s: &str, lang: Lang) -> String {
     };
     let why = why_words(why, lang);
     match still {
-        Some(on) => format!("{failed} {to}: {why}. {stays} {on}."),
-        None => format!("{failed} {to}: {why}."),
+        Some(on) => i18n::tf(
+            lang,
+            "move-failed-still-on",
+            &[("to", to), ("why", &why), ("on", on)],
+        ),
+        None => i18n::tf(lang, "move-failed", &[("to", to), ("why", &why)]),
     }
 }
 

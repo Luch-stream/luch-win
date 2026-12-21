@@ -1,10 +1,14 @@
 //! What the tray says about TVs without Luch, in the languages of the rest of the tray (lang.rs): the
 //! steps of a session starting, the code or PIN asked, Windows' own Connect for Miracast over Wi-Fi Direct, and what
 //! plays there from a file, and the screen over DLNA, which is seconds late and says so.
-//! `{way}`, `{tv}` and `{n}` are filled in by `fill`.
+//! The texts are in lang/*.ftl (`tv-*`, `pair-step-*`); `{way}`, `{tv}` and `{n}` are filled in by `fill`.
 
+use std::sync::LazyLock;
+
+use crate::i18n;
 use crate::lang::Lang;
 
+#[derive(Debug)]
 pub struct Words {
     pub connecting: &'static str,
     pub allow_on_tv: &'static str,
@@ -40,102 +44,39 @@ pub struct Words {
     pub nobody_opened: &'static str,
 }
 
-pub const EN: Words = Words {
-    connecting: "Connecting to {tv}…",
-    allow_on_tv: "{tv} may ask its person first: press Allow on the TV.",
-    showing: "The screen is on {tv} over {way}.",
-    sound_over: "This PC's sound plays on {tv} over {way}.",
-    code_prompt: "Type the {n}-digit code {tv} shows:",
-    code_hint: "It is on the TV's screen now. OK lights up once all {n} digits are in.",
-    airplay_prompt: "Type the code on the TV ({tv} shows it now):",
-    airplay_hint: "It is on the TV's screen now, likely {n} digits. OK lights up once the code is in.",
-    airplay_hint_unknown: "It is on the TV's screen now. OK lights up once the code is in.",
-    airplay_wait: "The TV takes the code in {n} s.",
-    airplay_early: "{tv} refuses tries for {n} s: then type the code on its screen again.",
-    password_prompt: "Type the AirPlay password of {tv}:",
-    pair_title: "Pair with {tv}",
-    native: "Windows' Connect (Win+K)…",
-    native_note: "A Miracast TV that is not on the network is reached over Wi-Fi Direct, which Windows keeps to its own \
-                  Connect panel: pick {tv} there.",
-    forget_pairing: "Forget AirPlay Pairing",
-    toggle: "Pause / Play",
-    stop_playing: "Stop Playing",
-    plays: "{tv} plays it over {way}.",
-    ended: "{tv} is done playing.",
-    show_screen_slow: "Screen (DLNA): several seconds late",
-    showing_slow: "The screen goes to {tv} over DLNA as a live video: it shows several seconds late, after the TV \
-                   has filled its buffer. Slides and pictures are fine; a mouse or a video is not.",
-    not_shown: "The TV did not open the player. Open Luch on the TV and the show opens (it waits a minute). To have \
-                it open by itself: Luch's settings on the TV, \"Open shows by itself\".",
-    nobody_opened: "Nobody opened the show on the TV",
-};
-
-pub const RU: Words = Words {
-    connecting: "Подключение к {tv}…",
-    allow_on_tv: "{tv} может сначала спросить на своём экране: нажмите «Разрешить» на ТВ.",
-    showing: "Экран показывается на {tv} через {way}.",
-    sound_over: "Звук этого ПК идёт на {tv} через {way}.",
-    code_prompt: "Введите {n}-значный код, который показывает {tv}:",
-    code_hint: "Он сейчас на экране ТВ. OK загорится, когда введены все {n} цифр.",
-    airplay_prompt: "Введите код с экрана ТВ (его сейчас показывает {tv}):",
-    airplay_hint: "Он сейчас на экране ТВ, скорее всего из {n} цифр. OK загорится, когда код введён.",
-    airplay_hint_unknown: "Он сейчас на экране ТВ. OK загорится, когда код введён.",
-    airplay_wait: "ТВ примет код через {n} с.",
-    airplay_early: "{tv} не принимает попытки ещё {n} с: потом снова введите код с его экрана.",
-    password_prompt: "Введите пароль AirPlay устройства {tv}:",
-    pair_title: "Сопряжение с {tv}",
-    native: "Подключение Windows (Win+K)…",
-    native_note: "Миракаст-ТВ не в сети доступен только по Wi-Fi Direct, а им Windows управляет сама в панели \
-                  «Подключить»: выберите там {tv}.",
-    forget_pairing: "Забыть сопряжение AirPlay",
-    toggle: "Пауза / продолжить",
-    stop_playing: "Остановить воспроизведение",
-    plays: "{tv} воспроизводит через {way}.",
-    ended: "{tv} закончил воспроизведение.",
-    show_screen_slow: "Экран (DLNA): задержка несколько секунд",
-    showing_slow: "Экран идёт на {tv} по DLNA как видеотрансляция: он появится с задержкой в несколько секунд, \
-                   когда ТВ наполнит буфер. Для слайдов и картинок годится, для мыши и видео — нет.",
-    not_shown: "ТВ не открыл плеер. Откройте Луч на ТВ: показ откроется сам (ждёт минуту). Чтобы открывалось без \
-                этого: на ТВ Луч → Настройки → «Открывать показ самому».",
-    nobody_opened: "Никто не открыл показ на ТВ",
-};
-
-pub const UK: Words = Words {
-    connecting: "Підключаюся до {tv}…",
-    allow_on_tv: "{tv} може спершу спитати на своєму екрані: натисніть «Дозволити» на ТБ.",
-    showing: "Екран показується на {tv} через {way}.",
-    sound_over: "Звук цього комп’ютера звучить на {tv} через {way}.",
-    code_prompt: "Введіть {n}-значний код, який показує {tv}:",
-    code_hint: "Він зараз на екрані ТБ. OK запрацює, коли введете всі цифри ({n}).",
-    airplay_prompt: "Введіть код з екрана ТБ (його зараз показує {tv}):",
-    airplay_hint: "Він зараз на екрані ТБ, найімовірніше з {n} цифр. OK запрацює, коли код введено.",
-    airplay_hint_unknown: "Він зараз на екрані ТБ. OK запрацює, коли код введено.",
-    airplay_wait: "ТБ прийме код через {n} с.",
-    airplay_early: "{tv} не приймає спроб ще {n} с: потім знову введіть код з його екрана.",
-    password_prompt: "Введіть пароль AirPlay пристрою {tv}:",
-    pair_title: "Сполучення з {tv}",
-    native: "Підключення Windows (Win+K)…",
-    native_note: "Miracast-ТБ, якого немає в мережі, доступний лише через Wi-Fi Direct, а це Windows дозволяє тільки \
-                  зі своєї панелі «Підключити»: виберіть там {tv}.",
-    forget_pairing: "Забути сполучення AirPlay",
-    toggle: "Пауза / відтворити",
-    stop_playing: "Зупинити відтворення",
-    plays: "{tv} відтворює це через {way}.",
-    ended: "{tv}: відтворення завершено.",
-    show_screen_slow: "Екран (DLNA): затримка кілька секунд",
-    showing_slow: "Екран передається на {tv} через DLNA як відеотрансляція: він з’являється із затримкою в кілька \
-                   секунд, коли ТБ заповнить буфер. Для слайдів і картинок це годиться, для миші та відео — ні.",
-    not_shown: "ТБ не відкрив плеєр. Відкрийте Luch на ТБ: показ відкриється сам (чекає хвилину). Щоб відкривалося \
-                без цього: на ТБ Luch → Налаштування → «Відкривати показ самому».",
-    nobody_opened: "Ніхто не відкрив показ на ТБ",
-};
+/// The words in `lang`, from lang/*.ftl.
+fn of(lang: Lang) -> Words {
+    Words {
+        connecting: i18n::word_with(lang, "tv-connecting", &[("tv", "{tv}")]),
+        allow_on_tv: i18n::word_with(lang, "tv-allow-on-tv", &[("tv", "{tv}")]),
+        showing: i18n::word_with(lang, "tv-showing", &[("tv", "{tv}"), ("way", "{way}")]),
+        sound_over: i18n::word_with(lang, "tv-sound-over", &[("tv", "{tv}"), ("way", "{way}")]),
+        code_prompt: i18n::word_with(lang, "tv-code-prompt", &[("n", "{n}"), ("tv", "{tv}")]),
+        code_hint: i18n::word_with(lang, "tv-code-hint", &[("n", "{n}")]),
+        airplay_prompt: i18n::word_with(lang, "tv-airplay-prompt", &[("tv", "{tv}")]),
+        airplay_hint: i18n::word_with(lang, "tv-airplay-hint", &[("n", "{n}")]),
+        airplay_hint_unknown: i18n::word(lang, "tv-airplay-hint-unknown"),
+        airplay_wait: i18n::word_with(lang, "tv-airplay-wait", &[("n", "{n}")]),
+        airplay_early: i18n::word_with(lang, "tv-airplay-early", &[("tv", "{tv}"), ("n", "{n}")]),
+        password_prompt: i18n::word_with(lang, "tv-password-prompt", &[("tv", "{tv}")]),
+        pair_title: i18n::word_with(lang, "tv-pair-title", &[("tv", "{tv}")]),
+        native: i18n::word(lang, "tv-native"),
+        native_note: i18n::word_with(lang, "tv-native-note", &[("tv", "{tv}")]),
+        forget_pairing: i18n::word(lang, "tv-forget-pairing"),
+        toggle: i18n::word(lang, "tv-toggle"),
+        stop_playing: i18n::word(lang, "tv-stop-playing"),
+        plays: i18n::word_with(lang, "tv-plays", &[("tv", "{tv}"), ("way", "{way}")]),
+        ended: i18n::word_with(lang, "tv-ended", &[("tv", "{tv}")]),
+        show_screen_slow: i18n::word(lang, "tv-show-screen-slow"),
+        showing_slow: i18n::word_with(lang, "tv-showing-slow", &[("tv", "{tv}")]),
+        not_shown: i18n::word(lang, "tv-not-shown"),
+        nobody_opened: i18n::word(lang, "tv-nobody-opened"),
+    }
+}
 
 pub fn get(lang: Lang) -> &'static Words {
-    match lang {
-        Lang::En => &EN,
-        Lang::Ru => &RU,
-        Lang::Uk => &UK,
-    }
+    static ALL: LazyLock<[Words; 3]> = LazyLock::new(|| Lang::ALL.map(of));
+    &ALL[lang as usize]
 }
 
 /// `text` with `{tv}`, `{way}` and `{n}` put in.
@@ -157,41 +98,22 @@ const PAIR_STEP_KINDS: [(&str, usize); 7] = [
     ("no longer knows this", 6),
 ];
 
-/// The kinds' words by language, `{step}` the step's name: the request to show a code, the TV busy, not pairing now,
-/// not starting, not confirming the code, not confirming itself at M6, no longer knowing this PC at pair-verify, and
-/// any other step's failure of an AirPlay pairing (`pair_step`'s `airplay_pairing`).
-const PAIR_STEP_WORDS: [[&str; 8]; 3] = [
-    [
-        "The TV did not show a code ({step}). Try again.",
-        "The TV is connecting another device now ({step}). Wait a moment and try again.",
-        "The TV does not take new connections now ({step}). Try again later.",
-        "The TV did not start connecting ({step}). Try again.",
-        "The TV did not confirm the code ({step}). Try again: it will show a new code.",
-        "The TV did not confirm itself at the last step ({step}). Try again: it will show a new code.",
-        "The TV no longer recognises this computer ({step}). Connect again: it will show a new code.",
-        "The TV ended the connection at step {step}. Try again: it will show a new code.",
-    ],
-    [
-        "ТВ не показал код ({step}). Попробуйте снова.",
-        "ТВ сейчас подключает другое устройство ({step}). Подождите немного и попробуйте снова.",
-        "ТВ сейчас не принимает новые подключения ({step}). Попробуйте позже.",
-        "ТВ не начал подключение ({step}). Попробуйте снова.",
-        "ТВ не подтвердил код ({step}). Попробуйте снова: он покажет новый код.",
-        "ТВ не подтвердил себя на последнем шаге ({step}). Попробуйте снова: он покажет новый код.",
-        "ТВ больше не узнаёт этот компьютер ({step}). Подключитесь снова: он покажет новый код.",
-        "ТВ прервал подключение на шаге {step}. Попробуйте снова: он покажет новый код.",
-    ],
-    [
-        "ТБ не показав код ({step}). Спробуйте знову.",
-        "ТБ зараз підключає інший пристрій ({step}). Зачекайте трохи й спробуйте знову.",
-        "ТБ зараз не приймає нових підключень ({step}). Спробуйте пізніше.",
-        "ТБ не почав підключення ({step}). Спробуйте знову.",
-        "ТБ не підтвердив код ({step}). Спробуйте знову: він покаже новий код.",
-        "ТБ не підтвердив себе на останньому кроці ({step}). Спробуйте знову: він покаже новий код.",
-        "ТБ більше не впізнає цей комп’ютер ({step}). Підключіться знову: він покаже новий код.",
-        "ТБ перервав підключення на кроці {step}. Спробуйте знову: він покаже новий код.",
-    ],
-];
+/// The kinds' words in `lang`, `{ $step }` the step's name (lang/*.ftl `pair-step-*`): the request to show a code, the
+/// TV busy, not pairing now, not starting, not confirming the code, not confirming itself at M6, no longer knowing this
+/// PC at pair-verify, and any other step's failure of an AirPlay pairing (`pair_step`'s `airplay_pairing`).
+fn pair_step_words(kind: usize, lang: Lang, step: &str) -> String {
+    let args = &[("step", step)];
+    match kind {
+        0 => i18n::tf(lang, "pair-step-no-code", args),
+        1 => i18n::tf(lang, "pair-step-busy", args),
+        2 => i18n::tf(lang, "pair-step-not-now", args),
+        3 => i18n::tf(lang, "pair-step-not-started", args),
+        4 => i18n::tf(lang, "pair-step-code-unconfirmed", args),
+        5 => i18n::tf(lang, "pair-step-tv-unconfirmed", args),
+        6 => i18n::tf(lang, "pair-step-unknown-pc", args),
+        _ => i18n::tf(lang, "pair-step-other", args),
+    }
+}
 
 /// The person's words for an AirPlay pairing that failed at a step, from the sender's English `error` (its last step
 /// marker, "(M6)", is the step); None for anything else, and for a wrong code and the lockout with its countdown,
@@ -225,12 +147,7 @@ pub fn pair_step(error: &str, lang: Lang, airplay_pairing: bool) -> Option<Strin
             _ => true,
         })
         .or(airplay_pairing.then_some(7))?;
-    let i = match lang {
-        Lang::En => 0,
-        Lang::Ru => 1,
-        Lang::Uk => 2,
-    };
-    Some(PAIR_STEP_WORDS[i][kind].replace("{step}", step.as_str()))
+    Some(pair_step_words(kind, lang, step.as_str()))
 }
 
 #[cfg(test)]
@@ -270,7 +187,7 @@ mod tests {
     #[test]
     fn every_language_has_every_text_with_the_same_blanks() {
         for lang in Lang::ALL {
-            for (en, other) in all(&EN).into_iter().zip(all(get(lang))) {
+            for (en, other) in all(get(Lang::En)).into_iter().zip(all(get(lang))) {
                 assert!(!en.is_empty() && !other.is_empty(), "{lang:?}");
                 for blank in ["{tv}", "{way}", "{n}"] {
                     assert_eq!(
@@ -282,44 +199,53 @@ mod tests {
             }
         }
         assert_eq!(
-            fill(EN.showing, "Living room TV", "Google Cast", 0),
+            fill(get(Lang::En).showing, "Living room TV", "Google Cast", 0),
             "The screen is on Living room TV over Google Cast."
         );
-        assert_eq!(fill(EN.plays, "Den", "DLNA", 0), "Den plays it over DLNA.");
+        assert_eq!(
+            fill(get(Lang::En).plays, "Den", "DLNA", 0),
+            "Den plays it over DLNA."
+        );
         // The screen over DLNA is offered as what it is: seconds late.
         assert_eq!(
-            RU.show_screen_slow,
+            get(Lang::Ru).show_screen_slow,
             "Экран (DLNA): задержка несколько секунд"
         );
-        assert_eq!(EN.show_screen_slow, "Screen (DLNA): several seconds late");
-        assert!(fill(RU.showing_slow, "Den", "", 0).contains("несколько секунд"));
-        assert_eq!(UK.show_screen_slow, "Екран (DLNA): затримка кілька секунд");
-        assert!(fill(UK.showing_slow, "Den", "", 0).contains("кілька секунд"));
         assert_eq!(
-            fill(RU.code_prompt, "Living room TV", "", 8),
+            get(Lang::En).show_screen_slow,
+            "Screen (DLNA): several seconds late"
+        );
+        assert!(fill(get(Lang::Ru).showing_slow, "Den", "", 0).contains("несколько секунд"));
+        assert_eq!(
+            get(Lang::Uk).show_screen_slow,
+            "Екран (DLNA): затримка кілька секунд"
+        );
+        assert!(fill(get(Lang::Uk).showing_slow, "Den", "", 0).contains("кілька секунд"));
+        assert_eq!(
+            fill(get(Lang::Ru).code_prompt, "Living room TV", "", 8),
             "Введите 8-значный код, который показывает Living room TV:"
         );
         assert_eq!(
-            fill(UK.code_prompt, "Living room TV", "", 4),
+            fill(get(Lang::Uk).code_prompt, "Living room TV", "", 4),
             "Введіть 4-значний код, який показує Living room TV:"
         );
         // An AirPlay TV's code: "the code on the TV", no number of digits but in the hint where it is known.
-        for w in [&EN, &RU, &UK] {
+        for w in Lang::ALL.map(get) {
             assert!(!w.airplay_prompt.contains("{n}") && !w.airplay_hint_unknown.contains("{n}"));
             assert!(!w.airplay_prompt.chars().any(|c| c.is_ascii_digit()));
         }
         assert_eq!(
-            fill(EN.airplay_prompt, "LG TV", "", 0),
+            fill(get(Lang::En).airplay_prompt, "LG TV", "", 0),
             "Type the code on the TV (LG TV shows it now):"
         );
-        assert!(fill(EN.airplay_hint, "LG TV", "", 4).contains("likely 4 digits"));
+        assert!(fill(get(Lang::En).airplay_hint, "LG TV", "", 4).contains("likely 4 digits"));
         // A TV in HomeKit's backoff: the wait counted down, a code typed early refused with it.
         assert_eq!(
-            fill(EN.airplay_wait, "LG TV", "", 28),
+            fill(get(Lang::En).airplay_wait, "LG TV", "", 28),
             "The TV takes the code in 28 s."
         );
         assert_eq!(
-            fill(EN.airplay_early, "LG TV", "", 28),
+            fill(get(Lang::En).airplay_early, "LG TV", "", 28),
             "LG TV refuses tries for 28 s: then type the code on its screen again."
         );
     }

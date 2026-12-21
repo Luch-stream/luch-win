@@ -6,6 +6,7 @@
 //! DXGI lists the graphics cards and their outputs, none with AttachedToDesktop. That is the person's situation, not
 //! Luch's failure, and not a wrong monitor number.
 
+use crate::i18n;
 use crate::lang::Lang;
 
 /// Said when this session has no monitor at all.
@@ -91,20 +92,7 @@ pub fn tell_hidden(since: Option<u64>, now: u64, told: bool) -> bool {
 
 /// The words the person reads when the one shared window goes off the screen (Android's cast_app_hidden).
 pub fn hidden_words(tv: &str, lang: Lang) -> String {
-    match lang {
-        Lang::Ru => format!(
-            "На «{tv}» показывается одно окно, а сейчас оно свёрнуто: ТВ получает только звук. Разверните это окно \
-             или в следующий раз выберите весь экран."
-        ),
-        Lang::Uk => format!(
-            "На «{tv}» показується одне вікно, а зараз воно згорнуте: ТБ отримує лише звук. Розгорніть це вікно або \
-             наступного разу виберіть увесь екран."
-        ),
-        Lang::En => format!(
-            "Only one window is shown on \u{201c}{tv}\u{201d}, and it is minimized now: the TV gets its sound alone. \
-             Open that window again, or share the whole screen next time."
-        ),
-    }
+    i18n::tf(lang, "hidden-window", &[("tv", tv)])
 }
 
 #[cfg(test)]

@@ -9,6 +9,8 @@ repository = "https://github.com/Luch-stream/luch-win"
 [dependencies]
 # The protocol, shared with luchd and luchctl (luch-linux), at the commit this sender was made against.
 luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "d70e400d7ba796c1e3c3ee3e79807271b57e55d8" }
+# The words in Fluent files per language (i18n.rs, lang/), read as luchd and luch-gui read theirs.
+luch-i18n = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "b6ab0e825cc8ec20ecf20b33dccc317e9da0d9e1" }
 serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 # Pairing and sealed media (pair.rs, tx.rs): the same crypto as luchd.
@@ -40,6 +42,8 @@ audiopus_sys = { version = "0.2.2", features = ["static"] }
 tokio = { version = "1", features = ["test-util"] }
 # What the receiver sends is checked against the protocol's JSON Schemas (receiver/tests.rs).
 luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "d70e400d7ba796c1e3c3ee3e79807271b57e55d8", features = ["schema"] }
+# Every language with every text, and the code asking for exactly those (i18n.rs).
+luch-i18n = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "b6ab0e825cc8ec20ecf20b33dccc317e9da0d9e1", features = ["check"] }
 
 # Printing into a closed pipe (LUCH-49): the test is its own main, since the test harness itself prints.
 [[test]]

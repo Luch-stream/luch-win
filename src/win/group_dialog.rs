@@ -13,19 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::sync::{Preset, PRESETS};
 
-/// The texts of the window, in the tray's language.
-pub struct Texts {
-    pub title: &'static str,
-    /// Title and line under it, per choice (as PRESETS).
-    pub presets: [(&'static str, &'static str); 3],
-    pub tvs: &'static str,
-    pub picture_on: &'static str,
-    /// This PC's speakers in step too, and the line under it.
-    pub here: &'static str,
-    pub here_detail: &'static str,
-    pub play: &'static str,
-    pub cancel: &'static str,
-}
+pub use crate::words::tray::Texts;
 
 const ID_PRESET: i32 = 100;
 const ID_TV: i32 = 200;
