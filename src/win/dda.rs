@@ -126,8 +126,13 @@ const POOL: usize = 2;
 
 pub struct Dda {
     dup: IDXGIOutputDuplication,
+    /// Counted among this monitor's captures in this process while it lives.
+    _open: Open,
+    dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     pool: Vec<ID3D11Texture2D>,
+    /// The size and format the copies were made for: the pictures', not the mode's.
+    made_for: Option<(u32, u32, DXGI_FORMAT)>,
     next: usize,
     size: (u32, u32),
     qpc: Qpc,
@@ -137,8 +142,9 @@ pub struct Dda {
     has_picture: bool,
     /// The display was woken once for the first picture (monitor.rs, `wake_display`).
     woken: bool,
-    /// Where this monitor is on the desktop, for the pointer's position; None when the pointer cannot be drawn (a
-    /// format GDI cannot draw into).
+    /// Where this monitor is on the desktop.
+    desktop_at: Option<(i32, i32)>,
+    /// The same, for the pointer's position; None when the pointer cannot be drawn (a format GDI cannot draw into).
     origin: Option<(i32, i32)>,
 }
 
@@ -148,9 +154,11 @@ impl Dda {
         ctx: &ID3D11DeviceContext,
         output: &IDXGIOutput,
     ) -> Result<Self, String> {
-        let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         follow_input_desktop();
-        // Formats we can convert: 8-bit only for now. HDR would add R16G16B16A16_FLOAT first, as Sunshine does
+        // SAFETY: plain struct out-value.
+        let monitor = unsafe { output.GetDesc() }.map_or(0, |d| d.Monitor.0 as isize);
+        // Formats we can convert: 8-bit only for now. An HDR desktop's pictures come converted to one of them by DXGI
+        // (DuplicateOutput1's remarks); an HDR stream would add R16G16B16A16_FLOAT first, as Sunshine does
         // (display_vram.cpp:2025-2046), and a P010 path.
         let formats: [DXGI_FORMAT; 3] = [
             DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -160,77 +168,171 @@ impl Dda {
         // SAFETY: COM calls on valid interfaces.
         let dup = unsafe {
             match output.cast::<IDXGIOutput5>() {
-                // DuplicateOutput1 gives the picture in a format we listed, without a conversion by DWM.
+                // DuplicateOutput1 gives the picture in a format we listed: the desktop's own, or converted to one.
                 Ok(o5) => o5.DuplicateOutput1(dev, 0, &formats),
                 Err(_) => output
                     .cast::<IDXGIOutput1>()
                     .and_then(|o1| o1.DuplicateOutput(dev)),
             }
         }
-        .map_err(e("DuplicateOutput"))?;
+        .map_err(|err| refused(err, monitor))?;
+        let open = Open::new(monitor);
         // SAFETY: plain struct out-value.
         let desc = unsafe { dup.GetDesc() };
         let size = (desc.ModeDesc.Width, desc.ModeDesc.Height);
-        let tex = D3D11_TEXTURE2D_DESC {
-            Width: size.0,
-            Height: size.1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: desc.ModeDesc.Format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
-        // DDA's picture has no pointer: GDI draws it into our copy, which it can only for an 8-bit BGRA texture made
-        // GDI-compatible.
-        let gdi = desc.ModeDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
-        let pool_desc = D3D11_TEXTURE2D_DESC {
-            MiscFlags: if gdi {
-                D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32
-            } else {
-                0
-            },
-            ..tex
-        };
-        let make = |d: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D, String> {
-            let mut t = None;
-            // SAFETY: desc and out-pointer are valid.
-            unsafe { dev.CreateTexture2D(d, None, Some(&mut t)) }.map_err(e("CreateTexture2D"))?;
-            Ok(t.unwrap())
-        };
-        let mut pool = Vec::with_capacity(POOL);
-        for _ in 0..POOL {
-            pool.push(make(&pool_desc)?);
-        }
         // SAFETY: plain struct out-value.
         let rect = unsafe { output.GetDesc() }
             .map(|d| d.DesktopCoordinates)
             .ok();
+        // The copies are made for the first picture: its format is not the mode's. An HDR (Advanced Color) desktop's
+        // mode is R16G16B16A16_FLOAT, while the pictures come converted to one of `formats` (DuplicateOutput1) or to
+        // BGRA (DuplicateOutput); copies made in the mode's format took no copy and the video processor refused
+        // them (LUCH-BU, LUCH-BV: "the video processor's view of a 2560x1440 picture in DXGI format 10").
         Ok(Dda {
             dup,
+            _open: open,
+            dev: dev.clone(),
             ctx: ctx.clone(),
-            pool,
+            pool: Vec::new(),
+            made_for: None,
             next: 0,
             size,
             qpc: Qpc::new(),
             held: false,
-            clean: if gdi { Some(make(&tex)?) } else { None },
+            clean: None,
             has_picture: false,
             woken: false,
-            origin: rect.filter(|_| gdi).map(|r| (r.left, r.top)),
+            desktop_at: rect.map(|r| (r.left, r.top)),
+            origin: None,
         })
     }
+
+    /// The copies (and the clean picture, when the pointer can be drawn) for pictures of `src`'s size and format,
+    /// made again when they change.
+    fn fit_pool(&mut self, src: &ID3D11Texture2D) -> Result<(), String> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a valid texture and a local out-value.
+        unsafe { src.GetDesc(&mut d) };
+        let key = (d.Width, d.Height, d.Format);
+        if self.made_for == Some(key) {
+            return Ok(());
+        }
+        let (pool, clean, gdi) = make_pool(&self.dev, key)?;
+        if self.made_for.is_some() {
+            eprintln!(
+                "[luch-win] the monitor's pictures are now {}x{} in DXGI format {}",
+                key.0, key.1, key.2 .0
+            );
+        }
+        self.pool = pool;
+        self.clean = clean;
+        self.next = 0;
+        self.has_picture = false;
+        self.origin = self.desktop_at.filter(|_| gdi);
+        self.made_for = Some(key);
+        Ok(())
+    }
 }
+
+/// `POOL` copies for pictures of this size and format, and the clean picture the pointer is drawn over: only for 8-bit
+/// BGRA, the one format GDI draws into (when made GDI-compatible). Whether the pointer can be drawn is the third.
+fn make_pool(
+    dev: &ID3D11Device,
+    (w, h, format): (u32, u32, DXGI_FORMAT),
+) -> Result<(Vec<ID3D11Texture2D>, Option<ID3D11Texture2D>, bool), String> {
+    let tex = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let gdi = format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    let pool_desc = D3D11_TEXTURE2D_DESC {
+        MiscFlags: if gdi {
+            D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32
+        } else {
+            0
+        },
+        ..tex
+    };
+    let make = |d: &D3D11_TEXTURE2D_DESC| -> Result<ID3D11Texture2D, String> {
+        let mut t = None;
+        // SAFETY: desc and out-pointer are valid.
+        unsafe { dev.CreateTexture2D(d, None, Some(&mut t)) }
+            .map_err(|e| format!("CreateTexture2D: {e}"))?;
+        t.ok_or_else(|| "CreateTexture2D: no texture".into())
+    };
+    let mut pool = Vec::with_capacity(POOL);
+    for _ in 0..POOL {
+        pool.push(make(&pool_desc)?);
+    }
+    let clean = if gdi { Some(make(&tex)?) } else { None };
+    Ok((pool, clean, gdi))
+}
+
+/// The captures of each monitor (by HMONITOR) open in this process.
+static OPEN: std::sync::Mutex<Vec<(isize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+fn open_here(monitor: isize) -> usize {
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    open.iter()
+        .find(|(m, _)| *m == monitor)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// One capture of a monitor counted in `OPEN` until dropped.
+struct Open(isize);
+
+impl Open {
+    fn new(monitor: isize) -> Open {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        match open.iter_mut().find(|(m, _)| *m == monitor) {
+            Some((_, n)) => *n += 1,
+            None => open.push((monitor, 1)),
+        }
+        Open(monitor)
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, n)) = open.iter_mut().find(|(m, _)| *m == self.0) {
+            *n = n.saturating_sub(1);
+        }
+        open.retain(|(_, n)| *n > 0);
+    }
+}
+
+/// What DuplicateOutput's refusal says. E_INVALIDARG is either this process duplicating the monitor already or a
+/// device not made on the monitor's adapter (its remarks); which one is said, the second not waited out as the first
+/// (LUCH-C2: "DuplicateOutput: The parameter is incorrect" alone told neither).
+fn refused(err: windows::core::Error, monitor: isize) -> String {
+    if err.code() != windows::Win32::Foundation::E_INVALIDARG {
+        return format!("DuplicateOutput: {err}");
+    }
+    match open_here(monitor) {
+        0 => format!("DuplicateOutput: {err}; {NOT_HELD}"),
+        n => format!("DuplicateOutput: {err}; {n} capture(s) of this monitor open in Luch"),
+    }
+}
+
+const NOT_HELD: &str =
+    "no other capture of this monitor is open in Luch: the device is not on the monitor's adapter?";
 
 /// DuplicateOutput refused because this process duplicates the monitor already (Windows answers E_INVALIDARG):
 /// another session of it shows the same screen, as one moved to another TV does until the new TV takes it.
 pub fn held_here(e: &str) -> bool {
-    e.starts_with("DuplicateOutput") && e.contains("0x80070057")
+    e.starts_with("DuplicateOutput") && e.contains("0x80070057") && !e.contains(NOT_HELD)
 }
 
 /// A black picture of `size` as the capture gives one (8-bit BGRA), for the encoder while the monitor is still
@@ -314,7 +416,9 @@ impl Capture for Dda {
                 if !moved || !self.has_picture || self.origin.is_none() {
                     return Err(CaptureError::Timeout);
                 }
-                let (Some(clean), dst) = (self.clean.clone(), self.pool[self.next].clone()) else {
+                let (Some(clean), Some(dst)) =
+                    (self.clean.clone(), self.pool.get(self.next).cloned())
+                else {
                     return Err(CaptureError::Timeout);
                 };
                 self.next = (self.next + 1) % POOL;
@@ -329,6 +433,7 @@ impl Capture for Dda {
                 .ok_or_else(|| CaptureError::Reinit("no desktop texture".into()))?
                 .cast()
                 .map_err(|e| CaptureError::Fatal(e.to_string()))?;
+            self.fit_pool(&src).map_err(CaptureError::Fatal)?;
             let dst = self.pool[self.next].clone();
             self.next = (self.next + 1) % POOL;
             if let Some(clean) = &self.clean {
@@ -557,6 +662,141 @@ pub fn outputs() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    /// A D3D11 device on WARP, Windows' own renderer: what GitHub's runners have.
+    fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        let (mut dev, mut ctx) = (None, None);
+        // SAFETY: out-pointers to locals.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+        }
+        .unwrap();
+        (dev.unwrap(), ctx.unwrap())
+    }
+
+    /// The first pixel of `t` read back through a staging texture (8-bit: 4 bytes).
+    fn first_pixel(dev: &ID3D11Device, ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> [u8; 4] {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: valid textures, device and context; the map is read within its bounds and unmapped.
+        unsafe {
+            t.GetDesc(&mut d);
+            let sd = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..d
+            };
+            let mut s = None;
+            dev.CreateTexture2D(&sd, None, Some(&mut s)).unwrap();
+            let s: ID3D11Texture2D = s.unwrap();
+            ctx.CopyResource(&s, t);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let p = std::slice::from_raw_parts(m.pData as *const u8, 4);
+            let out = [p[0], p[1], p[2], p[3]];
+            ctx.Unmap(&s, 0);
+            out
+        }
+    }
+
+    /// An HDR desktop's mode is R16G16B16A16_FLOAT while its pictures come as 8-bit BGRA: the copies are made for
+    /// the picture, as `fit_pool` does, so the picture reaches them; GDI draws the pointer only into 8-bit BGRA
+    /// (LUCH-BU, LUCH-BV).
+    #[test]
+    fn the_copies_are_made_for_the_picture_not_the_mode() {
+        let (dev, ctx) = warp();
+        let (pool, clean, gdi) = make_pool(&dev, (64, 32, DXGI_FORMAT_R16G16B16A16_FLOAT)).unwrap();
+        assert_eq!(pool.len(), POOL);
+        assert!(
+            clean.is_none() && !gdi,
+            "no pointer drawn into a 16-bit picture"
+        );
+        let (pool, clean, gdi) = make_pool(&dev, (64, 32, DXGI_FORMAT_B8G8R8A8_UNORM)).unwrap();
+        assert!(clean.is_some() && gdi);
+        // A picture as DXGI gives it, white: copied into a copy made for it, it arrives.
+        let white = vec![0xffu8; 64 * 32 * 4];
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 64,
+            Height: 32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: white.as_ptr().cast(),
+            SysMemPitch: 64 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src = None;
+        // SAFETY: desc, data (alive through the call) and out-pointer are valid.
+        unsafe { dev.CreateTexture2D(&desc, Some(&data), Some(&mut src)) }.unwrap();
+        let src: ID3D11Texture2D = src.unwrap();
+        // SAFETY: two textures of the same size and format on one device.
+        unsafe { ctx.CopyResource(&pool[0], &src) };
+        assert_eq!(first_pixel(&dev, &ctx, &pool[0]), [0xff; 4]);
+    }
+
+    /// E_INVALIDARG from DuplicateOutput is waited out only while another capture of the monitor is open here.
+    #[test]
+    fn a_refusal_says_whether_luch_holds_the_monitor() {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        let monitor = 0x7e57;
+        let invalid = || windows::core::Error::new(E_INVALIDARG, "The parameter is incorrect.");
+        let alone = refused(invalid(), monitor);
+        assert!(
+            alone.contains("0x80070057") && alone.contains(NOT_HELD),
+            "{alone}"
+        );
+        assert!(!held_here(&alone));
+        let first = Open::new(monitor);
+        let held = refused(invalid(), monitor);
+        assert!(held_here(&held), "{held}");
+        assert!(held.contains("1 capture(s)"), "{held}");
+        assert_eq!(open_here(monitor + 1), 0, "another monitor is not held");
+        drop(first);
+        assert_eq!(open_here(monitor), 0);
+        // The words other code matches on stay as they were.
+        assert!(held_here(
+            "DuplicateOutput: The parameter is incorrect. (0x80070057)"
+        ));
+        let denied = refused(
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_ACCESSDENIED,
+                "Access is denied.",
+            ),
+            monitor,
+        );
+        assert!(
+            denied.starts_with("DuplicateOutput: ") && !held_here(&denied),
+            "{denied}"
+        );
+    }
+
     /// The first monitor as this session has it: found, or worded as monitor.rs says. Run in a session with no screen
     /// (an SSH one, another user's at the console) it is the "not shown" one, which is no error report.
     #[test]
