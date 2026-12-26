@@ -79,7 +79,7 @@ impl Clock for Qpc {
 /// For the session: 1 ms timer resolution, a high-priority process, the display and system kept awake, Wi-Fi in
 /// media streaming mode (`WlanStreaming`). Sunshine
 /// (src/platform/windows/misc.cpp:1216-1228, display_base.cpp:254-258) also asks NtSetTimerResolution for 0.5 ms
-/// and raises the GPU scheduling class; those are undocumented and come after measuring.
+/// and raises the GPU scheduling class; the first is not done here, the second is `GpuClass`'s.
 pub struct SessionGuard {
     _wlan: Option<WlanStreaming>,
 }
@@ -165,6 +165,76 @@ impl Drop for SessionGuard {
             let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
             timeEndPeriod(1);
         }
+    }
+}
+
+/// The process's GPU scheduling class raised while a picture is made (gpu_class.rs says where and why).
+pub struct GpuClass(());
+
+static GPU_CLASS: std::sync::Mutex<crate::gpu_class::Class> =
+    std::sync::Mutex::new(crate::gpu_class::Class::new());
+
+/// D3DKMT_SCHEDULINGPRIORITYCLASS (d3dkmthk.h).
+const GPU_CLASS_NORMAL: i32 = 2;
+const GPU_CLASS_REALTIME: i32 = 5;
+
+impl GpuClass {
+    /// For a picture on `vendor`'s GPU; None where the class is left alone.
+    pub fn raise(vendor: crate::settings::Vendor) -> Option<Self> {
+        let env = std::env::var(crate::gpu_class::ENV).ok();
+        if !crate::gpu_class::wants(vendor, env.as_deref()) {
+            return None;
+        }
+        // The lock is held over the call, so two sessions' calls do not change places.
+        let mut class = GPU_CLASS.lock().unwrap();
+        if class.hold() {
+            match set_gpu_class(GPU_CLASS_REALTIME) {
+                Ok(()) => eprintln!("[luch-win] GPU class: realtime"),
+                Err(e) => eprintln!("[luch-win] GPU class: left as it was ({e})"),
+            }
+        }
+        Some(GpuClass(()))
+    }
+
+    /// An encoder gave nothing back: the class may be why, so it goes back and is not raised again in this process.
+    pub fn stalled() {
+        let mut class = GPU_CLASS.lock().unwrap();
+        if class.stalled() {
+            let r = set_gpu_class(GPU_CLASS_NORMAL);
+            eprintln!("[luch-win] GPU class: back to normal for good, the encoder stalled ({r:?})");
+        }
+    }
+}
+
+impl Drop for GpuClass {
+    fn drop(&mut self) {
+        let mut class = GPU_CLASS.lock().unwrap();
+        if class.release() {
+            let _ = set_gpu_class(GPU_CLASS_NORMAL);
+        }
+    }
+}
+
+/// gdi32's D3DKMTSetProcessSchedulingPriorityClass, looked up at run time as Sunshine and OBS do: it is documented for
+/// drivers' makers only.
+fn set_gpu_class(class: i32) -> Result<(), String> {
+    use windows::core::s;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type SetClass = unsafe extern "system" fn(HANDLE, i32) -> i32;
+    // SAFETY: gdi32 is loaded in every GUI process; the function has this signature (d3dkmthk.h), an NTSTATUS back.
+    let status = unsafe {
+        let gdi32 = GetModuleHandleW(w!("gdi32.dll")).map_err(|e| format!("gdi32: {e}"))?;
+        let set = GetProcAddress(gdi32, s!("D3DKMTSetProcessSchedulingPriorityClass"))
+            .ok_or("gdi32 has no such call")?;
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetClass>(set)(
+            GetCurrentProcess(),
+            class,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!("NTSTATUS {status:#010x}"))
     }
 }
 

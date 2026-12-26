@@ -50,6 +50,7 @@ pub mod crash;
 pub mod find;
 pub mod frames;
 pub mod gather;
+pub mod gpu_class;
 pub mod h264;
 pub mod handover;
 pub mod i18n;

@@ -1119,6 +1119,8 @@ pub(crate) struct Picture {
     /// A move's new session (`with_capture_or_later`): its stop ends a wait for the monitor, its `captured` is set
     /// when the capture opens.
     watch: Option<Arc<Signals>>,
+    /// The GPU class raised while this picture is shown (gpu_class.rs).
+    _class: Option<sys::GpuClass>,
 }
 
 impl Picture {
@@ -1154,6 +1156,7 @@ impl Picture {
             window,
             geo,
             watch: None,
+            _class: sys::GpuClass::raise(vendor),
         })
     }
 

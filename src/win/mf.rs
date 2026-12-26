@@ -696,7 +696,10 @@ impl Events {
                 self.pending = false;
                 r.map_err(|e| format!("GetEvent: {e}"))
             }
-            Err(_) => Err(stalled()),
+            Err(_) => {
+                super::sys::GpuClass::stalled();
+                Err(stalled())
+            }
         }
     }
 }

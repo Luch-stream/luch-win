@@ -215,6 +215,12 @@ Encoder MFT" (RTX 40 and later; section 13), with the same knobs and the IDR on 
   - Process: `HIGH_PRIORITY_CLASS` (`win/misc.cpp:1228`) and `DwmEnableMMCSS(true)` (`:1216`).
   - Threads: capture `THREAD_PRIORITY_HIGHEST` (`src/video.cpp:1919`), encoder `ABOVE_NORMAL` (`:3159`).
   - GPU: `SetGPUThreadPriority(7)` (`win/display_base.cpp:718`), `SetMaximumFrameLatency(1)` (`:733`).
+  - GPU class: `D3DKMTSetProcessSchedulingPriorityClass`, realtime (`win/display_base.cpp:697-711`). luch-win asks for
+    it on NVIDIA only (`src/gpu_class.rs`). Copy and conversion beside The Witcher 3, RTX 4070 Ti at 98 %: 4.0 ms
+    (p95 14) in the normal and high classes, 0.34 ms (p95 0.5) in the realtime one, no administrator needed. On AMD
+    (Ryzen 9700X's own GPU) every class waits for the game's frame. NVIDIA's encoder is known to freeze in it at
+    times: after a stall the class goes back to normal until Luch is started again. `LUCH_GPU_CLASS=normal` or
+    `realtime` sets it for a measurement.
   - MMCSS is used for audio only ("Pro Audio", `win/audio.cpp:701`). luch-win also puts the video thread in
     "Capture"; this needs measuring.
 - **Still screen.** The last frame is encoded again at `minimum_fps_target`, which defaults to half the frame rate.
