@@ -1156,7 +1156,7 @@ impl Picture {
             window,
             geo,
             watch: None,
-            _class: sys::GpuClass::raise(vendor),
+            _class: sys::GpuClass::raise(vendor, &adapter),
         })
     }
 

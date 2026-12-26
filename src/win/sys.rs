@@ -3,8 +3,12 @@
 
 use std::os::windows::io::AsRawSocket;
 
-use windows::core::w;
+use windows::core::{w, Interface};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::NetworkManagement::QoS::{
     QOSAddSocketToFlow, QOSCloseHandle, QOSCreateHandle, QOSTrafficTypeAudioVideo,
@@ -20,6 +24,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
     DESKTOP_READOBJECTS, DF_ALLOWOTHERACCOUNTHOOK, HDESK,
@@ -174,44 +179,121 @@ pub struct GpuClass(());
 static GPU_CLASS: std::sync::Mutex<crate::gpu_class::Class> =
     std::sync::Mutex::new(crate::gpu_class::Class::new());
 
+/// The GPU the last picture was made on, for a report (`GpuClass::trouble`).
+static GPU: std::sync::Mutex<Option<IDXGIAdapter1>> = std::sync::Mutex::new(None);
+
 /// D3DKMT_SCHEDULINGPRIORITYCLASS (d3dkmthk.h).
 const GPU_CLASS_NORMAL: i32 = 2;
 const GPU_CLASS_REALTIME: i32 = 5;
 
 impl GpuClass {
-    /// For a picture on `vendor`'s GPU; None where the class is left alone.
-    pub fn raise(vendor: crate::settings::Vendor) -> Option<Self> {
+    /// For a picture on `vendor`'s GPU, `adapter`; None where the class is left alone.
+    pub fn raise(vendor: crate::settings::Vendor, adapter: &IDXGIAdapter1) -> Option<Self> {
+        *GPU.lock().unwrap_or_else(|p| p.into_inner()) = Some(adapter.clone());
         let env = std::env::var(crate::gpu_class::ENV).ok();
         if !crate::gpu_class::wants(vendor, env.as_deref()) {
             return None;
         }
         // The lock is held over the call, so two sessions' calls do not change places.
-        let mut class = GPU_CLASS.lock().unwrap();
+        let mut class = GPU_CLASS.lock().unwrap_or_else(|p| p.into_inner());
         if class.hold() {
             match set_gpu_class(GPU_CLASS_REALTIME) {
-                Ok(()) => eprintln!("[luch-win] GPU class: realtime"),
+                Ok(()) => {
+                    class.raised();
+                    eprintln!("[luch-win] GPU class: realtime");
+                }
                 Err(e) => eprintln!("[luch-win] GPU class: left as it was ({e})"),
             }
         }
         Some(GpuClass(()))
     }
 
-    /// An encoder gave nothing back: the class may be why, so it goes back and is not raised again in this process.
-    pub fn stalled() {
-        let mut class = GPU_CLASS.lock().unwrap();
-        if class.stalled() {
+    /// gpu_class::trouble.
+    pub fn trouble() -> String {
+        let (words, back) = {
+            let mut class = GPU_CLASS.lock().unwrap_or_else(|p| p.into_inner());
+            (class.words(), class.trouble())
+        };
+        // Asked on a thread of its own: a driver that hangs may not answer, and the report must go all the same.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(gpu_facts());
+        });
+        let facts = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap_or_else(|_| "the driver does not answer".into());
+        if back {
             let r = set_gpu_class(GPU_CLASS_NORMAL);
-            eprintln!("[luch-win] GPU class: back to normal for good, the encoder stalled ({r:?})");
+            eprintln!("[luch-win] GPU class: back to normal for good ({r:?})");
         }
+        format!("GPU class {words}, {facts}")
     }
 }
 
 impl Drop for GpuClass {
     fn drop(&mut self) {
-        let mut class = GPU_CLASS.lock().unwrap();
+        let mut class = GPU_CLASS.lock().unwrap_or_else(|p| p.into_inner());
         if class.release() {
             let _ = set_gpu_class(GPU_CLASS_NORMAL);
         }
+    }
+}
+
+/// The driver's version, hardware-accelerated GPU scheduling and the GPU's memory, as far as Windows says them.
+fn gpu_facts() -> String {
+    let Some(a) = GPU.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+        return "no GPU yet".into();
+    };
+    // HwSchMode: 2 on, 1 off; not there on a PC that never had the switch.
+    let mut mode = 0u32;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: a value of our own of the size given; COM calls on a valid adapter with owned out-values.
+    unsafe {
+        let hags = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers"),
+            w!("HwSchMode"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut mode as *mut u32).cast()),
+            Some(&mut len),
+        );
+        let hags = match (hags.is_ok(), mode) {
+            (true, 2) => "on",
+            (true, _) => "off",
+            _ => "not set",
+        };
+        // As Device Manager writes it: four 16-bit numbers.
+        let driver = a.CheckInterfaceSupport(&IDXGIDevice::IID).map_or_else(
+            |_| "not known".to_string(),
+            |v| {
+                let v = v as u64;
+                format!(
+                    "{}.{}.{}.{}",
+                    v >> 48,
+                    v >> 32 & 0xffff,
+                    v >> 16 & 0xffff,
+                    v & 0xffff
+                )
+            },
+        );
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let total = a.GetDesc1().map_or(0, |d| d.DedicatedVideoMemory as u64);
+        let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // What Windows lets this process have shrinks as others fill the GPU's memory.
+        let memory = match a
+            .cast::<IDXGIAdapter3>()
+            .and_then(|a| a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m))
+        {
+            Ok(()) => format!(
+                "memory for Luch {:.1} of {:.1} GB, {:.1} used by it",
+                gb(m.Budget),
+                gb(total),
+                gb(m.CurrentUsage)
+            ),
+            Err(_) => format!("memory {:.1} GB", gb(total)),
+        };
+        format!("hardware scheduling {hags}, driver {driver}, {memory}")
     }
 }
 

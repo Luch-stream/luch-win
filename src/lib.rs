@@ -53,6 +53,7 @@ pub mod gather;
 pub mod gpu_class;
 pub mod h264;
 pub mod handover;
+pub mod hang;
 pub mod i18n;
 pub mod icons;
 pub mod input;

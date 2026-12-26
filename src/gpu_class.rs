@@ -4,8 +4,9 @@
 //! ordinary user may ask for. AMD finishes the game's whole frame first in every class, so it is left as it is.
 //!
 //! NVIDIA's driver is known to freeze its encoder in this class at times, more so with the GPU's memory nearly full
-//! (Sunshine's notes in display_base.cpp; it uses the class all the same). An encoder that stalls therefore puts the
-//! class back for as long as Luch runs. The calls to Windows are in win/sys.rs.
+//! (Sunshine's notes in display_base.cpp; it uses the class all the same). An encoder that stalls, a call into it that does
+//! not come back (hang.rs) or a GPU that goes away therefore puts the class back for as long as Luch runs, and is
+//! reported with the class, the driver and the GPU's memory (`trouble`). The calls to Windows are in win/sys.rs.
 
 use crate::settings::Vendor;
 
@@ -22,10 +23,12 @@ pub fn wants(vendor: Vendor, env: Option<&str>) -> bool {
     }
 }
 
-/// The pictures that hold the class up (two while a show moves to another TV), and whether an encoder stalled in it.
+/// The pictures that hold the class up (two while a show moves to another TV), whether it is up, and whether the GPU
+/// gave trouble while it was.
 #[derive(Debug, Default)]
 pub struct Class {
     holders: u32,
+    raised: bool,
     gave_up: bool,
 }
 
@@ -33,28 +36,51 @@ impl Class {
     pub const fn new() -> Self {
         Class {
             holders: 0,
+            raised: false,
             gave_up: false,
         }
     }
 
-    /// One more picture; true: raise the class now.
+    /// One more picture; true: raise the class now (`raised` says whether Windows did).
     pub fn hold(&mut self) -> bool {
         self.holders += 1;
-        self.holders == 1 && !self.gave_up
+        !self.raised && !self.gave_up
+    }
+
+    pub fn raised(&mut self) {
+        self.raised = true;
     }
 
     /// One picture less; true: put the class back now.
     pub fn release(&mut self) -> bool {
         self.holders = self.holders.saturating_sub(1);
-        self.holders == 0 && !self.gave_up
+        self.holders == 0 && std::mem::take(&mut self.raised)
     }
 
-    /// An encoder gave nothing back; true: put the class back now, it was raised.
-    pub fn stalled(&mut self) -> bool {
-        let raised = self.holders > 0 && !self.gave_up;
+    /// The encoder stalled or the GPU went away; true: put the class back now, for good.
+    pub fn trouble(&mut self) -> bool {
+        let raised = std::mem::take(&mut self.raised);
         self.gave_up |= raised;
         raised
     }
+
+    /// For a report: what the class was when the trouble came.
+    pub fn words(&self) -> &'static str {
+        match (self.raised, self.gave_up) {
+            (true, _) => "realtime",
+            (_, true) => "normal after trouble in realtime",
+            _ => "normal",
+        }
+    }
+}
+
+/// The encoder stalled or the GPU went away: what a report says of the GPU (class, scheduling, driver, memory), taken
+/// before the class goes back to normal for good, in case it was the reason.
+pub fn trouble() -> String {
+    #[cfg(windows)]
+    return crate::win::sys::GpuClass::trouble();
+    #[cfg(not(windows))]
+    String::from("no GPU here")
 }
 
 #[cfg(test)]
@@ -74,6 +100,7 @@ mod tests {
     fn a_show_that_moves_keeps_the_class_until_its_last_picture_ends() {
         let mut c = Class::new();
         assert!(c.hold());
+        c.raised();
         assert!(!c.hold());
         assert!(!c.release());
         assert!(c.release());
@@ -81,16 +108,24 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_encoder_puts_the_class_back_for_good() {
+    fn trouble_puts_the_class_back_for_good() {
         let mut c = Class::new();
-        assert!(
-            !c.stalled(),
-            "nothing was raised: the stall is not the class's"
-        );
+        assert!(!c.trouble(), "nothing was raised: the class is not why");
         assert!(c.hold());
-        assert!(c.stalled());
-        assert!(!c.stalled(), "put back once");
+        c.raised();
+        assert_eq!(c.words(), "realtime");
+        assert!(c.trouble());
+        assert_eq!(c.words(), "normal after trouble in realtime");
+        assert!(!c.trouble(), "put back once");
         assert!(!c.release());
         assert!(!c.hold(), "not raised again");
+    }
+
+    #[test]
+    fn a_class_windows_refused_is_not_put_back() {
+        let mut c = Class::new();
+        assert!(c.hold());
+        assert!(!c.release());
+        assert_eq!(c.words(), "normal");
     }
 }

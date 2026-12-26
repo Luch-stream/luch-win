@@ -7,7 +7,7 @@
 //!
 //! What an event holds: the program and its version, the kind (panic or error), the part that failed, the message,
 //! the function names and source lines of the stack, the thread's name, the OS, its version and the CPU
-//! architecture. Never logs, never the user's or the computer's name, the TVs' names, home directories, IP or MAC
+//! architecture; of an encoder that hangs, the graphics driver's version and the GPU's memory (`gpu_class::trouble`). Never logs, never the user's or the computer's name, the TVs' names, home directories, IP or MAC
 //! addresses or e-mail addresses (`Scrub`). One event per kind of failure an hour and 30 a day per computer at most.
 //!
 //! Every build sends: to the DSN it was given (`LUCH_REPORT_DSN`), else to `FALLBACK_DSN` as environment `dev`;
@@ -1338,6 +1338,20 @@ pub fn warning(component: &str, message: &str) {
     );
 }
 
+/// The lock, waited for a moment while another thread reports (with one try its names stayed in this report, or the
+/// same failure was kept twice). Never for good: a panic while this very thread holds it must not wait for itself.
+fn lock_soon<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    let until = Instant::now() + Duration::from_millis(100);
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(_) if Instant::now() >= until => return None,
+            Err(_) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
 fn report(
     app: &App,
     kind: &'static str,
@@ -1351,8 +1365,7 @@ fn report(
         return;
     }
     let mut sc = app.scrub.clone();
-    // try_lock: never wait inside a panic.
-    if let Ok(names) = PRIVATE.try_lock() {
+    if let Some(names) = lock_soon(&PRIVATE) {
         sc.add(&names, "<name>");
     }
     let r = Record {
@@ -1372,8 +1385,7 @@ fn report(
     };
     let json = spool_json(app, &r, now());
     let sig = json["signature"].as_str().unwrap_or("").to_string();
-    // try_lock: a panic while this very thread holds it must not wait for itself.
-    if let Ok(mut seen) = SEEN.try_lock() {
+    if let Some(mut seen) = lock_soon(&SEEN) {
         let seen = seen.get_or_insert_with(HashMap::new);
         if seen
             .get(&sig)
@@ -1857,6 +1869,23 @@ mod tests {
         assert_eq!(x["type"], "encoder");
         assert_eq!(x["mechanism"]["handled"], true);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_lock_another_thread_holds_for_a_moment_is_waited_for() {
+        static M: Mutex<u32> = Mutex::new(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let mut g = M.lock().unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            *g = 2;
+        });
+        rx.recv().unwrap();
+        assert_eq!(lock_soon(&M).map(|g| *g), Some(2));
+        t.join().unwrap();
+        let _held = M.lock().unwrap();
+        assert!(lock_soon(&M).is_none(), "not for good");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::hang::watched;
 use crate::pace::{repeat_after, Pacer};
 
 /// A picture from the screen. On Windows `frame` is a D3D11 texture that stays on the GPU.
@@ -117,6 +118,44 @@ pub struct Counts {
     pub away: u64,
 }
 
+/// The pictures of a show that took the encoder long, said in the log when it ends: a problem report has the log, and
+/// a show that stuttered without failing says so nowhere else.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Slow {
+    all: u64,
+    slow: u64,
+    worst_ms: u64,
+}
+
+/// Several pictures' time at any frame rate: the eye sees it.
+pub const SLOW_MS: u64 = 100;
+
+impl Slow {
+    pub fn took(&mut self, ms: u64) {
+        self.all += 1;
+        self.slow += u64::from(ms >= SLOW_MS);
+        self.worst_ms = self.worst_ms.max(ms);
+    }
+
+    /// None when every picture was in time.
+    pub fn words(&self) -> Option<String> {
+        (self.slow > 0).then(|| {
+            format!(
+                "{} of {} pictures took the encoder {SLOW_MS} ms or more, the longest {} ms",
+                self.slow, self.all, self.worst_ms
+            )
+        })
+    }
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        if let Some(w) = self.words() {
+            eprintln!("[luch-win] {w}");
+        }
+    }
+}
+
 /// How often a still picture goes while the monitor is another session's (`while_held`).
 pub const STILL_EVERY: Duration = Duration::from_millis(100);
 
@@ -181,6 +220,7 @@ where
     // The encoder's first picture, waited for from the first picture it is given, while what is shared is on the
     // screen (PROTOCOL.md 4, LUCH-3). Before a picture is captured nothing is the encoder's to answer for.
     let mut first: Option<crate::ladder::FirstPicture> = None;
+    let mut slow = Slow::default();
     while !signals.stop.load(Ordering::Relaxed) {
         let next = cap.next(repeat);
         // The control thread may have stopped the session while we waited.
@@ -240,7 +280,7 @@ where
                             }
                             if let Some(f) = &last {
                                 idr |= signals.want_idr.swap(false, Ordering::Relaxed);
-                                let pkt = enc.encode(f, idr)?;
+                                let pkt = watched("encoding", || enc.encode(f, idr))?;
                                 idr = false;
                                 counts.repeated += 1;
                                 send(&pkt, clock.now_us(), 0);
@@ -278,7 +318,8 @@ where
         };
         idr |= signals.want_idr.swap(false, Ordering::Relaxed);
         let given = ms();
-        let pkt = enc.encode(&frame, idr)?;
+        let pkt = watched("encoding", || enc.encode(&frame, idr))?;
+        slow.took(ms().saturating_sub(given));
         idr = false;
         let f = first.get_or_insert_with(|| crate::ladder::FirstPicture::new(given));
         if !f.seen() && enc.picture(&pkt) {
@@ -506,6 +547,9 @@ pub fn climb<E: OnRung>(
             // as broken as any other.
             Failed::MidShow(why) if ladder::device_lost(why) && lost < KEPT_ON_LOST => {
                 lost += 1;
+                // Before the new device: the class goes back to normal with the old one's trouble.
+                let state = crate::gpu_class::trouble();
+                eprintln!("[luch-win] the GPU went away: {state}");
                 let n = next(&failed, &broken.rungs());
                 let said = match &n {
                     Ok(e) => format!(
@@ -516,7 +560,7 @@ pub fn climb<E: OnRung>(
                     Err(e) => format!("the GPU went away ({why}) and no encoder starts again: {e}"),
                 };
                 eprintln!("[luch-win] {said}");
-                crate::crash::warning("encoder", &format!("{said} (the {} GPU)", gpu()));
+                crate::crash::warning("encoder", &format!("{said} (the {} GPU; {state})", gpu()));
                 n?
             }
             Failed::MidShow(why) => {
@@ -544,7 +588,8 @@ pub fn climb<E: OnRung>(
         // encoder smaller): the receiver starts again.
         let again = new.rung().codec != rung.codec || size(&new.rung()) != was;
         // The one that failed lets go of its GPU session before the receiver is asked to start again.
-        drop(std::mem::replace(enc, new));
+        let old = std::mem::replace(enc, new);
+        watched("ending the encoder", || drop(old));
         if again {
             let cause = ladder::cause(&rung, matches!(failed, Failed::MidShow(_)));
             let said = ladder::again_line(&enc.rung(), size(&enc.rung()), &cause);
@@ -558,6 +603,19 @@ pub fn climb<E: OnRung>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn slow_pictures_are_said_and_only_they() {
+        let mut s = Slow::default();
+        s.took(3);
+        s.took(99);
+        assert_eq!(s.words(), None);
+        s.took(340);
+        assert_eq!(
+            s.words().unwrap(),
+            "1 of 3 pictures took the encoder 100 ms or more, the longest 340 ms"
+        );
+    }
 
     /// LUCH-43: a GPU that goes away is no fault of the encoder: its rung goes on on the new device (`next` is asked
     /// with nothing left out, no new start) up to KEPT_ON_LOST times in a show, before its first picture too; a
