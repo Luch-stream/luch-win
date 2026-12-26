@@ -30,6 +30,17 @@ Started, Luch goes into the notification area.
   digits as it makes: 4 on an Apple TV or an LG, 4 to 8 taken) and a Miracast sink an 8-digit PIN: they are typed in the same small window. A Miracast TV reached only over Wi-Fi
   Direct opens Windows' own *Connect* panel (Win+K), where the TV is picked: Windows lets no app do that part
   ([other-tvs.md](other-tvs.md)).
+- **A game's picture is taken straight from the game** while it fills the screen shown, so that a game that loads the
+  graphics card does not make the TV lag. The menu says how the picture goes: *Showing on Horizon · DX12 Direct*
+  (*DX11*, *Vulkan*), or *Screen Capture*. When the game does not let Luch in, is minimised or another window is in
+  front, the show goes on with ordinary screen capture by itself. Only a game a store installed or Windows knows as
+  one is taken so, and only a 64-bit one; a Vulkan game from its next start after the first show. What other programs
+  draw over the game (Steam's overlay) is not in such a picture.
+  Luch puts a DLL into the game for this, and **anti-cheats count that as interference**: a game with one that Luch
+  knows is shown by screen capture, and Luch says so. *Take Games' Pictures Directly* turns it off for every game;
+  turn it off yourself for an online game Luch says *Direct* about and you are not sure of.
+- **An HDR screen is shown in HDR** (HDR10, HEVC or AV1) on a TV that says it shows it and when the graphics card
+  encodes it; otherwise in SDR, as before.
 - **_One Window_ in a TV's submenu shows one window alone** (Windows.Graphics.Capture), at its own size and shape,
   wherever it is on the desktop and whatever covers it; made bigger or smaller, it stays fitted on the TV, and
   closing it ends the showing. Windows 10 draws a yellow frame around a window being shown; Windows 11 does not.

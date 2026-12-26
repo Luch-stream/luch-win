@@ -104,6 +104,35 @@ ALVR gets its frames from the SteamVR compositor as shared textures, opened with
 copying, it waits for the encoder, because "encoder thread ... uses our shared d3d context (which is not thread
 safe)" (`:334-358`).
 
+### 3a. A game's picture from the game itself
+
+A game that keeps the GPU full makes everybody else wait: a copy and an NV12 conversion of ours stand in the queue
+behind its frame. NVIDIA's realtime class goes round that, AMD's GPU has nothing that does. What the game's own
+process submits on the game's own queue follows its frame at once, on every GPU and without an administrator. So:
+
+- `src/win/game/mod.rs` looks (every 200 ms) whether a game is all that is shown and puts `luch-game-<hash>.dll`
+  (`hook.cpp`, carried in `luch-win.exe`) into it with a remote `LoadLibraryW`. `src/game.rs` says what a game is and
+  which ones are never touched: by name, by what an anti-cheat leaves beside them, by the modules loaded.
+- The DLL replaces the entries of `IDXGISwapChain::Present`, `Present1` and `ID3D12CommandQueue::ExecuteCommandLists` in
+  the tables of methods. At Present it copies the back buffer and draws it as NV12 (P010 for HDR) at the stream's
+  size, the pointer included (`shader.hlsl`), into one of six textures shared with Luch. A shared fence goes to 2n-1
+  when the game's frame is drawn and to 2n when ours is. It never waits: no free texture, no picture.
+- Nothing has a name: the section, the textures and the fence are handles duplicated into the game's process. The DLL
+  puts the tables back when the show stops or Luch's process ends. It stays loaded, for another program (an overlay)
+  may call through it.
+- The encoder takes those textures as they are (`Capture::fit`, `Encoder::want`). The picture's time is when the
+  game's GPU had drawn it, not its Present: a game that loads the GPU presents two or three frames ahead of it.
+- Vulkan has no table to change. The loader takes the same DLL in as a layer at the game's start, and only into games
+  listed in its settings by their whole path (`vulkan.rs`, `vk_loader_settings.json`); an ordinary implicit layer would
+  be in every Vulkan program, games with anti-cheats too. The layer copies the picture (`vulkan.h`), Luch draws it
+  (`pq.rs`). Settings of another program (the Vulkan Configurator) are left alone, and the screen is captured.
+- HDR: a 10-bit swap chain on an HDR monitor is PQ, a 16-bit one linear scRGB; both go out as BT.2020 PQ. On an SDR
+  stream what is brighter than SDR's white rolls off.
+- An encoder of the PC's other GPU gets its pictures through memory (`bridge.rs`, 0.5-0.9 ms at 1080p). It stands behind
+  the own GPU's encoders on the ladder and before the software one.
+
+`LUCH_GAME=off` leaves every game alone; `LUCH_GAME=game.exe` counts that program as a game, for a test.
+
 ## 4. Encoders
 
 The common rules (also in `luch-win/src/settings.rs`):

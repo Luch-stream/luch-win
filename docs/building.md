@@ -9,6 +9,10 @@ cargo test                             the shared parts also build and test on L
 makensis -INPUTCHARSET UTF8 -DVERSION=0.5.0 -DEXE=target/x86_64-pc-windows-gnu/release/luch-win.exe installer/luch-win.nsi   the installer
 ```
 
+`build.rs` also builds the DLL that takes a game's picture (`src/win/game/hook.cpp`) with mingw-w64's g++ and puts it
+inside `luch-win.exe`; it needs Vulkan's headers (`libvulkan-dev`; `VULKAN_HEADERS` names another place than
+`/usr/include`).
+
 `ffmpeg/build.sh` downloads FFmpeg, dav1d and OpenH264 (checksums pinned), cross-builds them with mingw-w64 (gcc and
 g++), nasm, meson and ninja, and leaves static libraries that `build.rs` links into `luch-win.exe` (LGPL FFmpeg, BSD
 dav1d and OpenH264, the last for converting to H.264 on a PC whose graphics card has no encoder: no DLLs, no FFmpeg
