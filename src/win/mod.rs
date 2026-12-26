@@ -6,6 +6,7 @@
 pub mod aac;
 pub mod announce;
 pub mod audio;
+pub mod bridge;
 pub mod browser;
 pub mod calibrate;
 pub mod code;
@@ -13,8 +14,10 @@ pub mod conv;
 pub mod convert;
 pub mod dda;
 pub mod decode;
+pub mod game;
 pub mod group;
 pub mod group_dialog;
+pub mod hdr;
 pub mod http;
 pub mod input;
 pub mod media;
@@ -24,6 +27,7 @@ mod move_test;
 pub mod p2p;
 pub mod pdf;
 pub mod play;
+pub mod pq;
 pub mod present;
 pub mod prompt;
 pub mod receive;
@@ -639,6 +643,28 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     };
     let codecs = RefCell::new(codecs_for(vendor));
     let own = std::cell::Cell::new(screen);
+    // HDR (color.rs): from an HDR monitor, in the codecs the TV shows it in. One window's picture is SDR.
+    let hdr_screen = window.is_none() && pic.light().hdr;
+    let hdr: &[&str] = if hdr_screen { &["pq"] } else { &[] };
+    // The codec and depth the TV was told: a rung of the same codec keeps them, for only another codec is told anew.
+    let told: std::cell::Cell<Option<(crate::codec::Codec, bool)>> = std::cell::Cell::new(None);
+    let depth = |c: crate::codec::Codec| {
+        let sender = crate::color::Sender {
+            hdr,
+            ten_bit: &[c.mime()],
+        };
+        if !crate::color::choose(&ch_welcome, c.mime(), &sender)
+            .color
+            .hdr()
+        {
+            return crate::settings::Depth::Eight;
+        }
+        match told.get() {
+            Some((t, true)) if t == c => crate::settings::Depth::Ten,
+            Some((t, false)) if t == c => crate::settings::Depth::Eight,
+            _ => crate::settings::Depth::TenOrEight,
+        }
+    };
     // Each rung of the ladder sized for its own codec's decoder (the software encoder smaller), never more pixels
     // than this PC's screen has; a window at its own size and aspect, within that.
     let settings_of = |r: &crate::ladder::Rung| {
@@ -652,6 +678,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         let (w, h) = crate::quality::picture(&[&ch_welcome], &ask, r.codec, r.software);
         let mut s = LowLatency::new(w, h, session::FPS, r.codec);
         s.kbps = crate::quality::kbps(o.kbps, (w, h));
+        s.depth = depth(r.codec);
         s
     };
     let mut enc = mf::MfEncoder::first_of(
@@ -672,11 +699,13 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
         height: s.height,
         fps: session::FPS,
     };
+    told.set(Some((enc.codec(), enc.ten())));
     eprintln!(
-        "[luch-win] {}x{} -> {w}x{h} {} {} kbit/s with {} ({vendor:?})",
+        "[luch-win] {}x{} -> {w}x{h} {}{} {} kbit/s with {} ({vendor:?})",
         screen.0,
         screen.1,
         enc.codec().mime(),
+        if enc.ten() { " HDR10" } else { "" },
         settings.kbps,
         enc.name()
     );
@@ -686,10 +715,14 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     if o.sound && sound_codec.is_none() {
         eprintln!("[luch-win] {tv} plays no sound format sent from here: no sound");
     }
-    let ready = ch.start(
+    let ready = ch.start_in(
         Some(&video(&settings)),
         sound_codec.map(crate::sound_format::start_block).as_ref(),
         o.watch_device,
+        &crate::color::Sender {
+            hdr,
+            ten_bit: &[enc.codec().mime()][usize::from(!enc.ten())..],
+        },
         &mut || ui.asking_on_tv(&tv),
     );
     ui.answered(&tv);
@@ -943,7 +976,12 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
             sound_codec,
             &ch_welcome,
             o.watch_device,
+            &crate::color::Sender {
+                hdr,
+                ten_bit: &[enc.codec().mime()][usize::from(!enc.ten())..],
+            },
         )?;
+        told.set(Some((enc.codec(), enc.ten())));
         Ok(())
     };
     let counts = crate::pipeline::climb(
@@ -1050,6 +1088,7 @@ fn restart(
     sound_codec: Option<&'static str>,
     welcome: &serde_json::Value,
     watch_device: bool,
+    sender: &crate::color::Sender,
 ) -> Result<crate::control::Ready, String> {
     while answers.try_recv().is_ok() {}
     // The same start as the first (colour included), in the next rung's codec.
@@ -1058,6 +1097,7 @@ fn restart(
         sound_codec.map(crate::sound_format::start_block).as_ref(),
         welcome,
         watch_device,
+        sender,
     );
     ctl.write_line(&start)
         .map_err(|e| format!("start again: {e}"))?;
@@ -1258,6 +1298,26 @@ impl Picture {
         r
     }
 
+    /// `of` with the games over it followed.
+    fn source(&self, of: Of) -> Source {
+        let place = match self.window {
+            Some(h) => Some(game::Place::Window(h)),
+            // SAFETY: a COM call on a valid output; the description is an owned value.
+            None => unsafe { self.output.GetDesc() }
+                .ok()
+                .map(|d| game::Place::Monitor(d.DesktopCoordinates)),
+        };
+        Source {
+            of,
+            games: place.and_then(|p| game::Games::follow(&self.dev, &self.ctx, p, self.light())),
+        }
+    }
+
+    /// Whether the monitor is in HDR now.
+    pub fn light(&self) -> hdr::Light {
+        hdr::Light::of(&self.output)
+    }
+
     fn open_waiting(&self, wait: std::time::Duration) -> Result<Source, String> {
         let stopped = || {
             self.watch
@@ -1265,7 +1325,7 @@ impl Picture {
                 .is_some_and(|w| w.stop.load(std::sync::atomic::Ordering::Relaxed))
         };
         match self.window {
-            Some(h) => wgc::Wgc::open(&self.dev, &self.ctx, h).map(Source::Window),
+            Some(h) => wgc::Wgc::open(&self.dev, &self.ctx, h).map(|c| self.source(Of::Window(c))),
             None => {
                 // Held by another session of this process for a moment more: the one a move ends (`with_capture_or_later`).
                 let since = std::time::Instant::now();
@@ -1275,7 +1335,7 @@ impl Picture {
                         Err(e) if dda::held_here(&e) && since.elapsed() < wait && !stopped() => {
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
-                        r => return r.map(Source::Screen),
+                        r => return r.map(|c| self.source(Of::Screen(c))),
                     }
                 }
             }
@@ -1376,8 +1436,14 @@ impl Drop for CaptureWatch {
     }
 }
 
-/// What a session shows: a monitor through Desktop Duplication, or one window through Windows.Graphics.Capture.
-pub(crate) enum Source {
+/// What a session shows: a monitor through Desktop Duplication, or one window through Windows.Graphics.Capture; a
+/// game's own pictures while a game is all of it (game/).
+pub(crate) struct Source {
+    of: Of,
+    games: Option<game::Games>,
+}
+
+enum Of {
     Screen(dda::Dda),
     Window(wgc::Wgc),
 }
@@ -1386,9 +1452,9 @@ impl crate::pipeline::Capture for Source {
     type Frame = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
     fn size(&self) -> (u32, u32) {
-        match self {
-            Source::Screen(c) => c.size(),
-            Source::Window(c) => c.size(),
+        match &self.of {
+            Of::Screen(c) => c.size(),
+            Of::Window(c) => c.size(),
         }
     }
 
@@ -1396,16 +1462,28 @@ impl crate::pipeline::Capture for Source {
         &mut self,
         timeout: std::time::Duration,
     ) -> Result<crate::pipeline::Captured<Self::Frame>, crate::pipeline::CaptureError> {
-        match self {
-            Source::Screen(c) => c.next(timeout),
-            Source::Window(c) => c.next(timeout),
+        if let Some(r) = self.games.as_mut().and_then(|g| g.next(timeout)) {
+            return r;
+        }
+        match &mut self.of {
+            Of::Screen(c) => c.next(timeout),
+            Of::Window(c) => c.next(timeout),
+        }
+    }
+
+    fn fit(&mut self, want: crate::pipeline::Want) {
+        if let Of::Screen(c) = &mut self.of {
+            c.fit(want);
+        }
+        if let Some(g) = &mut self.games {
+            g.fit(want);
         }
     }
 
     fn shown(&self) -> bool {
-        match self {
-            Source::Screen(c) => c.shown(),
-            Source::Window(c) => c.shown(),
+        match &self.of {
+            Of::Screen(c) => c.shown(),
+            Of::Window(c) => c.shown(),
         }
     }
 }

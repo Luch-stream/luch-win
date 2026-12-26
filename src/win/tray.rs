@@ -64,6 +64,8 @@ const ID_UPDATE_CHECK: usize = 23;
 const ID_UPDATE_AUTO: usize = 24;
 /// Receive on This PC asks senders for the sound uncompressed (PCM before Opus in its welcome).
 const ID_RECEIVE_PCM: usize = 25;
+/// A game's picture taken straight from the game (win/game/).
+const ID_GAME_DIRECT: usize = 28;
 /// Report a Problem… (report_form.rs).
 const ID_REPORT_PROBLEM: usize = 26;
 /// Looking for Miracast TVs over Wi-Fi Direct while the menu is open (win/p2p.rs).
@@ -469,6 +471,11 @@ pub(super) fn note(title: &str, text: &str, warn: bool) {
     let _ = unsafe { PostMessageW(Some(hwnd()), WM_NOTE, WPARAM(0), LPARAM(0)) };
 }
 
+/// A game whose anti-cheat would count the DLL as interference (crate::game): why its picture is the screen's.
+pub(super) fn game_guarded(game: &str, guard: &str) {
+    note(game, &words().game_guarded.replace("{}", guard), false);
+}
+
 // ---- settings -------------------------------------------------------------------------------------------------
 
 fn settings_file() -> Option<std::path::PathBuf> {
@@ -502,6 +509,10 @@ fn load_settings() {
     s.group_here = v["group_here"].as_bool().unwrap_or(false);
     s.auto_update = v["auto_update"].as_bool().unwrap_or(true);
     s.miracast_search = v["miracast_search"].as_bool().unwrap_or(true);
+    super::game::OFF.store(
+        !v["game_direct"].as_bool().unwrap_or(true),
+        Ordering::Relaxed,
+    );
     s.update_checked = v["update_checked"].as_u64().unwrap_or(0);
     s.update_told = v["update_told"].as_str().unwrap_or("").to_string();
     s.ran = v["ran"].as_str().unwrap_or("").to_string();
@@ -534,6 +545,7 @@ fn save_settings() {
             "group_here": s.group_here,
             "auto_update": s.auto_update,
             "miracast_search": s.miracast_search,
+            "game_direct": !super::game::OFF.load(Ordering::Relaxed),
             "update_checked": s.update_checked,
             "update_told": s.update_told,
             "ran": s.ran,
@@ -2168,7 +2180,16 @@ fn show_menu() {
                 false,
                 false,
             ),
-            Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
+            Some((name, _, true)) => {
+                add(menu, 0, &format!("{} {name}", w.showing_on), false, false)
+            }
+            // And how its picture is taken: a game's own ("DX12 Direct"), or the screen's.
+            Some((name, _, false)) => {
+                let how = super::game::now();
+                let how = how.as_deref().unwrap_or(w.by_screen);
+                let text = format!("{} {name} · {how}", w.showing_on);
+                add(menu, 0, &crate::show::menu_text(&text), false, false)
+            }
             None => add(menu, 0, "Luch", false, false),
         }
         separator(menu);
@@ -2431,6 +2452,8 @@ fn show_menu() {
             }
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(w.bitrate));
         }
+        let direct = !super::game::OFF.load(Ordering::Relaxed);
+        add(menu, ID_GAME_DIRECT, w.game_direct, direct, true);
         add(menu, ID_SOUND, w.sound, sound, true);
         let format = shared().lock().unwrap().sound_format;
         if let Ok(sub) = CreatePopupMenu() {
@@ -3312,6 +3335,10 @@ fn run_command(
             let mut s = shared().lock().unwrap();
             s.auto_update = !s.auto_update;
             drop(s);
+            save_settings();
+        }
+        ID_GAME_DIRECT => {
+            super::game::OFF.fetch_xor(true, Ordering::Relaxed);
             save_settings();
         }
         ID_AUTO_REPORTS => {

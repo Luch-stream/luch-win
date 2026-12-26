@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
@@ -125,7 +125,11 @@ pub fn device(
 const POOL: usize = 2;
 
 pub struct Dda {
-    dup: IDXGIOutputDuplication,
+    /// None only while it is opened again.
+    dup: Option<IDXGIOutputDuplication>,
+    output: IDXGIOutput,
+    /// An HDR show: the pictures are drawn as the encoder takes them.
+    pq: Option<super::pq::Pq>,
     /// Counted among this monitor's captures in this process while it lives.
     _open: Open,
     dev: ID3D11Device,
@@ -157,25 +161,7 @@ impl Dda {
         follow_input_desktop();
         // SAFETY: plain struct out-value.
         let monitor = unsafe { output.GetDesc() }.map_or(0, |d| d.Monitor.0 as isize);
-        // Formats we can convert: 8-bit only for now. An HDR desktop's pictures come converted to one of them by DXGI
-        // (DuplicateOutput1's remarks); an HDR stream would add R16G16B16A16_FLOAT first, as Sunshine does
-        // (display_vram.cpp:2025-2046), and a P010 path.
-        let formats: [DXGI_FORMAT; 3] = [
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_FORMAT_B8G8R8X8_UNORM,
-            DXGI_FORMAT_R8G8B8A8_UNORM,
-        ];
-        // SAFETY: COM calls on valid interfaces.
-        let dup = unsafe {
-            match output.cast::<IDXGIOutput5>() {
-                // DuplicateOutput1 gives the picture in a format we listed: the desktop's own, or converted to one.
-                Ok(o5) => o5.DuplicateOutput1(dev, 0, &formats),
-                Err(_) => output
-                    .cast::<IDXGIOutput1>()
-                    .and_then(|o1| o1.DuplicateOutput(dev)),
-            }
-        }
-        .map_err(|err| refused(err, monitor))?;
+        let dup = duplicate(dev, output, false).map_err(|err| refused(err, monitor))?;
         let open = Open::new(monitor);
         // SAFETY: plain struct out-value.
         let desc = unsafe { dup.GetDesc() };
@@ -189,7 +175,9 @@ impl Dda {
         // BGRA (DuplicateOutput); copies made in the mode's format took no copy and the video processor refused
         // them (LUCH-BU, LUCH-BV: "the video processor's view of a 2560x1440 picture in DXGI format 10").
         Ok(Dda {
-            dup,
+            dup: Some(dup),
+            output: output.clone(),
+            pq: None,
             _open: open,
             dev: dev.clone(),
             ctx: ctx.clone(),
@@ -230,7 +218,35 @@ impl Dda {
         self.has_picture = false;
         self.origin = self.desktop_at.filter(|_| gdi);
         self.made_for = Some(key);
+        if let Some(pq) = &mut self.pq {
+            pq.renew();
+        }
         Ok(())
+    }
+}
+
+/// The monitor's duplication, its pictures 8-bit (an HDR desktop's come converted to that by DXGI: DuplicateOutput1's
+/// remarks), or with `hdr` an HDR desktop's own, linear scRGB, as Sunshine takes them (display_vram.cpp:2025-2046).
+fn duplicate(
+    dev: &ID3D11Device,
+    output: &IDXGIOutput,
+    hdr: bool,
+) -> windows::core::Result<IDXGIOutputDuplication> {
+    let formats: [DXGI_FORMAT; 4] = [
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8X8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+    ];
+    // SAFETY: COM calls on valid interfaces.
+    unsafe {
+        match output.cast::<IDXGIOutput5>() {
+            // DuplicateOutput1 gives the picture in a format we listed: the desktop's own, or converted to one.
+            Ok(o5) => o5.DuplicateOutput1(dev, 0, &formats[usize::from(!hdr)..]),
+            Err(_) => output
+                .cast::<IDXGIOutput1>()
+                .and_then(|o1| o1.DuplicateOutput(dev)),
+        }
     }
 }
 
@@ -380,19 +396,41 @@ impl Capture for Dda {
         super::sys::capture_now(None) == crate::monitor::Capture::Screen
     }
 
+    /// An HDR show: the desktop's own pictures from now on, drawn here as the encoder takes them.
+    fn fit(&mut self, want: crate::pipeline::Want) {
+        if !want.ten {
+            return;
+        }
+        let light = super::hdr::Light::of(&self.output);
+        let pq = match super::pq::Pq::new(&self.dev, &self.ctx, want, light.white) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[luch-win] {e}");
+                return;
+            }
+        };
+        if light.hdr {
+            // One duplication of a monitor in a process: the old one goes first.
+            self.release();
+            self.dup = None;
+            self.dup = duplicate(&self.dev, &self.output, true)
+                .or_else(|_| duplicate(&self.dev, &self.output, false))
+                .map_err(|e| eprintln!("[luch-win] the HDR desktop: {e}"))
+                .ok();
+        }
+        self.pq = Some(pq);
+    }
+
     fn next(&mut self, timeout: Duration) -> Result<Captured<ID3D11Texture2D>, CaptureError> {
+        self.release();
+        let Some(dup) = self.dup.clone() else {
+            return Err(CaptureError::Reinit("no duplication".into()));
+        };
         // SAFETY: COM calls on valid interfaces; the frame is released before the next acquire.
         unsafe {
-            if self.held {
-                let _ = self.dup.ReleaseFrame();
-                self.held = false;
-            }
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
-            match self
-                .dup
-                .AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res)
-            {
+            match dup.AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut res) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     if crate::monitor::wake_display(self.has_picture, self.woken) {
@@ -412,6 +450,11 @@ impl Capture for Dda {
             self.held = true;
             let moved = info.LastMouseUpdateTime != 0;
             if info.LastPresentTime == 0 {
+                if let (true, true, Some(last)) = (moved, self.has_picture, self.last_copy()) {
+                    if self.pq.is_some() {
+                        return self.in_pq(&last, info.LastMouseUpdateTime);
+                    }
+                }
                 // Only the pointer moved: the last picture again with the pointer where it is now.
                 if !moved || !self.has_picture || self.origin.is_none() {
                     return Err(CaptureError::Timeout);
@@ -441,6 +484,9 @@ impl Capture for Dda {
             }
             self.ctx.CopyResource(&dst, &src);
             self.has_picture = true;
+            if self.pq.is_some() {
+                return self.in_pq(&dst, info.LastPresentTime);
+            }
             self.draw_pointer(&dst);
             Ok(Captured {
                 frame: dst,
@@ -451,6 +497,42 @@ impl Capture for Dda {
 }
 
 impl Dda {
+    fn release(&mut self) {
+        if let (true, Some(d)) = (std::mem::take(&mut self.held), &self.dup) {
+            // SAFETY: a frame is held.
+            let _ = unsafe { d.ReleaseFrame() };
+        }
+    }
+
+    /// The copy made last.
+    fn last_copy(&self) -> Option<ID3D11Texture2D> {
+        self.pool.get((self.next + POOL - 1) % POOL).cloned()
+    }
+
+    /// `copy` as an HDR show's picture, the pointer over it.
+    fn in_pq(
+        &mut self,
+        copy: &ID3D11Texture2D,
+        at: i64,
+    ) -> Result<Captured<ID3D11Texture2D>, CaptureError> {
+        let pointer = self.desktop_at.and_then(|(l, t)| {
+            super::game::pointer_over(windows::Win32::Foundation::RECT {
+                left: l,
+                top: t,
+                right: l + self.size.0 as i32,
+                bottom: t + self.size.1 as i32,
+            })
+        });
+        let pq = self.pq.as_mut().expect("asked for by the caller");
+        let frame = pq
+            .draw(copy, pointer.as_ref().map(|(p, at)| (p, *at)))
+            .map_err(CaptureError::Fatal)?;
+        Ok(Captured {
+            frame,
+            captured_us: self.qpc.ticks_to_us(at),
+        })
+    }
+
     /// The pointer as Windows shows it, drawn by GDI into `dst` at its place on this monitor, at the size the
     /// monitor's scale gives it.
     fn draw_pointer(&self, dst: &ID3D11Texture2D) {
@@ -527,10 +609,7 @@ impl Dda {
 
 impl Drop for Dda {
     fn drop(&mut self) {
-        if self.held {
-            // SAFETY: a frame is held.
-            let _ = unsafe { self.dup.ReleaseFrame() };
-        }
+        self.release();
     }
 }
 

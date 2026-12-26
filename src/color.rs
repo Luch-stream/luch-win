@@ -126,25 +126,31 @@ pub fn choose(welcome: &Value, codec: &str, sender: &Sender) -> Choice {
     }
 }
 
-/// Puts the colour into a mirror's `start` (one with `video`), for this PC's screen as it is captured today (SDR).
+/// Puts the colour into a mirror's `start` (one with `video`), of a picture captured in SDR.
 pub fn stamp(start: &mut Value, welcome: &Value) {
+    stamp_as(start, welcome, &Sender::SDR)
+}
+
+/// `stamp` for what this sender does now (win/hdr.rs).
+pub fn stamp_as(start: &mut Value, welcome: &Value, sender: &Sender) {
     let Some(codec) = start["video"]["codec"].as_str().map(String::from) else {
         return;
     };
-    start["video"]["color"] = choose(welcome, &codec, &Sender::SDR).color.json();
+    start["video"]["color"] = choose(welcome, &codec, sender).color.json();
 }
 
 /// A mirror's `start` (PROTOCOL.md 4) as every way here sends one, the first, one again in another codec, a
-/// browser's: the streams, the colour for the receiver of `welcome` (SDR from this PC's screen today), the heat badge
-/// when asked for (`watch_device`). `video` None: sound only, no colour.
+/// browser's: the streams, the colour for the receiver of `welcome` (`sender`), the heat badge when asked for
+/// (`watch_device`). `video` None: sound only, no colour.
 pub fn mirror_start(
     video: Option<&luch_proto::control::Video>,
     audio: Option<&Value>,
     welcome: &Value,
     watch_device: bool,
+    sender: &Sender,
 ) -> Value {
     let mut start = luch_proto::control::start(video, audio);
-    stamp(&mut start, welcome);
+    stamp_as(&mut start, welcome, sender);
     luch_proto::control::watch_device(&mut start, watch_device);
     start
 }
@@ -485,7 +491,7 @@ mod tests {
             fps: 60,
         };
         let audio = json!({"codec": "audio/opus"});
-        let s = mirror_start(Some(&video), Some(&audio), &welcome, true);
+        let s = mirror_start(Some(&video), Some(&audio), &welcome, true, &Sender::SDR);
         assert_eq!(s["t"], "start");
         assert_eq!(s["video"]["codec"], H);
         assert_eq!(s["video"]["color"], Color::SDR.json());
@@ -493,14 +499,14 @@ mod tests {
         assert_eq!(s["watch_device"], true);
         // What protocol/schema/start.json takes, the colour included (luch-proto's copy).
         luch_proto::schema::assert_valid("start", &s);
-        let plain = mirror_start(Some(&video), None, &Value::Null, false);
+        let plain = mirror_start(Some(&video), None, &Value::Null, false, &Sender::SDR);
         assert_eq!(
             plain["video"]["color"],
             Color::SDR.json(),
             "a browser's welcome says nothing of HDR"
         );
         assert!(plain.get("watch_device").is_none());
-        let sound = mirror_start(None, Some(&audio), &welcome, false);
+        let sound = mirror_start(None, Some(&audio), &welcome, false, &Sender::SDR);
         assert!(sound.get("video").is_none());
     }
 

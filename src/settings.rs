@@ -47,6 +47,20 @@ pub struct LowLatency {
     /// H.264 Constrained Baseline: a Miracast sink that takes nothing else (tvs/show.rs). The encoder's own profile
     /// (High) otherwise.
     pub baseline: bool,
+    /// 10 bits in BT.2020 PQ (color.rs).
+    pub depth: Depth,
+}
+
+/// The bits of the encoder's picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Depth {
+    /// SDR in 8.
+    #[default]
+    Eight,
+    /// HDR in 10, or SDR in 8 from an encoder that does not do them: before the TV is told the colour.
+    TenOrEight,
+    /// HDR in 10, as the TV was told.
+    Ten,
 }
 
 impl LowLatency {
@@ -58,6 +72,7 @@ impl LowLatency {
             kbps: kbps_for(width, height),
             codec,
             baseline: false,
+            depth: Depth::Eight,
         }
     }
 

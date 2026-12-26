@@ -45,6 +45,7 @@ fn main() {
         .include("src/win")
         .warnings(false)
         .compile("luchconv");
+    game_dll();
     println!("cargo:rustc-link-search=native={}", lib.display());
     for l in [
         "avformat",
@@ -64,6 +65,58 @@ fn main() {
     for l in ["bcrypt", "ole32", "user32", "mfplat", "mfuuid", "strmiids"] {
         println!("cargo:rustc-link-lib=dylib={l}");
     }
+}
+
+/// The DLL that goes into a game (src/win/game/hook.cpp), carried inside luch-win.exe (game/direct.rs), and the size
+/// of the section it shares with Luch, for a test (LUCH_SECTION).
+fn game_dll() {
+    for f in ["hook.cpp", "section.h", "shader.hlsl"] {
+        println!("cargo:rerun-if-changed=src/win/game/{f}");
+    }
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let compiler = cc::Build::new().cpp(true).get_compiler();
+    let run = |args: &[&str], to: &PathBuf| {
+        let ok = std::process::Command::new(compiler.path())
+            .args(args)
+            .arg("-o")
+            .arg(to)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            ok,
+            "{} did not build {}",
+            compiler.path().display(),
+            to.display()
+        );
+    };
+    // Nothing beside it is needed: the compiler's own runtime is inside.
+    run(
+        &[
+            "-Os",
+            "-s",
+            "-Wall",
+            "-Wno-cast-function-type",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-static",
+            "-shared",
+            "src/win/game/hook.cpp",
+            "-luuid",
+            "-luser32",
+        ],
+        &out.join("luch-game.dll"),
+    );
+    println!("cargo:rustc-env=LUCH_SECTION={}", section_size());
+}
+
+/// sizeof(Shared), as section.h's SECTION says and hook.cpp's static_assert holds it to.
+fn section_size() -> u32 {
+    std::fs::read_to_string("src/win/game/section.h")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("#define SECTION "))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .expect("SECTION in section.h")
 }
 
 /// The icon (assets/luch.ico, from assets/luch.svg) and the version block, compiled with windres (mingw-w64's, or

@@ -49,6 +49,7 @@ pub mod control;
 pub mod crash;
 pub mod find;
 pub mod frames;
+pub mod game;
 pub mod gather;
 pub mod gpu_class;
 pub mod h264;

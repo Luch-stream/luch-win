@@ -27,11 +27,23 @@ pub enum CaptureError {
     Fatal(String),
 }
 
+/// The picture the encoder takes: what a game's picture is drawn as in the game itself (win/game/).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Want {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// 10 bits in BT.2020 PQ (color.rs), else 8 in BT.709.
+    pub ten: bool,
+}
+
 pub trait Capture {
     /// Cheap to clone (a reference-counted texture), so a still screen can be encoded again.
     type Frame: Clone;
     fn size(&self) -> (u32, u32);
     fn next(&mut self, timeout: Duration) -> Result<Captured<Self::Frame>, CaptureError>;
+    /// The encoder's picture, told before the first one is asked for: a capture that can may hand them over ready.
+    fn fit(&mut self, _want: Want) {}
     /// Whether what it shows is on the screen now (the screen on, the shared window not minimized): only then does a
     /// show without its first picture count against its encoder (ladder::FirstPicture).
     fn shown(&self) -> bool {
@@ -56,6 +68,10 @@ pub trait Encoder {
     /// they are scaled into the session's unchanged frame, as the first ones were. The receiver sees the same stream
     /// and size.
     fn new_input(&mut self, size: (u32, u32)) -> Result<(), String>;
+    /// The picture it takes as it is, not converted (Capture::fit); None: every picture is converted.
+    fn want(&self) -> Option<Want> {
+        None
+    }
     /// Whether an access unit it gave holds a picture (parameter sets alone do not: ladder::has_picture).
     fn picture(&self, _p: &Packet) -> bool {
         true
@@ -210,6 +226,9 @@ where
     E: Encoder<Frame = C::Frame>,
 {
     let mut cap = open()?;
+    if let Some(w) = enc.want() {
+        cap.fit(w);
+    }
     let mut size = cap.size();
     let mut pacer = Pacer::new(fps);
     let repeat = repeat_after(fps);
@@ -305,6 +324,9 @@ where
                 }
                 // A new capture has new textures: the encoder lets go of what it kept of the old ones.
                 enc.new_input(size)?;
+                if let Some(w) = enc.want() {
+                    cap.fit(w);
+                }
                 counts.reopened += 1;
                 last = None;
                 idr = true;

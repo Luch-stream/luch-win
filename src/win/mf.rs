@@ -15,7 +15,13 @@
 use std::mem::ManuallyDrop;
 
 use windows::core::{implement, Interface, Ref, GUID};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -24,8 +30,8 @@ use super::convert::{Nv12, Nv12Input};
 use crate::codec::Codec;
 use crate::ladder;
 use crate::mft::Output;
-use crate::pipeline::{Encoder, OnRung, Packet};
-use crate::settings::{LowLatency, Vendor};
+use crate::pipeline::{Encoder, OnRung, Packet, Want};
+use crate::settings::{Depth, LowLatency, Vendor};
 
 pub struct MfEncoder {
     mft: IMFTransform,
@@ -43,6 +49,12 @@ pub struct MfEncoder {
     ctx: ID3D11DeviceContext,
     size: (u32, u32),
     fps: u32,
+    /// The next picture when it came as the encoder takes it (a game's own, an HDR screen's), not converted by `conv`.
+    ready: Option<ID3D11Texture2D>,
+    /// Its picture is P010 in BT.2020 PQ; `ready` then holds a blank one from the start, `conv` is not used.
+    ten: bool,
+    /// The encoder is another GPU's: the picture goes over to it through memory.
+    far: Option<super::bridge::Bridge>,
     /// METransformNeedInput events not answered yet.
     credits: u32,
     /// The output type set up, and its codec: set again when the encoder changes its output format (mft.rs).
@@ -103,6 +115,8 @@ fn tell(new: &[ladder::Refusal], vendor: Vendor, took: Option<&ladder::Rung>) {
 /// eAVEncH264VProfile values for MF_MT_MPEG2_PROFILE.
 const H264_CONSTRAINED_BASELINE: u32 = 256;
 const H264_BASELINE: u32 = 66;
+/// eAVEncH265VProfile_Main_420_10 and eAVEncAV1VProfile_Main_420_10, the same number.
+const MAIN_10: u32 = 2;
 
 /// MF_MT_FRAME_SIZE and MF_MT_FRAME_RATE pack two u32 into one u64, high first.
 pub(super) fn pack(hi: u32, lo: u32) -> u64 {
@@ -131,19 +145,20 @@ pub fn encoders(vendor: Vendor) -> Vec<Codec> {
         .filter(|c| {
             hardware_mfts(subtype(*c), vendor).is_ok_and(|l| {
                 l.iter()
-                    .any(|(_, _, ours)| *ours || vendor.mft_id().is_none())
+                    .any(|(_, _, of)| of.is_none() || vendor.mft_id().is_none())
             })
         })
         .collect()
 }
 
-/// Every hardware encoder MFT for `subtype` that takes NV12, those of `vendor` first, and whether each is the
-/// vendor's. On a PC with two GPUs (an NVIDIA card and the processor's AMD or Intel graphics) the merit order may put
-/// the other GPU's encoder first, which cannot take our device's textures: it failed with E_OUTOFMEMORY.
+/// Every hardware encoder MFT for `subtype` that takes NV12, those of `vendor` first, and of each that is not the
+/// vendor's, whose it is (its PCI id; 0 not said). On a PC with two GPUs (an NVIDIA card and the processor's AMD or
+/// Intel graphics) the merit order may put the other GPU's encoder first, which cannot take our device's textures (it
+/// failed with E_OUTOFMEMORY): it gets a device of its own (`far_device`).
 fn hardware_mfts(
     subtype: GUID,
     vendor: Vendor,
-) -> windows::core::Result<Vec<(IMFActivate, String, bool)>> {
+) -> windows::core::Result<Vec<(IMFActivate, String, Option<u32>)>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
@@ -175,18 +190,21 @@ fn hardware_mfts(
                 Err(_) => String::new(),
             }
         };
-        let mut found: Vec<(IMFActivate, String, bool)> = all
+        let mut found: Vec<(IMFActivate, String, Option<u32>)> = all
             .into_iter()
             .flatten()
             .map(|a| {
-                let ours = vendor.mft_id().is_some_and(|v| {
-                    text(&a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute).eq_ignore_ascii_case(v)
-                });
+                let of = text(&a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
+                let ours = vendor.mft_id().is_some_and(|v| of.eq_ignore_ascii_case(v));
+                let id = of
+                    .get(4..)
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .unwrap_or(0);
                 let name = text(&a, &MFT_FRIENDLY_NAME_Attribute);
-                (a, name, ours)
+                (a, name, (!ours).then_some(id))
             })
             .collect();
-        found.sort_by_key(|f| !f.2); // stable: merit order within each group
+        found.sort_by_key(|f| f.2.is_some()); // stable: merit order within each group
         if found.is_empty() {
             return Err(windows::core::Error::new(
                 MF_E_TOPO_CODEC_NOT_FOUND,
@@ -194,6 +212,28 @@ fn hardware_mfts(
             ));
         }
         Ok(found)
+    }
+}
+
+/// A device on the PC's GPU of the maker `pci`, for its encoder, when that is another one than `dev`'s.
+fn far_device(dev: &ID3D11Device, pci: u32) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+    // SAFETY: COM calls on valid interfaces, out-structs are owned values.
+    unsafe {
+        let own = dev
+            .cast::<IDXGIDevice>()
+            .and_then(|d| d.GetAdapter())
+            .and_then(|a| a.GetDesc())
+            .ok()?
+            .AdapterLuid;
+        let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        (0..)
+            .map_while(|i| f.EnumAdapters1(i).ok())
+            .find(|a| {
+                a.GetDesc1()
+                    .is_ok_and(|d| d.VendorId == pci && d.AdapterLuid != own)
+            })
+            .and_then(|a| super::dda::device(&a).ok())
     }
 }
 
@@ -328,31 +368,58 @@ impl MfEncoder {
         vendor: Vendor,
     ) -> Result<Self, String> {
         let sub = subtype(rung.codec);
-        let activate = if rung.software {
-            software_h264().map_err(|e| format!("{e}"))?
+        let (activate, of) = if rung.software {
+            (software_h264().map_err(|e| format!("{e}"))?, None)
         } else {
             hardware_mfts(sub, vendor)
                 .map_err(|e| format!("{e}"))?
                 .into_iter()
                 .find(|(_, name, _)| *name == rung.name)
-                .map(|(a, _, _)| a)
+                .map(|(a, _, of)| (a, of))
                 .ok_or("no longer registered")?
         };
         let s = LowLatency {
             codec: rung.codec,
             ..*s
         };
+        // Another GPU's encoder, with a device of its own: behind this GPU's, before the processor.
+        let far = of.and_then(|pci| far_device(dev, pci));
+        if s.depth != Depth::Eight && rung.codec != Codec::Avc && !rung.software {
+            match Self::start_as(rung, &activate, dev, ctx, capture, &s, true, far.as_ref()) {
+                Err(e) if s.depth == Depth::TenOrEight => {
+                    eprintln!("[luch-win] {}: no HDR ({e}), SDR", rung.name)
+                }
+                r => return r,
+            }
+        }
+        Self::start_as(rung, &activate, dev, ctx, capture, &s, false, far.as_ref())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_as(
+        rung: &ladder::Rung,
+        activate: &IMFActivate,
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        capture: (u32, u32),
+        s: &LowLatency,
+        ten: bool,
+        far: Option<&(ID3D11Device, ID3D11DeviceContext)>,
+    ) -> Result<Self, String> {
+        let sub = subtype(rung.codec);
         // Each encoder made holds its own MFStartup (`_mf`); a failed one's is shut down after its MFT is.
         let mf = Mf::start()?;
         let r = Self::open(
-            &activate,
+            activate,
             rung.name.clone(),
             sub,
             dev,
             ctx,
             capture,
-            &s,
+            s,
             rung.software,
+            ten,
+            far,
         )
         .and_then(|mut enc| {
             enc.probe()?;
@@ -386,6 +453,11 @@ impl MfEncoder {
         }
     }
 
+    /// Whether it makes HDR (BT.2020 PQ in 10 bits).
+    pub fn ten(&self) -> bool {
+        self.ten
+    }
+
     /// Whether a picture of the show has come out of it (`encode`; the probe's does not count): until then a
     /// failure is its refusal, and the next rung may take over (ladder::first_picture_refusal).
     pub fn started(&self) -> bool {
@@ -413,6 +485,8 @@ impl MfEncoder {
         capture: (u32, u32),
         s: &LowLatency,
         software: bool,
+        ten: bool,
+        far: Option<&(ID3D11Device, ID3D11DeviceContext)>,
     ) -> Result<Self, String> {
         let at = |step: &'static str| move |e: windows::core::Error| format!("{step}: {e}");
         // SAFETY: COM and MF calls on valid interfaces; attribute GUIDs are constants.
@@ -433,7 +507,9 @@ impl MfEncoder {
                 MFCreateDXGIDeviceManager(&mut token, &mut manager)
                     .map_err(at("MFCreateDXGIDeviceManager"))?;
                 let manager: IMFDXGIDeviceManager = manager.unwrap();
-                manager.ResetDevice(dev, token).map_err(at("ResetDevice"))?;
+                manager
+                    .ResetDevice(far.map_or(dev, |f| &f.0), token)
+                    .map_err(at("ResetDevice"))?;
                 mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
                     .map_err(at("MFT_MESSAGE_SET_D3D_MANAGER"))?;
                 Some(manager)
@@ -476,9 +552,23 @@ impl MfEncoder {
                 if !color {
                     return Ok(t);
                 }
-                let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-                let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-                let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                // An HDR one is BT.2020 PQ (color.rs).
+                let (primaries, transfer, matrix) = if ten {
+                    (
+                        MFVideoPrimaries_BT2020.0,
+                        MFVideoTransFunc_2084.0,
+                        MFVideoTransferMatrix_BT2020_10.0,
+                    )
+                } else {
+                    (
+                        MFVideoPrimaries_BT709.0,
+                        MFVideoTransFunc_709.0,
+                        MFVideoTransferMatrix_BT709.0,
+                    )
+                };
+                let _ = t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries as u32);
+                let _ = t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer as u32);
+                let _ = t.SetUINT32(&MF_MT_YUV_MATRIX, matrix as u32);
                 let _ = t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 Ok(t)
             };
@@ -487,6 +577,9 @@ impl MfEncoder {
             let output = |color: bool| -> windows::core::Result<IMFMediaType> {
                 let out = video(&subtype, color)?;
                 out.SetUINT32(&MF_MT_AVG_BITRATE, s.kbps * 1000)?;
+                if ten {
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, MAIN_10)?;
+                }
                 if s.baseline && s.codec == Codec::Avc {
                     // Constrained Baseline (eAVEncH264VProfile_ConstrainedBase); an older driver knows only Baseline
                     // (66), which without B-frames, FMO or ASO is the same stream.
@@ -502,7 +595,12 @@ impl MfEncoder {
                 .or_else(|_| output(false))
                 .map_err(at("SetOutputType"))?;
             let input = |color: bool| -> windows::core::Result<()> {
-                mft.SetInputType(0, &video(&MFVideoFormat_NV12, color)?, 0)
+                let sub = if ten {
+                    MFVideoFormat_P010
+                } else {
+                    MFVideoFormat_NV12
+                };
+                mft.SetInputType(0, &video(&sub, color)?, 0)
             };
             input(true)
                 .or_else(|_| input(false))
@@ -521,6 +619,32 @@ impl MfEncoder {
                 ))
             };
             let conv = Nv12Input::new(dev, ctx, capture, (s.width, s.height), s.fps)?;
+            let far = far
+                .map(|f| {
+                    let format = if ten {
+                        DXGI_FORMAT_P010
+                    } else {
+                        DXGI_FORMAT_NV12
+                    };
+                    super::bridge::Bridge::new(
+                        (dev, ctx),
+                        (&f.0, &f.1),
+                        (s.width, s.height),
+                        format,
+                    )
+                })
+                .transpose()
+                .map_err(at("the bridge to the other GPU"))?;
+            let ready = if ten {
+                Some(blank_p010(dev, (s.width, s.height)).map_err(at("P010"))?)
+            } else {
+                None
+            };
+            if far.is_some() {
+                eprintln!(
+                    "[luch-win] {name}: on the PC's other GPU, the pictures go over through memory"
+                );
+            }
             let out_bytes =
                 sample_bytes(&mft, (s.width, s.height)).map_err(at("GetOutputStreamInfo"))?;
             let trouble = ladder::trouble(std::env::var(ladder::ENV).ok().as_deref(), &name);
@@ -535,6 +659,9 @@ impl MfEncoder {
                 ctx: ctx.clone(),
                 size: (s.width, s.height),
                 fps: s.fps,
+                ready,
+                ten,
+                far,
                 credits: 0,
                 out_type: out,
                 subtype,
@@ -728,6 +855,16 @@ impl Encoder for MfEncoder {
         &self.name
     }
 
+    fn want(&self) -> Option<Want> {
+        // Pictures converted on the processor are for a device that draws nothing.
+        (!self.conv.on_cpu() || self.ten).then_some(Want {
+            width: self.size.0,
+            height: self.size.1,
+            fps: self.fps,
+            ten: self.ten,
+        })
+    }
+
     fn picture(&self, p: &Packet) -> bool {
         ladder::has_picture(self.codec_of, &p.data)
     }
@@ -820,6 +957,30 @@ impl MfEncoder {
 }
 
 impl MfEncoder {
+    /// `f` as the next picture: as it is when it came as the encoder takes it (Capture::fit), else converted.
+    fn take(&mut self, f: &ID3D11Texture2D) -> windows::core::Result<()> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: a valid texture and a local out-value.
+        unsafe { f.GetDesc(&mut d) };
+        let own = if self.ten {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        if d.Format == own && (d.Width, d.Height) == self.size {
+            self.ready = Some(f.clone());
+            return Ok(());
+        }
+        if self.ten {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                format!("an HDR show's picture came in DXGI format {}", d.Format.0),
+            ));
+        }
+        self.ready = None;
+        self.conv.convert(f)
+    }
+
     /// The NV12 input as it is into the encoder (the probe's picture).
     fn encode_nv12(&mut self, idr: bool) -> Result<Packet, String> {
         self.encode_from(None, idr)
@@ -834,7 +995,7 @@ impl MfEncoder {
         let e = |what: &'static str| move |err: windows::core::Error| format!("{what}: {err}");
         if self.events.is_none() {
             if let Some(f) = frame {
-                self.conv.convert(f).map_err(e(ladder::CONVERT))?;
+                self.take(f).map_err(e(ladder::CONVERT))?;
             }
             return self.encode_sync(idr);
         }
@@ -849,7 +1010,7 @@ impl MfEncoder {
             }
         }
         if let Some(f) = frame {
-            self.conv.convert(f).map_err(e(ladder::CONVERT))?;
+            self.take(f).map_err(e(ladder::CONVERT))?;
         }
         if !self.stalled {
             self.submit(idr).map_err(e("ProcessInput"))?;
@@ -874,6 +1035,32 @@ impl MfEncoder {
     }
 }
 
+/// A P010 picture nothing was drawn into, for the probe.
+fn blank_p010(
+    dev: &ID3D11Device,
+    (width, height): (u32, u32),
+) -> windows::core::Result<ID3D11Texture2D> {
+    let d = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_P010,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    // SAFETY: a complete description and a local out-pointer.
+    unsafe { dev.CreateTexture2D(&d, None, Some(&mut t))? };
+    Ok(t.expect("a texture made"))
+}
+
 fn changed_too_often(n: u32) -> String {
     format!("ProcessOutput: the output format changed {n} times without a picture")
 }
@@ -887,7 +1074,19 @@ impl MfEncoder {
                 self.key_next = false;
                 let _ = set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1u32.into());
             }
-            let buf = match self.conv.picture() {
+            let picture = match &self.ready {
+                Some(t) => Nv12::Texture(t),
+                None => self.conv.picture(),
+            };
+            let carried;
+            let picture = match (&mut self.far, picture) {
+                (Some(f), Nv12::Texture(t)) => {
+                    carried = f.carry(t)?;
+                    Nv12::Texture(&carried)
+                }
+                (_, p) => p,
+            };
+            let buf = match picture {
                 // Microsoft's software encoder reads it with Lock, which copies the texture to memory.
                 Nv12::Texture(t) => MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, t, 0, false)?,
                 // Drawn on the processor: a buffer in memory, as the software encoder reads it anyway.
@@ -992,11 +1191,8 @@ impl Drop for MfEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
     /// The NAL units of an Annex-B access unit (start codes taken out).
     fn nals(au: &[u8]) -> Vec<&[u8]> {
