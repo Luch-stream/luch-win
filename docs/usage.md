@@ -85,7 +85,8 @@ Started, Luch goes into the notification area.
 - *Send Crash Reports Automatically* (on by default, in a build with a report address): when luch-win crashes (a
   panic, a fatal exception) or a session or feature fails (the screen could not be shown, receiving or the web
   receiver did not start), one short report goes to the developers' GlitchTip by itself: what failed, where in the
-  code, luch-win's version, the Windows version and the CPU architecture. Never logs, files, the user's, the PC's or
+  code, luch-win's version, the Windows version and the CPU architecture; for an encoder that hangs also the
+  graphics driver's version and the GPU's memory. Never logs, files, the user's, the PC's or
   the TVs' names, home folders, IP, MAC or e-mail addresses; the same failure at most once an hour, 30 a day. A
   crash is written to `%APPDATA%\Luch\crashes` first and sent then or at the next start. Unticked, nothing is kept
   or sent (`%APPDATA%\Luch\auto-reports` holds `off`). Release builds send to the DSN CI gives them

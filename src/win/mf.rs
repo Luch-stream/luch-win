@@ -696,7 +696,7 @@ impl Events {
                 self.pending = false;
                 r.map_err(|e| format!("GetEvent: {e}"))
             }
-            Err(_) => Err(stalled()),
+            Err(_) => Err(format!("{} ({})", stalled(), crate::gpu_class::trouble())),
         }
     }
 }
