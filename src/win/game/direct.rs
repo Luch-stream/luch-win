@@ -5,7 +5,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, Interface, PCSTR};
@@ -43,6 +43,7 @@ use windows::Win32::System::Threading::{
 };
 
 use super::super::hdr::Light;
+use super::Pointer;
 use crate::pipeline::Want;
 
 const SLOTS: usize = 6;
@@ -54,6 +55,11 @@ const DESCRIBED: i32 = 1;
 const READY: i32 = 2;
 const STOP: i32 = 3;
 const OUT: i32 = 4;
+
+/// Shared::api of a Vulkan game: its pictures come as they are, for `Pq` to draw.
+const VULKAN: u32 = 1;
+/// Shared::err: a Vulkan game changed its picture's size.
+const CHANGED: i32 = 0x2fff_ffff;
 
 #[repr(C)]
 struct Slot {
@@ -110,7 +116,7 @@ static DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/luch-game.dll"));
 
 /// The DLL as a file, for the game to load: in Luch's own folder, under a name that says its content. A game keeps
 /// it loaded after a show, so another version of Luch has another file.
-fn dll() -> Result<std::path::PathBuf, String> {
+pub fn dll() -> Result<std::path::PathBuf, String> {
     use ring::digest::{digest, SHA256};
     let hash: String = digest(&SHA256, DLL).as_ref()[..6]
         .iter()
@@ -130,6 +136,10 @@ fn dll() -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(said)?;
     // Older versions' files that no game holds any more.
     for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("luch-game-") {
+            continue;
+        }
         let _ = std::fs::remove_file(f.path());
     }
     std::fs::write(&at, DLL).map_err(said)?;
@@ -214,6 +224,8 @@ impl Drop for Owned {
 pub struct Section {
     s: *mut Shared,
     handle: Owned,
+    /// The pointer as last told, for what is drawn here.
+    pointer: Mutex<Option<(Pointer, [f32; 4])>>,
 }
 
 // SAFETY: shared memory made for two processes: its changing fields are atomic, or written by one side alone.
@@ -236,6 +248,11 @@ impl Section {
     /// Pictures wanted from now on, or not.
     pub fn on(&self, on: bool) {
         self.shared().on.store(on as i32, Ordering::Relaxed);
+    }
+
+    /// The pointer over the game, for the picture drawn here (a Vulkan game's).
+    pub fn pointer(&self, p: Option<(Pointer, [f32; 4])>) {
+        *self.pointer.lock().unwrap_or_else(|p| p.into_inner()) = p;
     }
 
     /// The pointer over the game: where it is in the window (x, y, width, height as parts of it), None for none.
@@ -288,6 +305,8 @@ pub struct Direct {
     looked: i64,
     /// The game is drawn on another GPU than the one that encodes.
     bridge: Option<super::super::bridge::Bridge>,
+    /// A Vulkan game's pictures are drawn here.
+    draw: Option<super::super::pq::Pq>,
     changed: i32,
     pub want: Want,
 }
@@ -360,7 +379,11 @@ impl Direct {
             let event = Owned(CreateEventW(None, false, false, None).map_err(at("CreateEvent"))?);
             let mut d = Direct {
                 process,
-                section: Arc::new(Section { s, handle }),
+                section: Arc::new(Section {
+                    s,
+                    handle,
+                    pointer: Mutex::new(None),
+                }),
                 fence: None,
                 event,
                 tex: Vec::new(),
@@ -368,6 +391,7 @@ impl Direct {
                 drawn: [(0, 0); SLOTS],
                 looked: 0,
                 bridge: None,
+                draw: None,
                 changed: 0,
                 want,
             };
@@ -481,7 +505,7 @@ impl Direct {
             } else {
                 DXGI_FORMAT_NV12
             };
-            let (dev, _ctx) = if ours == (*s).luid {
+            let (dev, gctx) = if ours == (*s).luid {
                 (dev.clone(), ctx.clone())
             } else {
                 let a: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>()
@@ -512,9 +536,16 @@ impl Direct {
             );
             (*s).fence = d.give(h.0).map_err(at("the fence"))?;
             d.fence = Some(fence);
+            let vulkan = (*s).api == VULKAN;
+            let (w, h, format) = if vulkan {
+                d.draw = Some(super::super::pq::Pq::new(&dev, &gctx, want, light.white)?);
+                ((*s).w, (*s).h, DXGI_FORMAT((*s).fmt as i32))
+            } else {
+                (want.width, want.height, format)
+            };
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: want.width,
-                Height: want.height,
+                Width: w,
+                Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: format,
@@ -580,6 +611,9 @@ impl Direct {
     /// Why the DLL stopped.
     fn trouble(&self) -> String {
         let s = self.shared();
+        if s.err.load(Ordering::Relaxed) == CHANGED {
+            return "the game's picture has another size now".into();
+        }
         format!(
             "the DLL in the game: {:#010x} at line {}",
             s.err.load(Ordering::Relaxed),
@@ -660,6 +694,14 @@ impl Direct {
                     self.shared().busy[h].store(0, Ordering::Release);
                 }
                 let t = self.tex[i].clone();
+                let t = match &mut self.draw {
+                    Some(d) => {
+                        let hdr = s.screen_hdr != 0;
+                        let p = section.pointer.lock().unwrap_or_else(|p| p.into_inner());
+                        d.draw(&t, hdr, p.as_ref().map(|(p, at)| (p, *at)))?
+                    }
+                    None => t,
+                };
                 let t = match &mut self.bridge {
                     Some(b) => b
                         .carry(&t)

@@ -70,7 +70,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake nsis zip \
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libvulkan-dev cmake nsis zip \
             nasm meson ninja-build
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: x86_64-pc-windows-gnu }
@@ -136,7 +136,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 cmake nasm meson ninja-build
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libvulkan-dev cmake nasm meson ninja-build
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: x86_64-pc-windows-gnu }
       - uses: Swatinem/rust-cache@v2

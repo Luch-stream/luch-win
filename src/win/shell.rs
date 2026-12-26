@@ -177,6 +177,7 @@ pub fn uninstall_if_mine() -> Result<(), String> {
     if icon.is_some_and(|i| i.eq_ignore_ascii_case(&mine)) {
         remove_menus();
         remove_links();
+        super::game::vulkan::remove();
         tell_explorer();
     }
     Ok(())
@@ -211,6 +212,7 @@ fn menu_value(path: &str, name: &str) -> Option<String> {
 pub fn uninstall() -> Result<(), String> {
     remove_menus();
     remove_links();
+    super::game::vulkan::remove();
     if let Ok(f) = list_file() {
         let _ = std::fs::remove_file(f);
     }

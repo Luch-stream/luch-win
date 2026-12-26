@@ -4,6 +4,7 @@
 //! so that neither the look around nor the way into a game holds the show up.
 
 mod direct;
+pub mod vulkan;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,6 +88,7 @@ impl Games {
         if env().is_some_and(|v| v == "off") {
             return None;
         }
+        vulkan::refresh();
         let c = Arc::new(Common {
             direct: Mutex::new(None),
             want: Mutex::new(None),
@@ -101,6 +103,8 @@ impl Games {
             light,
             verdicts: HashMap::new(),
             mine: None,
+            since: Instant::now(),
+            vulkan: HashMap::new(),
             pointer: 0,
         };
         let thread = std::thread::Builder::new()
@@ -228,6 +232,9 @@ struct Watch {
     verdicts: HashMap<u32, Verdict>,
     /// The game Luch is in: its section, its process, what was asked of it.
     mine: Option<(Arc<Section>, u32, Want)>,
+    since: Instant,
+    /// Games that load Vulkan and not our layer: their paths.
+    vulkan: HashMap<u32, String>,
     /// The pointer whose picture the DLL has (its HCURSOR).
     pointer: isize,
 }
@@ -298,6 +305,10 @@ impl Watch {
                 return true;
             }
             self.mine = None;
+            // It worked for a while (a Vulkan game changed its size): no failure to wait longer after.
+            if self.since.elapsed() > Duration::from_secs(10) {
+                self.verdicts.insert(pid, Verdict::Yes);
+            }
             // The show's thread may be waiting for a picture of it: a moment at most.
             let old = self
                 .c
@@ -312,8 +323,11 @@ impl Watch {
         let verdict = match self.verdicts.get(&pid) {
             Some(v) => *v,
             None => {
-                let v = verdict(pid);
+                let v = verdict(pid, &mut self.vulkan);
                 self.verdicts.insert(pid, v);
+                if v == Verdict::No {
+                    self.next_start(pid);
+                }
                 v
             }
         };
@@ -340,6 +354,8 @@ impl Watch {
                 let section = d.section();
                 section.on(true);
                 self.mine = Some((section, pid, want));
+                self.since = Instant::now();
+                self.vulkan.remove(&pid);
                 *self.c.direct.lock().unwrap_or_else(|p| p.into_inner()) = Some(d);
                 true
             }
@@ -350,9 +366,28 @@ impl Watch {
             }
             Err(Refused::Said(e)) => {
                 eprintln!("[luch-win] the game's own picture not taken, the screen's goes on: {e}");
+                self.next_start(pid);
                 self.verdicts
                     .insert(pid, again(tried, Duration::from_secs(5)));
                 false
+            }
+        }
+    }
+}
+
+impl Watch {
+    /// A game that draws with Vulkan and started without our layer has it from its next start.
+    fn next_start(&mut self, pid: u32) {
+        let Some(path) = self.vulkan.remove(&pid) else {
+            return;
+        };
+        match vulkan::list(&path) {
+            Ok(true) => {
+                eprintln!("[luch-win] {path}: a Vulkan game, its own picture from its next start")
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[luch-win] {path}: a Vulkan game, its picture is the screen's: {e}")
             }
         }
     }
@@ -386,7 +421,7 @@ fn client(h: HWND) -> Option<RECT> {
 
 /// Whether the DLL goes into the program `pid`: a 64-bit game with DirectX and no anti-cheat known to us. One with an
 /// anti-cheat is said to the person, once while Luch runs.
-fn verdict(pid: u32) -> Verdict {
+fn verdict(pid: u32, vulkan: &mut HashMap<u32, String>) -> Verdict {
     let Some((path, narrow)) = program(pid) else {
         // Not ours to look at (another user's, an anti-cheat's protection).
         return Verdict::No;
@@ -427,10 +462,22 @@ fn verdict(pid: u32) -> Verdict {
         return Verdict::No;
     }
     let has = |dll: &str| loaded.iter().any(|m| m.0.to_lowercase().ends_with(dll));
+    let layer = loaded.iter().any(|m| {
+        let n = m.0.rsplit('\\').next().unwrap_or("").to_lowercase();
+        n.starts_with("luch-game-")
+    });
+    if has(r"\vulkan-1.dll") {
+        if layer {
+            return Verdict::Yes;
+        }
+        vulkan.insert(pid, path.clone());
+    }
     if has(r"\dxgi.dll") && (has(r"\d3d12.dll") || has(r"\d3d11.dll")) {
         Verdict::Yes
+    } else if has(r"\vulkan-1.dll") {
+        Verdict::No
     } else {
-        // Started just now, or draws by Vulkan or OpenGL.
+        // Started just now, or draws by OpenGL.
         again(0, Duration::from_secs(3))
     }
 }
@@ -576,6 +623,7 @@ pub(super) fn pointer_over(r: RECT) -> Option<(Pointer, [f32; 4])> {
 /// The pointer over the game, for the DLL to draw: the game's own picture has none.
 fn tell_pointer(d: &Section, h: HWND, had: &mut isize) {
     let Some((p, at)) = client(h).and_then(pointer_over) else {
+        d.pointer(None);
         return d.pointer_at(None);
     };
     if *had != p.id {
@@ -583,6 +631,7 @@ fn tell_pointer(d: &Section, h: HWND, had: &mut isize) {
         d.pointer_is(p.size, &p.pixels);
     }
     d.pointer_at(Some(at));
+    d.pointer(Some((p, at)));
 }
 
 #[derive(Clone)]

@@ -393,6 +393,8 @@ static bool take11(IDXGISwapChain *c, LONG64 t0) {
 
 static LONG64 completed() { return T.f ? T.f->GetCompletedValue() : E.f ? E.f->GetCompletedValue() : 2 * number; }
 
+#include "vulkan.h"
+
 // The swap chain's device, 12 first: which API it is.
 static UINT device_of(IDXGISwapChain *c, ID3D12Device **d12, ID3D11Device **d11) {
   if (SUCCEEDED(c->GetDevice(__uuidof(ID3D12Device), (void **)d12))) return 12;
@@ -553,14 +555,15 @@ static struct { void ***v; int i; void *mine; void **theirs; } HOOKS[] = {
 static LONG left_in; // a bit for each of ours another program's hook still calls
 
 static LONG finish(LONG why) {
+  Locked l; // no present of a Vulkan game's is under way
   HANDLE hs[SLOTS + 2] = {(HANDLE)S->fence, (HANDLE)S->host};
   for (int i = 0; i < SLOTS; i++) hs[2 + i] = (HANDLE)S->tex[i];
   for (HANDLE h : hs) if (h) CloseHandle(h);
+  InterlockedExchange(&running, 0);
   S->state = OUT_;
   Shared *s = S;
   S = 0;
   UnmapViewOfFile(s);
-  InterlockedExchange(&running, 0);
   return why;
 }
 static volatile LONG owned;
@@ -580,11 +583,12 @@ extern "C" __declspec(dllexport) DWORD WINAPI luch_start(void *section) {
   qpf = f.QuadPart;
   number = nextt = 0, chain = 0, queue = 0;
   for (auto &u : used) u = 0;
-  if (!tables()) { finish(0); owned = 0; return 3; }
+  const bool vulkan = vk_here();
+  if (!vulkan && !tables()) { finish(0); owned = 0; return 3; }
   InterlockedExchange(&running, 1);
   for (int i = 0; i < 3; i++) {
     auto &h = HOOKS[i];
-    if (*h.v && !(left_in & 1 << i)) {
+    if (!vulkan && *h.v && !(left_in & 1 << i)) {
       void *t = swap(*h.v, h.i, h.mine);
       if (t && t != h.mine) *h.theirs = t;
     }
@@ -592,13 +596,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI luch_start(void *section) {
   while (S->state != STOP && WaitForSingleObject((HANDLE)S->host, 5) == WAIT_TIMEOUT);
   for (int i = 2; i >= 0; i--) {
     auto &h = HOOKS[i];
-    if (!*h.v) continue;
+    if (vulkan || !*h.v) continue;
     if ((*h.v)[h.i] == h.mine) { swap(*h.v, h.i, *h.theirs); left_in &= ~(1 << i); } else left_in |= 1 << i;
   }
   InterlockedExchange(&running, 0);
   Sleep(50);
   for (int i = 0; i < 400 && inside; i++) Sleep(5);
-  for (int i = 0; i < 400 && completed() < 2 * number; i++) Sleep(5);
+  if (!vulkan) for (int i = 0; i < 400 && completed() < 2 * number; i++) Sleep(5);
+  { Locked l; vk_drop(); }
   drop12();
   drop11();
   finish(0);

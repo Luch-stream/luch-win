@@ -8,6 +8,9 @@
 #define CODE 32768
 #define SECTION 98656 // sizeof(Shared), for direct.rs
 
+// Shared::err: a Vulkan game changed its picture's size; Luch comes again with textures of the new one.
+#define CHANGED 0x2fffffff
+
 enum State : LONG { STARTED = 0, DESCRIBED = 1, READY = 2, STOP = 3, OUT_ = 4 };
 
 struct Slot {
@@ -21,7 +24,7 @@ struct Shared {
   volatile LONG err;   // the DLL's failure (an HRESULT) and its line: it stopped taking pictures
   volatile LONG errline;
   LUID luid;           // of the game's device
-  UINT w, h, fmt, api; // of its swap chain: api is 11 or 12
+  UINT w, h, fmt, api; // of its swap chain: api is 11 or 12, 1 for Vulkan
   volatile LONG changed; // goes up when the four above change
   UINT outw, outh, fps;
   UINT ten;            // P010 in BT.2020 PQ instead of NV12 in BT.709
@@ -29,7 +32,8 @@ struct Shared {
   float white;         // nits of the desktop's SDR white
   volatile LONG on;    // pictures are wanted now
   UINT64 hwnd;         // the window whose swap chain is taken
-  UINT64 tex[SLOTS], fence, host; // handles valid in the game's process; host is Luch's process
+  UINT64 tex[SLOTS], fence, host; // handles valid in the game's process; host is Luch's process.
+  // The textures are NV12 or P010 of the stream's size; a Vulkan game's its own size and format, for Luch to draw
   volatile LONG busy[SLOTS];      // 1 from the picture's submission until Luch lets go of it
   Slot slot[SLOTS];
   volatile LONG64 presents, taken, nofree, ticks, maxticks; // ticks: time spent in our hook

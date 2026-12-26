@@ -70,7 +70,7 @@ fn main() {
 /// The DLL that goes into a game (src/win/game/hook.cpp), carried inside luch-win.exe (game/direct.rs), and the size
 /// of the section it shares with Luch, for a test (LUCH_SECTION).
 fn game_dll() {
-    for f in ["hook.cpp", "section.h", "shader.hlsl"] {
+    for f in ["hook.cpp", "section.h", "shader.hlsl", "vulkan.h"] {
         println!("cargo:rerun-if-changed=src/win/game/{f}");
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -89,6 +89,21 @@ fn game_dll() {
             to.display()
         );
     };
+    // Vulkan's headers alone, not the rest of /usr/include: they are the build system's (libvulkan-dev).
+    let vulkan = out.join("vulkan-headers");
+    let _ = std::fs::remove_dir_all(&vulkan);
+    std::fs::create_dir_all(&vulkan).unwrap();
+    let from = std::env::var("VULKAN_HEADERS").unwrap_or("/usr/include".into());
+    println!("cargo:rerun-if-env-changed=VULKAN_HEADERS");
+    for d in ["vulkan", "vk_video"] {
+        std::fs::create_dir_all(vulkan.join(d)).unwrap();
+        let files = std::fs::read_dir(PathBuf::from(&from).join(d))
+            .unwrap_or_else(|e| panic!("{from}/{d}: {e}: install libvulkan-dev"));
+        for f in files.flatten() {
+            std::fs::copy(f.path(), vulkan.join(d).join(f.file_name())).unwrap();
+        }
+    }
+    let include = format!("-I{}", vulkan.display());
     // Nothing beside it is needed: the compiler's own runtime is inside.
     run(
         &[
@@ -100,6 +115,7 @@ fn game_dll() {
             "-fno-rtti",
             "-static",
             "-shared",
+            &include,
             "src/win/game/hook.cpp",
             "-luuid",
             "-luser32",

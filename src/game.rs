@@ -184,6 +184,26 @@ pub fn folders(path: &str) -> Vec<String> {
     out
 }
 
+/// Where a picture of `(w, h)` goes in the stream's `(ow, oh)`, its aspect kept: x, y, width, height, in whole pairs of
+/// pixels for the chroma. A difference of a pixel or two is not a bar. hook.cpp's `fit` is the same.
+pub fn fit((gw, gh): (u32, u32), (ow, oh): (u32, u32)) -> (u32, u32, u32, u32) {
+    let (gw, gh) = (gw.max(1) as u64, gh.max(1) as u64);
+    let (mut w, mut h) = (ow, oh);
+    if gw * oh as u64 > gh * ow as u64 {
+        h = (ow as u64 * gh / gw) as u32;
+    } else {
+        w = (oh as u64 * gw / gh) as u32;
+    }
+    if ow - w < 4 {
+        w = ow;
+    }
+    if oh - h < 4 {
+        h = oh;
+    }
+    let (w, h) = (w & !1, h & !1);
+    (((ow - w) / 2) & !1, ((oh - h) / 2) & !1, w, h)
+}
+
 /// The pointer's picture from two drawings of it, over black and over white (32-bit BGRA, the alpha unused): what
 /// differs between them is transparent. Premultiplied, as the shader takes it. A pointer that inverts what is under
 /// it (the text one) comes out white over black and black over white: drawn solid, white.
@@ -221,6 +241,15 @@ mod tests {
         assert!(!is_game(r"C:\Windows\System32\notepad.exe", &list, None));
         assert!(!is_game("", &list, None));
         assert!(is_game(r"C:\t\game.exe", &[], Some("Game.exe")));
+    }
+
+    #[test]
+    fn a_picture_keeps_its_aspect() {
+        assert_eq!(fit((2560, 1440), (1920, 1080)), (0, 0, 1920, 1080));
+        assert_eq!(fit((1024, 768), (1920, 1080)), (240, 0, 1440, 1080));
+        assert_eq!(fit((3440, 1440), (1920, 1080)), (0, 138, 1920, 802));
+        assert_eq!(fit((1366, 768), (1920, 1080)), (0, 0, 1920, 1080));
+        assert_eq!(fit((0, 0), (1920, 1080)), (420, 0, 1080, 1080));
     }
 
     #[test]

@@ -3338,7 +3338,9 @@ fn run_command(
             save_settings();
         }
         ID_GAME_DIRECT => {
-            super::game::OFF.fetch_xor(true, Ordering::Relaxed);
+            if !super::game::OFF.fetch_xor(true, Ordering::Relaxed) {
+                super::game::vulkan::remove();
+            }
             save_settings();
         }
         ID_AUTO_REPORTS => {

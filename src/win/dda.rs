@@ -525,7 +525,7 @@ impl Dda {
         });
         let pq = self.pq.as_mut().expect("asked for by the caller");
         let frame = pq
-            .draw(copy, pointer.as_ref().map(|(p, at)| (p, *at)))
+            .draw(copy, true, pointer.as_ref().map(|(p, at)| (p, *at)))
             .map_err(CaptureError::Fatal)?;
         Ok(Captured {
             frame,
