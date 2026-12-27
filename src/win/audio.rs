@@ -53,6 +53,66 @@ pub fn loopback(stop: &AtomicBool, f: impl FnMut(&[f32], u64, bool)) -> windows:
     stream(true, stop, f)
 }
 
+/// `loopback` that does not give up (sound_again.rs): when it fails, silence goes to `f` until it opens again. `lost`
+/// is told once when it keeps failing, and says whether to go on.
+pub fn loopback_lasting(
+    stop: &AtomicBool,
+    mut f: impl FnMut(&[f32], u64, bool),
+    mut lost: impl FnMut(&windows::core::Error) -> bool,
+) {
+    let clock = super::sys::Qpc::new();
+    let now_100ns = || crate::pipeline::Clock::now_us(&clock) * 10;
+    let silence = [0f32; RATE as usize / 200 * CHANNELS as usize];
+    let mut tries = crate::sound_again::Tries::default();
+    // Where what `f` has had ends.
+    let mut until = now_100ns();
+    while !stop.load(Ordering::Relaxed) {
+        let began = std::time::Instant::now();
+        let r = loopback(stop, |pcm, at, gap| {
+            f(pcm, at, gap);
+            until = at + (pcm.len() / CHANNELS as usize) as u64 * 10_000_000 / RATE as u64;
+        });
+        let Err(e) = r else { return };
+        let next = tries.failed(began.elapsed());
+        if next.tell || next.wait.as_millis() < 1000 {
+            eprintln!("[luch-win] sound capture: {e}; {}", output_format());
+        }
+        if next.tell && !lost(&e) {
+            return;
+        }
+        let again = std::time::Instant::now() + next.wait;
+        while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < again {
+            while now_100ns() >= until + 50_000 + FILL_LAG {
+                f(&silence, until, false);
+                until += 50_000;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// The default output's own format, for the log beside a failure. Its name is not said: it may be a person's.
+fn output_format() -> String {
+    // SAFETY: COM is on this thread (loopback's); the format is freed after it is read.
+    let f = unsafe {
+        (|| -> windows::core::Result<String> {
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let p = client.GetMixFormat()?;
+            let f = std::ptr::read_unaligned(p);
+            windows::Win32::System::Com::CoTaskMemFree(Some(p as *const _));
+            let (rate, channels, bits) = (f.nSamplesPerSec, f.nChannels, f.wBitsPerSample);
+            Ok(format!("{rate} Hz, {channels} channels, {bits} bits"))
+        })()
+    };
+    match f {
+        Ok(f) => format!("the output is {f}"),
+        Err(e) => format!("the output says nothing: {e}"),
+    }
+}
+
 /// The default microphone (the calibration's, calibrate.rs), the same way: 48 kHz float stereo (the engine converts
 /// a mono one), each buffer with the QPC time of its first sample, which is when that sample was captured. Windows
 /// asks the person the first time an app uses it, when "let desktop apps access your microphone" is off it records

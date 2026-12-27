@@ -289,7 +289,13 @@ fn failed(component: &str, title: &str, who: &str, e: &str) {
     }
     // An AirPlay pairing that failed at a step: in the person's words, with the step (tvs::words::pair_step).
     let e = crate::tvs::words::pair_step(e, ui_lang(), crate::tvs::show::is_pairing_failure(e))
-        .unwrap_or_else(|| e.to_string());
+        .unwrap_or_else(|| {
+            if e.starts_with(crate::sound_again::STOPPED) && crate::sound_again::blocked(e) {
+                words().sound_blocked.to_string()
+            } else {
+                e.to_string()
+            }
+        });
     let text = if who.is_empty() {
         e
     } else {
@@ -451,6 +457,17 @@ fn show_failed(component: &str, tv: &str, e: &str) {
         return;
     }
     failed(component, words().failed, tv, e);
+}
+
+/// This PC's sound cannot be captured, and the show goes on without it: why, and what to do about it.
+pub(super) fn sound_lost(e: &str) {
+    crate::crash::error("sound", &format!("{}{e}", crate::sound_again::STOPPED));
+    let w = words();
+    if crate::sound_again::blocked(e) {
+        note(w.sound_lost, w.sound_blocked, true);
+    } else {
+        note(w.sound_lost, &format!("{} {e}", w.sound_lost_text), true);
+    }
 }
 
 /// Says something in a notification, from any thread.

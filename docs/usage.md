@@ -22,6 +22,9 @@ Started, Luch goes into the notification area.
   same click, or *Stop Showing*, ends it. *Sound Format* sends the sound as Opus or as raw PCM (uncompressed: about
   1.5 Mbit/s instead of 0.1, no codec in the way); *Automatic* takes what the TV lists first, PCM for a receiver
   without Opus (the iPad app). A TV that does not play the chosen one gets the other; several TVs agree on one.
+  When Windows refuses to record the sound (error 0x80070057), the picture is shown without it and Luch says so:
+  usually an antivirus blocks it. In Kaspersky, allow Luch access to sound recording devices (the rights of the
+  application, in its control of applications), then show again.
 - **The first time, the TV shows a code**, typed into the small window that comes up: the PC and the TV are paired,
   and from then on the TV lets this PC in by itself, over TLS, with every frame sealed. *Forget Pairing* undoes it.
 - **TVs without Luch are in the menu too**: Chromecasts and Google TVs (Google Cast), Apple TVs, AirPlay 2 TVs and

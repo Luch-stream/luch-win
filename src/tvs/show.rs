@@ -61,7 +61,8 @@ pub type OnAu = Box<dyn FnMut(Au) + Send>;
 pub type OnPcm = Box<dyn FnMut(&[f32], u64) + Send>;
 
 /// This PC's screen and sound. Both run on threads of their own until `signals.stop`; `signals.want_idr` asks the
-/// picture for a keyframe. One that breaks off says why with `signals.fail`, which ends the session.
+/// picture for a keyframe. One that breaks off says why with `signals.fail`, which ends the session; a sound beside a
+/// picture (`signals.pictured`) that cannot be captured goes on as silence instead.
 pub trait Source: Send + Sync {
     /// The clock the times are on, now (µs).
     fn now_us(&self) -> u64;
@@ -386,6 +387,7 @@ async fn cast(
         let on: OnAu = Box::new(move |a: Au| {
             v.send_frame(&a.data, a.idr, a.pts_us, instant_of(&*clock, a.pts_us))
         });
+        signals.pictured.store(true, Ordering::Relaxed);
         threads.add(src.picture(e, signals.clone(), on), "the picture")?;
     }
     if let Some(a) = s.media.audio.clone() {
@@ -687,6 +689,7 @@ async fn miracast(
     let mut threads = Threads::default();
     let s = sink.clone();
     let on: OnAu = Box::new(move |a: Au| s.video(&a.data, a.idr, a.pts_us));
+    signals.pictured.store(true, Ordering::Relaxed);
     threads.add(src.picture(e, signals.clone(), on), "the picture")?;
     if sound {
         let mut raw = Vec::new();
@@ -754,6 +757,7 @@ async fn dlna(
     let mut threads = Threads::default();
     let l = live.clone();
     let on: OnAu = Box::new(move |a: Au| l.video(&a.data, a.idr, a.pts_us));
+    signals.pictured.store(true, Ordering::Relaxed);
     threads.add(src.picture(e, signals.clone(), on), "the picture")?;
     if sound {
         let mut enc = aac::Encoder::new()?;
@@ -1248,6 +1252,7 @@ async fn airplay(
                 idr.want_idr.store(true, Ordering::Relaxed);
             }
         });
+        signals.pictured.store(true, Ordering::Relaxed);
         threads.add(src.picture(e, signals.clone(), on), "the picture")?;
         if o.sound {
             threads.add(

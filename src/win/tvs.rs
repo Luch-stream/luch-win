@@ -219,13 +219,20 @@ impl Source for WinSource {
             .spawn(move || {
                 // SAFETY: once per thread, before WASAPI.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let r = audio::loopback(&signals.stop, |pcm, qpc_100ns, _lost| {
-                    on(pcm, qpc_100ns / 10)
-                });
-                if let Err(e) = r {
-                    eprintln!("[luch-win] TV sound: {e}");
-                    signals.fail(format!("Sound capture stopped: {e}"));
-                }
+                audio::loopback_lasting(
+                    &signals.stop,
+                    |pcm, qpc_100ns, _lost| on(pcm, qpc_100ns / 10),
+                    |e| {
+                        // The picture goes on without it; a speaker has nothing else.
+                        let on = signals.pictured.load(std::sync::atomic::Ordering::Relaxed);
+                        if on {
+                            super::tray::sound_lost(&e.to_string());
+                        } else {
+                            signals.fail(format!("{}{e}", crate::sound_again::STOPPED));
+                        }
+                        on
+                    },
+                );
             })
             .map_err(|e| e.to_string())
     }

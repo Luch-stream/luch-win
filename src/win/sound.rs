@@ -110,7 +110,13 @@ pub fn send_many<D: Datagram + Send + 'static>(
         };
         let r = match &here {
             Some(h) => super::speakers::capture(h, &stop, |pcm, qpc| each(pcm, qpc, false)),
-            None => audio::loopback(&stop, &mut each).map_err(|e| e.to_string()),
+            None => {
+                audio::loopback_lasting(&stop, &mut each, |e| {
+                    super::tray::sound_lost(&e.to_string());
+                    true
+                });
+                Ok(())
+            }
         };
         if let Err(e) = r {
             eprintln!("[luch-win] sound: {e}");

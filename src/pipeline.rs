@@ -98,6 +98,9 @@ pub struct Signals {
     /// A move's new session has its picture: its capture opened (win: Picture::open_within). Its "Moved to" waits
     /// for it, so a session that fails before says only its failure.
     pub captured: AtomicBool,
+    /// A picture goes with the sound: a sound that cannot be captured is then silence, not the show's end
+    /// (sound_again.rs).
+    pub pictured: AtomicBool,
 }
 
 impl Signals {
