@@ -819,6 +819,19 @@ fn neighbours(adapters: &[(crate::find::Lan, u32)]) -> Vec<(std::net::Ipv4Addr, 
     }
 }
 
+/// The devices that show their screen when asked (PROTOCOL.md 4n), by mDNS alone (1b: they are not swept for).
+pub fn find_senders() -> Vec<crate::mdns::Found> {
+    let all: Vec<std::net::Ipv4Addr> = lans().into_iter().map(|l| l.addr).collect();
+    crate::mdns::browse_senders(
+        &all,
+        &lan_scopes(),
+        &on_lan,
+        &own_nets(),
+        std::time::Duration::from_millis(2500),
+    )
+    .unwrap_or_default()
+}
+
 /// Every LAN receiver: mDNS over each interface and, at the same time, a sweep (PROTOCOL.md 1b: both start at
 /// once), so a receiver mDNS cannot reach (this PC's own Mobile Hotspot, a network that drops multicast) is found
 /// next to those it does; one found both ways is listed as mDNS found it. `scan`: the sweep alone, as the Mac app's

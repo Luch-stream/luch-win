@@ -345,6 +345,13 @@ pub fn sender_paired(dir: &Path, fp: &Fingerprint) -> bool {
     true
 }
 
+/// The certificate pinned for the sender `id` (one at most: `pin_sender` replaces it).
+pub fn sender_fp(dir: &Path, id: &str) -> Option<Fingerprint> {
+    let all = senders(dir);
+    let (fp, _) = all.iter().find(|(_, v)| v["id"].as_str() == Some(id))?;
+    unhex(fp)?.try_into().ok()
+}
+
 /// Pins a sender after the code check. The same `id` with a new key replaces its old key; past MAX_SENDERS the least
 /// recently used goes.
 pub fn pin_sender(dir: &Path, fp: &Fingerprint, id: &str, name: &str) -> io::Result<()> {

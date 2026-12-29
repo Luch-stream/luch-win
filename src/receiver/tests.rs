@@ -292,6 +292,7 @@ fn a_picture_closed_here_leaves_this_pc_not_busy() {
     send_frames(SocketAddr::new(LO, ready.video_port), None, 3);
     assert!(wait_for(|| !host.frames.lock().unwrap().is_empty()));
     assert!(rx.busy());
+    assert!(rx.shows("pc-1") && !rx.shows("pc-2") && session_on(&dir));
     let busy = rx.busy_check();
     assert!(busy());
     host.closed.store(true, Ordering::Relaxed);
@@ -304,6 +305,8 @@ fn a_picture_closed_here_leaves_this_pc_not_busy() {
         !rx.busy(),
         "the sender is still connected, but nothing is shown here"
     );
+    assert!(!rx.shows("pc-1"));
+    assert!(wait_for(|| !session_on(&dir)));
     drop(ch);
     rx.stop();
     std::fs::remove_dir_all(dir).unwrap();

@@ -48,6 +48,8 @@ pub const USAGE: &str = "usage: luch-win                 Luch in the notificatio
        luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--no-announce] [--prefer-pcm]   this PC as a
                                 receiver: another computer's screen and sound shown here (--media-port: fixed UDP
                                 ports N and N+1; --prefer-pcm: senders asked for the sound uncompressed)
+       luch-win ask [NAME]      ask another device for its screen, shown on this PC (its name or a part of it, or
+                                its id); alone: the devices that can be asked
   --quality: the height sent, in the TV's aspect (auto: the TV's screen); --size beats it. --bitrate: kbit/s, or
   20M for Mbit/s; automatic by default (it grows with the size).
   --window: one window alone (its title, or a part of it only one window has; or its handle), at its own size.
@@ -321,6 +323,8 @@ pub enum Command {
     Sound(Options),
     /// This PC as a receiver, until the process is ended.
     Receive(Receive),
+    /// Another device asked for its screen, by its name or id (PROTOCOL.md 4n); with none, those that can be asked.
+    Ask(Option<String>),
     /// A browser as the receiver (the web receiver), until the process is ended.
     Web(Web),
     /// Turn a known TV on; with `set`, keep its MAC or its remote's Bluetooth signal (hex) for that; with no TV,
@@ -516,6 +520,7 @@ pub fn command(args: impl IntoIterator<Item = String>) -> Result<Command, String
             Ok(Command::UninstallShellIfMine)
         }
         Some("receive") => receive(args.into_iter().skip(1)).map(Command::Receive),
+        Some("ask") => Ok(Command::Ask((args.len() > 1).then(|| args[1..].join(" ")))),
         Some("web") => web(args.into_iter().skip(1)).map(Command::Web),
         Some("group") => group(args.into_iter().skip(1)).map(Command::Group),
         Some("speakers-guard") if args.len() == 2 => args[1]
@@ -1187,6 +1192,15 @@ mod tests {
             command(args("sound --to 192.168.1.20")).unwrap(),
             Command::Sound(_)
         ));
+    }
+
+    #[test]
+    fn ask_takes_a_name_or_none() {
+        assert_eq!(command(args("ask")).unwrap(), Command::Ask(None));
+        assert_eq!(
+            command(args("ask Linux Laptop")).unwrap(),
+            Command::Ask(Some("Linux Laptop".into()))
+        );
     }
 
     #[test]

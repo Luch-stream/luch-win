@@ -39,6 +39,8 @@ use crate::words::tray::Words;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_NOTE: u32 = WM_APP + 2;
+/// The devices to ask for their screen were looked for: the open menu lists them.
+const WM_ASK_FOUND: u32 = WM_APP + 3;
 
 const ID_STOP: usize = 1;
 const ID_SEARCH: usize = 2;
@@ -69,6 +71,10 @@ const ID_REPORT_PROBLEM: usize = 26;
 /// Looking for Miracast TVs over Wi-Fi Direct while the menu is open (win/p2p.rs).
 const ID_MIRACAST_SEARCH: usize = 27;
 /// A kept problem report, ID_REPORT + its place in the newest-first list.
+/// This PC's request for another device's screen withdrawn, and the devices that can be asked (ask_for.rs).
+const ID_ASK_CANCEL: usize = 28;
+const ID_ASK_FOR: usize = 800;
+const ASK_FOR_SHOWN: usize = 100;
 const ID_REPORT: usize = 500;
 const REPORTS_SHOWN: usize = 8;
 const ID_RECEIVE: usize = 14;
@@ -2188,6 +2194,14 @@ fn show_menu() {
             Some((name, _, _)) => add(menu, 0, &format!("{} {name}", w.showing_on), false, false),
             None => add(menu, 0, "Luch", false, false),
         }
+        // This PC's own request for a screen, with its Cancel until the answer.
+        if let Some(a) = ASKING.lock().unwrap().as_ref() {
+            add(menu, 0, &crate::show::menu_text(&a.words), false, false);
+            if !a.yes {
+                let cancel = crate::i18n::t(ui_lang(), "ask-for-cancel");
+                add(menu, ID_ASK_CANCEL, &cancel, false, true);
+            }
+        }
         separator(menu);
         let update = {
             let s = shared().lock().unwrap();
@@ -2482,6 +2496,14 @@ fn show_menu() {
                 false,
             );
         }
+        // Another device's screen here (PROTOCOL.md 4n): looked for while the menu is open, listed as they are found.
+        if let Ok(sub) = CreatePopupMenu() {
+            look_for_senders();
+            fill_ask_menu(sub);
+            ASK_MENU.store(sub.0 as isize, Ordering::Relaxed);
+            let label = crate::i18n::t(ui_lang(), "ask-for-menu");
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+        }
         add(
             menu,
             ID_RECEIVE,
@@ -2594,6 +2616,7 @@ fn show_menu() {
             None,
         );
         super::p2p::menu(false);
+        ASK_MENU.store(0, Ordering::Relaxed);
         let _ = PostMessageW(Some(hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         if let Some(b) = (cmd.0 as usize)
@@ -2604,6 +2627,13 @@ fn show_menu() {
             return;
         }
         let cmd_id = cmd.0 as usize;
+        if (ID_ASK_FOR..ID_ASK_FOR + ASK_FOR_SHOWN).contains(&cmd_id) {
+            let device = ASKABLE.lock().unwrap().get(cmd_id - ID_ASK_FOR).cloned();
+            if let Some((device, _)) = device {
+                ask_for_screen(device);
+            }
+            return;
+        }
         if (ID_ASK..ID_ASK + ASK_SHOWN * PER_ASK).contains(&cmd_id) {
             let (i, k) = ((cmd_id - ID_ASK) / PER_ASK, (cmd_id - ID_ASK) % PER_ASK);
             if let (Some((id, _)), Ok(dir)) = (paired_list().get(i), crate::pair::config_dir()) {
@@ -3293,6 +3323,11 @@ fn run_command(
                 m.signals.calibrate.store(true, Ordering::Relaxed);
             }
         }
+        ID_ASK_CANCEL => {
+            if let Some(a) = ASKING.lock().unwrap().as_ref() {
+                a.stop.store(true, Ordering::Relaxed);
+            }
+        }
         ID_SEARCH => {
             let (lock, cv) = search_now();
             *lock.lock().unwrap() = true;
@@ -3665,6 +3700,129 @@ fn set_receiving(on: bool) {
         }
         _ => {}
     }
+}
+
+// ---- asking another device for its screen (PROTOCOL.md 4n) ------------------------------------------------------
+
+/// The devices that can be asked, with when each was heard. While the menu is open the list only grows: a row's
+/// number stays its device's.
+static ASKABLE: Mutex<Vec<(Found, Instant)>> = Mutex::new(Vec::new());
+/// Looking for them now.
+static LOOKING: AtomicBool = AtomicBool::new(false);
+/// The open menu's list of them (an HMENU), 0 while no menu is open.
+static ASK_MENU: AtomicIsize = AtomicIsize::new(0);
+
+/// This PC's request under way: one at a time.
+struct AskingFor {
+    words: String,
+    /// It was granted: nothing to withdraw any more.
+    yes: bool,
+    stop: Arc<AtomicBool>,
+}
+static ASKING: Mutex<Option<AskingFor>> = Mutex::new(None);
+
+/// The menu opens: the devices not heard lately go, and they are looked for once.
+fn look_for_senders() {
+    ASKABLE
+        .lock()
+        .unwrap()
+        .retain(|(_, at)| at.elapsed() < KEEP);
+    if LOOKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let list = super::sys::find_senders();
+        {
+            let mut all = ASKABLE.lock().unwrap();
+            for f in list {
+                crate::crash::private(&f.name);
+                match all.iter_mut().find(|(x, _)| x.id == f.id) {
+                    Some(x) => *x = (f, Instant::now()),
+                    None => all.push((f, Instant::now())),
+                }
+            }
+        }
+        LOOKING.store(false, Ordering::Relaxed);
+        // SAFETY: posting to our own window; fails harmlessly once it is gone.
+        let _ = unsafe { PostMessageW(Some(hwnd()), WM_ASK_FOUND, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+/// The rows of "Ask for the Screen" as things are now: a device not paired says what to do. On the window's thread.
+fn fill_ask_menu(menu: HMENU) {
+    // SAFETY: a menu of ours, on its thread; its rows have no menus of their own.
+    while unsafe { DeleteMenu(menu, 0, MF_BYPOSITION) }.is_ok() {}
+    let dir = crate::pair::config_dir().ok();
+    let free = ASKING.lock().unwrap().is_none();
+    let all = ASKABLE.lock().unwrap();
+    for (i, (f, _)) in all.iter().take(ASK_FOR_SHOWN).enumerate() {
+        let name = crate::show::menu_text(&f.name);
+        let paired = dir
+            .as_ref()
+            .is_some_and(|d| crate::pair::sender_fp(d, &f.id).is_some());
+        if paired {
+            add(menu, ID_ASK_FOR + i, &name, false, free);
+        } else {
+            let first = crate::i18n::tf(ui_lang(), "ask-for-pair-first", &[("name", &name)]);
+            add(menu, 0, &first, false, false);
+        }
+    }
+    if LOOKING.load(Ordering::Relaxed) {
+        let looking = crate::i18n::t(ui_lang(), "ask-for-looking");
+        add(menu, 0, &looking, false, false);
+    } else if all.is_empty() {
+        let none = crate::i18n::t(ui_lang(), "ask-for-none");
+        add(menu, 0, &none, false, false);
+    }
+}
+
+/// Asks `device` for its screen, on a thread of its own: Receive on This PC is turned on first when it is off, as the
+/// yes would find nobody. How it goes is in the menu, the question and its end in notifications.
+fn ask_for_screen(device: Found) {
+    use crate::ask_for::State;
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut asking = ASKING.lock().unwrap();
+        if asking.is_some() {
+            return;
+        }
+        *asking = Some(AskingFor {
+            words: State::Connecting.words(&device.name, ui_lang()),
+            yes: false,
+            stop: stop.clone(),
+        });
+    }
+    std::thread::spawn(move || {
+        let on = std::mem::replace(&mut shared().lock().unwrap().receive, true);
+        if !on {
+            save_settings();
+        }
+        // Back once it listens; why it could not start is said there.
+        set_receiving(true);
+        let listens = receiving().lock().unwrap().is_some();
+        if let (true, Ok(dir)) = (listens, crate::pair::config_dir()) {
+            let came = || {
+                let r = receiving().lock().unwrap();
+                r.as_ref().is_some_and(|r| r.receiver.shows(&device.id))
+            };
+            let me = (super::receive::receiver_id(), super::host_name());
+            crate::ask_for::ask(&dir, &device, (&me.0, &me.1), &came, &stop, &mut |s| {
+                if let State::Failed(e) = &s {
+                    eprintln!("[luch] asking for a screen: {e}");
+                }
+                let words = s.words(&device.name, ui_lang());
+                // The receiver itself says that the screen is here.
+                if s == State::Asking || (s.last() && s != State::Shown) {
+                    note("Luch", &words, s.last());
+                }
+                if let Some(a) = ASKING.lock().unwrap().as_mut() {
+                    a.yes = s == State::Yes;
+                    a.words = words;
+                }
+            });
+        }
+        *ASKING.lock().unwrap() = None;
+    });
 }
 
 // ---- the web receiver -----------------------------------------------------------------------------------------
@@ -4200,6 +4358,13 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             let notes = std::mem::take(&mut shared().lock().unwrap().notes);
             for (title, text, warn) in notes.into_iter().filter(|n| !n.1.is_empty()) {
                 balloon(&title, &text, warn);
+            }
+            LRESULT(0)
+        }
+        WM_ASK_FOUND => {
+            let sub = ASK_MENU.load(Ordering::Relaxed);
+            if sub != 0 {
+                fill_ask_menu(HMENU(sub as *mut _));
             }
             LRESULT(0)
         }

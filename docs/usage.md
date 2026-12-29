@@ -84,7 +84,7 @@ Started, Luch goes into the notification area.
   (`LUCH_REPORT_DSN` empty) has Save instead of Send and says it cannot send reports. When a paired TV's person
   starts a report there, a notification here ("The TV ... is reporting a problem") opens the form joined to it:
   one number for both (6d; the TV reaches this PC on its ask port, TLS on 47804 or any free one, announced as
-  `_luchsrc._tcp` with `ask=` and `asks=report`). `luch-win report [--file F]... [--join ID] TEXT` does the same.
+  `_luchsrc._tcp` with `ask=`). `luch-win report [--file F]... [--join ID] TEXT` does the same.
 - *Send Crash Reports Automatically* (on by default, in a build with a report address): when luch-win crashes (a
   panic, a fatal exception) or a session or feature fails (the screen could not be shown, receiving or the web
   receiver did not start), one short report goes to the developers' GlitchTip by itself: what failed, where in the
@@ -126,6 +126,10 @@ Started, Luch goes into the notification area.
   Sound Uncompressed (PCM)* asks senders that follow the receiver's order for PCM (a lost PCM frame fades out and
   back in rather than clicks). When the sound comes and no picture, the window says why in plain words (the sender's
   shared app or window hidden, its screen off, no picture made there, or lost on the way) until the picture comes.
+- **_Ask for the Screen_ asks another device to show its screen here**: a computer or a phone with Luch that takes
+  such requests, listed while the menu is open. Its person is asked there; the menu says how it goes, with *Cancel the
+  Request*. *Receive on This PC* is turned on if it was off. A device is asked only once it has shown something here
+  (that pairs the two); the others are listed with that hint. `luch-win ask [NAME]` does the same.
 
 ## From a console
 
@@ -158,6 +162,7 @@ luch-win update [--check]              install the newest release (the installed
 luch-win wake [TV [set mac|ble VALUE]] turn a TV on (name, id or last address); alone: the TVs known
 luch-win diag                          what the graphics cards and monitors allow
 luch-win receive [--name NAME] [--port N] [--tls-port N] [--media-port N] [--prefer-pcm]   this PC as a receiver (TCP 47800 and 47802; UDP N and N+1; --prefer-pcm: PCM sound asked for first)
+luch-win ask [NAME]                    ask another device for its screen, shown here; alone: the devices to ask
 luch-win web [--port N] [--bind IP] [mirror options]   a browser as the receiver: https://THIS-PC:47801/ in any
                                        browser on the LAN shows this screen (a new browser is allowed here first)
 ```

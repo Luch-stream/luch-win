@@ -162,6 +162,31 @@ screen-ask-every = Ask every time
 screen-ask-never = Never
 screen-ask-showing = { $tv } is showing this screen (it asked)
 
+## This PC asking another device for its screen (ask_for.rs)
+
+ask-for-menu = Ask for the Screen
+ask-for-looking = Looking for devices…
+ask-for-none = No devices to ask found
+ask-for-pair-first = { $name }: Show something from that device here once first
+ask-for-cancel = Cancel the Request
+ask-for-connecting = Asking { $name }…
+ask-for-waiting = Waiting for the answer on { $name }
+ask-for-starting = { $name } is starting
+ask-for-shown = { $name } shows its screen here
+ask-for-not-started = { $name } did not start. Try again, or start it there.
+ask-for-denied = { $name } said no.
+ask-for-denied-retry = { $name } said no. Ask again in { $wait }.
+ask-for-never = { $name } is set never to show its screen here.
+ask-for-not-paired = Not paired with { $name }. Show something from that device here once first.
+ask-for-busy = { $name } is answering another request.
+ask-for-busy-retry = { $name } is busy with other requests. Ask again in { $wait }.
+ask-for-timeout = Nobody answered on { $name }.
+ask-for-dismissed = The question was closed on { $name }.
+ask-for-unavailable = { $name } cannot show its screen now.
+ask-for-failed = Could not reach { $name }.
+ask-for-seconds = { $n } s
+ask-for-minutes = { $n } min
+
 ## The code window (words/code.rs)
 
 code-allow-first = asks its person first: press Allow on the TV, then type here the code it shows.

@@ -989,18 +989,14 @@ pub fn open_plain(
     Ok((wr, rd, first))
 }
 
-/// A connection over TLS to a receiver paired with this PC (`me`, and its pin `pin`) at its TLS address `tls_to`,
-/// `hello` said (as version 1), and its first answer, all within `within`: the short query of a paired TV
-/// (PROTOCOL.md 4e, 4o) and a show's control. Nothing is paired here: another certificate fails the handshake with
-/// `pair::PIN_MISMATCH`, and a TV that asks to pair answers `pair`. A TimedOut error when the time ran out.
-pub fn open_pinned(
-    tls_to: SocketAddr,
-    local: Option<IpAddr>,
+/// TLS over `sock` with this PC's certificate (`me`) to a device whose certificate must be `pin`, within `within`:
+/// another one fails the handshake with `pair::PIN_MISMATCH`, before anything is said.
+pub fn tls_pinned(
+    sock: TcpStream,
     me: &pair::Identity,
     pin: pair::Fingerprint,
-    hello: &Value,
     within: Duration,
-) -> io::Result<(Stream, Reader, Value)> {
+) -> io::Result<(Stream, Reader)> {
     let until = Instant::now() + within;
     let left = || {
         until
@@ -1008,7 +1004,6 @@ pub fn open_pinned(
             .filter(|d| !d.is_zero())
             .ok_or_else(timed_out)
     };
-    let sock = tcp_within(tls_to, local, within)?;
     let (config, _) = me.config(Some(pin))?;
     let server = rustls::pki_types::ServerName::try_from("luch-receiver")
         .map_err(io::Error::other)?
@@ -1031,7 +1026,31 @@ pub fn open_pinned(
     }
     tls.sock.set_write_timeout(Some(left()?))?;
     let wr = Stream::tls(Box::new(tls))?;
-    let mut rd = Reader::new(wr.clone());
+    let rd = Reader::new(wr.clone());
+    Ok((wr, rd))
+}
+
+/// A connection over TLS to a receiver paired with this PC (`me`, and its pin `pin`) at its TLS address `tls_to`,
+/// `hello` said (as version 1), and its first answer, all within `within`: the short query of a paired TV
+/// (PROTOCOL.md 4e, 4o) and a show's control. Nothing is paired here: another certificate fails the handshake with
+/// `pair::PIN_MISMATCH`, and a TV that asks to pair answers `pair`. A TimedOut error when the time ran out.
+pub fn open_pinned(
+    tls_to: SocketAddr,
+    local: Option<IpAddr>,
+    me: &pair::Identity,
+    pin: pair::Fingerprint,
+    hello: &Value,
+    within: Duration,
+) -> io::Result<(Stream, Reader, Value)> {
+    let until = Instant::now() + within;
+    let left = || {
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(timed_out)
+    };
+    let sock = tcp_within(tls_to, local, within)?;
+    let (wr, mut rd) = tls_pinned(sock, me, pin, left()?)?;
     let mut hello = hello.clone();
     hello["v"] = json!(VERSION_TLS);
     wr.write_line(&hello)?;
