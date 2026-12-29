@@ -96,6 +96,7 @@ impl Source for WinSource {
                     let mut s = LowLatency::new(e.width, e.height, e.fps, crate::codec::Codec::Avc);
                     s.kbps = e.kbps;
                     s.baseline = e.baseline;
+                    s.buffered = e.buffered;
                     let enc = mf::MfEncoder::new(&pic.dev, &pic.ctx, size, &s, pic.vendor)
                         .map_err(|e| format!("encoder: {e}"))?;
                     eprintln!(

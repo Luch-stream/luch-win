@@ -227,7 +227,8 @@ async fn a_chromecast_shows_the_screen_and_plays_the_sound() {
             height: 1080,
             fps: 60,
             kbps: crate::quality::kbps(0, (1920, 1080)),
-            baseline: false
+            baseline: false,
+            buffered: false
         }
     );
     {
