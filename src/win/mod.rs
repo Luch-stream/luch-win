@@ -765,6 +765,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     let ctl = ch
         .follow(signals.clone(), answer)
         .map_err(|e| e.to_string())?;
+    let _hang_up = HangUp(ctl.clone());
     // The tray's buttons for this show go on this connection while it lasts.
     let _own = crate::show::Own::new(own_key, ctl.clone(), id.clone());
     let playing = now_playing(&ctl, local, o.to.ip());
@@ -783,9 +784,12 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     // What the capture shows now (sender_stats' capture, PROTOCOL.md 4), looked at by a thread of its own, which also
     // tells the person when the shared window goes off the screen and sends the stats while no frame goes.
     let watch = CaptureWatch::start(ctl.clone(), window, tv.clone());
+    // The show is over, whoever ended it: a captured window that closed says no `signals.stop`.
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lab = latency_lab(
         ctl.clone(),
         signals.clone(),
+        over.clone(),
         stats.clone(),
         if window.is_some() { "window" } else { "mirror" },
         crate::latency::offered(&ch_welcome),
@@ -964,6 +968,7 @@ pub fn run_with(o: &Options, signals: Arc<Signals>, ui: &mut dyn PairUi) -> Resu
     signals
         .latency
         .store(false, std::sync::atomic::Ordering::Relaxed);
+    over.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = lab.join();
     // Ended here (the tray's Stop, the window closed, a failure): the receiver is told, and closes its screen at once.
     playing.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1484,6 +1489,7 @@ pub fn run_sound_only(
             }
         })
         .map_err(|e| e.to_string())?;
+    let _hang_up = HangUp(ctl.clone());
     let _own = crate::show::Own::new(own_key, ctl.clone(), id.clone());
     let playing = now_playing(&ctl, local, o.to.ip());
     let clock = sys::Qpc::new();
@@ -1508,12 +1514,23 @@ pub fn run_sound_only(
     Ok(())
 }
 
+/// Closes a show's control connection when the show ends, however it does: the thread that reads it (Channel::follow)
+/// waits for the receiver's next word with no limit, and stayed with its connection after every show.
+struct HangUp(crate::control::Stream);
+
+impl Drop for HangUp {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
 /// The latency lab while the session runs (PROTOCOL.md 4j): whenever `signals.latency` turns on, the receiver is
 /// asked for its pattern and this PC's page opens in the browser; off, the pattern goes and the page stops being
 /// served (it keeps counting with what it has). Ends with the session.
 fn latency_lab(
     ctl: crate::control::Stream,
     signals: Arc<Signals>,
+    over: Arc<std::sync::atomic::AtomicBool>,
     stats: Arc<std::sync::Mutex<serde_json::Value>>,
     mode: &'static str,
     offered: bool,
@@ -1522,7 +1539,7 @@ fn latency_lab(
     std::thread::spawn(move || {
         let mut lab: Option<crate::latency::Lab> = None;
         loop {
-            let stop = signals.stop.load(Ordering::Relaxed);
+            let stop = signals.stop.load(Ordering::Relaxed) || over.load(Ordering::Relaxed);
             let want = signals.latency.load(Ordering::Relaxed) && !stop;
             if want && lab.is_none() {
                 if !offered {

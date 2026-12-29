@@ -529,8 +529,8 @@ dependencies = [
 
 [[package]]
 name = "luch-proto"
-version = "0.7.0"
-source = "git+https://github.com/Luch-stream/luch-linux.git?rev=d70e400d7ba796c1e3c3ee3e79807271b57e55d8#d70e400d7ba796c1e3c3ee3e79807271b57e55d8"
+version = "0.8.3"
+source = "git+https://github.com/Luch-stream/luch-linux.git?rev=2cf4a0464914711df2cd5ee67cf3a3852c3885e4#2cf4a0464914711df2cd5ee67cf3a3852c3885e4"
 dependencies = [
  "jsonschema",
  "serde",

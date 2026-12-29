@@ -8,7 +8,7 @@ repository = "https://github.com/Luch-stream/luch-win"
 
 [dependencies]
 # The protocol, shared with luchd and luchctl (luch-linux), at the commit this sender was made against.
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "d70e400d7ba796c1e3c3ee3e79807271b57e55d8" }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "2cf4a0464914711df2cd5ee67cf3a3852c3885e4" }
 # The words in Fluent files per language (i18n.rs, lang/), read as luchd and luch-gui read theirs.
 luch-i18n = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "b6ab0e825cc8ec20ecf20b33dccc317e9da0d9e1" }
 serde_json = "1"
@@ -41,7 +41,7 @@ audiopus_sys = { version = "0.2.2", features = ["static"] }
 # The Miracast tests stop the clock to step past a sink's wait (tvs/wfd/tests.rs), as luchd's do.
 tokio = { version = "1", features = ["test-util"] }
 # What the receiver sends is checked against the protocol's JSON Schemas (receiver/tests.rs).
-luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "d70e400d7ba796c1e3c3ee3e79807271b57e55d8", features = ["schema"] }
+luch-proto = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "2cf4a0464914711df2cd5ee67cf3a3852c3885e4", features = ["schema"] }
 # Every language with every text, and the code asking for exactly those (i18n.rs).
 luch-i18n = { git = "https://github.com/Luch-stream/luch-linux.git", rev = "b6ab0e825cc8ec20ecf20b33dccc317e9da0d9e1", features = ["check"] }
 

@@ -658,6 +658,8 @@ pub struct View {
     /// LUCH_CONVERT=cpu): the decoder's pictures are then in memory and drawn on the processor (`draw_in_memory`).
     video: Option<(ID3D11VideoDevice, ID3D11VideoContext)>,
     chain: IDXGISwapChain1,
+    /// Tried (`LUCH_TRY=tear`): a picture replaces the one being scanned out, without waiting for the refresh.
+    tears: bool,
     /// The window's client size; the swap chain's buffers have it when the video processor draws.
     size: (u32, u32),
     /// Drawn on the processor: the buffers' size (the window's aspect, holding the picture: nv12::cover) and the
@@ -758,7 +760,18 @@ impl View {
                     .and_then(|d| d.GetAdapter())
                     .and_then(|a| a.GetParent())
                     .map_err(e("IDXGIFactory2"))?;
+                let tears = luch_proto::trying::on("tear") && can_tear(&factory);
+                if tears {
+                    eprintln!(
+                        "[luch-win] pictures go to the screen without waiting for its refresh"
+                    );
+                }
                 let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Flags: if tears {
+                        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                    } else {
+                        0
+                    },
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
@@ -782,6 +795,7 @@ impl View {
                     ctx,
                     video,
                     chain,
+                    tears,
                     size: (0, 0),
                     buffers: (0, 0),
                     frame: Vec::new(),
@@ -824,13 +838,8 @@ impl View {
         }
         // SAFETY: no view of the buffers is held any more.
         let r = unsafe {
-            self.chain.ResizeBuffers(
-                0,
-                size.0,
-                size.1,
-                DXGI_FORMAT_UNKNOWN,
-                DXGI_SWAP_CHAIN_FLAG(0),
-            )
+            self.chain
+                .ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, self.chain_flags())
         };
         if let Err(e) = r {
             eprintln!("[luch-win] ResizeBuffers: {e}");
@@ -944,7 +953,7 @@ impl View {
             p.slice,
             (p.width, p.height),
         );
-        let chain = self.chain.clone();
+        let (chain, present) = (self.chain.clone(), self.tear_present());
         let b = self.blit(input).map_err(e("video processor"))?;
         // SAFETY: COM calls on valid interfaces; the stream's view reference is dropped by hand below.
         unsafe {
@@ -992,16 +1001,42 @@ impl View {
             ManuallyDrop::drop(&mut s.pInputSurface);
             r.map_err(e("VideoProcessorBlt"))?;
             // Sync interval 0: the newest picture goes to the compositor at once, none waits for a vblank here.
-            chain
-                .Present(0, DXGI_PRESENT(0))
-                .ok()
-                .map_err(e("Present"))?;
+            chain.Present(0, present).ok().map_err(e("Present"))?;
         }
         Ok(())
     }
 }
 
+/// Whether this system lets a window's picture change in the middle of a refresh (Windows 10 1607 and later).
+fn can_tear(factory: &IDXGIFactory2) -> bool {
+    let mut yes = windows::core::BOOL(0);
+    // SAFETY: a COM call on a valid interface; the out value is a local of the size given.
+    factory.cast::<IDXGIFactory5>().is_ok_and(|f| unsafe {
+        f.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            &mut yes as *mut _ as *mut _,
+            std::mem::size_of_val(&yes) as u32,
+        )
+        .is_ok()
+    }) && yes.as_bool()
+}
+
 impl View {
+    /// What the swap chain was made with: a resize has to say the same.
+    fn chain_flags(&self) -> DXGI_SWAP_CHAIN_FLAG {
+        match self.tears {
+            true => DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+            false => DXGI_SWAP_CHAIN_FLAG(0),
+        }
+    }
+
+    fn tear_present(&self) -> DXGI_PRESENT {
+        match self.tears {
+            true => DXGI_PRESENT_ALLOW_TEARING,
+            false => DXGI_PRESENT(0),
+        }
+    }
+
     /// The last picture, in memory, drawn on the processor: BT.709 limited range to full-range BGRA, not scaled, in
     /// the middle of a frame of the window's aspect (nv12::cover), which the swap chain stretches over the window
     /// (DXGI_SCALING_STRETCH): the picture keeps its aspect, black around it, as the video processor draws it.
@@ -1018,13 +1053,8 @@ impl View {
         if want != self.buffers {
             // SAFETY: no view of the buffers is held (this path makes none).
             unsafe {
-                self.chain.ResizeBuffers(
-                    0,
-                    want.0,
-                    want.1,
-                    DXGI_FORMAT_UNKNOWN,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
+                self.chain
+                    .ResizeBuffers(0, want.0, want.1, DXGI_FORMAT_UNKNOWN, self.chain_flags())
             }
             .map_err(e("ResizeBuffers"))?;
             self.buffers = want;
@@ -1045,7 +1075,7 @@ impl View {
             );
             // Sync interval 0, as the video processor's path.
             self.chain
-                .Present(0, DXGI_PRESENT(0))
+                .Present(0, self.tear_present())
                 .ok()
                 .map_err(e("Present"))?;
         }

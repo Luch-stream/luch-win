@@ -131,6 +131,10 @@ pub struct Tx<D> {
     delay: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
     /// A group's stream: its first frame says its pts start anew (flags bit3).
     timeline: bool,
+    /// Tried (`LUCH_TRY=fec`): parity shards with every picture (PROTOCOL.md 4).
+    fec: bool,
+    /// Tried (`LUCH_TRY=burst`): no pause between the first 64 datagrams of a frame.
+    burst: bool,
     /// Copies of earlier sound frames in each packet (red.rs), to a receiver that reads them.
     red: Option<crate::red::Red>,
     pub bytes: u64,
@@ -147,6 +151,8 @@ impl<D: Datagram> Tx<D> {
             warned: false,
             delay: None,
             timeline: false,
+            fec: kind == wire::KIND_VIDEO && luch_proto::trying::on("fec"),
+            burst: luch_proto::trying::on("burst"),
             red: None,
             bytes: 0,
             frames: 0,
@@ -200,6 +206,12 @@ impl<D: Datagram> Tx<D> {
             .to_be_bytes();
         self.bytes += data.len() as u64;
         self.frames += 1;
+        let tagged = data.len() + tag;
+        // A receiver without FEC drops a parity shard by its flag. A websocket loses nothing.
+        let spare = match self.fec && !self.out.whole() {
+            true => wire::parity_count(tagged.div_ceil(SHARD)),
+            false => 0,
+        };
         let sealed;
         let data = match &self.seal {
             Some(seal) => {
@@ -214,6 +226,7 @@ impl<D: Datagram> Tx<D> {
                     len as u32,
                     host,
                 );
+                h[6..8].copy_from_slice(&(spare as u16).to_be_bytes());
                 h[22..24].copy_from_slice(&delay);
                 sealed = seal.seal(&h, data);
                 &sealed[..]
@@ -255,14 +268,24 @@ impl<D: Datagram> Tx<D> {
             self.send_one(&pkt);
             return;
         }
-        for (i, (h, chunk)) in
-            wire::shards(self.kind, flags, seq, pts_us as u32, host, data).enumerate()
-        {
-            if i > 0 && i % BURST == 0 {
+        let extra = wire::parity(data, spare);
+        let mut parts: Vec<([u8; HEADER], &[u8])> =
+            wire::shards(self.kind, flags, seq, pts_us as u32, host, data).collect();
+        let first = parts[0].0;
+        parts.extend(extra.iter().enumerate().map(|(j, shard)| {
+            let mut h = first;
+            h[1] |= wire::F_PARITY;
+            h[2..4].copy_from_slice(&(j as u16).to_be_bytes());
+            (h, &shard[..])
+        }));
+        let free = if self.burst { 64 } else { 1 };
+        for (i, (h, chunk)) in parts.into_iter().enumerate() {
+            if i >= free && i % BURST == 0 {
                 std::thread::sleep(BURST_GAP);
             }
             pkt.clear();
             pkt.extend_from_slice(&h);
+            pkt[6..8].copy_from_slice(&(spare as u16).to_be_bytes());
             pkt[22..24].copy_from_slice(&delay);
             pkt.extend_from_slice(chunk);
             self.send_one(&pkt);
@@ -283,6 +306,35 @@ impl<D: Datagram> Tx<D> {
 mod tests {
     use super::*;
     use luch_proto::wire::{Assembler, Header, F_IDR, KIND_VIDEO};
+
+    /// Parity shards over a sealed frame: three datagrams lost, the frame opens.
+    #[test]
+    fn a_sealed_frame_with_parity_opens_after_losses() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = rx.local_addr().unwrap();
+        let key = [9u8; 16];
+        let mut tx = Tx::new(open_udp(Some(Ipv4Addr::LOCALHOST), to).unwrap(), KIND_VIDEO)
+            .sealed(Some(&key));
+        tx.fec = true;
+        let frame: Vec<u8> = (0..SHARD * 25).map(|i| (i / 7) as u8).collect();
+        tx.send_frame(&frame, F_IDR, 99, 42);
+        let seal = Seal::new(&key).unwrap();
+        let mut a = Assembler::sealed(Box::new(move |h: &Header, f: &mut Vec<u8>| {
+            seal.open(&h.to_bytes(), std::mem::take(f))
+                .map(|plain| *f = plain)
+                .is_some()
+        }));
+        let (mut buf, mut got) = ([0u8; 2000], None);
+        for i in 0..26 + 3 {
+            let n = rx.recv(&mut buf).unwrap();
+            if ![4, 5, 24].contains(&i) {
+                let (h, data) = Header::parse(&buf[..n]).unwrap();
+                got = a.push(&h, data).frame.or(got);
+            }
+        }
+        assert_eq!(got.unwrap().data, frame);
+        assert_eq!(a.repaired, 3);
+    }
 
     #[test]
     fn a_frame_over_udp_reassembles_on_the_receiver() {
