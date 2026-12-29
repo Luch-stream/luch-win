@@ -47,8 +47,10 @@ pub const KBPS: u32 = 8_000;
 /// A keyframe at least this often: a renderer that connects again (many probe first, then play) waits no longer.
 pub const GOP: Duration = Duration::from_secs(1);
 /// How far each PTS is ahead of the PCR (µs). The sound's frames come out of the AAC encoder about 45 ms after the
-/// picture of their moment, so their PTS stays ahead of the PCR the pictures move.
-const LEAD_US: u64 = 200_000;
+/// picture of their moment, so their PTS stays ahead of the PCR the pictures move. It is all the time a TV that keeps
+/// to the PCR has for the network and its decoders: at 200 ms the sound had about 150 ms left, less than a Wi-Fi's
+/// stall, and ran dry (an LG crackled, silence included). 0.7 s is what FFmpeg's muxer gives (`max_delay`).
+const LEAD_US: u64 = 700_000;
 /// Where the stream's clock starts (µs): above zero, so the AAC encoder's priming before the first sample does not
 /// wrap round.
 const START_US: u64 = 1_000_000;

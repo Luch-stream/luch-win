@@ -46,6 +46,8 @@ pub struct Encode {
     pub kbps: u32,
     /// H.264 Constrained Baseline (a Miracast sink that takes nothing else); High otherwise.
     pub baseline: bool,
+    /// The TV's player buffers seconds before it plays (DLNA): settings.rs `vbv_bits`.
+    pub buffered: bool,
 }
 
 /// One encoded picture: an Annex-B access unit, a keyframe with its parameter sets when `idr`, and when it was
@@ -382,6 +384,7 @@ async fn cast(
             fps: FPS,
             kbps: s.kbps,
             baseline: false,
+            buffered: false,
         };
         let clock = src.clone();
         let on: OnAu = Box::new(move |a: Au| {
@@ -671,6 +674,7 @@ async fn miracast(
         fps: mode.fps,
         kbps: crate::quality::kbps(o.kbps, (mode.width, mode.height)),
         baseline: opened.profile() == Some("constrained_baseline"),
+        buffered: false,
     };
     let sound = opened.neg.audio && o.sound;
     let sink = opened.sink();
@@ -735,6 +739,7 @@ async fn dlna(
         fps: live_ts::FPS,
         kbps: if o.kbps > 0 { o.kbps } else { live_ts::KBPS },
         baseline: false,
+        buffered: true,
     };
     let sound = o.sound && aac::available();
     let idr = signals.clone();
@@ -1239,6 +1244,7 @@ async fn airplay(
             fps: FPS,
             kbps: crate::quality::kbps(o.kbps, s.size),
             baseline: false,
+            buffered: false,
         };
         let (frames_tx, frames) = mpsc::channel::<Frame>(8);
         let (clock, idr) = (src.clone(), signals.clone());

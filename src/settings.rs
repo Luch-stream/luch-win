@@ -47,6 +47,8 @@ pub struct LowLatency {
     /// H.264 Constrained Baseline: a Miracast sink that takes nothing else (tvs/show.rs). The encoder's own profile
     /// (High) otherwise.
     pub baseline: bool,
+    /// The TV buffers seconds before it plays (DLNA, tvs/live_ts.rs): a keyframe may take the room of many frames.
+    pub buffered: bool,
 }
 
 impl LowLatency {
@@ -58,12 +60,18 @@ impl LowLatency {
             kbps: kbps_for(width, height),
             codec,
             baseline: false,
+            buffered: false,
         }
     }
 
     /// The rate-control buffer: one frame's worth of bits at the target rate (Sunshine nvenc_base.cpp:276-280, ALVR
     /// VideoEncoderNVENC.cpp:390-393 adds 10%). Larger lets a frame grow and the next ones queue behind it on the wire.
+    /// Half a second for a TV that buffers seconds: its stream has a keyframe every second, and one held to a frame's
+    /// share (33 KB at 8 Mbit/s and 30 fps) breaks the whole screen into blocks each time, a still one too.
     pub fn vbv_bits(&self) -> u32 {
+        if self.buffered {
+            return self.kbps * 500;
+        }
         (self.kbps as u64 * 1000 / self.fps.max(1) as u64) as u32
     }
 
@@ -147,6 +155,12 @@ mod tests {
             LowLatency::new(3840, 2160, 60, Codec::Hevc).vbv_bits(),
             666_666
         );
+        let slow = LowLatency {
+            kbps: 8_000,
+            buffered: true,
+            ..s
+        };
+        assert_eq!(slow.vbv_bits(), 4_000_000);
     }
 
     #[test]
