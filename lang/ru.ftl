@@ -161,6 +161,31 @@ screen-ask-every = Спрашивать каждый раз
 screen-ask-never = Никогда
 screen-ask-showing = { $tv } показывает этот экран (по его просьбе)
 
+## This PC asking another device for its screen (ask_for.rs)
+
+ask-for-menu = Запросить экран
+ask-for-looking = Ищем устройства…
+ask-for-none = Устройств, у которых можно запросить экран, не найдено
+ask-for-pair-first = { $name }: сначала один раз покажите здесь что-нибудь с этого устройства
+ask-for-cancel = Отменить запрос
+ask-for-connecting = Спрашиваем { $name }…
+ask-for-waiting = Ждём ответа на { $name }
+ask-for-starting = { $name } начинает показ
+ask-for-shown = { $name } показывает здесь свой экран
+ask-for-not-started = { $name }: показ не начался. Попробуйте ещё раз или начните его там.
+ask-for-denied = { $name }: отказано.
+ask-for-denied-retry = { $name }: отказано. Спросить снова можно через { $wait }.
+ask-for-never = На { $name } выбрано никогда не показывать здесь экран.
+ask-for-not-paired = Нет сопряжения с { $name }. Сначала один раз покажите здесь что-нибудь с этого устройства.
+ask-for-busy = { $name } отвечает на другой запрос.
+ask-for-busy-retry = { $name } занят другими запросами. Спросить снова можно через { $wait }.
+ask-for-timeout = На { $name } никто не ответил.
+ask-for-dismissed = Вопрос на { $name } закрыли без ответа.
+ask-for-unavailable = { $name } сейчас не может показать экран.
+ask-for-failed = Не удалось связаться с { $name }.
+ask-for-seconds = { $n } с
+ask-for-minutes = { $n } мин
+
 ## The code window (words/code.rs)
 
 code-allow-first = сначала спрашивает на своём экране: нажмите «Разрешить» на ТВ, затем введите здесь код, который он покажет.

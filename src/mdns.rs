@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
 
-use luch_proto::CONTROL_PORT;
+use luch_proto::{CONTROL_PORT, SENDER_TYPE};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const GROUP6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
@@ -264,13 +264,23 @@ pub fn services(msg: &[u8], from: SocketAddr, types: &[&str]) -> Vec<Service> {
 /// The receivers one mDNS answer from `from` describes: every `_luch._tcp` service in it with its TXT and SRV, at
 /// its addresses in addr::order's order.
 pub fn parse(msg: &[u8], from: SocketAddr) -> Vec<Found> {
-    heard(msg, from, &|_| true, &[])
+    heard(msg, from, LUCH, &|_| true, &[])
         .into_iter()
         .map(|(f, _)| f)
         .collect()
 }
 
-/// `parse`, each receiver with all its addresses (to pick again with those of another answer), but those
+/// The ask port of a sender's TXT (PROTOCOL.md 1a, 4n) when it takes requests for its screen: `asks` left out, or
+/// with `screen` in it.
+fn ask_port(txt: &HashMap<String, String>) -> Option<u16> {
+    let screen = txt
+        .get("asks")
+        .is_none_or(|a| a.split(',').any(|w| w.trim() == "screen"));
+    let port = txt.get("ask")?.trim().parse().ok()?;
+    (screen && port != 0).then_some(port)
+}
+
+/// `parse` for `kind` (a sender, `_luchsrc._tcp`, is listed at its ask port, one without it is not), each with all its addresses (to pick again with those of another answer), but those
 /// `on_lan` says are on none of this PC's LANs: an address of the receiver's other network (a second adapter, a
 /// VPN of its own) or of the family this PC has no LAN in is no way to it. Where the answer came from is always one,
 /// and so is a link-local IPv6 address heard over IPv6 (its interface is known). `own`: this PC's own addresses
@@ -278,11 +288,12 @@ pub fn parse(msg: &[u8], from: SocketAddr) -> Vec<Found> {
 fn heard(
     msg: &[u8],
     from: SocketAddr,
+    kind: &str,
     on_lan: &dyn Fn(&IpAddr) -> bool,
     own: &[crate::addr::Own],
 ) -> Vec<(Found, Vec<(IpAddr, String)>)> {
     let from_ip = crate::addr::canonical(from.ip());
-    services(msg, from, &[LUCH])
+    services(msg, from, &[kind])
         .into_iter()
         .filter_map(|mut s| {
             if s.txt.get("v").is_some_and(|v| v != "0") {
@@ -301,7 +312,11 @@ fn heard(
                     }
                 }
             }
-            let port = if s.port == 0 { CONTROL_PORT } else { s.port };
+            let port = match s.port {
+                _ if kind == SENDER_TYPE => ask_port(&s.txt)?,
+                0 => CONTROL_PORT,
+                p => p,
+            };
             let ways = reach_all(&s.addresses, port, own);
             let to = *ways.first()?;
             Some((
@@ -364,16 +379,41 @@ pub fn browse_both(
     own: &[crate::addr::Own],
     wait: Duration,
 ) -> std::io::Result<Vec<Found>> {
-    let mut found: Vec<(Found, Vec<(IpAddr, String)>)> = Vec::new();
-    listen(locals, v6, &[LUCH], wait, |msg, from| {
-        merge(&mut found, heard(msg, from, on_lan, own), own);
-    })?;
-    let mut found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
+    let found = browse_kind(LUCH, locals, v6, on_lan, own, wait)?;
     for f in &found {
         crate::addr::remember_ways(&f.id, &f.ways);
     }
+    Ok(without_own(found, own_id("receiver-id").as_deref()))
+}
+
+/// `browse_both` for the senders that show their screen when asked (PROTOCOL.md 4n), each at its ask port, never this
+/// PC itself. Their addresses are not remembered: a computer that is a receiver too has the same ones.
+pub fn browse_senders(
+    locals: &[Ipv4Addr],
+    v6: &[u32],
+    on_lan: &dyn Fn(&IpAddr) -> bool,
+    own: &[crate::addr::Own],
+    wait: Duration,
+) -> std::io::Result<Vec<Found>> {
+    let found = browse_kind(SENDER_TYPE, locals, v6, on_lan, own, wait)?;
+    Ok(without_own(found, own_id("sender-id").as_deref()))
+}
+
+fn browse_kind(
+    kind: &str,
+    locals: &[Ipv4Addr],
+    v6: &[u32],
+    on_lan: &dyn Fn(&IpAddr) -> bool,
+    own: &[crate::addr::Own],
+    wait: Duration,
+) -> std::io::Result<Vec<Found>> {
+    let mut found: Vec<(Found, Vec<(IpAddr, String)>)> = Vec::new();
+    listen(locals, v6, &[kind], wait, |msg, from| {
+        merge(&mut found, heard(msg, from, kind, on_lan, own), own);
+    })?;
+    let mut found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
     found.sort_by_key(|f| f.name.to_lowercase());
-    Ok(without_own(found, own_id().as_deref()))
+    Ok(found)
 }
 
 /// What one answer said of each receiver, put with what earlier ones said: the newest name and port, the addresses
@@ -417,11 +457,11 @@ fn without_own(found: Vec<Found>, own: Option<&str>) -> Vec<Found> {
         .collect()
 }
 
-/// The id this PC's receiver announces (`%APPDATA%\Luch\receiver-id`), only read: none where it never ran.
-fn own_id() -> Option<String> {
+/// An id this PC announces (`%APPDATA%\Luch\receiver-id`, `sender-id`), only read: none where it never did.
+fn own_id(file: &str) -> Option<String> {
     let file = std::path::PathBuf::from(std::env::var_os("APPDATA")?)
         .join("Luch")
-        .join("receiver-id");
+        .join(file);
     let id = std::fs::read_to_string(file).ok()?;
     Some(id.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -600,6 +640,48 @@ mod tests {
 
     use super::*;
 
+    /// A sender's answer with this TXT.
+    fn sender(txt: &[&str]) -> Vec<u8> {
+        let mut m = vec![0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0];
+        let mut owner = Vec::new();
+        label_name(&mut owner, "Laptop._luchsrc._tcp.local");
+        let mut srv = vec![0, 0, 0, 0, 0, 9];
+        label_name(&mut srv, "laptop.local");
+        record(&mut m, &owner, SRV, &srv);
+        let mut data = Vec::new();
+        for e in txt {
+            data.push(e.len() as u8);
+            data.extend_from_slice(e.as_bytes());
+        }
+        record(&mut m, &owner, TXT, &data);
+        m
+    }
+
+    #[test]
+    fn a_sender_that_shows_its_screen_when_asked_is_listed_at_its_ask_port_but_not_this_pc() {
+        let from: SocketAddr = "192.168.1.20:5353".parse().unwrap();
+        let list = |txt: &[&str]| -> Vec<Found> {
+            heard(&sender(txt), from, SENDER_TYPE, &|_| true, &[])
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect()
+        };
+        let base = ["v=0", "id=laptop-id", "name=Linux Laptop"];
+        let with = |more: &[&'static str]| list(&[&base[..], more].concat());
+        let got = with(&["ask=47804"]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].id.as_str(), got[0].name.as_str()),
+            ("laptop-id", "Linux Laptop")
+        );
+        assert_eq!(got[0].to, "192.168.1.20:47804".parse().unwrap());
+        assert_eq!(with(&["ask=47804", "asks=report,screen"]).len(), 1);
+        assert!(with(&["ask=47804", "asks=report"]).is_empty());
+        assert!(with(&["ask=0"]).is_empty());
+        assert!(with(&[]).is_empty(), "takes no requests");
+        assert!(without_own(got, Some("laptop-id")).is_empty(), "this PC");
+    }
+
     fn label_name(out: &mut Vec<u8>, name: &str) {
         for l in name.split('.') {
             out.push(l.len() as u8);
@@ -705,13 +787,19 @@ mod tests {
             SocketAddrV6::new("fe80::1c2b".parse().unwrap(), 5353, 0, 12).into();
         let mut found = Vec::new();
         let any = |_: &IpAddr| true;
-        merge(&mut found, heard(&answer(), from6, &any, &[]), &[]);
+        merge(&mut found, heard(&answer(), from6, LUCH, &any, &[]), &[]);
         merge(
             &mut found,
-            heard(&answer(), "192.168.1.20:5353".parse().unwrap(), &any, &[]),
+            heard(
+                &answer(),
+                "192.168.1.20:5353".parse().unwrap(),
+                LUCH,
+                &any,
+                &[],
+            ),
             &[],
         );
-        merge(&mut found, heard(&answer(), from6, &any, &[]), &[]);
+        merge(&mut found, heard(&answer(), from6, LUCH, &any, &[]), &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.to, "192.168.1.20:41395".parse().unwrap());
     }
@@ -741,13 +829,19 @@ mod tests {
             IpAddr::V6(v) => v.segments()[..4] == [0x2001, 0xdb8, 0, 0],
             IpAddr::V4(_) => false,
         };
-        let f = heard(&m, from6, &ipv6_only, &[]);
+        let f = heard(&m, from6, LUCH, &ipv6_only, &[]);
         assert_eq!(f[0].0.to, "[2001:db8::20]:41395".parse().unwrap());
         assert!(f[0].1.iter().all(|(a, _)| a.is_ipv6()), "{:?}", f[0].1);
-        let none = heard(&m, from6, &|_| false, &[]);
+        let none = heard(&m, from6, LUCH, &|_| false, &[]);
         assert_eq!(none[0].0.to.to_string(), "[fe80::1c2b%12]:41395");
         // Over IPv4 the answer's own address stays whatever the LANs say.
-        let f4 = heard(&m, "192.168.1.20:5353".parse().unwrap(), &|_| false, &[]);
+        let f4 = heard(
+            &m,
+            "192.168.1.20:5353".parse().unwrap(),
+            LUCH,
+            &|_| false,
+            &[],
+        );
         assert_eq!(f4[0].0.to, "192.168.1.20:41395".parse().unwrap());
     }
 
@@ -775,7 +869,7 @@ mod tests {
                 lan: false,
             },
         ];
-        let f = heard(&m, from6, &|_| true, &own);
+        let f = heard(&m, from6, LUCH, &|_| true, &own);
         let ways: Vec<String> = f[0].0.ways.iter().map(|w| w.to_string()).collect();
         assert_eq!(
             ways,
@@ -787,7 +881,7 @@ mod tests {
         );
         assert_eq!(f[0].0.to, f[0].0.ways[0]);
         // No own addresses known: the bridge's is tried too, after the LAN's of its rank.
-        let all = heard(&m, from6, &|_| true, &[]);
+        let all = heard(&m, from6, LUCH, &|_| true, &[]);
         assert_eq!(all[0].0.ways.len(), 4);
         assert_eq!(all[0].0.ways[1].to_string(), "192.168.0.26:41395");
     }

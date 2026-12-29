@@ -124,6 +124,8 @@ fn main() {
         #[cfg(windows)]
         Command::Receive(o) => luch_win::win::receive::run(&o),
         #[cfg(windows)]
+        Command::Ask(who) => luch_win::win::ask_for::command(who.as_deref()),
+        #[cfg(windows)]
         Command::Web(w) => luch_win::win::web::command(&w),
         #[cfg(windows)]
         Command::Sound(o) => luch_win::win::run_sound(&o),

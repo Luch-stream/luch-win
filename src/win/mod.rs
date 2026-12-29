@@ -5,6 +5,7 @@
 
 pub mod aac;
 pub mod announce;
+pub mod ask_for;
 pub mod audio;
 pub mod browser;
 pub mod calibrate;

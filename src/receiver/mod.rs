@@ -147,6 +147,11 @@ pub fn last_session(dir: &std::path::Path) -> Option<String> {
         .filter(|t| !t.trim().is_empty())
 }
 
+/// A sender shows here now, by the last session's file: for another process than the receiver's.
+pub fn session_on(dir: &std::path::Path) -> bool {
+    last_session(dir).is_some_and(|t| !t.lines().any(|l| l.starts_with("end: ")))
+}
+
 /// A line of the last session's file: `fresh` begins it anew (a start).
 fn note_session(dir: &std::path::Path, line: &str, fresh: bool) {
     use std::io::Write;
@@ -376,6 +381,13 @@ impl Receiver {
                 .unwrap()
                 .as_ref()
                 .is_some_and(|r| !r.stop.load(Ordering::Relaxed))
+        })
+    }
+
+    /// The sender with this id shows its screen here now.
+    pub fn shows(&self, sender: &str) -> bool {
+        self.srv.session.lock().unwrap().as_ref().is_some_and(|r| {
+            r.sender == sender && !r.start.audio_only && !r.stop.load(Ordering::Relaxed)
         })
     }
 

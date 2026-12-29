@@ -1041,6 +1041,15 @@ pub fn connect_raced(
     if ways.len() < 2 {
         return connect(to, local, within);
     }
+    connect_ways(&ways, local, within)
+}
+
+/// The race of `connect_raced` over the addresses `ways`, in their order, the first from `local`.
+pub fn connect_ways(
+    ways: &[SocketAddr],
+    local: Option<IpAddr>,
+    within: Duration,
+) -> io::Result<TcpStream> {
     let tried: Vec<(SocketAddr, Option<IpAddr>)> = ways
         .iter()
         .enumerate()
