@@ -230,6 +230,15 @@ impl Dda {
         self.has_picture = false;
         self.origin = self.desktop_at.filter(|_| gdi);
         self.made_for = Some(key);
+        // The pictures' own size from here on: a turned monitor's mode says 1080x1920 while its pictures stay
+        // 1920x1080, and the video processor refuses a picture of another size than its input (LUCH-EE).
+        if self.size != (key.0, key.1) {
+            eprintln!(
+                "[luch-win] the monitor's pictures are {}x{}, its mode says {}x{}",
+                key.0, key.1, self.size.0, self.size.1
+            );
+            self.size = (key.0, key.1);
+        }
         Ok(())
     }
 }

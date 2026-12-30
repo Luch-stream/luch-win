@@ -319,6 +319,11 @@ where
             }
             Err(CaptureError::Fatal(e)) => return Err(e),
         };
+        // The capture's pictures came in another size than it said when opened (a turned monitor, LUCH-EE).
+        if cap.size() != size {
+            size = cap.size();
+            enc.new_input(size)?;
+        }
         idr |= signals.want_idr.swap(false, Ordering::Relaxed);
         let given = ms();
         let pkt = watched("encoding", || enc.encode(&frame, idr))?;
@@ -888,6 +893,8 @@ mod tests {
         Timeout,
         Reinit,
         Resize,
+        /// A picture of another size than the capture said when it opened.
+        Turned(u32, u64),
         Closed,
         Fatal,
     }
@@ -913,6 +920,14 @@ mod tests {
         fn next(&mut self, timeout: Duration) -> Result<Captured<u32>, CaptureError> {
             let step = self.steps.borrow_mut().pop_front();
             match step {
+                Some(Step::Turned(id, at)) => {
+                    self.size = (self.size.1, self.size.0);
+                    self.clock.0.set(at + 3000);
+                    Ok(Captured {
+                        frame: id,
+                        captured_us: at,
+                    })
+                }
                 Some(Step::Frame(id, at)) => {
                     self.clock.0.set(at + 3000); // 3 ms to encode
                     Ok(Captured {
@@ -1207,6 +1222,36 @@ mod tests {
             sent.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
             vec![(1, true), (2, false), (3, true)]
         );
+    }
+
+    /// LUCH-EE: a turned monitor's mode says 1080x1920, its pictures are 1920x1080, and the video processor made for
+    /// the mode refuses them. The encoder is told the pictures' size before it gets the first one, once.
+    #[test]
+    fn pictures_of_another_size_than_the_mode_says_reach_the_encoder_at_their_own() {
+        let steps = vec![
+            Step::Turned(1, 0),
+            Step::Frame(2, 16_667),
+            Step::Timeout,
+            Step::Frame(3, 600_000),
+        ];
+        let (r, sent, opened, sizes) = run_sized(steps, None);
+        r.unwrap();
+        assert_eq!(opened, 1, "the capture stays open");
+        assert_eq!(sizes, [(1080, 1920)]);
+        assert_eq!(
+            sent.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>(),
+            vec![(1, true), (2, false), (2, false), (3, false)]
+        );
+    }
+
+    /// A picture the pace leaves out may be the one of a new size: repeated later, it is the encoder's at that size.
+    #[test]
+    fn a_left_out_picture_of_a_new_size_is_repeated_at_it() {
+        let steps = vec![Step::Frame(1, 0), Step::Turned(2, 1_000), Step::Timeout];
+        let (r, sent, _, sizes) = run_sized(steps, None);
+        assert_eq!(r.unwrap().skipped, 1);
+        assert_eq!(sizes, [(1080, 1920)]);
+        assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]
