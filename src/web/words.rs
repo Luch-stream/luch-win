@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 /// The languages bundled in: code and file, English first.
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("en", include_str!("../../lang/pages/en.json")),
+    ("zh", include_str!("../../lang/pages/zh.json")),
     ("ru", include_str!("../../lang/pages/ru.json")),
     ("uk", include_str!("../../lang/pages/uk.json")),
 ];

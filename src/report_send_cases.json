@@ -46,37 +46,43 @@
    "en": "Send",
    "ru": "Отправить",
    "uk": "Надіслати",
-   "it": "Invia"
+   "it": "Invia",
+   "zh": "发送"
   },
   "thanks": {
    "en": "Thanks for the feedback!",
    "ru": "Спасибо за отзыв!",
    "uk": "Дякуємо за відгук!",
-   "it": "Grazie per il feedback!"
+   "it": "Grazie per il feedback!",
+   "zh": "感谢反馈！"
   },
   "thanks_number": {
    "en": "Report number: {number}",
    "ru": "Номер отчёта: {number}",
    "uk": "Номер звіту: {number}",
-   "it": "Numero della segnalazione: {number}"
+   "it": "Numero della segnalazione: {number}",
+   "zh": "报告编号：{number}"
   },
   "cannot_send": {
    "en": "This build can't send reports. Save the file and send it to us yourself.",
    "ru": "Эта сборка не умеет отправлять отчёты. Сохраните файл и пришлите его нам сами.",
    "uk": "Ця збірка не вміє надсилати звіти. Збережіть файл і надішліть його нам самі.",
-   "it": "Questa build non può inviare segnalazioni. Salva il file e mandacelo tu."
+   "it": "Questa build non può inviare segnalazioni. Salva il file e mandacelo tu.",
+   "zh": "此版本无法发送报告。请保存文件后自行发送给我们。"
   },
   "thanks_later": {
    "en": "It will be sent by itself as soon as the server can be reached.",
    "ru": "Он отправится сам, как только сервер станет доступен.",
    "uk": "Він надішлеться сам, щойно сервер стане доступним.",
-   "it": "Verrà inviata da sola appena il server sarà raggiungibile."
+   "it": "Verrà inviata da sola appena il server sarà raggiungibile.",
+   "zh": "一旦能连接到服务器，将自动发送。"
   },
   "close": {
    "en": "Close",
    "ru": "Закрыть",
    "uk": "Закрити",
-   "it": "Chiudi"
+   "it": "Chiudi",
+   "zh": "关闭"
   }
  },
  "buttons": [

@@ -19,6 +19,7 @@ use crate::lang::Lang;
 /// The languages of the tray, the windows and the notifications: code and file, English first.
 pub const LANGUAGES: Languages = &[
     ("en", include_str!("../lang/en.ftl")),
+    ("zh", include_str!("../lang/zh.ftl")),
     ("ru", include_str!("../lang/ru.ftl")),
     ("uk", include_str!("../lang/uk.ftl")),
 ];
@@ -26,6 +27,7 @@ pub const LANGUAGES: Languages = &[
 /// The languages of the receiver's screen, the sender's person's (receive.rs `lang`): code and file, English first.
 pub const SCREEN_LANGUAGES: Languages = &[
     ("en", include_str!("../lang/screen/en.ftl")),
+    ("zh", include_str!("../lang/screen/zh.ftl")),
     ("ru", include_str!("../lang/screen/ru.ftl")),
     ("uk", include_str!("../lang/screen/uk.ftl")),
     ("it", include_str!("../lang/screen/it.ftl")),

@@ -73,7 +73,7 @@ fn of(lang: Lang) -> Words {
 }
 
 pub fn words(lang: Lang) -> &'static Words {
-    static ALL: LazyLock<[Words; 3]> = LazyLock::new(|| Lang::ALL.map(of));
+    static ALL: LazyLock<[Words; 4]> = LazyLock::new(|| Lang::ALL.map(of));
     &ALL[lang as usize]
 }
 
